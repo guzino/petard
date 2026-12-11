@@ -32,7 +32,11 @@
 //!   Fenceposts (the 0x10 markers glibc writes where a run of chunks ends: a foreign
 //!   sbrk, a brk that could not grow) are stepped over, and the walk resumes at the
 //!   next run: the first offset after them whose chunks lead to `top` or to another
-//!   fencepost. What lies between is a `gap`, never `corrupt` (#846).
+//!   fencepost. What lies between is a `gap` (#846). Only glibc's shapes in glibc's
+//!   places are fenceposts (two headers ending at a page boundary in the main arena,
+//!   at the heap's end in a thread arena, and no run going on right past them): a
+//!   fencepost-sized header anywhere else is `corrupt`, as is any doubt. The search
+//!   for the next run remembers what it walked and has a budget per call (#900).
 //! - Free lists are walked with a bound and a visited set: a list that comes back to a
 //!   chunk (a double free) is reported as a cycle, a link out of the heap as corrupt.
 
@@ -50,8 +54,11 @@ const NON_MAIN_ARENA: u64 = 4;
 const SIZE_BITS: u64 = 7;
 /// A chunk header (`prev_size` and `size`): the step of a fencepost.
 const CHUNK_HDR: u64 = 0x10;
-/// Bytes past a fencepost searched for the arena's next run of chunks.
+/// Bytes past fenceposts searched for the arena's next run of chunks.
 const RESYNC_SCAN: u64 = 64 << 20;
+/// Headers one heap walk reads at most looking for runs of chunks (past fenceposts,
+/// or a mmapped stretch's first page), across all its tries (#900).
+const RESYNC_BUDGET: u64 = 1 << 20;
 /// `struct malloc_state` on x86_64, 2.34..2.41.
 const ARENA_SIZE: u64 = 0x898;
 const OFF_FASTBINS: u64 = 16;
@@ -506,14 +513,62 @@ pub(super) enum Walk {
     /// Past fenceposts ending at `start` and before the arena's next run of chunks
     /// (`next`; None when no run follows in this heap): memory malloc never handed out.
     Gap { start: u64, next: Option<u64> },
+    /// Past fenceposts ending at `start`; the search for the next run spent its budget
+    /// with candidates from `searched_to` on not tried.
+    Unsearched { start: u64, searched_to: u64 },
 }
 
-/// A fencepost's size field. Where a run of chunks ends, the main arena writes two
-/// headers of 0x10 with `PREV_INUSE`, a non-main heap one of those and then a 0-size
-/// header (`PREV_INUSE` alone). Freeing the old top before them clears the first one's
-/// `PREV_INUSE`. No chunk has any of these sizes.
-fn is_fencepost(size_field: u64) -> bool {
+/// The size field of a header glibc writes as a fencepost (0x10 or 0x11, or 0x1 at the
+/// very end of a thread arena's heap). No chunk has one of these sizes; one found
+/// anywhere glibc does not write fenceposts is corruption.
+fn fencepost_like(size_field: u64) -> bool {
     size_field & !PREV_INUSE == CHUNK_HDR || size_field == PREV_INUSE
+}
+
+/// Where the fenceposts starting at `c` end, when they have the shape and the place of
+/// those glibc writes when the heap cannot grow in place (`sysmalloc`); None when they
+/// do not (a header to report as corrupt). Only these are fenceposts:
+/// - main arena: the old top cut by 0x20 and two headers of 0x10|`PREV_INUSE` ending at
+///   its old end, a page boundary (the old break, or a mmapped stretch's end). The first
+///   reads 0x10 once the old top was freed into a bin, and then the free chunk before it
+///   has the size in its `prev_size`. An old top of 0x30 leaves one more 0x11 before them.
+/// - thread arena: a header of 0x10|`PREV_INUSE` then one of 0|`PREV_INUSE` ending at
+///   the heap's end, or that last header alone after a 0x20 chunk.
+fn fencepost_end(mem: &Mem, region: &HeapRegion, c: u64) -> Option<u64> {
+    let hdr = |i: u64| mem.u64(c + i * CHUNK_HDR + 8);
+    let first = hdr(0)?;
+    // A cleared PREV_INUSE: the free chunk before has its size here and in its header.
+    let freed_before = || {
+        let ps = mem.u64(c)?;
+        let before = c.checked_sub(ps).filter(|b| *b >= region.first)?;
+        (ps >= MINSIZE && ps.is_multiple_of(16) && mem.u64(before + 8)? & !SIZE_BITS == ps)
+            .then_some(())
+    };
+    let ok_first = match first {
+        0x11 => true,
+        0x10 => freed_before().is_some(),
+        _ => false,
+    };
+    let end = if region.main {
+        if ok_first && hdr(1)? == 0x11 && (c + 2 * CHUNK_HDR).is_multiple_of(PAGE) {
+            c + 2 * CHUNK_HDR
+        } else if first == 0x11
+            && hdr(1)? == 0x11
+            && hdr(2)? == 0x11
+            && (c + 3 * CHUNK_HDR).is_multiple_of(PAGE)
+        {
+            c + 3 * CHUNK_HDR
+        } else {
+            return None;
+        }
+    } else if ok_first && hdr(1)? == PREV_INUSE {
+        c + 2 * CHUNK_HDR
+    } else if first == PREV_INUSE {
+        c + CHUNK_HDR
+    } else {
+        return None;
+    };
+    (end <= region.end && (region.main || end == region.end)).then_some(end)
 }
 
 /// Why the header `sf` at `c` is no chunk of `region`, or None when it is one.
@@ -532,54 +587,158 @@ fn bad_chunk(c: u64, sf: u64, region: &HeapRegion) -> Option<&'static str> {
     }
 }
 
-/// `from` starts a run of the arena's chunks: its header has `PREV_INUSE` (a run's
-/// first chunk always does) and chunks lead from it by size to `top` or to a fencepost.
-fn starts_run(mem: &Mem, region: &HeapRegion, top: Option<u64>, from: u64) -> bool {
-    if mem
-        .u64(from + 8)
-        .is_none_or(|sf| sf & PREV_INUSE == 0 || is_fencepost(sf))
-    {
-        return false;
-    }
-    let mut c = from;
-    for _ in 0..MAX_WALK {
-        if top == Some(c) {
-            return true;
+/// The search for the start of a run of the arena's chunks (after fenceposts, or a
+/// mmapped stretch's first page). A candidate starts a run when its header has
+/// `PREV_INUSE` (a run's first chunk always does) and chunks lead from it by size to
+/// `top` or to real fenceposts. Each header walked is remembered with its verdict, so
+/// candidates whose chains meet are not walked again, and the chains of all tries of
+/// one walk read at most `RESYNC_BUDGET` headers (#900).
+struct RunSearch<'m, 'a> {
+    mem: &'m Mem<'a>,
+    region: &'m HeapRegion,
+    top: Option<u64>,
+    reads: u64,
+    /// The verdict of each 16-byte position from `base`: 0 not walked, 1 leads to a run's
+    /// end, 2 does not.
+    base: u64,
+    seen: Vec<u8>,
+    /// The page the search read last (`page`, None before the first; `page_ok` when it
+    /// could be read): chains and candidates step through a page at a time.
+    page: Option<u64>,
+    page_ok: bool,
+    page_bytes: Vec<u8>,
+}
+
+/// What a `RunSearch` found.
+#[derive(Debug, PartialEq)]
+enum RunAt {
+    At(u64),
+    None,
+    /// The budget ran out with candidates from this address on not tried.
+    GaveUp(u64),
+}
+
+impl<'m, 'a> RunSearch<'m, 'a> {
+    /// A search remembering nothing until `rebase`.
+    fn new(mem: &'m Mem<'a>, region: &'m HeapRegion, top: Option<u64>) -> Self {
+        Self {
+            mem,
+            region,
+            top,
+            reads: 0,
+            base: 0,
+            seen: Vec::new(),
+            page: None,
+            page_ok: false,
+            page_bytes: vec![0; PAGE as usize],
         }
-        let Some(sf) = mem.u64(c + 8) else {
-            return false;
+    }
+
+    /// The 8-aligned word at `a`.
+    fn word(&mut self, a: u64) -> Option<u64> {
+        let page = a & !(PAGE - 1);
+        if self.page != Some(page) {
+            self.page_ok = self.mem.bytes(page, &mut self.page_bytes).is_some();
+            self.page = Some(page);
+        }
+        let off = (a - page) as usize;
+        let w = self.page_bytes.get(off..off + 8).filter(|_| self.page_ok)?;
+        Some(u64::from_le_bytes(w.try_into().ok()?))
+    }
+
+    /// Remember verdicts from `base` on (up to `RESYNC_BUDGET` positions), forgetting
+    /// the earlier ones; the budget spent so far stays spent.
+    fn rebase(&mut self, base: u64) {
+        let span = self.region.end.saturating_sub(base) / 16;
+        self.base = base;
+        self.seen.clear();
+        self.seen.resize(span.min(RESYNC_BUDGET) as usize, 0);
+    }
+
+    fn slot(&self, c: u64) -> Option<usize> {
+        let i = c.checked_sub(self.base)? / 16;
+        ((i as usize) < self.seen.len()).then_some(i as usize)
+    }
+
+    fn header(&mut self, c: u64) -> Option<Option<u64>> {
+        if self.reads >= RESYNC_BUDGET {
+            return None;
+        }
+        self.reads += 1;
+        Some(self.word(c + 8))
+    }
+
+    /// Chunks lead from `from` by size to `top` or to real fenceposts; None when the
+    /// budget ran out first.
+    fn leads_on(&mut self, from: u64) -> Option<bool> {
+        let mut path = Vec::new();
+        let mut c = from;
+        let verdict = loop {
+            if self.top == Some(c) {
+                break true;
+            }
+            if let Some(v) = self.slot(c).map(|i| self.seen[i]).filter(|v| *v != 0) {
+                break v == 1;
+            }
+            let Some(sf) = self.header(c)? else {
+                break false;
+            };
+            if fencepost_like(sf) {
+                break fencepost_end(self.mem, self.region, c).is_some();
+            }
+            if bad_chunk(c, sf, self.region).is_some() {
+                break false;
+            }
+            path.push(c);
+            c += sf & !SIZE_BITS;
         };
-        if is_fencepost(sf) {
-            return true;
+        for p in path {
+            if let Some(i) = self.slot(p) {
+                self.seen[i] = if verdict { 1 } else { 2 };
+            }
         }
-        if bad_chunk(c, sf, region).is_some() {
-            return false;
-        }
-        c += sf & !SIZE_BITS;
+        Some(verdict)
     }
-    false
+
+    /// `from` starts a run; None when the budget ran out first. Most candidates fail on
+    /// their own header: that read is bounded by the candidates' range, not the budget.
+    fn starts_run(&mut self, from: u64) -> Option<bool> {
+        match self.word(from + 8) {
+            Some(sf) if sf & PREV_INUSE != 0 && bad_chunk(from, sf, self.region).is_none() => {
+                self.leads_on(from)
+            }
+            _ => Some(false),
+        }
+    }
+
+    /// The first candidate `from`, `from + step`, ... whose header lies below `to` that
+    /// starts a run.
+    fn first_run(&mut self, from: u64, to: u64, step: u64) -> RunAt {
+        let mut c = from;
+        while c + CHUNK_HDR <= to {
+            // A header already walked into a dead end starts no run either.
+            if self.slot(c).is_some_and(|i| self.seen[i] == 2) {
+                c += step;
+                continue;
+            }
+            match self.starts_run(c) {
+                None => return RunAt::GaveUp(c),
+                Some(true) => return RunAt::At(c),
+                Some(false) => c += step,
+            }
+        }
+        RunAt::None
+    }
 }
 
-/// The arena's next run of chunks after fenceposts ending at `from`: the first 16-byte
-/// offset, up to `RESYNC_SCAN` bytes on, that `starts_run`. What lies between belongs
-/// to someone else (a foreign sbrk) or to no one.
-fn next_run(mem: &Mem, region: &HeapRegion, top: Option<u64>, from: u64) -> Option<u64> {
-    let end = region.end.min(from.saturating_add(RESYNC_SCAN));
-    let mut c = from;
-    while c + CHUNK_HDR <= end {
-        if starts_run(mem, region, top, c) {
-            return Some(c);
-        }
-        c += 16;
-    }
-    None
-}
-
+/// Walk `region` by chunk size to the chunk holding `addr`.
 /// Walk `region` by chunk size to the chunk holding `addr`.
 pub(super) fn walk_to(mem: &Mem, region: &HeapRegion, top: Option<u64>, addr: u64) -> Walk {
     if addr < region.first {
         return Walk::Header;
     }
+    // One budget for every search past fenceposts in this walk.
+    let mut search = RunSearch::new(mem, region, top);
     let mut c = region.first;
     let mut prev = None;
     for _ in 0..MAX_WALK {
@@ -593,22 +752,49 @@ pub(super) fn walk_to(mem: &Mem, region: &HeapRegion, top: Option<u64>, addr: u6
         };
         let size = sf & !SIZE_BITS;
         let is_top = top == Some(c);
-        if !is_top && is_fencepost(sf) {
-            // The run ends here: its fenceposts, then up to the next run, not malloc's.
-            let mut end = c;
-            while end + CHUNK_HDR <= region.end && mem.u64(end + 8).is_some_and(is_fencepost) {
-                if addr < end + CHUNK_HDR {
-                    return Walk::Fencepost { at: end, prev };
-                }
-                end += CHUNK_HDR;
+        if !is_top && fencepost_like(sf) {
+            search.rebase(c);
+            let Some(end) = fenceposts_at(&mut search, c, prev) else {
+                return Walk::Corrupt {
+                    at: c,
+                    size_field: sf,
+                    prev,
+                    why: "a fencepost's size where glibc writes none (only where a run of chunks ends: two headers ending at a page boundary in the main arena, at the heap's end in a thread arena)".into(),
+                };
+            };
+            if addr < end {
+                return Walk::Fencepost {
+                    at: c + ((addr - c) & !(CHUNK_HDR - 1)),
+                    prev,
+                };
             }
-            match next_run(mem, region, top, end) {
-                Some(n) if addr >= n => {
-                    c = n;
+            // A new run starts where the next sbrk began (16-byte aligned past the
+            // program's own), at least one header on.
+            let to = region.end.min(end.saturating_add(RESYNC_SCAN));
+            match search.first_run(end + CHUNK_HDR, to, CHUNK_HDR) {
+                RunAt::At(at) if addr >= at => {
+                    c = at;
                     prev = None;
                     continue;
                 }
-                next => return Walk::Gap { start: end, next },
+                RunAt::At(at) => {
+                    return Walk::Gap {
+                        start: end,
+                        next: Some(at),
+                    }
+                }
+                RunAt::None => {
+                    return Walk::Gap {
+                        start: end,
+                        next: None,
+                    }
+                }
+                RunAt::GaveUp(searched_to) => {
+                    return Walk::Unsearched {
+                        start: end,
+                        searched_to,
+                    }
+                }
             }
         }
         if let Some(why) = bad_chunk(c, sf, region) {
@@ -640,6 +826,22 @@ pub(super) fn walk_to(mem: &Mem, region: &HeapRegion, top: Option<u64>, addr: u6
         prev,
         why: format!("more than {MAX_WALK} chunks before the address"),
     }
+}
+
+/// Where the fencepost-sized header at `c` (after the walk's chunk `prev`) and those
+/// after it end, when they are real fenceposts; None when they are not: corruption.
+fn fenceposts_at(search: &mut RunSearch, c: u64, prev: Option<u64>) -> Option<u64> {
+    let (mem, region) = (search.mem, search.region);
+    let end = fencepost_end(mem, region, c)?;
+    // A first fencepost of 0x10 follows the free chunk the walk just passed.
+    if mem.u64(c + 8)? == CHUNK_HDR && prev != mem.u64(c).and_then(|ps| c.checked_sub(ps)) {
+        return None;
+    }
+    // The arena's chunks going on right past them: they were written over a run.
+    if end < region.end && search.starts_run(end) != Some(false) {
+        return None;
+    }
+    Some(end)
 }
 
 /// What the scan of libc's data for `main_arena` found.
@@ -931,22 +1133,18 @@ fn libc_version(pid: i32, path: &str) -> Result<(u32, u32)> {
 fn main_stretch(mem: &Mem, anon: &[(u64, u64)], top: u64) -> Option<(u64, u64)> {
     let &(lo, hi) = anon.iter().find(|m| m.0 <= top && top < m.1)?;
     let end = top.checked_add(mem.u64(top + 8)? & !SIZE_BITS)?.min(hi);
-    let mut p = lo;
-    for _ in 0..MMAP_SCAN_PAGES {
-        if p >= top {
-            break;
-        }
-        let region = HeapRegion {
-            start: p,
-            end,
-            first: p,
-            arena: None,
-            main: true,
-        };
-        if starts_run(mem, &region, Some(top), p) {
-            return Some((p, end));
-        }
-        p += PAGE;
+    let region = HeapRegion {
+        start: lo,
+        end,
+        first: lo,
+        arena: None,
+        main: true,
+    };
+    let mut search = RunSearch::new(mem, &region, Some(top));
+    search.rebase(lo);
+    let to = top.min(lo.saturating_add(MMAP_SCAN_PAGES * PAGE));
+    if let RunAt::At(p) = search.first_run(lo, to, PAGE) {
+        return Some((p, end));
     }
     Some((top, end))
 }
@@ -1264,6 +1462,12 @@ impl DebugSession {
                 }
                 .into();
             }
+            Walk::Unsearched { start, searched_to } => {
+                out["state"] = "unknown".into();
+                out["gap_start"] = hex(start).into();
+                out["searched_to"] = hex(searched_to).into();
+                out["note"] = "past the fenceposts ending a run of the arena's chunks (gap_start); the search for its next run stopped at searched_to, the bound on one call's work: the address is in memory malloc never handed out or in a later run".into();
+            }
             Walk::Corrupt {
                 at,
                 size_field,
@@ -1482,9 +1686,24 @@ mod tests {
     }
 
     fn walk(m: &Fake, top: Option<u64>, addr: u64) -> Walk {
+        walk_in(m, &region(), top, addr)
+    }
+
+    fn walk_in(m: &Fake, region: &HeapRegion, top: Option<u64>, addr: u64) -> Walk {
         let r = m.reader();
         let mem = Mem::new(&r);
-        walk_to(&mem, &region(), top, addr)
+        walk_to(&mem, region, top, addr)
+    }
+
+    /// A main-arena heap (`main`) or a thread arena's, from `H` to `H + len`.
+    fn heap_of(len: u64, main: bool) -> HeapRegion {
+        HeapRegion {
+            start: H,
+            end: H + len,
+            first: H,
+            arena: None,
+            main,
+        }
     }
 
     fn single(m: &Fake, first: u64) -> ListWalk {
@@ -1650,46 +1869,261 @@ mod tests {
     }
 
     // #846: the program's own sbrk between mallocs: glibc cuts the old top with two
-    // fenceposts and starts a new run past the foreign memory. A thread arena's old heap
-    // ends with a fencepost and a 0-size header. Neither is corrupt.
+    // fenceposts ending at the old break (a page boundary) and starts a new run past the
+    // foreign memory. A thread arena's old heap ends with a fencepost and a 0-size header.
+    // Neither is corrupt.
     #[test]
     fn walk_steps_over_fenceposts_and_foreign_memory() {
+        let main = heap_of(0x4000, true);
         let mut m = Fake(BTreeMap::new());
         m.put(H + 8, 0x291);
-        m.put(H + 0x290 + 8, 0x101); // the old top, freed
-        m.put(H + 0x390 + 8, 0x10); // PREV_INUSE cleared: the old top is free
-        m.put(H + 0x3a0 + 8, 0x11);
-        for w in (H + 0x3b0..H + 0x600).step_by(8) {
+        m.put(H + 0x290 + 8, 0xd51); // the old top, freed
+        m.put(H + 0xfe0, 0xd50); // its size, as the next chunk's prev_size
+        m.put(H + 0xfe0 + 8, 0x10); // PREV_INUSE cleared: the old top is free
+        m.put(H + 0xff0 + 8, 0x11);
+        for w in (H + 0x1000..H + 0x2000).step_by(8) {
             m.put(w, 0x5a5a_5a5a_5a5a_5a5a); // someone else's sbrk
         }
-        m.put(H + 0x600 + 8, 0x41);
-        m.put(H + 0x640 + 8, 0x9c1); // top
-        let top = Some(H + 0x640);
-        match walk(&m, top, H + 0x610) {
-            Walk::Found { chunk, prev, .. } => assert_eq!((chunk, prev), (H + 0x600, None)),
+        m.put(H + 0x2000 + 8, 0x41);
+        m.put(H + 0x2040 + 8, 0x1fc1); // top
+        let top = Some(H + 0x2040);
+        match walk_in(&m, &main, top, H + 0x2010) {
+            Walk::Found { chunk, prev, .. } => assert_eq!((chunk, prev), (H + 0x2000, None)),
             other => panic!("{other:?}"),
         }
         assert!(matches!(
-            walk(&m, top, H + 0x700),
+            walk_in(&m, &main, top, H + 0x3000),
             Walk::Found { top: true, .. }
         ));
-        match walk(&m, top, H + 0x3a8) {
-            Walk::Fencepost { at, prev } => assert_eq!((at, prev), (H + 0x3a0, Some(H + 0x290))),
+        match walk_in(&m, &main, top, H + 0xff8) {
+            Walk::Fencepost { at, prev } => assert_eq!((at, prev), (H + 0xff0, Some(H + 0x290))),
             other => panic!("{other:?}"),
         }
-        match walk(&m, top, H + 0x400) {
-            Walk::Gap { start, next } => assert_eq!((start, next), (H + 0x3b0, Some(H + 0x600))),
+        match walk_in(&m, &main, top, H + 0x1400) {
+            Walk::Gap { start, next } => assert_eq!((start, next), (H + 0x1000, Some(H + 0x2000))),
             other => panic!("{other:?}"),
         }
+        // The old top went to a tcache (or was carved up whole): both read 0x11.
+        m.put(H + 0xfe0 + 8, 0x11);
+        assert!(matches!(
+            walk_in(&m, &main, top, H + 0x2010),
+            Walk::Found { chunk, .. } if chunk == H + 0x2000
+        ));
+        // An old top of 0x30 leaves a 0x10 header before the two fenceposts.
+        m.put(H + 0x290 + 8, 0xd41);
+        m.put(H + 0xfd0 + 8, 0x11);
+        assert!(matches!(
+            walk_in(&m, &main, top, H + 0x2010),
+            Walk::Found { chunk, .. } if chunk == H + 0x2000
+        ));
+
+        let thread = heap_of(0x1000, false);
         let mut t = Fake(BTreeMap::new());
         t.put(H + 8, 0x291);
         t.put(H + 0x290 + 8, 0xd51);
         t.put(H + 0xfe0 + 8, 0x11);
         t.put(H + 0xff0 + 8, 0x1);
-        assert!(
-            matches!(walk(&t, None, H + 0x300), Walk::Found { chunk, .. } if chunk == H + 0x290)
-        );
-        assert!(matches!(walk(&t, None, H + 0xff8), Walk::Fencepost { at, .. } if at == H + 0xff0));
+        assert!(matches!(
+            walk_in(&t, &thread, None, H + 0x300),
+            Walk::Found { chunk, .. } if chunk == H + 0x290
+        ));
+        assert!(matches!(
+            walk_in(&t, &thread, None, H + 0xff8),
+            Walk::Fencepost { at, .. } if at == H + 0xff0
+        ));
+        // An old top of 0x30 leaves a 0x20 chunk and the 0-size header alone.
+        t.put(H + 0x290 + 8, 0xd41);
+        t.put(H + 0xfd0 + 8, 0x21);
+        assert!(matches!(
+            walk_in(&t, &thread, None, H + 0xff8),
+            Walk::Fencepost { at, prev } if at == H + 0xff0 && prev == Some(H + 0xfd0)
+        ));
+    }
+
+    // #900: a one-word overflow writing a fencepost's size (0x11, 0x1, 0x10, or 0x10
+    // then 0x11 over the next chunk too) into the header after an in-use chunk is
+    // corruption, never a fencepost or a gap. So are fencepost-shaped headers in the
+    // wrong place: not ending at a page boundary, a 0x10 after no free chunk of that
+    // size, a pair with the arena's chunks going on right past it, a thread arena's
+    // pair before its heap's end.
+    #[test]
+    fn fencepost_sized_headers_out_of_place_are_corrupt() {
+        let (a, b, c, d, top) = (H + 0x290, H + 0x2c0, H + 0x2f0, H + 0x320, H + 0x350);
+        let base = || {
+            let mut m = Fake(BTreeMap::new());
+            m.put(H + 8, 0x291);
+            for x in [a, b, c, d] {
+                m.put(x + 8, 0x31);
+            }
+            m.put(top + 8, 0x3cb1);
+            m
+        };
+        let main = heap_of(0x4000, true);
+        let overflows: [&[(u64, u64)]; 4] = [
+            &[(b, 0x11)],
+            &[(b, 0x1)],
+            &[(b, 0x10)],
+            &[(b, 0x10), (c, 0x11)],
+        ];
+        for writes in overflows {
+            let mut m = base();
+            for &(x, v) in writes {
+                m.put(x + 8, v);
+            }
+            for addr in [b + 0x10, c + 0x10, d + 0x10] {
+                match walk_in(&m, &main, Some(top), addr) {
+                    Walk::Corrupt {
+                        at,
+                        prev,
+                        size_field,
+                        ..
+                    } => assert_eq!(
+                        (at, prev, size_field),
+                        (b, Some(a), writes[0].1),
+                        "{writes:x?} at {addr:#x}"
+                    ),
+                    other => panic!("{writes:x?} at {addr:#x}: {other:?}"),
+                }
+            }
+            let thread = heap_of(0x4000, false);
+            assert!(
+                matches!(walk_in(&m, &thread, Some(top), d + 0x10), Walk::Corrupt { at, .. } if at == b),
+                "{writes:x?} in a thread arena"
+            );
+        }
+        // The pair's shape, but not ending at a page boundary.
+        let mut m = base();
+        m.put(b + 8, 0x11);
+        m.put(b + 0x18, 0x11);
+        assert!(matches!(walk_in(&m, &main, Some(top), d), Walk::Corrupt { at, .. } if at == b));
+
+        // A pair ending at a page boundary over in-use chunks that go on right past it.
+        let mut m = Fake(BTreeMap::new());
+        m.put(H + 8, 0x291);
+        m.put(H + 0x290 + 8, 0xd51);
+        m.put(H + 0xfe0 + 8, 0x11);
+        m.put(H + 0xff0 + 8, 0x11);
+        m.put(H + 0x1000 + 8, 0x41);
+        m.put(H + 0x1040 + 8, 0x2fc1);
+        let top = Some(H + 0x1040);
+        assert!(matches!(
+            walk_in(&m, &main, top, H + 0x1010),
+            Walk::Corrupt { at, prev, .. } if at == H + 0xfe0 && prev == Some(H + 0x290)
+        ));
+        // A first fencepost of 0x10: real when its prev_size names the chunk before it
+        // (freed), corrupt when not.
+        m.put(H + 0x1000 + 8, 0);
+        m.put(H + 0xfe0, 0xd50);
+        m.put(H + 0xfe0 + 8, 0x10);
+        assert!(matches!(
+            walk_in(&m, &main, top, H + 0x1010),
+            Walk::Gap { start, next } if start == H + 0x1000 && next == Some(H + 0x1040)
+        ));
+        m.put(H + 0xfe0, 0x30);
+        assert!(matches!(
+            walk_in(&m, &main, top, H + 0x1010),
+            Walk::Corrupt { at, .. } if at == H + 0xfe0
+        ));
+        // A thread arena's pair before its heap's end.
+        let thread = heap_of(0x4000, false);
+        let mut t = Fake(BTreeMap::new());
+        t.put(H + 8, 0x291);
+        t.put(H + 0x290 + 8, 0xd51);
+        t.put(H + 0xfe0 + 8, 0x11);
+        t.put(H + 0xff0 + 8, 0x1);
+        assert!(matches!(
+            walk_in(&t, &thread, None, H + 0xff8),
+            Walk::Corrupt { at, .. } if at == H + 0xfe0
+        ));
+    }
+
+    // #900: a foreign sbrk of 4 MiB filled with words that look like chunk sizes (0x31)
+    // made the search for the next run try every 16-byte offset and walk each to the end:
+    // minutes per call. Each header is now walked about once, under a budget.
+    #[test]
+    fn the_search_past_a_large_foreign_sbrk_is_linear() {
+        const FOREIGN: u64 = 4 << 20;
+        let next = H + 0x1000 + FOREIGN;
+        let top = next + 0x1010;
+        let end = top + 0x21000;
+        let word = move |a: u64| -> u64 {
+            match a {
+                _ if a == H + 8 => 0x291,
+                _ if a == H + 0x290 + 8 => 0xd51,
+                _ if a == H + 0xfe0 + 8 || a == H + 0xff0 + 8 => 0x11,
+                _ if (H + 0x1000..next - 0x100).contains(&a) => 0x31,
+                _ if a == next + 8 => 0x1011,
+                _ if a == top + 8 => (end - top) | 1,
+                _ => 0,
+            }
+        };
+        let pages = std::cell::Cell::new(0u64);
+        let r = |a: u64, buf: &mut [u8]| {
+            pages.set(pages.get() + 1);
+            for (i, w) in buf.chunks_mut(8).enumerate() {
+                w.copy_from_slice(&word(a + 8 * i as u64).to_le_bytes());
+            }
+            true
+        };
+        let main = heap_of(end - H, true);
+        for (addr, gap) in [(next + 0x10, false), (H + 0x1000 + 0x100, true)] {
+            let mem = Mem::new(&r);
+            let t = std::time::Instant::now();
+            let w = walk_to(&mem, &main, Some(top), addr);
+            let took = t.elapsed();
+            match w {
+                Walk::Found { chunk, .. } if !gap => assert_eq!(chunk, next),
+                Walk::Gap { start, next: n } if gap => {
+                    assert_eq!((start, n), (H + 0x1000, Some(next)))
+                }
+                other => panic!("{addr:#x}: {other:?}"),
+            }
+            // About three passes over the foreign pages (one per 0x30 lattice), not one
+            // per offset.
+            assert!(
+                pages.get() < 8 * (FOREIGN / PAGE),
+                "{} page reads",
+                pages.get()
+            );
+            assert!(took < std::time::Duration::from_millis(1500), "{took:?}");
+            eprintln!(
+                "#900 search past 4 MiB: {took:?}, {} page reads",
+                pages.get()
+            );
+            pages.set(0);
+        }
+    }
+
+    // #900: a search that spends its budget reports where it stopped, not a gap.
+    #[test]
+    fn the_search_for_the_next_run_has_a_budget() {
+        // Past the fenceposts, one zero word, then 64 MiB of "chunks" of 0x30: the
+        // first candidate with a size walks more than RESYNC_BUDGET headers.
+        const FOREIGN: u64 = 64 << 20;
+        let end = H + 0x1000 + FOREIGN + 0x1000;
+        let word = move |a: u64| -> u64 {
+            match a {
+                _ if a == H + 8 => 0x291,
+                _ if a == H + 0x290 + 8 => 0xd51,
+                _ if a == H + 0xfe0 + 8 || a == H + 0xff0 + 8 => 0x11,
+                _ if (H + 0x1010..end - 0x1000).contains(&a) => 0x31,
+                _ => 0,
+            }
+        };
+        let r = |a: u64, buf: &mut [u8]| {
+            for (i, w) in buf.chunks_mut(8).enumerate() {
+                w.copy_from_slice(&word(a + 8 * i as u64).to_le_bytes());
+            }
+            true
+        };
+        let mem = Mem::new(&r);
+        let main = heap_of(end - H, true);
+        match walk_to(&mem, &main, Some(end - 0x20), end - 0x800) {
+            Walk::Unsearched { start, searched_to } => {
+                assert_eq!((start, searched_to), (H + 0x1000, H + 0x1010))
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     // #836: the cache holds CACHE_PAGES pages however many are read.

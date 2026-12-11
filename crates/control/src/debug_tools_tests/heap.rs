@@ -535,6 +535,11 @@ async fn heap_chunk_on_a_large_heap_keeps_memory_bounded() {
 /// - `blocked`: a read-only page mapped right at the break, so brk cannot grow and glibc
 ///   mmaps a stretch for the main arena, moving top there.
 /// - `sbrk`: the program's own `sbrk(0x3000)` (`foreign`), filled with 'Z'.
+/// - `sbrk31`: the program's own `sbrk` of 4 MiB, filled with words of 0x31 (sizes of a
+///   chunk) but for its last 0x100 bytes (#900).
+/// - `ov11`, `ov1`, `ov10`, `ovpair`: no more mallocs; a one-word overflow out of `a`
+///   (the first of `a`, `b`, `c`, `d`, each `malloc(0x28)`) writes a fencepost's size
+///   (0x11, 0x1, 0x10) into `b`'s header, `ovpair` 0x10 there and 0x11 into `c`'s (#900).
 ///
 /// Then 0x1000-byte chunks until one lands past the old break (`after`, the first of
 /// the new run, followed by top) and a small one (`after2`, which may be carved from the
@@ -547,7 +552,7 @@ const HEAP_846_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <unistd.h>
 
 unsigned long arena_truth;
-void *before, *after, *after2, *old_brk, *foreign, *blocker;
+void *before, *after, *after2, *old_brk, *foreign, *blocker, *a, *b, *c, *d;
 
 __attribute__((noinline)) void checkpoint(void) { __asm__ volatile(""); }
 
@@ -564,6 +569,16 @@ int main(int argc, char **argv) {
     const char *m = argc > 1 ? argv[1] : "";
     truth();
     before = malloc(0x100);
+    a = malloc(0x28); b = malloc(0x28); c = malloc(0x28); d = malloc(0x28);
+    if (!strncmp(m, "ov", 2)) {
+        unsigned long *bh = (unsigned long *)b - 1, *ch = (unsigned long *)c - 1;
+        if (!strcmp(m, "ov11")) *bh = 0x11;
+        else if (!strcmp(m, "ov1")) *bh = 0x1;
+        else if (!strcmp(m, "ov10")) *bh = 0x10;
+        else if (!strcmp(m, "ovpair")) { *bh = 0x10; *ch = 0x11; }
+        checkpoint();
+        _exit(0);
+    }
     old_brk = sbrk(0);
     if (!strcmp(m, "blocked")) {
         uintptr_t pg = ((uintptr_t)old_brk + 0xfff) & ~(uintptr_t)0xfff;
@@ -573,6 +588,11 @@ int main(int argc, char **argv) {
     } else if (!strcmp(m, "sbrk")) {
         foreign = sbrk(0x3000);
         memset(foreign, 'Z', 0x3000);
+    } else if (!strcmp(m, "sbrk31")) {
+        size_t n = 4 << 20;
+        foreign = sbrk(n);
+        unsigned long *w = foreign;
+        for (size_t i = 0; i < n / 8; i++) w[i] = i < n / 8 - 32 ? 0x31 : 0;
     }
     for (;;) {
         void *p = malloc(0x1000);
@@ -694,6 +714,76 @@ async fn heap_chunk_walks_past_a_foreign_sbrk() {
     let bins = tool(&state, "heap_bins", json!({})).await;
     assert_eq!(bins["main_arena"], hex(truth), "{bins}");
     arena_sources_agree(&state, truth).await;
+    tool(&state, "stop", json!({})).await;
+}
+
+// #900: a one-word overflow writing a fencepost's size into the next chunk's header
+// (0x11, 0x1, 0x10, or 0x10 there and 0x11 into the one after) is corrupt, with the
+// overflowing chunk named: never a fencepost or a gap that hides the chunks past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heap_chunk_reports_fencepost_sized_overflows_as_corrupt() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-heap-900-ov", "heap846", HEAP_846_FIXTURE).await;
+    for (mode, written) in [
+        ("ov11", 0x11),
+        ("ov1", 0x1),
+        ("ov10", 0x10),
+        ("ovpair", 0x10),
+    ] {
+        let pid = at_846(&state, mode).await;
+        let a = ptr_at(&state, pid, "a", 0).await;
+        let b = ptr_at(&state, pid, "b", 0).await;
+        assert_eq!(word(pid, b - 8), written, "{mode}");
+        for s in ["b", "c", "d"] {
+            let p = ptr_at(&state, pid, s, 0).await;
+            let r = chunk(&state, p).await;
+            assert_eq!(r["state"], "corrupt", "{mode} {s}: {r}");
+            assert_eq!(r["corrupt_at"], hex(b - 16), "{mode} {s}: {r}");
+            assert_eq!(r["size_field"], hex(written), "{mode} {s}: {r}");
+            assert_eq!(r["previous_chunk"], hex(a - 16), "{mode} {s}: {r}");
+        }
+        tool(&state, "stop", json!({})).await;
+    }
+}
+
+// #900: a foreign sbrk of 4 MiB filled with words that read as chunk sizes made one
+// heap_chunk try every 16-byte offset past the fenceposts and walk each one to the end
+// (minutes). The search walks each header about once now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heap_chunk_past_a_large_foreign_sbrk_is_quick() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-heap-900-sbrk", "heap846", HEAP_846_FIXTURE).await;
+    let pid = at_846(&state, "sbrk31").await;
+    let foreign = ptr_at(&state, pid, "foreign", 0).await;
+    let after = ptr_at(&state, pid, "after", 0).await;
+    assert_eq!(
+        after - 16,
+        foreign + (4 << 20),
+        "the next run starts past the sbrk"
+    );
+    // The same call before the fenceposts (no search) first: the first heap_chunk of a
+    // stop finds the arenas, and this gives the scale.
+    let before = ptr_at(&state, pid, "before", 0).await;
+    let t = std::time::Instant::now();
+    assert_eq!(chunk(&state, before).await["state"], "in_use");
+    let plain = t.elapsed();
+    let t = std::time::Instant::now();
+    let c = chunk(&state, after).await;
+    let found = t.elapsed();
+    assert_eq!(c["state"], "in_use", "{c}");
+    assert_eq!(c["chunk"], hex(after - 16), "{c}");
+    let t = std::time::Instant::now();
+    let gap = chunk(&state, foreign + 0x100).await;
+    let in_gap = t.elapsed();
+    assert_eq!(gap["state"], "gap", "{gap}");
+    assert_eq!(gap["gap_start"], hex(foreign), "{gap}");
+    assert_eq!(gap["gap_end"], hex(after - 16), "{gap}");
+    eprintln!(
+        "#900 heap_chunk past a 4 MiB foreign sbrk: {found:?} (chunk), {in_gap:?} (gap), {plain:?} (a chunk before it)"
+    );
+    for took in [found, in_gap] {
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+    }
     tool(&state, "stop", json!({})).await;
 }
 
