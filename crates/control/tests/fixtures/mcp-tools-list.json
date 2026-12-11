@@ -27,7 +27,7 @@
           },
           "breakpoints": {
             "default": "keep",
-            "description": "keep: plant the breakpoint specs kept for this binary (set by symbol, symbol+off, module!symbol or file:line, and syscall catchpoints) in earlier runs, with their kind, condition, action and capture, through set_breakpoint's own checks; the result lists each under breakpoints [{plan_id, spec, kind, status: planted|unresolved|refused|failed, id, addr_hex, location, runs, hits_total, error}]. unresolved: the spec does not resolve now (a shared library is not mapped yet at the exec stop); refused: a memory guard refused the int3. none: plant nothing and keep the specs for the next launch",
+            "description": "keep: plant the breakpoint specs kept for this binary (set by symbol, symbol+off, module!symbol or file:line, and syscall catchpoints) in earlier runs, with their kind, condition, action and capture, through set_breakpoint's own checks; the result lists each under breakpoints [{plan_id, spec, kind, status: planted|unresolved|refused|failed, id, addr_hex, location, runs, hits_total, error}], and breakpoints_note says how many were planted, naming the syscall catchpoints among them. unresolved: the spec does not resolve now (a shared library is not mapped yet at the exec stop); refused: a memory guard refused the int3. none: plant nothing and keep the specs for the next launch",
             "enum": [
               "keep",
               "none"
@@ -1233,7 +1233,7 @@
       "name": "read_output"
     },
     {
-      "description": "Remove a software or hardware breakpoint, a watchpoint or a syscall catchpoint (catch_syscall) by id. Its kept spec goes too (spec_dropped): later launches no longer plant it; another project's spec is kept (spec_kept). With plan_id instead (\"plan:N\", from launch or list_breakpoints), drop a kept spec of this project, planted or not (an unresolved one has no id), with the active target's breakpoints from it: {plan_id, spec_dropped, removed: [ids]}.",
+      "description": "Remove a software or hardware breakpoint, a watchpoint or a syscall catchpoint (catch_syscall) by id. Its kept spec goes too (spec_dropped): later launches no longer plant it; another project's spec is kept (spec_kept). With plan_id instead of id (\"plan:N\", from launch or list_breakpoints; not both), drop a kept spec of this project, planted or not (an unresolved one has no id), with the active target's breakpoints from it: {plan_id, spec_dropped, removed: [ids]}.",
       "inputSchema": {
         "properties": {
           "id": {
