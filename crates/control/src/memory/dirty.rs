@@ -41,11 +41,18 @@
 //! [`vma_info`] reads those flags, and [`present_dirty_ranges`] keeps only the pages that
 //! are present or swapped, for the caller to tell written pages from new ones.
 //!
-//! Petard's int3 bytes go through [`before_petard_write`] too. They land on code pages,
-//! which are not writable mappings and are never reported, so a write into a mapping
-//! without write permission is not recorded (#861): it would only use up the
-//! [`PETARD_PAGES`] cap and cost a page read on every breakpoint hit. Writable code
-//! (`rwx`, JIT) is still recorded, as it can be reported.
+//! Petard's int3 bytes go through [`before_petard_write`] too, and so does any Petard
+//! write into a mapping without write permission (`PTRACE_POKEDATA` and
+//! `/proc/<pid>/mem` force it). Such a page is recorded on Petard's first write like any
+//! other: its soft-dirty bit is set by that write, and the program can make the mapping
+//! writable later (a W^X JIT flipping RX to RW, `mprotect` of `.rodata` or RELRO), when
+//! the page is reported and must still say Petard wrote it (#869). What is skipped is
+//! the re-read before each later write (#861): while the mapping was not writable at
+//! Petard's previous write and is not writable now, as with the int3 of a breakpoint on
+//! every hit, the program had no way to write it in between short of flipping it
+//! writable and back between two Petard writes, which is not looked for. The mapping's
+//! permissions come from `PROCMAP_QUERY` (Linux 6.11+); before that kernel nothing is
+//! skipped, since a full maps read costs more than the re-read.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -126,10 +133,16 @@ const PROCMAP_QUERY: u64 =
 /// `PROCMAP_QUERY_VMA_WRITABLE`.
 const PROCMAP_VMA_WRITABLE: u64 = 0x2;
 
-/// Whether the mapping holding `addr` in `pid` is writable (#861): `PROCMAP_QUERY` when
-/// the kernel has it, else the `/proc/<pid>/maps` line covering it. `None` when it cannot
-/// be told (unreadable maps, no mapping there).
+/// `PROCMAP_QUERY` answered `ENOTTY` (before Linux 6.11): not asked again.
+static NO_PROCMAP_QUERY: AtomicBool = AtomicBool::new(false);
+
+/// Whether the mapping holding `addr` in `pid` is writable (#861), from `PROCMAP_QUERY`.
+/// `None` when it cannot be told: no mapping there, unreadable maps, or a kernel without
+/// the ioctl (the caller then assumes the page may be written).
 fn writable_at(pid: i32, addr: u64) -> Option<bool> {
+    if NO_PROCMAP_QUERY.load(Ordering::Relaxed) {
+        return None;
+    }
     let f = File::open(format!("/proc/{pid}/maps")).ok()?;
     let mut q = ProcmapQuery {
         size: std::mem::size_of::<ProcmapQuery>() as u64,
@@ -142,34 +155,13 @@ fn writable_at(pid: i32, addr: u64) -> Option<bool> {
     if n == 0 {
         return Some(q.vma_flags & PROCMAP_VMA_WRITABLE != 0);
     }
-    match io::Error::last_os_error().raw_os_error() {
-        // No mapping covers it.
-        Some(libc::ENOENT) => None,
-        // ENOTTY before Linux 6.11 (or anything else): read the text.
-        _ => {
-            use std::io::Read;
-            let mut text = String::new();
-            (&f).read_to_string(&mut text).ok()?;
-            writable_in_maps(&text, addr)
-        }
+    if matches!(
+        io::Error::last_os_error().raw_os_error(),
+        Some(libc::ENOTTY | libc::EINVAL)
+    ) {
+        NO_PROCMAP_QUERY.store(true, Ordering::Relaxed);
     }
-}
-
-/// The `w` of the `/proc/<pid>/maps` line covering `addr`.
-fn writable_in_maps(maps: &str, addr: u64) -> Option<bool> {
-    maps.lines().find_map(|line| {
-        let mut parts = line.split_whitespace();
-        let (a, b) = parts.next()?.split_once('-')?;
-        let (start, end) = (
-            u64::from_str_radix(a, 16).ok()?,
-            u64::from_str_radix(b, 16).ok()?,
-        );
-        (start <= addr && addr < end).then(|| {
-            parts
-                .next()
-                .is_some_and(|p| p.as_bytes().get(1) == Some(&b'w'))
-        })
-    })
+    None
 }
 
 /// How the soft-dirty bits are read.
@@ -466,6 +458,9 @@ struct Recorder {
     armed: HashMap<i32, BTreeMap<u64, PetardPage>>,
     /// tid -> tgid.
     tgids: HashMap<i32, i32>,
+    /// Armed tgid -> its recorded pages whose mapping was not writable at Petard's last
+    /// write there (#869).
+    read_only: HashMap<i32, std::collections::HashSet<u64>>,
 }
 
 static ANY_ARMED: AtomicBool = AtomicBool::new(false);
@@ -487,6 +482,7 @@ fn tgid_of(tid: i32) -> Option<i32> {
 pub fn arm_petard_writes(tgid: i32) {
     let mut r = recorder().lock().unwrap();
     r.armed.insert(tgid, BTreeMap::new());
+    r.read_only.remove(&tgid);
     ANY_ARMED.store(true, Ordering::Release);
 }
 
@@ -494,6 +490,7 @@ pub fn arm_petard_writes(tgid: i32) {
 pub fn disarm_petard_writes(tgid: i32) {
     let mut r = recorder().lock().unwrap();
     r.armed.remove(&tgid);
+    r.read_only.remove(&tgid);
     r.tgids.retain(|_, g| *g != tgid);
     ANY_ARMED.store(!r.armed.is_empty(), Ordering::Release);
 }
@@ -528,21 +525,23 @@ pub fn before_petard_write(tid: i32, addr: u64, data: &[u8]) {
             None => return,
         }
     };
-    let Some(pages) = r.armed.get_mut(&tgid) else {
+    let Recorder {
+        armed, read_only, ..
+    } = &mut *r;
+    let Some(pages) = armed.get_mut(&tgid) else {
         return;
     };
+    let read_only = read_only.entry(tgid).or_default();
     let end = addr.saturating_add(len as u64);
     let mut at = addr;
     while at < end {
         let page = at / PAGE * PAGE;
         let stop = end.min(page + PAGE);
-        // A page without write permission (code: int3 bytes) is never reported, so it is
-        // not recorded (#861). Unknown permissions keep the page recorded.
-        if writable_at(tgid, page) == Some(false) {
-            at = stop;
-            continue;
-        }
+        // Not writable now (code: int3 bytes). Unknown counts as writable.
+        let ro_now = writable_at(tgid, page) == Some(false);
+        let mut fresh = false;
         if !pages.contains_key(&page) && pages.len() < PETARD_PAGES {
+            fresh = true;
             let program_wrote = soft_dirty_now(tgid, page).unwrap_or(true);
             let before = read_page(tid, page);
             pages.insert(
@@ -560,8 +559,21 @@ pub fn before_petard_write(tid: i32, addr: u64, data: &[u8]) {
             // no longer holds what Petard wrote there, or what was there before elsewhere.
             // Checked before this write covers it (#841). The soft-dirty bit tells nothing
             // here, as Petard's own earlier write set it.
-            if !p.program_wrote && changed_since(p, read_page(tid, page).as_deref()) {
+            // Not writable at the last Petard write nor now: the program could not have
+            // written it in between (short of flipping it writable and back), so the
+            // re-read is skipped (#861, #869).
+            let stayed_ro = ro_now && read_only.contains(&page);
+            if !fresh
+                && !stayed_ro
+                && !p.program_wrote
+                && changed_since(p, read_page(tid, page).as_deref())
+            {
                 p.program_wrote = true;
+            }
+            if ro_now {
+                read_only.insert(page);
+            } else {
+                read_only.remove(&page);
             }
             for off in (at - page) as usize..(stop - page) as usize {
                 p.written[off / 64] |= 1 << (off % 64);
@@ -576,15 +588,28 @@ pub fn before_petard_write(tid: i32, addr: u64, data: &[u8]) {
 /// record expects: Petard's values where Petard wrote, the earlier bytes elsewhere (only
 /// Petard's bytes when the earlier ones could not be read). An unreadable page counts as
 /// changed, so a program write is never claimed for Petard.
+///
+/// Compared 64 bytes at a time (one `written` word): a chunk Petard did not touch, or
+/// wrote whole, is one slice compare, so the re-read stays cheap on every hit (#869).
 fn changed_since(p: &PetardPage, now: Option<&[u8]>) -> bool {
     let Some(now) = now else {
         return true;
     };
-    (0..PAGE as usize).any(|off| {
-        if p.wrote(off) {
-            now[off] != p.petard[off]
-        } else {
-            p.before.as_ref().is_some_and(|b| now[off] != b[off])
+    (0..(PAGE / 64) as usize).any(|i| {
+        let span = i * 64..(i + 1) * 64;
+        match p.written[i] {
+            0 => p
+                .before
+                .as_ref()
+                .is_some_and(|b| now[span.clone()] != b[span]),
+            u64::MAX => now[span.clone()] != p.petard[span],
+            mask => span.clone().any(|off| {
+                if mask & (1 << (off % 64)) != 0 {
+                    now[off] != p.petard[off]
+                } else {
+                    p.before.as_ref().is_some_and(|b| now[off] != b[off])
+                }
+            }),
         }
     })
 }
@@ -646,31 +671,55 @@ mod tests {
         assert_eq!(PROCMAP_QUERY, 0xc068_6611);
     }
 
-    #[test]
-    fn writable_comes_from_the_covering_maps_line() {
-        let maps = "\
-55d0a000-55d0b000 r--p 00000000 08:01 12 /bin/t
-55d0b000-55d0c000 r-xp 00001000 08:01 12 /bin/t
-55d0d000-55d0e000 rw-p 00003000 08:01 12 /bin/t
-7f000000-7f001000 rwxp 00000000 00:00 0
-";
-        assert_eq!(writable_in_maps(maps, 0x55d0_a010), Some(false));
-        assert_eq!(writable_in_maps(maps, 0x55d0_bfff), Some(false));
-        assert_eq!(writable_in_maps(maps, 0x55d0_d000), Some(true));
-        assert_eq!(writable_in_maps(maps, 0x7f00_0800), Some(true));
-        assert_eq!(writable_in_maps(maps, 0x55d0_c000), None);
-    }
-
     /// #861: this process's own code page reads as not writable, a stack page as
-    /// writable, through whichever of `PROCMAP_QUERY` and the text the kernel offers.
+    /// writable, where the kernel has `PROCMAP_QUERY`; nothing is claimed without it.
     #[test]
     fn writable_at_tells_code_from_data_of_a_live_process() {
         let me = std::process::id() as i32;
-        let code = writable_in_maps as *const () as u64;
+        let code = changed_since as *const () as u64;
         let local = 0u64;
         let stack = &local as *const u64 as u64;
-        assert_eq!(writable_at(me, code), Some(false));
-        assert_eq!(writable_at(me, stack), Some(true));
+        match writable_at(me, stack) {
+            Some(w) => {
+                assert!(w);
+                assert_eq!(writable_at(me, code), Some(false));
+            }
+            None => assert_eq!(writable_at(me, code), None),
+        }
+    }
+
+    /// #869: the chunked compare finds a change in an untouched chunk, in a chunk Petard
+    /// wrote whole, and in a partly written one, and nothing when the page is as expected.
+    #[test]
+    fn changed_since_compares_by_chunk() {
+        let mut p = PetardPage {
+            before: Some(vec![1u8; PAGE as usize].into_boxed_slice()),
+            program_wrote: false,
+            written: Box::new([0; (PAGE / 64) as usize]),
+            petard: vec![0u8; PAGE as usize].into_boxed_slice(),
+        };
+        // Petard wrote chunk 2 whole (9s) and byte 200 (chunk 3) as 5.
+        p.written[2] = u64::MAX;
+        p.petard[128..192].fill(9);
+        p.written[3] = 1 << (200 % 64);
+        p.petard[200] = 5;
+        let mut now = vec![1u8; PAGE as usize];
+        now[128..192].fill(9);
+        now[200] = 5;
+        assert!(!changed_since(&p, Some(&now)));
+        for (off, v) in [(4000, 2u8), (150, 1), (200, 1), (201, 3)] {
+            let mut n = now.clone();
+            n[off] = v;
+            assert!(changed_since(&p, Some(&n)), "byte {off}");
+        }
+        assert!(changed_since(&p, None));
+        p.before = None;
+        let mut n = now.clone();
+        n[4000] = 2;
+        assert!(
+            !changed_since(&p, Some(&n)),
+            "no baseline outside Petard's bytes"
+        );
     }
 
     #[test]
