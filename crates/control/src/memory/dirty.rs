@@ -473,6 +473,76 @@ struct Recorder {
     /// Armed tgid -> its recorded pages whose mapping was not writable at Petard's last
     /// write there (#869).
     read_only: HashMap<i32, std::collections::HashSet<u64>>,
+    /// Armed tgid -> what its soft-dirty bits said when Petard cleared them after a plant
+    /// (#878).
+    folded: HashMap<i32, Folded>,
+}
+
+/// The soft-dirty state since an arm that a clear by Petard after a plant wiped from the
+/// kernel's bits (#878), kept for the report and the recorder: the bits are read as this
+/// and the kernel's bits together.
+#[derive(Default)]
+struct Folded {
+    /// Soft-dirty page ranges then (in a flagged mapping, its present ones), sorted and
+    /// coalesced.
+    ranges: Vec<(u64, u64)>,
+    /// Mappings the kernel had flagged soft-dirty whole then (#841): the clear unflags
+    /// them, so they are still read as flagged.
+    flagged: Vec<(u64, u64)>,
+}
+
+impl Folded {
+    fn has(&self, page: u64) -> bool {
+        let i = self.ranges.partition_point(|&(_, e)| e <= page);
+        self.ranges.get(i).is_some_and(|&(s, _)| s <= page)
+    }
+}
+
+/// `a` and `b` together, sorted, overlapping and touching ranges coalesced.
+pub fn union_ranges(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut all: Vec<(u64, u64)> = a.iter().chain(b).copied().filter(|(s, e)| s < e).collect();
+    all.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(all.len());
+    for (s, e) in all {
+        match out.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => out.push((s, e)),
+        }
+    }
+    out
+}
+
+/// Keep what the soft-dirty bits of armed `tgid`'s address space say (`ranges`, and the
+/// mappings flagged whole, `flagged`) before Petard clears them after a plant (#878).
+/// Nothing is kept for a process not armed.
+pub fn fold_soft_dirty(tgid: i32, ranges: &[(u64, u64)], flagged: &[(u64, u64)]) {
+    let mut r = recorder().lock().unwrap();
+    if !r.armed.contains_key(&tgid) {
+        return;
+    }
+    let f = r.folded.entry(tgid).or_default();
+    f.ranges = union_ranges(&f.ranges, ranges);
+    f.flagged = union_ranges(&f.flagged, flagged);
+}
+
+/// What was folded for armed `tgid` within `[start, end)` ([`fold_soft_dirty`]): its
+/// soft-dirty ranges there, and whether a mapping flagged whole overlaps it.
+pub fn folded_in(tgid: i32, start: u64, end: u64) -> (Vec<(u64, u64)>, bool) {
+    if !ANY_ARMED.load(Ordering::Acquire) {
+        return (Vec::new(), false);
+    }
+    let r = recorder().lock().unwrap();
+    let Some(f) = r.folded.get(&tgid) else {
+        return (Vec::new(), false);
+    };
+    let ranges = f
+        .ranges
+        .iter()
+        .filter(|&&(s, e)| s < end && e > start)
+        .map(|&(s, e)| (s.max(start), e.min(end)))
+        .collect();
+    let flagged = f.flagged.iter().any(|&(s, e)| s < end && e > start);
+    (ranges, flagged)
 }
 
 static ANY_ARMED: AtomicBool = AtomicBool::new(false);
@@ -495,6 +565,7 @@ pub fn arm_petard_writes(tgid: i32) {
     let mut r = recorder().lock().unwrap();
     r.armed.insert(tgid, BTreeMap::new());
     r.read_only.remove(&tgid);
+    r.folded.remove(&tgid);
     ANY_ARMED.store(true, Ordering::Release);
 }
 
@@ -528,6 +599,7 @@ pub fn disarm_petard_writes(tgid: i32) {
     let mut r = recorder().lock().unwrap();
     r.armed.remove(&tgid);
     r.read_only.remove(&tgid);
+    r.folded.remove(&tgid);
     r.tgids.retain(|_, g| *g != tgid);
     ANY_ARMED.store(!r.armed.is_empty(), Ordering::Release);
 }
@@ -563,8 +635,12 @@ pub fn before_petard_write(tid: i32, addr: u64, data: &[u8]) {
         }
     };
     let Recorder {
-        armed, read_only, ..
+        armed,
+        read_only,
+        folded,
+        ..
     } = &mut *r;
+    let folded = folded.get(&tgid);
     let Some(pages) = armed.get_mut(&tgid) else {
         return;
     };
@@ -579,7 +655,9 @@ pub fn before_petard_write(tid: i32, addr: u64, data: &[u8]) {
         let mut fresh = false;
         if !pages.contains_key(&page) && pages.len() < PETARD_PAGES {
             fresh = true;
-            let program_wrote = soft_dirty_now(tgid, page).unwrap_or(true);
+            // A bit Petard cleared after a plant counts as it was then (#878).
+            let program_wrote =
+                soft_dirty_now(tgid, page).unwrap_or(true) || folded.is_some_and(|f| f.has(page));
             let before = read_page(tid, page);
             pages.insert(
                 page,
@@ -693,6 +771,36 @@ pub fn with_petard_pages<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #878: folded ranges join the kernel's, overlapping or touching ones coalesced; a
+    /// page lookup and a window clip read them back.
+    #[test]
+    fn folded_ranges_union_and_lookup() {
+        let p = PAGE;
+        let u = union_ranges(
+            &[(0, p), (4 * p, 5 * p)],
+            &[(p, 2 * p), (3 * p, 4 * p), (9 * p, 9 * p)],
+        );
+        assert_eq!(u, vec![(0, 2 * p), (3 * p, 5 * p)]);
+        assert_eq!(union_ranges(&[(0, 3 * p)], &[(p, 2 * p)]), vec![(0, 3 * p)]);
+        let f = Folded {
+            ranges: u,
+            flagged: Vec::new(),
+        };
+        for (page, has) in [
+            (0, true),
+            (p, true),
+            (2 * p, false),
+            (3 * p, true),
+            (4 * p, true),
+            (5 * p, false),
+        ] {
+            assert_eq!(f.has(page), has, "page {page:#x}");
+        }
+        // Not armed: nothing is kept, nothing read back.
+        fold_soft_dirty(-7, &[(0, p)], &[(0, p)]);
+        assert_eq!(folded_in(-7, 0, p), (Vec::new(), false));
+    }
 
     #[test]
     fn pagemap_scan_ioctl_number_matches_the_kernel_header() {

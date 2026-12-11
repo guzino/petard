@@ -261,6 +261,8 @@ impl DebugSession {
         // Copy first: clearing afterwards keeps the copy's reads out of the bits.
         sd::clear_refs(via.as_raw()).with_context(|| format!("clear soft-dirty bits of {pid}"))?;
         sd::arm_petard_writes(pid);
+        // Guarded pages copied at a plant can no longer tell a write by their bits.
+        self.soft_dirty_cleared(pid);
         self.dirty.next_epoch += 1;
         let epoch = self.dirty.next_epoch;
         self.dirty.dropped.remove(&pid);
@@ -347,7 +349,9 @@ impl DebugSession {
                 }));
             }
             let info = info_of(r);
-            let flagged = info.is_some_and(|v| v.soft_dirty);
+            // What a clear by Petard after a plant wiped since the arm (#878).
+            let (folded, folded_flagged) = sd::folded_in(pid, r.start, end);
+            let flagged = info.is_some_and(|v| v.soft_dirty) || folded_flagged;
             let mut ranges = Vec::new();
             let read = if flagged {
                 sd::present_dirty_ranges(via.as_raw(), r.start, end, &mut ranges)
@@ -361,6 +365,9 @@ impl DebugSession {
                     "reason": format!("pagemap: {e}"),
                 }));
                 continue;
+            }
+            if !folded.is_empty() {
+                ranges = sd::union_ranges(&ranges, &folded);
             }
             if flagged {
                 // Only pages the copy shows changed are written; the others are new.
@@ -566,6 +573,46 @@ fn now_unix_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+impl DebugSession {
+    /// Before a plant pass clears the soft-dirty bits of armed `tgid`'s address space
+    /// (#878): keep what they say since the arm in its record ([`sd::fold_soft_dirty`]),
+    /// read as the report reads them (the same regions and caps), so the clear loses no
+    /// write to the report. `via` is a task in that address space. False when they cannot
+    /// be read: then nothing may be cleared.
+    pub(super) fn fold_dirty_bits(&self, tgid: i32, via: i32) -> bool {
+        let Some(arm) = self.dirty.arms.get(&tgid) else {
+            return false;
+        };
+        let (Ok(regions), Ok(vma_info)) = (memory::read_regions(via), sd::vma_info(via)) else {
+            return false;
+        };
+        let mut ranges = Vec::new();
+        let mut flagged = Vec::new();
+        // Every user mapping, not only writable ones: one may be made writable later.
+        for r in regions.iter().filter(|r| r.start < 1 << 47) {
+            if !arm.include_large && r.size > LARGE_REGION {
+                continue;
+            }
+            let mut end = r.end;
+            if arm.method == Method::Pagemap && r.size > PAGEMAP_SCAN_CAP {
+                end = r.start + PAGEMAP_SCAN_CAP;
+            }
+            let whole = vma_info.iter().any(|v| v.start == r.start && v.soft_dirty);
+            let read = if whole {
+                flagged.push((r.start, r.end));
+                sd::present_dirty_ranges(via, r.start, end, &mut ranges)
+            } else {
+                sd::dirty_ranges(via, r.start, end, arm.method, &mut ranges)
+            };
+            if read.is_err() {
+                return false;
+            }
+        }
+        sd::fold_soft_dirty(tgid, &ranges, &flagged);
+        true
+    }
 }
 
 /// Whether the program wrote page `page` too, not Petard alone (`also_petard`), given

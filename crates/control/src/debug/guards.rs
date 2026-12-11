@@ -854,8 +854,11 @@ impl DebugSession {
     /// - Not armed: Petard cleared the bits right after the copy. Clear since, and Petard
     ///   wrote nothing there since (a step-off does), it was Petard's alone; set, the
     ///   program wrote the very bytes already there, the site's 0xCC taken for its own.
-    /// - `dirty_pages` armed (#869): its record owns the bits. Set with no Petard write
-    ///   recorded since the arm, the program wrote the page.
+    ///   The same while `dirty_pages` is armed: the plant pass folded the bits into its
+    ///   record before it cleared them (#878), so Petard's own int3 write, made before
+    ///   or after the arm, does not count.
+    /// - `dirty_pages` armed (#869) since the copy: its arm cleared the bits. Set with no
+    ///   Petard write recorded since the arm, the program wrote the page.
     ///
     /// Anything else cannot be told, and counts as the program's.
     fn page_writer(&self, pid: i32, via: Pid, addr: u64) -> PageWriter {
@@ -888,7 +891,8 @@ impl DebugSession {
                 .ok()
                 .map(|()| !dirty.is_empty())
         };
-        if let Some(wrote) = memory::dirty::petard_wrote_page(pid, page) {
+        let armed = memory::dirty::petard_wrote_page(pid, page);
+        if let Some(wrote) = armed.filter(|_| !snap.soft_dirty_clean) {
             return match (soft_dirty(), wrote) {
                 (Some(true), false) => PageWriter::ProgramSite(
                     "the program wrote its page since the dirty_pages arm (soft-dirty, no Petard \
@@ -930,8 +934,9 @@ impl DebugSession {
     /// End of a pass that planted int3 ([`Self::plant_guarded_int3`]): copy each guarded
     /// page a site was first planted into, then clear the soft-dirty bits, so a later pass
     /// can tell who wrote those pages (#880). Only for first plants: a re-plant (each
-    /// resume, each step-off) costs no clear. Not while `dirty_pages` is armed for the
-    /// address space: its record owns the bits.
+    /// resume, each step-off) costs no clear. While `dirty_pages` is armed for the address
+    /// space, its record owns the bits: what they say since the arm is folded into it
+    /// first ([`Self::fold_dirty_bits`], #878), and without that nothing is cleared.
     pub(super) fn finish_int3_pass(&mut self) {
         if self.guards.snap_pending.is_empty() {
             return;
@@ -983,7 +988,10 @@ impl DebugSession {
                 }
             }
             let cleared = memory::dirty::support().soft_dirty.is_ok()
-                && memory::dirty::armed_in_mm(pid).is_none()
+                && match memory::dirty::armed_in_mm(pid) {
+                    None => true,
+                    Some(tgid) => self.fold_dirty_bits(tgid, pid),
+                }
                 && memory::dirty::clear_refs(pid).is_ok();
             if cleared {
                 #[cfg(test)]
@@ -997,6 +1005,16 @@ impl DebugSession {
                 // space's still do.
                 touched_list().retain(|&(tid, _)| !writes_into(tid, pid));
                 WATCH_TOUCHES.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    /// The soft-dirty bits of `pid`'s address space were cleared outside a plant pass (a
+    /// `dirty_pages` arm): no copy of a guarded page there can tell a write by them.
+    pub(super) fn soft_dirty_cleared(&mut self, pid: i32) {
+        for ((p, _), snap) in self.guards.snapshots.iter_mut() {
+            if *p == pid || same_mm(*p, pid).unwrap_or(false) {
+                snap.soft_dirty_clean = false;
             }
         }
     }
