@@ -540,6 +540,13 @@ async fn heap_chunk_on_a_large_heap_keeps_memory_bounded() {
 /// - `ov11`, `ov1`, `ov10`, `ovpair`: no more mallocs; a one-word overflow out of `a`
 ///   (the first of `a`, `b`, `c`, `d`, each `malloc(0x28)`) writes a fencepost's size
 ///   (0x11, 0x1, 0x10) into `b`'s header, `ovpair` 0x10 there and 0x11 into `c`'s (#900).
+/// - `prez:N`, `pre31:N`: before any malloc (before `truth()`), the program's own
+///   `sbrk(N)` (`foreign`, the start of `[heap]`), zero or filled with words of 0x31;
+///   the main arena starts past it (#916).
+/// - `oldtop`, `oldtopbig`: as `sbrk`, then the free old top (`oldtop`, found from the
+///   first fencepost's `prev_size`) gets the size 0x4141, or one running exactly to the
+///   next run's first chunk (`after - 16`) over the fenceposts and the foreign memory
+///   (#916).
 ///
 /// Then 0x1000-byte chunks until one lands past the old break (`after`, the first of
 /// the new run, followed by top) and a small one (`after2`, which may be carved from the
@@ -552,7 +559,8 @@ const HEAP_846_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <unistd.h>
 
 unsigned long arena_truth;
-void *before, *after, *after2, *old_brk, *foreign, *blocker, *a, *b, *c, *d;
+void *before, *after, *after2, *old_brk, *foreign, *blocker, *a, *b, *c, *d, *oldtop;
+unsigned long foreign_len;
 
 __attribute__((noinline)) void checkpoint(void) { __asm__ volatile(""); }
 
@@ -567,6 +575,14 @@ static void truth(void) {
 
 int main(int argc, char **argv) {
     const char *m = argc > 1 ? argv[1] : "";
+    if (!strncmp(m, "pre", 3)) {
+        foreign_len = strtoul(strchr(m, ':') + 1, 0, 0);
+        foreign = sbrk(foreign_len);
+        if (m[3] == '3') {
+            unsigned long *w = foreign;
+            for (size_t i = 0; i < foreign_len / 8; i++) w[i] = 0x31;
+        }
+    }
     truth();
     before = malloc(0x100);
     a = malloc(0x28); b = malloc(0x28); c = malloc(0x28); d = malloc(0x28);
@@ -585,7 +601,7 @@ int main(int argc, char **argv) {
         blocker = mmap((void *)pg, 0x1000, PROT_READ,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
         if (blocker == MAP_FAILED) _exit(3);
-    } else if (!strcmp(m, "sbrk")) {
+    } else if (!strcmp(m, "sbrk") || !strncmp(m, "oldtop", 6)) {
         foreign = sbrk(0x3000);
         memset(foreign, 'Z', 0x3000);
     } else if (!strcmp(m, "sbrk31")) {
@@ -602,6 +618,14 @@ int main(int argc, char **argv) {
         }
     }
     after2 = malloc(0x100);
+    if (!strncmp(m, "oldtop", 6)) {
+        unsigned long *f = (unsigned long *)((char *)old_brk - 0x20);
+        if (f[1] != 0x10) _exit(4);
+        oldtop = (char *)f - f[0];
+        ((unsigned long *)oldtop)[1] = !strcmp(m, "oldtop")
+            ? 0x4141
+            : (unsigned long)((char *)after - 16 - (char *)oldtop) | 1;
+    }
     checkpoint();
     _exit(0);
 }
@@ -814,4 +838,103 @@ async fn heap_main_arena_symbol_and_scan_agree() {
     assert_eq!(bins["main_arena_from"], "symbol", "{bins}");
     assert_eq!(bins["main_arena"], hex(truth), "{bins}");
     tool(&state, "stop", json!({})).await;
+}
+
+// #916: the program's own sbrk before its first malloc. [heap] starts with that memory
+// and the main arena's first chunk (the tcache) is past it, where the break was at
+// malloc's first sbrk: top's end minus system_mem. The walk starts there: the chunks are
+// in_use, not corrupt, and the foreign memory is a gap up to the first chunk. Odd sizes
+// leave the first chunk 16-aligned past it; memory of words that read as chunk sizes
+// (0x31) and a prefix larger than the arena (the scan's system_mem check) change nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heap_chunk_starts_past_a_foreign_sbrk_before_the_first_malloc() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-heap-916-pre", "heap846", HEAP_846_FIXTURE).await;
+    for mode in [
+        "prez:1",
+        "prez:0x18",
+        "pre31:0x1000",
+        "pre31:0x1001",
+        "prez:0x100000",
+        "pre31:0x100007",
+    ] {
+        let pid = at_846(&state, mode).await;
+        let truth = ptr_at(&state, pid, "arena_truth", 0).await;
+        let foreign = ptr_at(&state, pid, "foreign", 0).await;
+        let len = ptr_at(&state, pid, "foreign_len", 0).await;
+        let first = (foreign + len + 15) & !15;
+        let before = ptr_at(&state, pid, "before", 0).await;
+        let c = chunk(&state, before).await;
+        assert_eq!(c["state"], "in_use", "{mode}: {c}");
+        assert_eq!(c["chunk"], hex(before - 16), "{mode}: {c}");
+        assert_eq!(
+            c["heap"]["start"],
+            hex(foreign),
+            "{mode}: [heap] starts with the sbrk: {c}"
+        );
+        for s in ["a", "b", "c", "d", "after", "after2"] {
+            let p = ptr_at(&state, pid, s, 0).await;
+            let c = chunk(&state, p).await;
+            assert_eq!(c["state"], "in_use", "{mode} {s}: {c}");
+            assert_eq!(c["chunk"], hex(p - 16), "{mode} {s}: {c}");
+        }
+        let tc = chunk(&state, first + 0x20).await;
+        assert_eq!(
+            tc["chunk"],
+            hex(first),
+            "{mode}: the tcache is the first chunk: {tc}"
+        );
+        assert_eq!(tc["size"], "0x290", "{mode}: {tc}");
+        assert!(tc["prev_chunk"].is_null(), "{mode}: {tc}");
+        for p in [foreign, foreign + len / 2, first - 1] {
+            let gap = chunk(&state, p).await;
+            assert_eq!(gap["state"], "gap", "{mode} {}: {gap}", hex(p));
+            assert_eq!(gap["gap_start"], hex(foreign), "{mode}: {gap}");
+            assert_eq!(gap["gap_end"], hex(first), "{mode}: {gap}");
+        }
+        let bins = tool(&state, "heap_bins", json!({})).await;
+        assert_eq!(bins["main_arena"], hex(truth), "{mode}: {bins}");
+        assert_eq!(bins["tcache"][0]["tcache"], hex(first), "{mode}: {bins}");
+        arena_sources_agree(&state, truth).await;
+        tool(&state, "stop", json!({})).await;
+    }
+}
+
+// #916: the free old top before glibc's fenceposts gets a larger size: 0x4141, or one
+// running over the fenceposts and the foreign memory exactly to the next run's first
+// chunk (whose header is valid). It was one free chunk swallowing them; its size does
+// not fit the heap around it (fenceposts inside, no header or no prev_size of it at its
+// end), so it, the fenceposts and the foreign memory are corrupt, with the old top named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heap_chunk_reports_an_enlarged_old_top_as_corrupt() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-heap-916-oldtop", "heap846", HEAP_846_FIXTURE).await;
+    for mode in ["oldtop", "oldtopbig"] {
+        let pid = at_846(&state, mode).await;
+        let oldtop = ptr_at(&state, pid, "oldtop", 0).await;
+        let old_brk = ptr_at(&state, pid, "old_brk", 0).await;
+        let foreign = ptr_at(&state, pid, "foreign", 0).await;
+        let after = ptr_at(&state, pid, "after", 0).await;
+        let size = word(pid, oldtop + 8) & !7;
+        if mode == "oldtopbig" {
+            assert_eq!(oldtop + size, after - 16, "{mode}");
+        }
+        for p in [
+            oldtop + 0x10,
+            old_brk - 0x18,
+            old_brk - 0x8,
+            foreign + 0x100,
+        ] {
+            if p >= oldtop + size {
+                continue;
+            }
+            let c = chunk(&state, p).await;
+            assert_eq!(c["state"], "corrupt", "{mode} {}: {c}", hex(p));
+            assert_eq!(c["corrupt_at"], hex(oldtop), "{mode} {}: {c}", hex(p));
+            assert_eq!(c["size_field"], hex(word(pid, oldtop + 8)), "{mode}: {c}");
+        }
+        let before = chunk(&state, ptr_at(&state, pid, "before", 0).await).await;
+        assert_eq!(before["state"], "in_use", "{mode}: {before}");
+        tool(&state, "stop", json!({})).await;
+    }
 }
