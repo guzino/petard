@@ -156,6 +156,9 @@ impl DebugSession {
             ),
             None => bail!("{kind}: 0x{addr:x} is not mapped; nothing was resumed"),
         }
+        // In a `no_agent_write` range the internal int3 goes on code only, as
+        // `set_breakpoint`'s (#878): writable code (a JIT buffer, RWX data) is refused.
+        self.refuse_guarded_int3(pid, addr, kind)?;
         // Already there (`run_to` the current pc, or into a recursion from its entry):
         // leave it first, so the operation stops at the next arrival, not in place. The
         // thread checked is the one the operation waits for (`run_to {tid}`), stepped as
