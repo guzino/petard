@@ -147,7 +147,7 @@ async fn sandbox_denials_are_recorded() {
     let launched = tool(
         &state,
         "launch",
-        json!({ "binary": "audit_fx", "args": ["deny"], "audit_sandbox": true }),
+        json!({ "binary": "audit_fx", "breakpoints": "none", "args": ["deny"], "audit_sandbox": true }),
     )
     .await;
     let audit = &launched["sandbox_audit"];
@@ -267,7 +267,7 @@ async fn sandbox_denials_are_recorded() {
     let launched = tool(
         &state,
         "launch",
-        json!({ "binary": "audit_fx", "args": ["ok"], "audit_sandbox": true }),
+        json!({ "binary": "audit_fx", "breakpoints": "none", "args": ["ok"], "audit_sandbox": true }),
     )
     .await;
     assert_eq!(launched["sandbox_audit"]["enabled"], true, "{launched}");
@@ -302,7 +302,7 @@ async fn launch_audited(state: &Arc<Mutex<AppState>>, args: Value) -> Option<(Va
     let launched = tool(
         state,
         "launch",
-        json!({ "binary": "audit_fx", "args": args, "audit_sandbox": true }),
+        json!({ "binary": "audit_fx", "breakpoints": "none", "args": args, "audit_sandbox": true }),
     )
     .await;
     assert_eq!(launched["sandbox_audit"]["enabled"], true, "{launched}");
@@ -561,7 +561,7 @@ async fn sandbox_denials_in_a_thread_and_clone3_enosys() {
     let launched = tool(
         &state,
         "launch",
-        json!({ "binary": "audit_fx", "args": ["thread"], "audit_sandbox": true }),
+        json!({ "binary": "audit_fx", "breakpoints": "none", "args": ["thread"], "audit_sandbox": true }),
     )
     .await;
     let under_profile = launched["sandbox_audit"]["seccomp_filters"]
@@ -619,7 +619,7 @@ async fn sandbox_denials_past_the_record_cap() {
     tool(
         &state,
         "launch",
-        json!({ "binary": "audit_fx", "args": ["many"], "audit_sandbox": true }),
+        json!({ "binary": "audit_fx", "breakpoints": "none", "args": ["many"], "audit_sandbox": true }),
     )
     .await;
     tool(&state, "set_breakpoint", json!({ "addr": "after" })).await;
@@ -659,7 +659,7 @@ async fn sandbox_audit_turned_on_at_a_stop() {
     tool(
         &state,
         "launch",
-        json!({ "binary": "audit_fx", "args": ["deny"] }),
+        json!({ "binary": "audit_fx", "breakpoints": "none", "args": ["deny"] }),
     )
     .await;
     let never = tool(&state, "sandbox_denials", json!({})).await;

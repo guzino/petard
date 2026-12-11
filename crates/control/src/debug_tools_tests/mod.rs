@@ -9,6 +9,7 @@
 //! - `addr_info`: `addr_info` address classification: globals, heap, stacks, TLS.
 //! - `attach`: `attach`: descendants, exited leaders, vforking workers and queued signals.
 //! - `binary_identity`: build-id, sha256 and producer on IR modules; evidence after a rebuild.
+//! - `bp_plan`: Breakpoint specs kept across launches and planted again (#438).
 //! - `breakpoints`: Software breakpoint placement and several breakpoints at one site.
 //! - `census`: `thread_census`: lock owners, wait-for cycles and what each thread waits on.
 //! - `cond_atoms`: The `tid`, `thread_name` and `caller()` condition atoms.
@@ -66,6 +67,7 @@ mod addr_info;
 mod attach;
 mod binary_identity;
 mod blocked;
+mod bp_plan;
 mod breakpoints;
 mod census;
 mod clone_process;
