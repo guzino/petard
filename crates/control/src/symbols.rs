@@ -217,6 +217,9 @@ pub struct ElfInfo {
     /// Whether there is a `.debug_info` to read types and variables from.
     has_types: bool,
     little_endian: bool,
+    /// An ELF32 file (`-m32`): its `.eh_frame` numbers registers the i386 way and its
+    /// stack words are 4 bytes (#899).
+    elf32: bool,
     eh_frame: Option<(Vec<u8>, u64)>,
     text_addr: u64,
 }
@@ -459,6 +462,7 @@ impl ElfInfo {
             .collect();
         sections.sort();
         let little_endian = file.is_little_endian();
+        let elf32 = !file.is_64();
         // A separate debug file's line table is read at its first use, not here: glibc's
         // is large, and a stop that never shows a libc frame should not pay for it.
         let debug_id = debug.as_ref().zip(debug_elf.as_ref()).and_then(|(d, elf)| {
@@ -517,6 +521,7 @@ impl ElfInfo {
             debug_lookup,
             has_types,
             little_endian,
+            elf32,
             eh_frame,
             text_addr,
         })
@@ -2193,11 +2198,17 @@ impl SymbolCache {
         extend_to_image_end(&mut modules);
         // Main program first so bare names resolve there before libc.
         modules.sort_by_key(|m| !m.is_main);
+        let executable = regions
+            .iter()
+            .filter(|r| r.perms.as_bytes().get(2) == Some(&b'x'))
+            .map(|r| (r.start, r.end))
+            .collect();
         Resolver {
             modules,
             main_missing,
             unloadable,
             perf_map: self.perf_map(pid, via),
+            executable: Some(executable),
         }
     }
 }
@@ -2893,6 +2904,12 @@ pub struct FrameRule {
     pub ra_offset: Option<i64>,
     pub rbp_offset: Option<i64>,
     pub saved: [SavedRule; 6],
+    /// The size of a stack word, of the return address and of each saved register: 4 in
+    /// an ELF32 module, 8 otherwise (#899).
+    pub word: u64,
+    /// An ELF32 module's rules for esi and edi, callee-saved in the i386 ABI (their
+    /// x86-64 counterparts rsi and rdi are not); `None` in an ELF64 module.
+    pub esi_edi: Option<[SavedRule; 2]>,
 }
 
 /// Registers the x86-64 SysV ABI makes a callee preserve, in [`FrameRule::saved`] order.
@@ -2927,9 +2944,19 @@ pub struct Resolver {
     /// Mapped files whose ELF could not be loaded: (path, why).
     unloadable: Vec<(String, String)>,
     perf_map: Option<PerfMap>,
+    /// The target's executable mappings `[start, end)` when the resolver was built from
+    /// them; `None` for one built otherwise (#902).
+    executable: Option<Vec<(u64, u64)>>,
 }
 
 impl Resolver {
+    /// Whether `addr` is in an executable mapping; `None` when the mappings are unknown.
+    pub fn executable(&self, addr: u64) -> Option<bool> {
+        self.executable
+            .as_ref()
+            .map(|r| r.iter().any(|&(start, end)| addr >= start && addr < end))
+    }
+
     /// The run-time address of `name`, a file-local data symbol of the loaded module
     /// whose file name is `module`, from that module's debug file (#846: glibc's
     /// `main_arena`, which only libc6-dbg's `.symtab` names). Never part of name lookup.
@@ -2977,6 +3004,7 @@ impl Resolver {
             main_missing: None,
             unloadable: Vec::new(),
             perf_map: None,
+            executable: None,
         })
     }
 
@@ -3673,6 +3701,11 @@ impl Resolver {
             .map_or(0, |p| p.entries().by_start.range(start..end).count())
     }
 
+    /// Whether `pc` is in an ELF32 module (#899).
+    pub fn is_elf32_at(&self, pc: u64) -> bool {
+        self.module_at(pc).is_some_and(|m| m.info.elf32)
+    }
+
     /// Call-frame rule for `pc` from the owning module's `.eh_frame`.
     pub fn frame_rule(&self, pc: u64) -> Option<FrameRule> {
         self.frame_rule_or_why(pc).ok()
@@ -3694,7 +3727,10 @@ impl Resolver {
         } else {
             RunTimeEndian::Big
         };
-        let eh = gimli::EhFrame::new(data, endian);
+        let mut eh = gimli::EhFrame::new(data, endian);
+        if m.info.elf32 {
+            eh.set_address_size(4);
+        }
         let bases = gimli::BaseAddresses::default()
             .set_eh_frame(*eh_addr)
             .set_text(m.info.text_addr);
@@ -3708,20 +3744,18 @@ impl Resolver {
                 gimli::EhFrame::<EndianSlice<'_, RunTimeEndian>>::cie_from_offset,
             )
             .map_err(|_| None)?;
+        let elf32 = m.info.elf32;
         let (cfa_reg, cfa_offset) = match row.cfa() {
             gimli::CfaRule::RegisterAndOffset { register, offset } => {
-                let reg = if *register == gimli::X86_64::RSP {
-                    CfaReg::Rsp
-                } else if *register == gimli::X86_64::RBP {
-                    CfaReg::Rbp
-                } else {
+                let Some(CfaBase::Reg(reg)) = cfa_base(*register, elf32) else {
                     return Err(Some("CFA is relative to a register other than rsp or rbp"));
                 };
                 (reg, *offset)
             }
             gimli::CfaRule::Expression(expr) => {
                 let expr = expr.get(&eh).map_err(|_| None)?;
-                register_plus_offset_cfa(expr, pc).ok_or(Some("CFA is a DWARF expression"))?
+                register_plus_offset_cfa(expr, pc, elf32)
+                    .ok_or(Some("CFA is a DWARF expression"))?
             }
         };
         let offset_of = |reg: gimli::Register| match row.register(reg) {
@@ -3732,6 +3766,10 @@ impl Resolver {
             None | Some(gimli::RegisterRule::SameValue) => SavedRule::Unchanged,
             Some(gimli::RegisterRule::Offset(n)) => SavedRule::At(n),
             Some(gimli::RegisterRule::ValOffset(n)) => SavedRule::CfaPlus(n),
+            Some(gimli::RegisterRule::Register(r)) if elf32 => match i386_to_x86_64(r.0) {
+                Some(n) => SavedRule::InRegister(n),
+                None => SavedRule::Unknown("an unsupported rule"),
+            },
             Some(gimli::RegisterRule::Register(r)) => SavedRule::InRegister(r.0),
             Some(gimli::RegisterRule::Undefined) => SavedRule::Unknown("undefined"),
             Some(gimli::RegisterRule::Expression(_) | gimli::RegisterRule::ValExpression(_)) => {
@@ -3739,6 +3777,27 @@ impl Resolver {
             }
             Some(_) => SavedRule::Unknown("an unsupported rule"),
         };
+        if elf32 {
+            // i386 numbering: ebx and ebp take the rbx and rbp slots; r12-r15 do not exist
+            // in 32-bit code.
+            use gimli::X86 as R;
+            return Ok(FrameRule {
+                cfa_reg,
+                cfa_offset,
+                ra_offset: offset_of(R::RA),
+                rbp_offset: offset_of(R::EBP),
+                saved: [
+                    saved_rule(R::EBX),
+                    saved_rule(R::EBP),
+                    SavedRule::Unchanged,
+                    SavedRule::Unchanged,
+                    SavedRule::Unchanged,
+                    SavedRule::Unchanged,
+                ],
+                word: 4,
+                esi_edi: Some([saved_rule(R::ESI), saved_rule(R::EDI)]),
+            });
+        }
         use gimli::X86_64 as R;
         Ok(FrameRule {
             cfa_reg,
@@ -3746,6 +3805,8 @@ impl Resolver {
             ra_offset: offset_of(R::RA),
             rbp_offset: offset_of(R::RBP),
             saved: [R::RBX, R::RBP, R::R12, R::R13, R::R14, R::R15].map(saved_rule),
+            word: 8,
+            esi_edi: None,
         })
     }
 
@@ -3761,7 +3822,10 @@ impl Resolver {
         } else {
             RunTimeEndian::Big
         };
-        let eh = gimli::EhFrame::new(data, endian);
+        let mut eh = gimli::EhFrame::new(data, endian);
+        if m.info.elf32 {
+            eh.set_address_size(4);
+        }
         let bases = gimli::BaseAddresses::default()
             .set_eh_frame(*eh_addr)
             .set_text(m.info.text_addr);
@@ -3894,12 +3958,44 @@ impl Resolver {
     }
 }
 
+/// What a CFA's base register is: rsp or rbp (esp or ebp in an ELF32 module, #899), or
+/// the pc.
+enum CfaBase {
+    Reg(CfaReg),
+    Pc,
+}
+
+fn cfa_base(register: gimli::Register, elf32: bool) -> Option<CfaBase> {
+    if elf32 {
+        return match register {
+            gimli::X86::ESP => Some(CfaBase::Reg(CfaReg::Rsp)),
+            gimli::X86::EBP => Some(CfaBase::Reg(CfaReg::Rbp)),
+            gimli::X86::RA => Some(CfaBase::Pc),
+            _ => None,
+        };
+    }
+    match register {
+        gimli::X86_64::RSP => Some(CfaBase::Reg(CfaReg::Rsp)),
+        gimli::X86_64::RBP => Some(CfaBase::Reg(CfaReg::Rbp)),
+        gimli::X86_64::RA => Some(CfaBase::Pc),
+        _ => None,
+    }
+}
+
+/// An i386 DWARF register number (eax..edi, 0-7) as the x86-64 number of the register
+/// that holds it in the 64-bit view of a 32-bit process (eax is rax's low half).
+pub fn i386_to_x86_64(n: u16) -> Option<u16> {
+    // eax ecx edx ebx esp ebp esi edi -> rax rcx rdx rbx rsp rbp rsi rdi
+    [0, 2, 1, 3, 7, 6, 4, 5].get(n as usize).copied()
+}
+
 /// A CFA expression that comes down to `rsp` or `rbp` plus a constant once `rip` is `pc`.
 /// That covers ld's lazy `.plt` rule, `rsp + 8 + ((rip & 15) >= 11 ? 8 : 0)`: the stub's
 /// `push` has run from offset 11 on.
 fn register_plus_offset_cfa<R: gimli::Reader>(
     expr: gimli::Expression<R>,
     pc: u64,
+    elf32: bool,
 ) -> Option<(CfaReg, i64)> {
     use gimli::Operation as Op;
     #[derive(Clone, Copy)]
@@ -3910,7 +4006,7 @@ fn register_plus_offset_cfa<R: gimli::Reader>(
     let encoding = gimli::Encoding {
         format: gimli::Format::Dwarf32,
         version: 4,
-        address_size: 8,
+        address_size: if elf32 { 4 } else { 8 },
     };
     let mut ops = expr.operations(encoding);
     let mut stack: Vec<Val> = Vec::new();
@@ -3920,11 +4016,9 @@ fn register_plus_offset_cfa<R: gimli::Reader>(
             Op::SignedConstant { value } => Val::Const(value as u64),
             Op::RegisterOffset {
                 register, offset, ..
-            } => match register {
-                gimli::X86_64::RSP => Val::Reg(CfaReg::Rsp, offset),
-                gimli::X86_64::RBP => Val::Reg(CfaReg::Rbp, offset),
-                gimli::X86_64::RA => Val::Const(pc.wrapping_add_signed(offset)),
-                _ => return None,
+            } => match cfa_base(register, elf32)? {
+                CfaBase::Reg(r) => Val::Reg(r, offset),
+                CfaBase::Pc => Val::Const(pc.wrapping_add_signed(offset)),
             },
             Op::PlusConstant { value } => match stack.pop()? {
                 Val::Const(a) => Val::Const(a.wrapping_add(value)),
@@ -4681,6 +4775,7 @@ int main(int argc, char **) {
                 main_missing: None,
                 unloadable: Vec::new(),
                 perf_map: None,
+                executable: None,
             };
             let at = |q: &str| {
                 r.resolve_str(q)
@@ -4769,6 +4864,7 @@ int main(int argc, char **) {
                 main_missing: None,
                 unloadable: Vec::new(),
                 perf_map: None,
+                executable: None,
             }
         };
         let cpp = build("g++", "twins", &["a.cpp", "b.cpp"]);
@@ -4881,6 +4977,7 @@ int main(int argc, char **) {
             main_missing: None,
             unloadable: Vec::new(),
             perf_map: None,
+            executable: None,
         }
     }
 
@@ -5405,6 +5502,7 @@ int main(int argc, char **) {
             main_missing: None,
             unloadable: Vec::new(),
             perf_map: Some(map),
+            executable: None,
         }
     }
 
