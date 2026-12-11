@@ -1085,6 +1085,9 @@ async fn debug_info_status_reads_every_unit_and_keeps_its_answer() {
         "{bad}"
     );
 
+    // An answer is kept only for a file left alone long enough that its stamps tell its
+    // bytes apart (#808): read straight after gcc, it is not.
+    crate::symbols::wait_settled(&root.join("two"));
     let good = main_debug_status(&base, &root, "two").await;
     assert_eq!(good["has_types"], true, "{good}");
     let hits = crate::symbols::readable_dwarf_hits();
