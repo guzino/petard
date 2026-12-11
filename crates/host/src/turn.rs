@@ -5402,17 +5402,7 @@ pub(crate) fn host_local_args_summary(name: &str, args: &Value) -> String {
             // per-program table first: a spaced `-p` is no key in general (#887).
             let cmd = crate::host_ops::redact_cli_credentials(cmd);
             let cmd = crate::text_guard::redact_text(&cmd, 80);
-            let red: Vec<String> = cmd
-                .split_whitespace()
-                .map(|w| {
-                    let w = w.to_string();
-                    if w.starts_with("-p") {
-                        crate::facts::index::redact_args(std::slice::from_ref(&w)).remove(0)
-                    } else {
-                        w
-                    }
-                })
-                .collect();
+            let red = crate::host_ops::redact_attached_passwords(&cmd);
             crate::host_ops::clean_summary(&format!("command={}", red.join(" ")))
         }
         _ => {

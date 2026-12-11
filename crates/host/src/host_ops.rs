@@ -109,28 +109,85 @@ pub(crate) fn local_error(error: &str) -> String {
     error_form(false, error)
 }
 
-/// Credentials a command takes as separate arguments, by program (#887): a flag whose
-/// next argument (or `=` value) is a password, and one whose next argument is
-/// `user:password`. Only these programs: a spaced `-p` elsewhere is no password
-/// (`cargo test -p petard-host`). `login`: the flags count only in a `login`
-/// subcommand (`docker login -p`, not `docker run -p 80:80`, nor `docker run ... login`).
-/// The mysql programs take `--password=X` only: a spaced `--password X` asks for the
-/// password, and X is the database.
-const CLI_CREDENTIAL_FLAGS: &[(&str, bool, &[&str], &[&str])] = &[
-    ("sshpass", false, &["-p"], &[]),
-    ("docker", true, &["-p", "--password"], &[]),
-    ("podman", true, &["-p", "--password"], &[]),
-    ("nerdctl", true, &["-p", "--password"], &[]),
-    ("buildah", true, &["-p", "--password"], &[]),
-    ("skopeo", true, &["-p", "--password"], &[]),
-    ("helm", true, &["-p", "--password"], &[]),
-    ("mysql", false, &["--password"], &[]),
-    ("mariadb", false, &["--password"], &[]),
-    ("mysqldump", false, &["--password"], &[]),
-    ("mysqladmin", false, &["--password"], &[]),
-    ("curl", false, &[], &["-u", "--user", "-U", "--proxy-user"]),
-    (
-        "wget",
+/// How a program takes a credential as separate arguments (#887).
+struct CliSpec {
+    names: &'static [&'static str],
+    /// The flags count only in a `login` subcommand (`docker login -p`, not `docker
+    /// run -p 80:80`, nor `docker run ... login`).
+    login: bool,
+    /// Flags whose value is a password: `-p X`, `-pX`, `--password=X`, and `-xp X`
+    /// (short flags run together, the value flag last).
+    pw: &'static [&'static str],
+    /// A spaced value counts (`-p X`); else only `-pX` and `--password=X`: the mysql
+    /// programs prompt for a spaced `--password X` or `-p X`, and X is the database.
+    spaced: bool,
+    /// Flags whose value is `user<sep>password` (`curl -u bob:x`, `smbclient -U
+    /// u%x`, `lftp -u u,x`, `curl -E cert:x`): the part after the separator.
+    user_pw: &'static [(&'static str, char)],
+}
+
+const fn spec(
+    names: &'static [&'static str],
+    login: bool,
+    pw: &'static [&'static str],
+    spaced: bool,
+    user_pw: &'static [(&'static str, char)],
+) -> CliSpec {
+    CliSpec {
+        names,
+        login,
+        pw,
+        spaced,
+        user_pw,
+    }
+}
+
+const LOGIN_PW: &[&str] = &["-p", "--password"];
+
+/// Credentials a command takes as separate arguments, by program (#887). Only these
+/// programs: a spaced `-p` elsewhere is no password (`cargo test -p petard-host`).
+/// `htpasswd -b` (the password is a positional) and `vault login TOKEN` are handled
+/// apart ([`redact_segment`]).
+const CLI_CREDENTIALS: &[CliSpec] = &[
+    spec(&["sshpass"], false, &["-p"], true, &[]),
+    spec(
+        &["docker", "podman", "nerdctl", "buildah", "skopeo", "helm"],
+        true,
+        LOGIN_PW,
+        true,
+        &[],
+    ),
+    spec(
+        &[
+            "mysql",
+            "mariadb",
+            "mysqldump",
+            "mysqladmin",
+            "mysqlimport",
+            "mysqlshow",
+        ],
+        false,
+        LOGIN_PW,
+        false,
+        &[],
+    ),
+    spec(
+        &["curl"],
+        false,
+        &["--pass"],
+        true,
+        &[
+            ("-u", ':'),
+            ("--user", ':'),
+            ("-U", ':'),
+            ("--proxy-user", ':'),
+            ("-E", ':'),
+            ("--cert", ':'),
+            ("--proxy-cert", ':'),
+        ],
+    ),
+    spec(
+        &["wget"],
         false,
         &[
             "--password",
@@ -138,9 +195,64 @@ const CLI_CREDENTIAL_FLAGS: &[(&str, bool, &[&str], &[&str])] = &[
             "--ftp-password",
             "--proxy-password",
         ],
+        true,
         &[],
     ),
-    ("git", false, &[], &[]),
+    spec(
+        &["redis-cli", "valkey-cli"],
+        false,
+        &["-a", "--pass"],
+        true,
+        &[],
+    ),
+    spec(&["mongo", "mongosh"], false, LOGIN_PW, true, &[]),
+    spec(
+        &[
+            "ldapsearch",
+            "ldapmodify",
+            "ldapadd",
+            "ldapdelete",
+            "ldapwhoami",
+            "ldapcompare",
+            "ldapmodrdn",
+            "ldapexop",
+        ],
+        false,
+        &["-w"],
+        true,
+        &[],
+    ),
+    spec(&["ldappasswd"], false, &["-w", "-s", "-a"], true, &[]),
+    spec(&["sqlcmd", "bcp", "osql"], false, &["-P"], true, &[]),
+    spec(
+        &["zip", "unzip", "zipcloak"],
+        false,
+        &["-P", "--password"],
+        true,
+        &[],
+    ),
+    spec(&["7z", "7za", "7zz", "7zr"], false, &["-p"], false, &[]),
+    spec(
+        &["smbclient", "rpcclient", "smbcacls", "smbget", "smbtree"],
+        false,
+        &["--password"],
+        true,
+        &[("-U", '%'), ("--user", '%')],
+    ),
+    spec(&["lftp"], false, &[], true, &[("-u", ','), ("--user", ',')]),
+    spec(&["git"], false, &[], true, &[]),
+];
+
+/// Environment variables that hold a password whatever the program (`SSHPASS=x sshpass
+/// -e`, `env MYSQL_PWD=x mysql`).
+const SECRET_ENV: &[&str] = &[
+    "SSHPASS",
+    "MYSQL_PWD",
+    "PGPASSWORD",
+    "REDISCLI_AUTH",
+    "LFTP_PASSWORD",
+    "PASSWD",
+    "PASSWORD",
 ];
 
 /// Global options of the login programs (docker, podman, helm, ...) whose value is the
@@ -173,17 +285,17 @@ const GLOBAL_VALUE_FLAGS: &[&str] = &[
 /// Whether the words after a login program name its `login` subcommand: the first
 /// word that is no option (nor an option's value) is `login`, or `registry` then
 /// `login` (`helm registry login`).
-fn login_subcommand(args: &[String]) -> bool {
+fn login_subcommand(args: &[&str]) -> bool {
     let mut it = args.iter();
     let mut subs = Vec::new();
-    while let Some(w) = it.next() {
+    while let Some(&w) = it.next() {
         if w.starts_with('-') {
-            if GLOBAL_VALUE_FLAGS.contains(&w.as_str()) {
+            if GLOBAL_VALUE_FLAGS.contains(&w) {
                 it.next();
             }
             continue;
         }
-        subs.push(w.as_str());
+        subs.push(w);
         if subs.len() == 2 || w != "registry" {
             break;
         }
@@ -191,102 +303,568 @@ fn login_subcommand(args: &[String]) -> bool {
     matches!(subs.as_slice(), ["login", ..] | ["registry", "login"])
 }
 
-/// `user:password` with the password gone; a bare user (`curl -u bob` asks) stays.
-fn redact_user_pass(s: &str) -> String {
-    match s.split_once(':') {
-        Some((u, p)) if !p.is_empty() => format!("{u}:[redacted]"),
+/// `user<sep>password` with the password gone; a bare user (`curl -u bob` asks) stays.
+fn redact_user_pass(s: &str, sep: char) -> String {
+    match s.split_once(sep) {
+        Some((u, p)) if !p.is_empty() => format!("{u}{sep}[redacted]"),
         _ => s.to_string(),
     }
 }
 
-/// `cmd` with the credentials [`CLI_CREDENTIAL_FLAGS`] names as `[redacted]`, and what a
-/// pipe feeds a command reading its password from stdin (`echo`, piped to `docker login
-/// --password-stdin`; `printf`, piped to `git credential approve`): the `echo` or
-/// `printf` words. Words are split at whitespace and joined with one space (#887).
-pub(crate) fn redact_cli_credentials(cmd: &str) -> String {
-    const SEPS: &[&str] = &["|", "||", "&&", ";"];
-    let mut words: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
-    let mut segs: Vec<(usize, usize)> = Vec::new();
-    let mut start = 0;
-    for i in 0..=words.len() {
-        if i == words.len() || SEPS.contains(&words[i].as_str()) {
-            segs.push((start, i));
-            start = i + 1;
-        }
-    }
-    for k in 0..segs.len() {
-        let (a, b) = segs[k];
-        // The program: past `VAR=x` assignments, `sudo` and `env`.
-        let mut p = a;
-        while p < b
-            && ((words[p].contains('=') && !words[p].starts_with('-'))
-                || matches!(words[p].as_str(), "sudo" | "env"))
-        {
-            p += 1;
-        }
-        if p >= b {
-            continue;
-        }
-        let prog = words[p]
-            .rsplit('/')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let Some(&(_, login, flags, user_flags)) =
-            CLI_CREDENTIAL_FLAGS.iter().find(|(n, ..)| *n == prog)
-        else {
-            continue;
+/// One shell token of a command: a word (its unquoted text) or an operator that ends a
+/// simple command (`|`, `&&`, `;`, `&`, `(`, `$(`, a newline, ...), with its byte span.
+#[derive(Debug)]
+struct Tok {
+    s: usize,
+    e: usize,
+    text: String,
+    sep: bool,
+}
+
+/// `cmd` split as a shell splits it, near enough for redaction: quotes (`'…'`, `"…"`,
+/// `$'…'`) and backslashes join, any whitespace separates, and `|`, `||`, `&`, `&&`,
+/// `;`, `(`, `)`, `$(`, a backtick and a newline end a simple command even without
+/// spaces around them. A redirection's `&` (`2>&1`, `&>f`) stays in its word.
+fn shell_tokens(cmd: &str) -> Vec<Tok> {
+    let c: Vec<(usize, char)> = cmd.char_indices().collect();
+    let at = |i: usize| c.get(i).map(|&(_, ch)| ch);
+    let pos = |i: usize| c.get(i).map_or(cmd.len(), |&(p, _)| p);
+    let mut out: Vec<Tok> = Vec::new();
+    let mut word: Option<(usize, String)> = None;
+    let mut i = 0;
+    while i < c.len() {
+        let ch = c[i].1;
+        let flush = |word: &mut Option<(usize, String)>, out: &mut Vec<Tok>, end: usize| {
+            if let Some((s, text)) = word.take() {
+                out.push(Tok {
+                    s,
+                    e: end,
+                    text,
+                    sep: false,
+                });
+            }
         };
-        let args = p + 1..b;
-        let has = |w: &str| words[args.clone()].iter().any(|x| x == w);
-        let is_login = login_subcommand(&words[args.clone()]);
-        let pw_stdin = has("--password-stdin");
-        // `mysql --password X` prompts: X is the database (#887).
-        let spaced = !matches!(
-            prog.as_str(),
-            "mysql" | "mariadb" | "mysqldump" | "mysqladmin"
-        );
-        if !login || is_login {
-            let mut i = p + 1;
-            while i < b {
-                let w = words[i].clone();
-                for f in flags {
-                    if w == *f && spaced && i + 1 < b {
-                        words[i + 1] = "[redacted]".into();
-                        i += 1;
-                    } else if w.strip_prefix(f).is_some_and(|r| r.starts_with('=')) {
-                        words[i] = format!("{f}=[redacted]");
+        let redirect = ch == '&'
+            && (i > 0 && matches!(at(i - 1), Some('>' | '<')) || at(i + 1) == Some('>'))
+            || ch == '|' && i > 0 && at(i - 1) == Some('>');
+        if ch == '\n' || (!redirect && matches!(ch, '|' | '&' | ';' | '(' | ')' | '`')) {
+            flush(&mut word, &mut out, pos(i));
+            let len = if matches!(ch, '|' | '&') && at(i + 1) == Some(ch) {
+                2
+            } else {
+                1
+            };
+            out.push(Tok {
+                s: pos(i),
+                e: pos(i + len),
+                text: c[i..i + len].iter().map(|&(_, ch)| ch).collect(),
+                sep: true,
+            });
+            i += len;
+            continue;
+        }
+        if ch.is_whitespace() {
+            flush(&mut word, &mut out, pos(i));
+            i += 1;
+            continue;
+        }
+        if ch == '$' && at(i + 1) == Some('(') && at(i + 2) != Some('(') {
+            flush(&mut word, &mut out, pos(i));
+            out.push(Tok {
+                s: pos(i),
+                e: pos(i + 2),
+                text: "$(".into(),
+                sep: true,
+            });
+            i += 2;
+            continue;
+        }
+        let w = &mut word.get_or_insert_with(|| (pos(i), String::new())).1;
+        match ch {
+            '\'' => {
+                i += 1;
+                while let Some(q) = at(i) {
+                    i += 1;
+                    if q == '\'' {
+                        break;
                     }
+                    w.push(q);
                 }
-                for f in user_flags {
-                    if w == *f && i + 1 < b {
-                        words[i + 1] = redact_user_pass(&words[i + 1]);
-                        i += 1;
-                    } else if let Some(r) = w.strip_prefix(f) {
-                        // `--user=bob:x`, `-ubob:x`.
-                        let r = r.strip_prefix('=').unwrap_or(r);
-                        if !r.is_empty() && (f.len() == 2 || w.as_bytes()[f.len()] == b'=') {
-                            words[i] =
-                                format!("{}{}", &w[..w.len() - r.len()], redact_user_pass(r));
+            }
+            '$' if at(i + 1) == Some('\'') => {
+                i += 2;
+                while let Some(q) = at(i) {
+                    i += 1;
+                    match q {
+                        '\'' => break,
+                        '\\' => {
+                            if let Some(n) = at(i) {
+                                w.push(n);
+                                i += 1;
+                            }
                         }
+                        _ => w.push(q),
                     }
                 }
+            }
+            '"' => {
+                i += 1;
+                while let Some(q) = at(i) {
+                    i += 1;
+                    match q {
+                        '"' => break,
+                        '\\' if matches!(at(i), Some('"' | '\\' | '$' | '`')) => {
+                            w.push(at(i).unwrap_or('\\'));
+                            i += 1;
+                        }
+                        _ => w.push(q),
+                    }
+                }
+            }
+            '\\' => {
+                if let Some(n) = at(i + 1) {
+                    if n != '\n' {
+                        w.push(n);
+                    }
+                }
+                i += 2;
+            }
+            _ => {
+                w.push(ch);
                 i += 1;
             }
         }
-        // Read from stdin: what the pipe before feeds it.
-        let stdin =
-            pw_stdin || (prog == "git" && words.get(p + 1).is_some_and(|w| w == "credential"));
-        if stdin && k > 0 && words.get(a - 1).is_some_and(|s| s == "|") {
-            let (pa, pb) = segs[k - 1];
-            if let Some(e) = (pa..pb).find(|&i| matches!(words[i].as_str(), "echo" | "printf")) {
-                for w in &mut words[e + 1..pb] {
-                    *w = "[redacted]".into();
+    }
+    let end = cmd.len();
+    if let Some((s, text)) = word.take() {
+        out.push(Tok {
+            s,
+            e: end,
+            text,
+            sep: false,
+        });
+    }
+    out
+}
+
+/// Programs that run the command after their own options (`sudo -u x`, `timeout 5`,
+/// `xargs -n1`, ...), with those options that take the next word as their value, and
+/// how many positionals come before the command (`timeout`'s duration). Shell keywords
+/// that start a command (`if`, `then`, `!`, `{`, ...) are wrappers without options.
+const WRAPPERS: &[(&[&str], &[&str], usize)] = &[
+    (
+        &["sudo", "doas"],
+        &[
+            "-u",
+            "-g",
+            "-h",
+            "-p",
+            "-C",
+            "-U",
+            "-r",
+            "-t",
+            "-T",
+            "-D",
+            "-R",
+            "--user",
+            "--group",
+            "--host",
+            "--prompt",
+            "--close-from",
+            "--other-user",
+            "--role",
+            "--type",
+            "--command-timeout",
+            "--chdir",
+            "--chroot",
+        ],
+        0,
+    ),
+    (&["env"], &["-u", "-C", "--unset", "--chdir"], 0),
+    (
+        &[
+            "nohup", "command", "builtin", "setsid", "chronic", "unbuffer", "exec", "!", "{", "if",
+            "then", "elif", "else", "do", "while", "until",
+        ],
+        &["-a"],
+        0,
+    ),
+    (&["time"], &["-f", "-o", "--format", "--output"], 0),
+    (&["nice"], &["-n", "--adjustment"], 0),
+    (
+        &["ionice"],
+        &["-c", "-n", "-p", "--class", "--classdata"],
+        0,
+    ),
+    (&["stdbuf"], &["-i", "-o", "-e"], 0),
+    (&["timeout"], &["-s", "-k", "--signal", "--kill-after"], 1),
+    (
+        &["xargs"],
+        &[
+            "-I",
+            "-n",
+            "-P",
+            "-d",
+            "-L",
+            "-s",
+            "-E",
+            "-a",
+            "--max-args",
+            "--max-procs",
+            "--delimiter",
+            "--max-lines",
+            "--max-chars",
+            "--arg-file",
+            "--eof",
+            "--replace",
+        ],
+        0,
+    ),
+    (&["watch"], &["-n", "--interval", "-q", "--equexit"], 0),
+];
+
+/// Shells whose `-c` runs a command string: it is redacted as a command itself.
+const SHELLS: &[&str] = &[
+    "sh", "bash", "zsh", "dash", "ksh", "ash", "mksh", "fish", "busybox",
+];
+
+/// Past index `i`, the first word that is no option of a wrapper (`valued`: options
+/// taking the next word; `-Eu root`, short options run together, takes it too). `--`
+/// ends the options.
+fn skip_options(toks: &[Tok], mut i: usize, b: usize, valued: &[&str]) -> usize {
+    while i < b {
+        let w = toks[i].text.as_str();
+        if w == "--" {
+            return i + 1;
+        }
+        if !w.starts_with('-') || w == "-" {
+            break;
+        }
+        let last = w
+            .chars()
+            .last()
+            .map(|ch| format!("-{ch}"))
+            .unwrap_or_default();
+        let joined_valued = !w.starts_with("--")
+            && w.len() > 2
+            && w[1..].chars().all(|ch| ch.is_ascii_alphabetic())
+            && valued.contains(&last.as_str());
+        i += if valued.contains(&w) || joined_valued {
+            2
+        } else {
+            1
+        };
+    }
+    i
+}
+
+/// A replacement of the byte span `[s, e)` of a command.
+type Edit = (usize, usize, String);
+
+/// What a command's credentials are replaced by: the spans of its tokens to redact
+/// (#887). `depth` bounds the recursion into `sh -c '…'`.
+fn credential_edits(cmd: &str, depth: usize) -> Vec<Edit> {
+    let toks = shell_tokens(cmd);
+    let mut edits = Vec::new();
+    // Any `SSHPASS=x` word, wherever it stands.
+    for t in toks
+        .iter()
+        .filter(|t| !t.sep && !t.text.contains(char::is_whitespace))
+    {
+        if let Some((k, v)) = t.text.split_once('=') {
+            if !v.is_empty() && SECRET_ENV.contains(&k) {
+                edits.push((t.s, t.e, format!("{k}=[redacted]")));
+            }
+        }
+    }
+    let mut a = 0;
+    while a <= toks.len() {
+        let b = (a..toks.len()).find(|&i| toks[i].sep).unwrap_or(toks.len());
+        redact_segment(&toks, a, b, depth, &mut edits);
+        a = b + 1;
+    }
+    edits
+}
+
+/// The index of the value of the flag at `i` in `toks`: the next word, also past a
+/// newline (`sshpass -p`, a newline, `x`: the shell runs `x`, still the password).
+fn value_after(toks: &[Tok], i: usize) -> Option<usize> {
+    let j = i + 1;
+    match toks.get(j) {
+        Some(t) if !t.sep => Some(j),
+        Some(t) if t.text == "\n" => toks.get(j + 1).filter(|t| !t.sep).map(|_| j + 1),
+        _ => None,
+    }
+}
+
+/// The redactions of the simple command `toks[a..b]`.
+fn redact_segment(toks: &[Tok], a: usize, b: usize, depth: usize, edits: &mut Vec<Edit>) {
+    // The program: past `VAR=x` assignments and wrappers.
+    let mut p = a;
+    let prog = loop {
+        if p >= b {
+            return;
+        }
+        let w = toks[p].text.as_str();
+        if w.contains('=') && !w.starts_with('-') && !w.starts_with('=') {
+            p += 1;
+            continue;
+        }
+        let name = w.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+        let name = name.strip_suffix(".exe").unwrap_or(&name).to_string();
+        if let Some(&(_, valued, positionals)) =
+            WRAPPERS.iter().find(|(n, ..)| n.contains(&name.as_str()))
+        {
+            p = skip_options(toks, p + 1, b, valued) + positionals;
+            continue;
+        }
+        // A whole command in one word (`watch "sshpass -p x ssh h"`).
+        if w.chars().any(char::is_whitespace) && depth > 0 {
+            push_inner(&toks[p], depth, edits);
+            return;
+        }
+        break name;
+    };
+    let args: Vec<&str> = toks[p + 1..b].iter().map(|t| t.text.as_str()).collect();
+    if SHELLS.contains(&prog.as_str()) || prog == "eval" {
+        // `bash -c 'cmd'`, `bash -lc 'cmd'`, `eval 'cmd'`: the command string, redacted.
+        let script = if prog == "eval" {
+            Some(p + 1)
+        } else {
+            (p + 1..b)
+                .find(|&i| {
+                    let w = toks[i].text.as_str();
+                    w.len() > 1
+                        && w.starts_with('-')
+                        && !w.starts_with("--")
+                        && w[1..].chars().all(|ch| ch.is_ascii_alphabetic())
+                        && w.contains('c')
+                })
+                .and_then(|i| value_after(toks, i))
+        };
+        if let Some(i) = script.filter(|&i| i < b && depth > 0) {
+            push_inner(&toks[i], depth, edits);
+        }
+        return;
+    }
+    let mut stdin = false;
+    if prog == "htpasswd" {
+        // `htpasswd -b [-c] file user password`, `htpasswd -nb user password`.
+        let flags: String = args
+            .iter()
+            .filter(|w| w.starts_with('-') && w.len() > 1)
+            .flat_map(|w| w[1..].chars())
+            .collect();
+        let positional: Vec<usize> = (p + 1..b)
+            .filter(|&i| !toks[i].text.starts_with('-') || toks[i].text == "-")
+            .collect();
+        let n = if flags.contains('n') { 1 } else { 2 };
+        if flags.contains('b') {
+            if let Some(&i) = positional.get(n) {
+                edits.push((toks[i].s, toks[i].e, "[redacted]".into()));
+            }
+        }
+        stdin = flags.contains('i');
+    } else if prog == "vault" {
+        // `vault login TOKEN`; `vault login -method=userpass username=x password=y`
+        // leaves its key=value pairs to the text redaction.
+        let valued = [
+            "-method",
+            "-path",
+            "-format",
+            "-address",
+            "-namespace",
+            "-ns",
+            "-field",
+            "-mfa",
+            "-ca-cert",
+            "-client-cert",
+            "-client-key",
+            "-header",
+        ];
+        let mut i = p + 1;
+        let mut sub = None;
+        while i < b {
+            let w = toks[i].text.as_str();
+            if w.starts_with('-') && w != "-" {
+                i += if valued.contains(&w) { 2 } else { 1 };
+                continue;
+            }
+            if sub.is_none() {
+                sub = Some(w);
+            } else {
+                if w == "-" {
+                    stdin = true;
+                } else if !w.contains('=') {
+                    edits.push((toks[i].s, toks[i].e, "[redacted]".into()));
+                }
+                break;
+            }
+            i += 1;
+        }
+        if sub != Some("login") {
+            return;
+        }
+    }
+    if let Some(spec) = CLI_CREDENTIALS
+        .iter()
+        .find(|s| s.names.contains(&prog.as_str()))
+    {
+        if !spec.login || login_subcommand(&args) {
+            redact_flags(toks, p + 1, b, spec, edits);
+        }
+        stdin |= args.contains(&"--password-stdin")
+            || (prog == "git" && args.first() == Some(&"credential"));
+    }
+    if stdin {
+        // A here-string feeds it (`docker login --password-stdin <<< x`).
+        for i in p + 1..b {
+            let w = toks[i].text.as_str();
+            if w == "<<<" {
+                if let Some(j) = value_after(toks, i).filter(|&j| j < b) {
+                    edits.push((toks[j].s, toks[j].e, "[redacted]".into()));
+                }
+            } else if let Some(rest) = w.strip_prefix("<<<") {
+                if !rest.is_empty() {
+                    edits.push((toks[i].s, toks[i].e, "<<<[redacted]".into()));
+                }
+            }
+        }
+        // What the pipe before feeds it: the `echo` or `printf` words there.
+        if a >= 1 && toks[a - 1].text == "|" {
+            let pb = a - 1;
+            let pa = (0..pb).rev().find(|&i| toks[i].sep).map_or(0, |i| i + 1);
+            if let Some(e) = (pa..pb).find(|&i| matches!(toks[i].text.as_str(), "echo" | "printf"))
+            {
+                for t in &toks[e + 1..pb] {
+                    edits.push((t.s, t.e, "[redacted]".into()));
                 }
             }
         }
     }
-    words.join(" ")
+}
+
+/// `tok`, a command in one word (`sh -c '…'`), with its own credentials redacted.
+fn push_inner(tok: &Tok, depth: usize, edits: &mut Vec<Edit>) {
+    let inner = apply_edits(&tok.text, credential_edits(&tok.text, depth - 1));
+    if inner != tok.text {
+        edits.push((tok.s, tok.e, format!("'{inner}'")));
+    }
+}
+
+/// The password flags of `spec` in `toks[from..b]`.
+fn redact_flags(toks: &[Tok], from: usize, b: usize, spec: &CliSpec, edits: &mut Vec<Edit>) {
+    let mut i = from;
+    while i < b {
+        let w = toks[i].text.as_str();
+        let (s, e) = (toks[i].s, toks[i].e);
+        let short = w.len() > 2 && w.starts_with('-') && !w.starts_with("--");
+        let mut next = i + 1;
+        for f in spec.pw {
+            if w == *f || (short && f.len() == 2 && w.ends_with(&f[1..]) && cluster(w)) {
+                if spec.spaced {
+                    if let Some(j) =
+                        value_after(toks, i).filter(|&j| j < b || toks[i + 1].text == "\n")
+                    {
+                        edits.push((toks[j].s, toks[j].e, "[redacted]".into()));
+                        next = j + 1;
+                    }
+                }
+            } else if let Some(r) = w.strip_prefix(f) {
+                // `--password=x`, `-px` (a short flag's attached value).
+                if let Some(v) = r.strip_prefix('=') {
+                    if !v.is_empty() {
+                        edits.push((s, e, format!("{f}=[redacted]")));
+                    }
+                } else if f.len() == 2 && !r.is_empty() {
+                    edits.push((s, e, format!("{f}[redacted]")));
+                }
+            }
+        }
+        for &(f, sep) in spec.user_pw {
+            if w == f || (short && f.len() == 2 && w.ends_with(&f[1..]) && cluster(w)) {
+                if let Some(j) = value_after(toks, i).filter(|&j| j < b) {
+                    let red = redact_user_pass(&toks[j].text, sep);
+                    if red != toks[j].text {
+                        edits.push((toks[j].s, toks[j].e, red));
+                    }
+                    next = j + 1;
+                }
+            } else if let Some(r) = w.strip_prefix(f) {
+                // `--user=bob:x`, `-ubob:x`.
+                let r = r.strip_prefix('=').unwrap_or(r);
+                if !r.is_empty() && (f.len() == 2 || w.as_bytes()[f.len()] == b'=') {
+                    let red = redact_user_pass(r, sep);
+                    if red != r {
+                        edits.push((s, e, format!("{}{}", &w[..w.len() - r.len()], red)));
+                    }
+                }
+            }
+        }
+        i = next;
+    }
+}
+
+/// `w` is short options run together (`-su`, `-ku`): letters only. Its last is the
+/// value flag; one whose first is the value flag is an attached value (`-ubob:x`),
+/// matched before.
+fn cluster(w: &str) -> bool {
+    w[1..].chars().all(|ch| ch.is_ascii_alphabetic())
+}
+
+/// `s` with `edits` applied; of overlapping edits the first (outermost, earliest) wins.
+fn apply_edits(s: &str, mut edits: Vec<Edit>) -> String {
+    edits.sort_by(|x, y| x.0.cmp(&y.0).then(y.1.cmp(&x.1)));
+    let mut out = String::with_capacity(s.len());
+    let mut at = 0;
+    for (st, en, rep) in edits {
+        if st < at {
+            continue;
+        }
+        out.push_str(&s[at..st]);
+        out.push_str(&rep);
+        at = en;
+    }
+    out.push_str(&s[at..]);
+    out
+}
+
+/// `cmd` with the credentials [`CLI_CREDENTIALS`] names as `[redacted]`, also behind
+/// wrappers (`sudo -u x`, `env -i`, `timeout 5`, `xargs`, ...), in `sh -c '…'` and
+/// `$(…)`, after separators without spaces (`a&&b`), in quoted values with spaces, and
+/// what a pipe or here-string feeds a command reading its password from stdin (`echo`,
+/// piped to `docker login --password-stdin`). The rest of `cmd` stays as it is (#887).
+pub(crate) fn redact_cli_credentials(cmd: &str) -> String {
+    apply_edits(cmd, credential_edits(cmd, 3))
+}
+
+/// Programs whose `-p` runs together with other short options (`perl -pe`, `cp -pr`):
+/// no attached password there.
+const P_CLUSTER_PROGRAMS: &[&str] = &[
+    "perl", "ruby", "mkdir", "cp", "ls", "netstat", "ss", "rsync", "tar", "git", "diff", "patch",
+    "lsof", "pgrep", "pkill", "ps", "top", "htop", "sed", "install",
+];
+
+/// `cmd`'s words with an attached password (`mysql -pX`, any program) redacted, but
+/// for the programs whose `-p` is a flag among others ([`P_CLUSTER_PROGRAMS`]): the
+/// program is the closest word before that is no option (#887).
+pub(crate) fn redact_attached_passwords(cmd: &str) -> Vec<String> {
+    let mut prog = String::new();
+    cmd.split_whitespace()
+        .map(|w| {
+            if w.starts_with("-p") {
+                if P_CLUSTER_PROGRAMS.contains(&prog.as_str()) {
+                    return w.to_string();
+                }
+                return crate::facts::index::redact_args(&[w.to_string()]).remove(0);
+            }
+            if !w.starts_with('-') {
+                let tail = w.rsplit(['|', '&', ';', '(', '`']).next().unwrap_or(w);
+                prog = tail.rsplit('/').next().unwrap_or(tail).to_ascii_lowercase();
+            }
+            w.to_string()
+        })
+        .collect()
 }
 
 /// A summary for an op event: `s` cleaned and capped, then redacted.
