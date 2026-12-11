@@ -429,10 +429,18 @@ fn redact_word(w: &str, st: &mut WordState, quoted: bool) -> String {
         }
         return w.to_string();
     }
-    if d.split(['=', ':']).any(token_shaped) || d.split('.').filter(|p| p.len() >= 8).count() >= 3 {
+    if d.split(['=', ':']).any(token_shaped) || jwt_shaped(&d) {
         return REDACTED.into();
     }
     w.to_string()
+}
+
+/// Three dot-joined runs of 8+ base64url characters (a JWT) inside `w`, at the start or
+/// after a character outside base64url (`x/eyJ...`). A path's dots (`go-cmp@v0.6.0`,
+/// `github.com/a/b`) are not one: its runs hold `/` or `@` (#887).
+fn jwt_shaped(w: &str) -> bool {
+    w.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+        .any(|run| run.split('.').filter(|p| p.len() >= 8).count() >= 3)
 }
 
 /// `s` cut to at most `n` characters, back to the last whitespace or word end (a
@@ -675,14 +683,70 @@ fn is_location(loc: &str) -> bool {
         && path.contains(['.', '/'])
         && path
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-'))
-        && !path.split(['/', '.']).any(token_shaped)
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-' | b'@'))
+        && path.split('/').all(at_sign_ok)
+        && !path.split(['/', '.', '@']).any(token_part)
         // A token split across directories (`aws/AKIAIOSFO/DNN7EXAMPLE.rs`).
         && !split_token_in_path(path)
-        // A directory named for a secret (`password/x.rs`): its file names may be values.
-        && !path.rsplit_once('/').is_some_and(|(dirs, _)| dirs.split('/').any(is_secret_dir))
+        // A directory named for a secret (`password/x.rs`, `pin/482913.rs`): its file
+        // names may be values.
+        && !secret_file(path)
         && workspace_relative(path).as_deref() == Some(path)
         && redact_text(path, MAX_LOCATION) == path
+}
+
+/// A path component with `@` only as an npm scope (`@babel`) or a module version
+/// (`go-cmp@v0.6.0`): `admin@x` or `bob@x.example` may hold a password after the `@`
+/// (#887).
+fn at_sign_ok(part: &str) -> bool {
+    match part.matches('@').count() {
+        0 => true,
+        1 if part.starts_with('@') => true,
+        1 => part
+            .split_once('@')
+            .is_some_and(|(name, v)| !name.is_empty() && version_tag(v)),
+        _ => false,
+    }
+}
+
+/// `v` and a numeral, then numerals, dots and the `-`-joined pseudo-version parts of a
+/// Go module (`v0.6.0`, `v0.0.0-20240101123456-abcdef123456`).
+fn version_tag(v: &str) -> bool {
+    let mut parts = v.split('-');
+    let semver = parts.next().unwrap_or("");
+    semver.strip_prefix('v').is_some_and(|n| {
+        n.starts_with(|c: char| c.is_ascii_digit())
+            && n.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    }) && parts.all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// A part of a location that is a token (`sk_live_` and 24 mixed characters), not words
+/// joined by `-` or `_` that are letters or short (`liftoff-assembler-x64`,
+/// `aws-sdk-go-v2`) (#887).
+fn token_part(p: &str) -> bool {
+    token_shaped(p)
+        && !p
+            .split(['-', '_'])
+            .all(|w| w.len() <= 4 || w.chars().all(|c| c.is_ascii_alphabetic()))
+}
+
+/// A file a location names under a directory named for a secret: any under a strong
+/// one (`password/x.rs`, `secrets/`, `private_keys/`); under an API-key or weak one
+/// (`api_keys/`, `tokens/`, `pin/`, `otp/`) one whose name may be a value: a run of
+/// 4+ numerals or 6+ characters with a numeral (`482913.rs`, `hunter2pw.rs`), while
+/// `api_key/mod.rs` and `token/mod.rs` are modules (#887).
+fn secret_file(path: &str) -> bool {
+    let Some((dirs, file)) = path.rsplit_once('/') else {
+        return false;
+    };
+    let stem = file.split('.').next().unwrap_or("");
+    let value_like = (stem.len() >= 4 && stem.bytes().all(|b| b.is_ascii_digit()))
+        || (stem.len() >= 6 && stem.bytes().any(|b| b.is_ascii_digit()));
+    dirs.split('/').any(|d| match secret_dir(d) {
+        Some(true) => true,
+        Some(false) => value_like,
+        None => false,
+    })
 }
 
 /// How well-known credentials begin (AWS key ids, GitHub, GitLab, Slack, Stripe, Google,
@@ -712,6 +776,7 @@ const TOKEN_PREFIXES: &[&str] = &[
     "ya29",
     "npm_",
     "pypi-",
+    "eyJ",
 ];
 
 /// Whether adjacent parts of `path` (split at `/` and `.`) join into a token cut up by
@@ -724,15 +789,181 @@ fn split_token_in_path(path: &str) -> bool {
     let parts: Vec<&str> = path.split(['/', '.']).filter(|p| !p.is_empty()).collect();
     (0..parts.len()).any(|i| {
         let mut join = String::from(parts[i]);
+        let mut words = identifier_like(parts[i]);
         parts[i + 1..].iter().any(|p| {
             join.push_str(p);
-            joined_token(&join)
+            words &= identifier_like(p);
+            joined_token(&join, words)
         })
     })
 }
 
+/// Two-letter words, abbreviations and file extensions a path or identifier is made of (`io`, `To` in
+/// `DAGToDAG`, `Ws2_32`).
+const SHORT_WORDS: &[&str] = &[
+    "an", "as", "at", "be", "by", "cc", "cl", "db", "de", "do", "el", "em", "ex", "fs", "fx", "gc",
+    "gl", "go", "hi", "hw", "id", "if", "in", "io", "ip", "ir", "is", "it", "js", "ll", "lo", "me",
+    "mm", "my", "no", "of", "ok", "on", "op", "or", "os", "pb", "pi", "px", "py", "qt", "re", "rs",
+    "rt", "rx", "so", "sw", "to", "ts", "tx", "ui", "un", "up", "vk", "vm", "we", "ws",
+    // File extensions.
+    "cs", "hh", "hs", "kt", "ld", "md", "mk", "ml", "pl", "pm", "rb", "sh", "sv", "vb", "vh",
+];
+
+/// Abbreviations of three or four letters without a vowel that paths use (`src`,
+/// `pkg`, `drm`, `gfx`).
+const ABBREVIATIONS: &[&str] = &[
+    "cbc", "ccm", "crc", "ctr", "gcm", "gpg", "hsm", "pgp", "pkcs", "ssh", "tpm", "xts", "bpf",
+    "bsd", "cfg", "cmd", "cmp", "cpp", "crt", "css", "ctl", "cxx", "dll", "dns", "drm", "dts",
+    "fmt", "gfx", "grpc", "hpp", "html", "http", "hxx", "jpg", "kvm", "lld", "llvm", "lst", "mgr",
+    "msg", "npm", "pkg", "png", "pnpm", "ptr", "pwd", "rpc", "rpm", "scss", "sdk", "sql", "src",
+    "ssl", "std", "str", "svg", "tcp", "tls", "txt", "xml", "yml", "zsh",
+];
+
+/// Letter pairs common in the words of identifiers and English text (#887): those in
+/// 8+ distinct words of this repository's sources and docs, and a few more English
+/// ones (`ux` in `linux`, `ky`, `zy`). A random run of letters
+/// soon has a pair outside them (`hj`, `yq`, `xb`).
+const COMMON_BIGRAMS: &str = "\
+aa ab ac ad ae af ag ah ai ak al am an ao ap ar as at au av aw ax ay az ba bb bc \
+bd be bf bg bi bj bl bm bn bo bp br bs bt bu by ca cb cc cd ce cf cg ch ci ck cl \
+cm co cp cr cs ct cu cv cy da db dc dd de df dg dh di dj dl dm dn do dp dq dr ds \
+dt du dv dw dx dy ea eb ec ed ee ef eg eh ei ej ek el em en eo ep eq er es et eu \
+ev ew ex ey ez fa fb fc fd fe ff fg fi fl fo fp fr fs ft fu fy ga gc gd ge gf gg \
+gh gi gl gm gn go gp gr gs gt gu gy ha hb hd he hi hl hm hn ho hp hr hs ht hu hy \
+ia ib ic id ie if ig ii ik il im in io ip ir is it iu iv ix iz ja je jo js ju ka \
+kd ke ki kl kn ko kp kr ks kt ku ky la lb lc ld le lf lg li lk ll lm ln lo lp lr \
+ls lt lu lv ly ma mb mc md me mi mk ml mm mn mo mp mr ms mt mu my na nb nc nd ne \
+nf ng nh ni nj nk nl nm nn no np nr ns nt nu nv nw ny oa ob oc od oe of og oh oi \
+oj ok ol om on oo op or os ot ou ov ow ox oy pa pc pd pe pf pg ph pi pk pl pm pn \
+po pp pr ps pt pu pw py qu ra rb rc rd re rf rg rh ri rk rl rm rn ro rp rr rs rt \
+ru rv rw ry sa sc sd se sf sg sh si sk sl sm sn so sp sq sr ss st su sv sw sy ta \
+tb tc td te tf tg th ti tl tm tn to tp tr ts tt tu tw tx ty tz ua ub uc ud ue uf \
+ug ui ul um un uo up ur us ut uu ux uy uz va ve vf vi vm vn vo vs wa wd we wh wi \
+wk wl wn wo wr ws wt xa xb xc xd xe xf xi xo xp xs xt xx xy ya yb yc yd ye yg yi \
+yl ym yn yo yp yr ys yt yz za ze zi zl zo zy zz";
+
+/// Whether a path part reads as an identifier made of words (#887): split at `-` and
+/// `_`, then into camel-case segments (an upper-case run, an upper-case letter with
+/// the lower-case run after it, a lower-case run, a numeral run), every segment is a
+/// single letter, a numeral run of at most 4, an acronym of at most 5 capitals, a
+/// two-letter word ([`SHORT_WORDS`]), or 3+ letters with a vowel or a known
+/// abbreviation ([`ABBREVIATIONS`]); and a part of 8+ characters has a word of 3+
+/// letters. `X86ISelLowering`, `AArch64ISelDAGToDAG`, `X509v3Ext`, `gfx_v11_0_3` and a
+/// 16-numeral build hash (`0a1b2c3d4e5f6a7b`) are; a random token cut up
+/// (`NQXCcl3Kp1`, `ABCD-1234-EFGH`) is not: some segment is a vowel-less run or an
+/// odd pair.
+fn identifier_like(part: &str) -> bool {
+    if part.len() == 16
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return true;
+    }
+    let mut has_word = false;
+    let cased = part.chars().any(|c| c.is_ascii_uppercase());
+    // Letters in words of 3+ letters and acronyms of 3+ capitals.
+    let mut word_letters = 0;
+    // Acronyms count only beside words (`DAGToDAG`, `SHA256Digest`): `GPJ` alone is not.
+    let mut acronym_letters = 0;
+    for word in part.split(['-', '_']) {
+        let c: Vec<char> = word.chars().collect();
+        let mut i = 0;
+        while i < c.len() {
+            let start = i;
+            let ch = c[i];
+            if ch.is_ascii_digit() {
+                while i < c.len() && c[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i - start > 4 {
+                    return false;
+                }
+                continue;
+            }
+            if ch.is_ascii_uppercase() {
+                while i < c.len() && c[i].is_ascii_uppercase() {
+                    i += 1;
+                }
+                let next_lower = i < c.len() && c[i].is_ascii_lowercase();
+                if next_lower && i - start > 1 {
+                    // `ISel`: the last capital starts the next segment.
+                    i -= 1;
+                }
+                // An acronym, unless one capital starts a lower-case run.
+                if !next_lower || c[i].is_ascii_uppercase() {
+                    if i - start > if cased { 4 } else { 5 } {
+                        return false;
+                    }
+                    if i - start >= 3 {
+                        acronym_letters += i - start;
+                    }
+                    continue;
+                }
+                // One capital and its lower-case run.
+            } else if !ch.is_ascii_lowercase() {
+                return false;
+            }
+            while i < c.len() && c[i].is_ascii_lowercase() {
+                i += 1;
+            }
+            let seg: String = c[start..i].iter().collect::<String>().to_ascii_lowercase();
+            match seg.len() {
+                // A lone lower-case letter is a word of its own (`a.c`), or marks a
+                // version or width before numerals (`v3`, `x64`); in lower case also a
+                // suffix after them (`e1000e`).
+                1 if ch.is_ascii_lowercase() => {
+                    let before_digit = c.get(i).is_some_and(char::is_ascii_digit)
+                        && (!cased || matches!(ch, 'v' | 'x'));
+                    let suffix =
+                        !cased && i == c.len() && start > 0 && c[start - 1].is_ascii_digit();
+                    if c.len() > 1 && !before_digit && !suffix {
+                        return false;
+                    }
+                }
+                1 => {}
+                // In camel case a two-letter word is capitalized (`To`, `Id`).
+                2 => {
+                    if !SHORT_WORDS.contains(&seg.as_str())
+                        || (cased && word.len() > 2 && !ch.is_ascii_uppercase())
+                    {
+                        return false;
+                    }
+                }
+                _ => {
+                    let vowel = |c: char| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y');
+                    // A vowel, and at most five consonants in a row (`ngssl` in
+                    // `boringssl`); `kdqcbpvx` is no word.
+
+                    let consonants = seg.split(vowel).map(str::len).max().unwrap_or(0);
+                    let pairs_common = seg
+                        .as_bytes()
+                        .windows(2)
+                        .all(|p| COMMON_BIGRAMS.split(' ').any(|b| b.as_bytes() == p));
+                    if !ABBREVIATIONS.contains(&seg.as_str())
+                        && (!seg.contains(vowel) || consonants > 5 || !pairs_common)
+                    {
+                        return false;
+                    }
+                    has_word = true;
+                    word_letters += seg.len();
+                }
+            }
+        }
+    }
+    let letters = part.chars().filter(char::is_ascii_alphabetic).count();
+    // Camel case is mostly words (`X86ISelLowering`, `SHA256Digest`); a random token
+    // in both cases is mostly odd capitals and pairs.
+    if has_word {
+        word_letters += acronym_letters;
+    }
+    let camel = !cased || letters < 4 || word_letters * 5 >= letters * 3;
+    (has_word || part.len() < 8) && camel
+}
+
 /// [`split_token_in_path`]'s test of one join.
-fn joined_token(s: &str) -> bool {
+/// `words`: every part joined reads as an identifier ([`identifier_like`]).
+fn joined_token(s: &str, words: bool) -> bool {
     if !s
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
@@ -753,24 +984,41 @@ fn joined_token(s: &str) -> bool {
             }
     });
     let digits = s.chars().filter(char::is_ascii_digit).count();
-    let mixed = s.len() >= 20
-        && digits >= 3
-        && s.chars().any(|c| c.is_ascii_uppercase())
-        && s.chars().any(|c| c.is_ascii_lowercase());
-    prefixed || mixed
+    // 20+ characters, 3+ numerals and both cases (as before #887's re-test), or 16+ in
+    // lower case and numerals: a token, unless every part joined reads as words.
+    let upper = s.chars().any(|c| c.is_ascii_uppercase());
+    let lower = s.chars().any(|c| c.is_ascii_lowercase());
+    let mixed =
+        digits >= 3 && lower && ((upper && s.len() >= 20) || (!upper && s.len() >= 16)) && !words;
+    // Hex split up (`9f86d081884c7d65/9a2feaa0c55ad015`).
+    let hex = s.len() >= 32
+        && digits > 0
+        && s.chars().all(|c| c.is_ascii_hexdigit())
+        && s.chars().any(|c| c.is_ascii_alphabetic());
+    prefixed || mixed || hex
 }
 
-/// A directory named for a secret: a strong secret word alone or plural, `-` and `_`
-/// aside (`password`, `secrets`, `Credentials`, `private_key`), not a name that only
-/// holds one (`password_reset`) or a weak word (`token`, `auth`, `session`) (#887).
-fn is_secret_dir(dir: &str) -> bool {
+/// A directory named for a secret, `-` and `_` aside, alone or plural, or with a `.d`
+/// or `.es`: `Some(true)` for a strong word (`password`, `secrets`, `Credentials`,
+/// `private_key`, `password.d`), `Some(false)` for an API key or a weak word (`api_key`,
+/// `apikeys`, `tokens`, `pw`, `pin`, `otp`), `None` for any other name, also one that
+/// only holds one (`password_reset`, `auth_token`) (#887).
+fn secret_dir(dir: &str) -> Option<bool> {
     let n: String = key_form(dir)
         .chars()
         .filter(|c| !matches!(c, '-' | '_'))
         .collect();
-    STRONG_SECRET_WORDS
-        .iter()
-        .any(|s| n == *s || n.strip_suffix('s') == Some(s))
+    let n = n.strip_suffix(".d").unwrap_or(&n);
+    let is = |s: &str| n == s || n.strip_suffix('s') == Some(s) || n.strip_suffix("es") == Some(s);
+    if is("apikey") {
+        Some(false)
+    } else if STRONG_SECRET_WORDS.iter().any(|s| is(s)) {
+        Some(true)
+    } else if WEAK_SECRET_WORDS.iter().any(|s| is(s)) || is("pw") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// The first source location in an error's first characters (`src/lib.rs:12:5`).
@@ -1535,6 +1783,9 @@ mod tests {
     /// plural), still drop the place.
     #[test]
     fn ordinary_locations_are_kept_and_split_tokens_are_not() {
+        // A path's dots are no JWT (#887 re-test).
+        let p = "pkg/mod/github.com/google/go-cmp@v0.6.0/cmp/compare.go";
+        assert_eq!(redact_text(p, 200), p);
         for loc in [
             "crates/control/src/debug/v2/mod.rs:12",
             "crates/control/src/session/store.rs:10",
@@ -1547,6 +1798,27 @@ mod tests {
             "drivers/gpu/drm/amd/amdgpu/gfx_v11_0_3.c:1234",
             "lib/Foo2/BarBaz/Qux.java:5",
             "sk-learn/sklearn/linear_model.py:7",
+            // #887 re-test: camel case with numerals, hyphenated words, `@`, API-key
+            // modules, a build hash after a short name.
+            "llvm/lib/Target/X86/X86ISelLowering.cpp:5",
+            "llvm/lib/Target/AArch64/AArch64ISelDAGToDAG.cpp:5",
+            "src/MD5Hash/SHA256Digest/X509v3Ext.c:3",
+            "Assets/Scripts/Player2D/Controller3D/Input4X.cs:2",
+            "third_party/v8/src/wasm/baseline/x64/liftoff-assembler-x64.h:9",
+            "pkg/mod/github.com/google/go-cmp@v0.6.0/cmp/compare.go:9",
+            "node_modules/@babel/core/lib/index.js:3",
+            "src/api_key/mod.rs:2",
+            "src/apikeys/mod.rs:2",
+            "src/tokens/mod.rs:2",
+            "build/out/0a1b2c3d4e5f6a7b/gen.rs:2",
+            // #887 (#914 test): identifiers made of words keep their location.
+            "src/x86_64/sse4_2/crc32c.c:1",
+            "lib/aes256gcm/aes256gcm.c:1",
+            "src/Win32/x64/Release/Ws2_32Helpers.cpp:4",
+            "src/gen/proto/v1alpha1/cluster_pb2_grpc.py:4",
+            "third_party/abseil-cpp/absl/hash/internal/city.cc:3",
+            "vendor/github.com/aws/aws-sdk-go-v2/service/s3/api.go:9",
+            "go/pkg/mod/golang.org/x/sys@v0.15.0/unix/syscall_linux.go:9",
         ] {
             assert!(is_location(loc), "{loc}");
             let input = format!("cannot build at {loc}: E0308 mismatched types");
@@ -1569,6 +1841,37 @@ mod tests {
             format!("src/private_key/{s}.rs:1"),
             format!("config/credentials/{s}.rs:1"),
             format!("a/passwds/{s}.rs:1"),
+            // #887 re-test: lower case, hex and a short JWT header cut up, values under
+            // API-key and weak-word directories.
+            format!("x/{}/{}/{}/m.rs:1", "zq3xy7kp", "w2rt9lmn", "4vb8kq"),
+            format!(
+                "x/{}/{}/{}/m.rs:1",
+                "9f86d081884c7d65", "9a2feaa0c55ad015", "a3bf4f1b2b0b822c"
+            ),
+            format!("x/{}/{}/{}.rs:1", "eyJhbGci", "OiJIUzI1", "NiJ9"),
+            "src/pin/482913.rs:12".to_string(),
+            "src/otp/482913.rs:12".to_string(),
+            format!("src/tokens/{s}.rs:12"),
+            format!("src/pw/{s}.rs:12"),
+            format!("src/api_keys/{s}.rs:12"),
+            format!("src/password.d/{s}.rs:12"),
+            format!("src/passwordes/{s}.rs:12"),
+            // #887 (#914 test): mixed-case tokens cut up evenly or around a short piece,
+            // and `@` with a value after it.
+            format!("src/{}/{}.rs:12", "NQXCcl3Kp1", "iUfhBm6VHl"),
+            format!("src/{}/{}/{}.rs:12", "gco9C", "VJB", "F0OGeQaexUW6"),
+            format!("x/{}/{}/{}/m.rs:1", "Zq3xY7kP", "w2", "Rt9LmN4vB8"),
+            format!("x/{}/{}/m.rs:1", "AAAA1111bbbb", "2222CCCC"),
+            format!(
+                "x/{}/m.rs:1",
+                ["ABCD", "1234", "EFGH", "5678", "IJKL"].join("-")
+            ),
+            format!(
+                "x/{}/{}/{}/{}/{}/{}.rs:1",
+                "xoxb", "123456789012", "1234567890123", "aBcDeFgH", "IjKlMnOp", "QrStUvWx"
+            ),
+            format!("admin@{s}/x.rs:1"),
+            format!("u/bob@{s}.example/x.rs:3"),
         ] {
             assert!(!is_location(&loc), "{loc}");
             let out = error_form(false, &format!("failed at {loc}"));
@@ -1576,5 +1879,60 @@ mod tests {
             let forged = format!("tool error; at {loc} (3 chars)");
             assert!(!is_error_form(&forged), "{forged}");
         }
+    }
+
+    /// #887 (#914 test): a random token of 20-40 characters in both cases with 3+
+    /// numerals, which main's rule drops, is never kept as a location when cut into
+    /// pieces, evenly or around a piece of 2-3 characters. Seeded, so it is the same run
+    /// every time.
+    #[test]
+    fn random_mixed_case_tokens_cut_up_are_never_kept() {
+        const B62: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut tried = 0;
+        for len in [20usize, 24, 32, 40] {
+            for shape in 0..4 {
+                let mut n = 0;
+                while n < 250 {
+                    let t: String = (0..len)
+                        .map(|_| B62[(next() % B62.len() as u64) as usize] as char)
+                        .collect();
+                    let digits = t.chars().filter(char::is_ascii_digit).count();
+                    if digits < 3
+                        || !t.chars().any(|c| c.is_ascii_uppercase())
+                        || !t.chars().any(|c| c.is_ascii_lowercase())
+                    {
+                        continue;
+                    }
+                    n += 1;
+                    let cuts: Vec<usize> = match shape {
+                        0 => vec![len / 2],
+                        1 => vec![len / 3, 2 * len / 3],
+                        // A piece of 2 or 3 characters.
+                        _ => {
+                            let a = 4 + (next() % (len as u64 / 2 - 4)) as usize;
+                            vec![a, a + shape]
+                        }
+                    };
+                    let mut parts = Vec::new();
+                    let mut prev = 0;
+                    for c in cuts.into_iter().chain([len]) {
+                        parts.push(&t[prev..c]);
+                        prev = c;
+                    }
+                    let loc = format!("src/{}.rs:12", parts.join("/"));
+                    let out = error_form(false, &format!("failed at {loc}"));
+                    assert!(!out.contains("; at "), "{loc} kept: {out}");
+                    tried += 1;
+                }
+            }
+        }
+        assert_eq!(tried, 4000);
     }
 }

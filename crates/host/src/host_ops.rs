@@ -109,6 +109,186 @@ pub(crate) fn local_error(error: &str) -> String {
     error_form(false, error)
 }
 
+/// Credentials a command takes as separate arguments, by program (#887): a flag whose
+/// next argument (or `=` value) is a password, and one whose next argument is
+/// `user:password`. Only these programs: a spaced `-p` elsewhere is no password
+/// (`cargo test -p petard-host`). `login`: the flags count only in a `login`
+/// subcommand (`docker login -p`, not `docker run -p 80:80`, nor `docker run ... login`).
+/// The mysql programs take `--password=X` only: a spaced `--password X` asks for the
+/// password, and X is the database.
+const CLI_CREDENTIAL_FLAGS: &[(&str, bool, &[&str], &[&str])] = &[
+    ("sshpass", false, &["-p"], &[]),
+    ("docker", true, &["-p", "--password"], &[]),
+    ("podman", true, &["-p", "--password"], &[]),
+    ("nerdctl", true, &["-p", "--password"], &[]),
+    ("buildah", true, &["-p", "--password"], &[]),
+    ("skopeo", true, &["-p", "--password"], &[]),
+    ("helm", true, &["-p", "--password"], &[]),
+    ("mysql", false, &["--password"], &[]),
+    ("mariadb", false, &["--password"], &[]),
+    ("mysqldump", false, &["--password"], &[]),
+    ("mysqladmin", false, &["--password"], &[]),
+    ("curl", false, &[], &["-u", "--user", "-U", "--proxy-user"]),
+    (
+        "wget",
+        false,
+        &[
+            "--password",
+            "--http-password",
+            "--ftp-password",
+            "--proxy-password",
+        ],
+        &[],
+    ),
+    ("git", false, &[], &[]),
+];
+
+/// Global options of the login programs (docker, podman, helm, ...) whose value is the
+/// next word: skipped when finding the subcommand.
+const GLOBAL_VALUE_FLAGS: &[&str] = &[
+    "--config",
+    "-c",
+    "--context",
+    "-H",
+    "--host",
+    "-l",
+    "--log-level",
+    "--tlscacert",
+    "--tlscert",
+    "--tlskey",
+    "--url",
+    "--connection",
+    "--root",
+    "--runroot",
+    "--storage-driver",
+    "--kube-context",
+    "--kubeconfig",
+    "-n",
+    "--namespace",
+    "--registry-config",
+    "--repository-config",
+    "--repository-cache",
+];
+
+/// Whether the words after a login program name its `login` subcommand: the first
+/// word that is no option (nor an option's value) is `login`, or `registry` then
+/// `login` (`helm registry login`).
+fn login_subcommand(args: &[String]) -> bool {
+    let mut it = args.iter();
+    let mut subs = Vec::new();
+    while let Some(w) = it.next() {
+        if w.starts_with('-') {
+            if GLOBAL_VALUE_FLAGS.contains(&w.as_str()) {
+                it.next();
+            }
+            continue;
+        }
+        subs.push(w.as_str());
+        if subs.len() == 2 || w != "registry" {
+            break;
+        }
+    }
+    matches!(subs.as_slice(), ["login", ..] | ["registry", "login"])
+}
+
+/// `user:password` with the password gone; a bare user (`curl -u bob` asks) stays.
+fn redact_user_pass(s: &str) -> String {
+    match s.split_once(':') {
+        Some((u, p)) if !p.is_empty() => format!("{u}:[redacted]"),
+        _ => s.to_string(),
+    }
+}
+
+/// `cmd` with the credentials [`CLI_CREDENTIAL_FLAGS`] names as `[redacted]`, and what a
+/// pipe feeds a command reading its password from stdin (`echo`, piped to `docker login
+/// --password-stdin`; `printf`, piped to `git credential approve`): the `echo` or
+/// `printf` words. Words are split at whitespace and joined with one space (#887).
+pub(crate) fn redact_cli_credentials(cmd: &str) -> String {
+    const SEPS: &[&str] = &["|", "||", "&&", ";"];
+    let mut words: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
+    let mut segs: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0;
+    for i in 0..=words.len() {
+        if i == words.len() || SEPS.contains(&words[i].as_str()) {
+            segs.push((start, i));
+            start = i + 1;
+        }
+    }
+    for k in 0..segs.len() {
+        let (a, b) = segs[k];
+        // The program: past `VAR=x` assignments, `sudo` and `env`.
+        let mut p = a;
+        while p < b
+            && ((words[p].contains('=') && !words[p].starts_with('-'))
+                || matches!(words[p].as_str(), "sudo" | "env"))
+        {
+            p += 1;
+        }
+        if p >= b {
+            continue;
+        }
+        let prog = words[p]
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let Some(&(_, login, flags, user_flags)) =
+            CLI_CREDENTIAL_FLAGS.iter().find(|(n, ..)| *n == prog)
+        else {
+            continue;
+        };
+        let args = p + 1..b;
+        let has = |w: &str| words[args.clone()].iter().any(|x| x == w);
+        let is_login = login_subcommand(&words[args.clone()]);
+        let pw_stdin = has("--password-stdin");
+        // `mysql --password X` prompts: X is the database (#887).
+        let spaced = !matches!(
+            prog.as_str(),
+            "mysql" | "mariadb" | "mysqldump" | "mysqladmin"
+        );
+        if !login || is_login {
+            let mut i = p + 1;
+            while i < b {
+                let w = words[i].clone();
+                for f in flags {
+                    if w == *f && spaced && i + 1 < b {
+                        words[i + 1] = "[redacted]".into();
+                        i += 1;
+                    } else if w.strip_prefix(f).is_some_and(|r| r.starts_with('=')) {
+                        words[i] = format!("{f}=[redacted]");
+                    }
+                }
+                for f in user_flags {
+                    if w == *f && i + 1 < b {
+                        words[i + 1] = redact_user_pass(&words[i + 1]);
+                        i += 1;
+                    } else if let Some(r) = w.strip_prefix(f) {
+                        // `--user=bob:x`, `-ubob:x`.
+                        let r = r.strip_prefix('=').unwrap_or(r);
+                        if !r.is_empty() && (f.len() == 2 || w.as_bytes()[f.len()] == b'=') {
+                            words[i] =
+                                format!("{}{}", &w[..w.len() - r.len()], redact_user_pass(r));
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+        // Read from stdin: what the pipe before feeds it.
+        let stdin =
+            pw_stdin || (prog == "git" && words.get(p + 1).is_some_and(|w| w == "credential"));
+        if stdin && k > 0 && words.get(a - 1).is_some_and(|s| s == "|") {
+            let (pa, pb) = segs[k - 1];
+            if let Some(e) = (pa..pb).find(|&i| matches!(words[i].as_str(), "echo" | "printf")) {
+                for w in &mut words[e + 1..pb] {
+                    *w = "[redacted]".into();
+                }
+            }
+        }
+    }
+    words.join(" ")
+}
+
 /// A summary for an op event: `s` cleaned and capped, then redacted.
 pub(crate) fn clean_summary(s: &str) -> String {
     redact_text(s, MAX_SUMMARY * 2)
@@ -1008,6 +1188,62 @@ mod tests {
                 &json!({ "command": "cargo test -p petard-host" })
             ),
             "command=cargo test -p petard-host"
+        );
+    }
+
+    /// #887: credentials passed as separate arguments of programs that take them that
+    /// way, and a password fed on stdin; a spaced `-p` elsewhere stays.
+    #[test]
+    fn terminal_summaries_hide_cli_credentials() {
+        let s = format!("hunter{}pw", 2);
+        // `user:password` built apart from `curl`, so the secret scan sees no literal pair.
+        let up = format!("bob:{s}");
+        for cmd in [
+            format!("sshpass -p {s} ssh bob@h"),
+            format!("docker login -u bob -p {s} registry.example"),
+            format!("docker login --password {s} r.example"),
+            format!("podman login --password={s} r.example"),
+            format!("curl -u {up} https://x"),
+            format!("curl --user {up} https://x"),
+            format!("curl --user={up} https://x"),
+            format!("curl -u{up} https://x"),
+            format!("wget --password {s} https://x/f"),
+            format!("wget --http-password={s} https://x/f"),
+            format!("mysql -u root --password={s} db"),
+            format!("docker --config /c login -u bob -p {s} r.example"),
+            format!("helm registry login r.example -u bob -p {s}"),
+            format!("echo {s} | docker login -u bob --password-stdin r.example"),
+            format!("printf 'protocol=https\\nhost=h\\nusername=bob\\npassword={s}' | git credential approve"),
+            format!("sudo sshpass -p {s} scp a h:b"),
+            format!("cd x && sshpass -p {s} ssh h"),
+        ] {
+            let args = json!({ "command": cmd });
+            for out in [
+                summary("terminal", &args),
+                crate::turn::host_local_args_summary("terminal", &args),
+            ] {
+                assert!(!out.contains(&s), "{cmd} -> {out}");
+            }
+        }
+        for (cmd, want) in [
+            ("cargo test -p petard-host", "cargo test -p petard-host"),
+            ("docker run -p 8080:80 nginx", "docker run -p 8080:80 nginx"),
+            ("curl -u bob https://x", "curl -u bob https://x"),
+            ("echo hi | grep h", "echo hi | grep h"),
+            (
+                "docker run -p 8080:80 img login",
+                "docker run -p 8080:80 img login",
+            ),
+            (
+                "mysql -u root --password mydb",
+                "mysql -u root --password mydb",
+            ),
+        ] {
+            assert_eq!(redact_cli_credentials(cmd), want);
+        }
+        assert_eq!(
+            redact_cli_credentials(&format!("curl -u {up} https://x")),
+            format!("curl -u {} https://x", "bob:[redacted]")
         );
     }
 

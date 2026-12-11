@@ -445,3 +445,121 @@ async fn go_type_layout_and_frame_locals_follow_cross_unit_types() {
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+const GO_NEST_MAIN: &str = r#"package main
+
+import "os"
+
+//go:noinline
+func inner(x int) int {
+	s := 0
+	for i := 0; i < x; i++ {
+		s += i
+	}
+	return s
+}
+
+//go:noinline
+func mid(x int) int { return inner(x)*2 + 1 }
+
+//go:noinline
+func outer(x int) int { return mid(x) + 100 }
+
+func main() { os.Exit(outer(5) % 256) }
+"#;
+
+// #902: a Go function has no CFI and opens with its stack check, then `push rbp; mov
+// rbp,rsp`: past that its frame-pointer unwind is its own, so `step_out` (chained, and
+// `frame: 1`) leaves Go frames as before the frame-pointer check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn go_frames_past_the_prologue_step_out() {
+    let has_go = std::process::Command::new("go")
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_go {
+        eprintln!("skip: go not on PATH (image built with PETARD_GO=0)");
+        return;
+    }
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-902-go-step-out");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("go.mod"),
+        "module example.com/gonest\n\ngo 1.22\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("main.go"), GO_NEST_MAIN).unwrap();
+    let built = std::process::Command::new("go")
+        .args(["build", "-gcflags=all=-N -l", "-o", "gonest", "."])
+        .current_dir(&root)
+        .env("GOCACHE", workspace.join(".gocache"))
+        .env("GOPATH", workspace.join(".go"))
+        .env("GOTOOLCHAIN", "local")
+        .env("GOPROXY", "off")
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "go build: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let state = registered_state(&base, &root).await;
+    let launch = || async {
+        tool(
+            &state,
+            "launch",
+            json!({ "binary": "gonest", "breakpoints": "none" }),
+        )
+        .await;
+        stop_at(&state, json!("main.inner"), false).await;
+    };
+
+    launch().await;
+    let bt = tool(
+        &state,
+        "backtrace",
+        json!({ "detail": true, "max_frames": 6 }),
+    )
+    .await;
+    let frames = bt["frames"].as_array().unwrap();
+    assert!(frames.len() >= 3, "{bt}");
+    assert!(
+        frames[1]["label"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("main.mid"),
+        "{bt}"
+    );
+    assert!(
+        frames[2]["label"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("main.outer"),
+        "{bt}"
+    );
+    assert_eq!(frames[2]["unwound_by"], "frame_pointer", "{bt}");
+
+    // Chained: inner -> mid -> outer.
+    for want in [&frames[1], &frames[2]] {
+        let out = tool(&state, "step_out", json!({})).await;
+        assert_eq!(out["operation"]["completed"], true, "{out}");
+        let regs = tool(&state, "get_regs", json!({})).await;
+        assert_eq!(regs["regs"]["rip"], want["pc"], "{regs}");
+    }
+    let end = cont_to_exit(&state).await;
+    assert_eq!(end["stop_reason"]["exit_code"], 121, "{end}");
+
+    // Straight out of mid from inner.
+    launch().await;
+    let out = tool(&state, "step_out", json!({ "frame": 1 })).await;
+    assert_eq!(out["operation"]["completed"], true, "{out}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["regs"]["rip"], frames[2]["pc"], "{regs}");
+    let end = cont_to_exit(&state).await;
+    assert_eq!(end["stop_reason"]["exit_code"], 121, "{end}");
+    tool(&state, "reset", json!({})).await;
+    let _ = std::fs::remove_dir_all(&base);
+}

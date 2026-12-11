@@ -516,6 +516,15 @@ pub(super) enum Walk {
     /// Past fenceposts ending at `start`; the search for the next run spent its budget
     /// with candidates from `searched_to` on not tried.
     Unsearched { start: u64, searched_to: u64 },
+    /// Fencepost-shaped headers at `at` with glibc's shape and place, ending at `end`,
+    /// after the walk's chunk `prev`: whether the arena's chunks go on right past them
+    /// (then they are forged over a run) could not be told within the walk's budget
+    /// (#916). The address is on them or past them.
+    FencepostsUnchecked {
+        at: u64,
+        end: u64,
+        prev: Option<u64>,
+    },
 }
 
 /// The size field of a header glibc writes as a fencepost (0x10 or 0x11, or 0x1 at the
@@ -754,13 +763,19 @@ pub(super) fn walk_to(mem: &Mem, region: &HeapRegion, top: Option<u64>, addr: u6
         let is_top = top == Some(c);
         if !is_top && fencepost_like(sf) {
             search.rebase(c);
-            let Some(end) = fenceposts_at(&mut search, c, prev) else {
-                return Walk::Corrupt {
-                    at: c,
-                    size_field: sf,
-                    prev,
-                    why: "a fencepost's size where glibc writes none (only where a run of chunks ends: two headers ending at a page boundary in the main arena, at the heap's end in a thread arena)".into(),
-                };
+            let end = match fenceposts_at(&mut search, c, prev) {
+                Fenceposts::End(end) => end,
+                Fenceposts::Bad(why) => {
+                    return Walk::Corrupt {
+                        at: c,
+                        size_field: sf,
+                        prev,
+                        why: why.into(),
+                    }
+                }
+                Fenceposts::Unchecked(end) => {
+                    return Walk::FencepostsUnchecked { at: c, end, prev };
+                }
             };
             if addr < end {
                 return Walk::Fencepost {
@@ -828,20 +843,45 @@ pub(super) fn walk_to(mem: &Mem, region: &HeapRegion, top: Option<u64>, addr: u6
     }
 }
 
-/// Where the fencepost-sized header at `c` (after the walk's chunk `prev`) and those
-/// after it end, when they are real fenceposts; None when they are not: corruption.
-fn fenceposts_at(search: &mut RunSearch, c: u64, prev: Option<u64>) -> Option<u64> {
+/// Why fencepost-shaped headers are no fenceposts of glibc's.
+const NOT_GLIBCS_FENCEPOSTS: &str = "a fencepost's size where glibc writes none (only where a run of chunks ends: two headers ending at a page boundary in the main arena, at the heap's end in a thread arena)";
+
+/// What the fencepost-sized header at `c` and those after it are ([`fenceposts_at`]).
+#[derive(Debug, PartialEq)]
+enum Fenceposts {
+    /// Real fenceposts, ending here.
+    End(u64),
+    /// No fenceposts of glibc's: corruption, and why.
+    Bad(&'static str),
+    /// glibc's shape and place, ending here, but the search past them ran out of budget
+    /// before it could tell whether the arena's chunks go on right past them.
+    Unchecked(u64),
+}
+
+/// What the fencepost-sized header at `c` (after the walk's chunk `prev`) and those
+/// after it are: real fenceposts and where they end, or corruption.
+fn fenceposts_at(search: &mut RunSearch, c: u64, prev: Option<u64>) -> Fenceposts {
     let (mem, region) = (search.mem, search.region);
-    let end = fencepost_end(mem, region, c)?;
+    let Some(end) = fencepost_end(mem, region, c) else {
+        return Fenceposts::Bad(NOT_GLIBCS_FENCEPOSTS);
+    };
     // A first fencepost of 0x10 follows the free chunk the walk just passed.
-    if mem.u64(c + 8)? == CHUNK_HDR && prev != mem.u64(c).and_then(|ps| c.checked_sub(ps)) {
-        return None;
+    let first = mem.u64(c + 8);
+    if first.is_none()
+        || first == Some(CHUNK_HDR) && prev != mem.u64(c).and_then(|ps| c.checked_sub(ps))
+    {
+        return Fenceposts::Bad(NOT_GLIBCS_FENCEPOSTS);
     }
-    // The arena's chunks going on right past them: they were written over a run.
-    if end < region.end && search.starts_run(end) != Some(false) {
-        return None;
+    if end < region.end {
+        // The arena's chunks going on right past them: they were written over a run.
+        // A walk past them that spends the budget tells nothing either way (#916).
+        match search.starts_run(end) {
+            Some(false) => {}
+            Some(true) => return Fenceposts::Bad(NOT_GLIBCS_FENCEPOSTS),
+            None => return Fenceposts::Unchecked(end),
+        }
     }
-    Some(end)
+    Fenceposts::End(end)
 }
 
 /// What the scan of libc's data for `main_arena` found.
@@ -1468,6 +1508,14 @@ impl DebugSession {
                 out["searched_to"] = hex(searched_to).into();
                 out["note"] = "past the fenceposts ending a run of the arena's chunks (gap_start); the search for its next run stopped at searched_to, the bound on one call's work: the address is in memory malloc never handed out or in a later run".into();
             }
+            Walk::FencepostsUnchecked { at, end, prev } => {
+                out["state"] = "unknown".into();
+                out["fencepost_at"] = hex(at).into();
+                out["size_field"] = mem.u64(at + 8).map(hex).into();
+                out["gap_start"] = hex(end).into();
+                out["previous_chunk"] = prev.map(hex).into();
+                out["note"] = "fencepost_at holds headers with the shape and place of glibc's fenceposts, ending at gap_start; fenceposts written over a run of the arena's chunks would have chunks going on right past them, and the walk of what follows gap_start stopped at the bound on one call's work before it could tell. Not reported corrupt: the address is on those fenceposts, in memory malloc never handed out, or in a later run".into();
+            }
             Walk::Corrupt {
                 at,
                 size_field,
@@ -2035,6 +2083,94 @@ mod tests {
             walk_in(&t, &thread, None, H + 0xff8),
             Walk::Corrupt { at, .. } if at == H + 0xfe0
         ));
+    }
+
+    // #916 item 2: glibc's fenceposts, then 64 MiB of someone else's sbrk filled with
+    // 0x31 words from its first word on. Telling whether chunks go on right past the
+    // fenceposts walks all of it, past the budget: that is unknown, not corruption (it
+    // said "a fencepost's size where glibc writes none"). Before the fenceposts the walk
+    // is unchanged.
+    #[test]
+    fn fenceposts_whose_check_spends_the_budget_are_unknown() {
+        const FOREIGN: u64 = 64 << 20;
+        let end = H + 0x1000 + FOREIGN + 0x1000;
+        let word = move |a: u64| -> u64 {
+            match a {
+                _ if a == H + 8 => 0x291,
+                _ if a == H + 0x290 + 8 => 0xd51,
+                _ if a == H + 0xfe0 + 8 || a == H + 0xff0 + 8 => 0x11,
+                _ if (H + 0x1000..end - 0x1000).contains(&a) => 0x31,
+                _ => 0,
+            }
+        };
+        let r = |a: u64, buf: &mut [u8]| {
+            for (i, w) in buf.chunks_mut(8).enumerate() {
+                w.copy_from_slice(&word(a + 8 * i as u64).to_le_bytes());
+            }
+            true
+        };
+        let main = heap_of(end - H, true);
+        for addr in [H + 0xff8, H + 0x1010, end - 0x800] {
+            let mem = Mem::new(&r);
+            match walk_to(&mem, &main, Some(end - 0x20), addr) {
+                Walk::FencepostsUnchecked { at, end: e, prev } => assert_eq!(
+                    (at, e, prev),
+                    (H + 0xfe0, H + 0x1000, Some(H + 0x290)),
+                    "{addr:#x}"
+                ),
+                other => panic!("{addr:#x}: {other:?}"),
+            }
+        }
+        let mem = Mem::new(&r);
+        assert!(matches!(
+            walk_to(&mem, &main, Some(end - 0x20), H + 0x300),
+            Walk::Found { chunk, .. } if chunk == H + 0x290
+        ));
+    }
+
+    // #916: real fenceposts (the first freed to unsorted, 0x10, or to a tcache, 0x11)
+    // before someone else's sbrk stay fenceposts, a gap and the next run whatever the
+    // gap: 0x10 (an sbrk of 1 to 16 bytes: glibc aligns its next run to 16), 0x20, 0x30
+    // or a page. A gap of 0x10 is also what glibc's shapes written over an in-use chunk
+    // leave, so it is no sign of forgery.
+    #[test]
+    fn real_fenceposts_before_foreign_sbrks_of_any_size_stay_fenceposts() {
+        let main = heap_of(0x4000, true);
+        for gap in [0x10u64, 0x20, 0x30, 0x1000] {
+            for first in [0x10u64, 0x11] {
+                let mut m = Fake(BTreeMap::new());
+                m.put(H + 8, 0x291);
+                m.put(H + 0x290 + 8, 0xd51);
+                if first == 0x10 {
+                    m.put(H + 0xfe0, 0xd50);
+                }
+                m.put(H + 0xfe0 + 8, first);
+                m.put(H + 0xff0 + 8, 0x11);
+                for w in (H + 0x1000..H + 0x1000 + gap).step_by(8) {
+                    m.put(w, 0x5a5a_5a5a_5a5a_5a5a);
+                }
+                let next = H + 0x1000 + gap;
+                m.put(next + 8, 0x41);
+                m.put(next + 0x40 + 8, (H + 0x4000 - next - 0x40) | 1);
+                let top = Some(next + 0x40);
+                let tag = format!("gap {gap:#x}, first {first:#x}");
+                assert!(
+                    matches!(walk_in(&m, &main, top, next + 0x10),
+                        Walk::Found { chunk, prev: None, .. } if chunk == next),
+                    "{tag}"
+                );
+                assert!(
+                    matches!(walk_in(&m, &main, top, H + 0x1008),
+                        Walk::Gap { start, next: n } if start == H + 0x1000 && n == Some(next)),
+                    "{tag}"
+                );
+                assert!(
+                    matches!(walk_in(&m, &main, top, H + 0xff8),
+                        Walk::Fencepost { at, .. } if at == H + 0xff0),
+                    "{tag}"
+                );
+            }
+        }
     }
 
     // #900: a foreign sbrk of 4 MiB filled with words that look like chunk sizes (0x31)

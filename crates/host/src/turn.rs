@@ -5398,7 +5398,10 @@ pub(crate) fn host_local_args_summary(name: &str, args: &Value) -> String {
             // The shared text redaction (it sees `Bearer x` whole, and leaves
             // `--max_tokens=4096` alone), and the argument one for what only it knows:
             // an attached password (`mysql -pX`). A second pass changes nothing (#887).
-            let cmd = crate::text_guard::redact_text(cmd, 80);
+            // Credentials as separate arguments (`sshpass -p`, `curl -u`) by a
+            // per-program table first: a spaced `-p` is no key in general (#887).
+            let cmd = crate::host_ops::redact_cli_credentials(cmd);
+            let cmd = crate::text_guard::redact_text(&cmd, 80);
             let red: Vec<String> = cmd
                 .split_whitespace()
                 .map(|w| {
