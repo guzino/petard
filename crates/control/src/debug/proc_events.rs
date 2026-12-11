@@ -129,17 +129,20 @@ impl DebugSession {
             if let Ok((regions, resolver)) = self.regions_and_resolver() {
                 // The label of `pc` itself (#685): a stop without a pc has no location,
                 // and the location never names another thread's position.
-                reason.location = reason.pc.and_then(|pc| resolver.label(pc));
+                // Not waiting for a separate debug file's line table (#892): glibc's
+                // takes ~225 ms, which the reply to an interrupt would wait for.
+                reason.location = reason.pc.and_then(|pc| resolver.label_now(pc));
                 let details = reason
                     .watch
                     .iter_mut()
                     .chain(reason.watches.iter_mut().flatten());
                 for w in details {
+                    // Reply-only fields: no wait for a debug file's line table (#892).
                     if let Some(pc) = w["pc_after"].as_u64() {
-                        w["pc_after_location"] = serde_json::json!(resolver.label(pc));
+                        w["pc_after_location"] = serde_json::json!(resolver.label_now(pc));
                         // The trap fires after the access: pc_after - 1 is inside the
                         // instruction that made it, so its line is the writer's line.
-                        w["writer_location"] = serde_json::json!(resolver.label(pc - 1));
+                        w["writer_location"] = serde_json::json!(resolver.label_now(pc - 1));
                     }
                     // Heap and stack addresses have no symbol: fall back to the region
                     // summary.
@@ -163,6 +166,20 @@ impl DebugSession {
                     event["location"] = serde_json::json!(reason.location);
                     if let Ok(slot) = self.active_slot_mut() {
                         push_process_event(&mut slot.faults, event);
+                    }
+                    // Evidence keeps its line (#892): filled in once the table is read.
+                    let pending = reason
+                        .pc
+                        .filter(|&pc| !resolver.lines_ready(pc))
+                        .and_then(|pc| Some((pc, resolver.for_addr(pc)?)));
+                    if let Some((pc, module)) = pending {
+                        self.pending_lines.push(PendingLine {
+                            pid,
+                            tid: stopped.as_raw(),
+                            pc,
+                            location: reason.location.clone(),
+                            module,
+                        });
                     }
                     self.sync_ir_process("stopped");
                 }
@@ -570,7 +587,6 @@ impl DebugSession {
                         byte[0]
                     }
                 };
-                write_proc_mem(t, addr, &[0xCCu8]).map_err(|e| format!("{e:#}"))?;
                 Some(original)
             }
             _ => {
@@ -580,6 +596,7 @@ impl DebugSession {
                 None
             }
         };
+        let (id, software) = (bp.id, original.is_some());
         slot.breakpoints.insert(
             bp.id,
             Breakpoint {
@@ -588,6 +605,15 @@ impl DebugSession {
                 ..bp
             },
         );
+        // In guarded memory only while it lands in code (#878): else it stays, disabled,
+        // and the next stop lists it in `breakpoint_disabled`.
+        // A new image: no site of the old one is left as its program had it (#880).
+        if let Ok(pid) = self.require_pid() {
+            self.forget_left_site(pid.as_raw(), id);
+        }
+        if software && self.guard_allows_replant(id, addr) {
+            write_proc_mem(t, addr, &[0xCCu8]).map_err(|e| format!("{e:#}"))?;
+        }
         Ok(addr)
     }
 
@@ -678,16 +704,30 @@ impl DebugSession {
         }
         let t = Pid::from_raw(tid);
         let stepping_off = slot.pending_rearm.map(|(id, _)| id);
-        for bp in slot.breakpoints.values() {
-            if bp.enabled
-                && matches!(bp.kind, BreakpointKind::Software)
-                && Some(bp.id) != stepping_off
-            {
-                if let Err(e) = write_proc_mem(t, bp.addr, &[0xCCu8]) {
-                    tracing::warn!(addr = bp.addr, "re-plant after vfork: {e:#}");
-                }
+        let sites: Vec<(u64, u64)> = slot
+            .breakpoints
+            .values()
+            .filter(|bp| {
+                bp.enabled
+                    && matches!(bp.kind, BreakpointKind::Software)
+                    && Some(bp.id) != stepping_off
+            })
+            .map(|bp| (bp.id, bp.addr))
+            .collect();
+        // In guarded memory only while it is still code (#878).
+        let gate = self.int3_gate(self.leader_or(tid));
+        for (id, addr) in sites {
+            let planted = if is_internal_bp(id) {
+                write_proc_mem(t, addr, &[0xCCu8])
+            } else {
+                self.plant_guarded_int3(t, gate.as_ref(), id, addr)
+                    .map(|_| ())
+            };
+            if let Err(e) = planted {
+                tracing::warn!(addr, "re-plant after vfork: {e:#}");
             }
         }
+        self.finish_int3_pass();
     }
 
     /// The active target's leader (its tgid), else `tid`.

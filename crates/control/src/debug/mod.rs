@@ -128,6 +128,8 @@ pub(crate) use self::file_image::is_mapped_file;
 pub(crate) use self::file_image::{BEFORE_IMAGE_OPEN, FILE_IMAGE_PARSES};
 use self::force_return::*;
 pub use self::force_return::{ForceFloat, ForceReturn};
+#[cfg(test)]
+pub(crate) use self::guards::int3_soft_dirty_clears;
 pub use self::hit_log::HitLogQuery;
 use self::hit_log::*;
 use self::hwdebug::*;
@@ -865,6 +867,19 @@ pub struct DebugSession {
     guards: guards::GuardStore,
     /// Breakpoint specs kept across launches, per project and binary (#438).
     bp_plan: bp_plan::BreakpointPlan,
+    /// Faults recorded while their pc's line table was still being read (#892): the
+    /// IR record gets its line once the table is there (`fill_pending_lines`).
+    pending_lines: Vec<PendingLine>,
+}
+
+/// A fault event whose `location` was recorded without its line (#892), with the
+/// module of its pc to label it once that module's line table is read.
+pub(super) struct PendingLine {
+    pid: i32,
+    tid: i32,
+    pc: u64,
+    location: Option<String>,
+    module: Resolver,
 }
 
 impl DebugSession {
@@ -895,6 +910,7 @@ impl DebugSession {
             syscall_auto: (0, 0),
             guards: guards::GuardStore::default(),
             bp_plan: bp_plan::BreakpointPlan::default(),
+            pending_lines: Vec::new(),
         }
     }
 
@@ -1060,6 +1076,8 @@ impl DebugSession {
         self.symbols.forget_process(pid);
         self.proc_events.remove(&pid);
         self.plan_forget_pid(pid);
+        // Its faults' lines, before its slot goes: waiting is fine, it is gone (#892).
+        self.fill_lines_where(true, |p| p.pid == pid);
         self.targets.remove(&pid);
         if self.active_pid == Some(pid) {
             self.active_pid = self.targets.keys().next().copied();

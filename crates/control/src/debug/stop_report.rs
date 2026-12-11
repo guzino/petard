@@ -555,11 +555,44 @@ impl DebugSession {
                 if let Ok(regs) = get_user_regs(tp) {
                     if let Some(rip) = regs.get("rip").and_then(|v| v.as_u64()) {
                         let hit_addr = rip.saturating_sub(1);
+                        // A disabled site left with its 0xCC and Petard's record of the
+                        // byte (#880): its trap is still this breakpoint's, never resumed
+                        // one byte into the instruction, unless the program wrote that
+                        // 0xCC itself and catches SIGTRAP: then the trap is the program's,
+                        // and its SIGTRAP goes to it, as its own int3 would raise it.
+                        let left = match self.active_slot() {
+                            Ok(slot) if slot.software_ids_at(hit_addr).is_empty() => {
+                                let pid = slot.pid.as_raw();
+                                self.left_site_hit(pid, tid, hit_addr)
+                            }
+                            _ => None,
+                        };
+                        let (left, programs) = match left {
+                            Some((_, super::guards::LeftSite::Program)) => (None, true),
+                            Some((id, _)) => (Some(id), false),
+                            None => (None, false),
+                        };
+                        if programs {
+                            if let Ok(slot) = self.active_slot_mut() {
+                                let pass = slot.signal_policy.passes(Signal::SIGTRAP);
+                                let tgid = slot.pid.as_raw();
+                                if let Some((other, other_si)) = slot
+                                    .tasks
+                                    .get_mut(tid)
+                                    .and_then(|t| t.set_pending(Signal::SIGTRAP, pass))
+                                {
+                                    requeue_signal_with(tgid, tid, other, other_si);
+                                }
+                            }
+                        }
                         let hit = self.active_slot_mut().ok().and_then(|slot| {
                             // Several ids on one site: the hit counts for each; the
                             // lowest carries the step-off, `auto_resume` picks the
                             // reported id (#576).
-                            let ids = slot.software_ids_at(hit_addr);
+                            let ids = match left {
+                                Some(id) => vec![id],
+                                None => slot.software_ids_at(hit_addr),
+                            };
                             let first = *ids.first()?;
                             for id in &ids {
                                 // Not for a thread it is scoped away from (#459).

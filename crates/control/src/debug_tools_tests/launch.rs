@@ -1085,6 +1085,9 @@ async fn debug_info_status_reads_every_unit_and_keeps_its_answer() {
         "{bad}"
     );
 
+    // An answer is kept only for a file left alone long enough that its stamps tell its
+    // bytes apart (#808): read straight after gcc, it is not.
+    crate::symbols::wait_settled(&root.join("two"));
     let good = main_debug_status(&base, &root, "two").await;
     assert_eq!(good["has_types"], true, "{good}");
     let hits = crate::symbols::readable_dwarf_hits();
@@ -1101,6 +1104,119 @@ async fn debug_info_status_reads_every_unit_and_keeps_its_answer() {
     std::fs::rename(root.join("two.new"), root.join("two")).unwrap();
     let rewritten = main_debug_status(&base, &root, "two").await;
     assert_eq!(rewritten["has_types"], false, "{rewritten}");
+}
+
+/// `debug_info_status` of `bin`'s main binary, then `type_layout` of `pair` and of a type
+/// the fixture does not have (its error).
+async fn dwz_report(base: &Path, root: &Path, bin: &str) -> (Value, Value, String) {
+    let status = main_debug_status(base, root, bin).await;
+    let state = &fresh_state(base, &format!("{bin}-types"));
+    let cwd = root.display().to_string();
+    tool(state, "launch", json!({ "binary": bin, "cwd": cwd })).await;
+    let pair = call_tool("type_layout", json!({ "type": "pair" }), state).await;
+    let pair = pair.unwrap_or_else(|e| json!({ "error": format!("{e:#}") }));
+    let missing = call_tool("type_layout", json!({ "type": "only_in_shared" }), state).await;
+    let missing = format!(
+        "{:#}",
+        missing.expect_err("the fixture has no only_in_shared")
+    );
+    tool(state, "stop", json!({})).await;
+    (status, pair, missing)
+}
+
+/// #873: a dwz-compressed binary, whose `.gnu_debugaltlink` names the shared file dwz
+/// moved common DWARF to, shows that file in `debug_info_status`, and a type that is not
+/// in the binary is reported as possibly in the shared file, which is not loaded, rather
+/// than as missing. dwz is not in the image, so the link is added with objcopy;
+/// `dwz_output_names_its_shared_file` runs dwz itself where it is installed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dwz_alt_link_is_shown_and_explains_misses() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-873-dwz-link");
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixture(&root);
+    let alt = "/usr/lib/debug/.dwz/x86_64-linux-gnu/fixture.debug";
+    let mut link = format!("{alt}\0").into_bytes();
+    link.extend([0x5a; 20]);
+    std::fs::write(root.join("altlink"), link).unwrap();
+    let section = ".gnu_debugaltlink=altlink";
+    let args = ["--add-section", section, "fixture", "dwzlinked"];
+    assert!(try_run(&root, "objcopy", &args));
+    let shared = format!("{alt} (build-id {})", "5a".repeat(20));
+
+    let (status, pair, missing) = dwz_report(&base, &root, "dwzlinked").await;
+    assert_eq!(status["dwz_alt"], json!(shared), "{status}");
+    assert_eq!(status["has_types"], true, "{status}");
+    let note = text(&status["note"]);
+    assert!(
+        note.contains(&format!(
+            "dwz-compressed: types and names moved to the shared file {shared}"
+        )),
+        "{status}"
+    );
+    // What the binary holds itself still reads.
+    assert_eq!(pair["size"], 24, "{pair}");
+    assert!(
+        missing.contains("/p1/dwzlinked uses dwz, which is not supported")
+            && missing.contains(&format!("shared file {shared} (.gnu_debugaltlink)")),
+        "{missing}"
+    );
+
+    // The same binary without the link: no dwz field, note or wording.
+    let (status, pair, missing) = dwz_report(&base, &root, "fixture").await;
+    assert_eq!(status["dwz_alt"], Value::Null, "{status}");
+    assert!(
+        !text(&status["note"]).contains("dwz-compressed"),
+        "{status}"
+    );
+    assert_eq!(pair["size"], 24, "{pair}");
+    assert!(
+        missing.starts_with("no struct, union or typedef `only_in_shared`")
+            && !missing.contains("uses dwz"),
+        "{missing}"
+    );
+}
+
+/// #873: real dwz output (`dwz -m` over two copies of the fixture moves their common
+/// DWARF to a shared file, referenced with `DW_FORM_GNU_ref_alt` / `DW_FORM_GNU_strp_alt`)
+/// reads, names its shared file, and what moved there is reported as not loaded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs dwz, which the test image does not install and the test does not \
+            download; run with --ignored where dwz is on PATH"]
+async fn dwz_output_names_its_shared_file() {
+    let have_dwz = std::process::Command::new("dwz")
+        .arg("--version")
+        .output()
+        .is_ok();
+    if !have_dwz {
+        eprintln!("skipping: dwz is not installed");
+        return;
+    }
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-873-dwz");
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixture(&root);
+    for copy in ["one", "two"] {
+        std::fs::copy(root.join("fixture"), root.join(copy)).unwrap();
+    }
+    let common = root.join("common.debug").display().to_string();
+    let args = ["-m", "common.debug", "-M", &common, "one", "two"];
+    assert!(try_run(&root, "dwz", &args), "dwz -m");
+
+    let (status, pair, missing) = dwz_report(&base, &root, "one").await;
+    assert!(
+        text(&status["dwz_alt"]).starts_with(&format!("{common} (build-id ")),
+        "{status}"
+    );
+    assert!(text(&status["note"]).contains("dwz-compressed"), "{status}");
+    // `struct pair` is common to both copies, so dwz may have moved it.
+    assert!(
+        pair["size"] == 24 || text(&pair["error"]).contains("/p1/one uses dwz"),
+        "{pair}"
+    );
+    assert!(missing.contains("/p1/one uses dwz"), "{missing}");
 }
 
 /// #873: glibc's debug file (libc6-dbg) is decompressed for the readability check once;
@@ -1152,4 +1268,266 @@ async fn debug_info_status_keeps_glibc_readability() {
         "the second call is much faster: {first_took:?} then {second_took:?}"
     );
     tool(&state, "stop", json!({})).await;
+}
+
+/// Sends itself SIGUSR1 with a raw `kill` syscall, so the stop's pc is in `main`.
+const SELF_SIGNAL_FIXTURE: &str = r#"#include <signal.h>
+#include <unistd.h>
+int main(void) {
+    long pid = getpid(), r;
+    __asm__ volatile("syscall" : "=a"(r) : "0"(62L), "D"(pid), "S"((long)SIGUSR1)
+                     : "rcx", "r11", "memory");
+    return (int)r;
+}
+"#;
+
+/// #892: a stop report does not wait for a separate debug file's line table (glibc's
+/// takes ~225 ms): while it is still being read, the stop's location has the symbol
+/// only, and the table is read on a worker thread for what comes next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// The hold is meant to stay held across the awaits: it is what keeps the read going.
+#[allow(clippy::await_holding_lock)]
+async fn a_stop_report_does_not_wait_for_a_debug_files_line_table() {
+    use std::time::Duration;
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-892-lines");
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("sig.c"), SELF_SIGNAL_FIXTURE).unwrap();
+    assert!(try_run(&root, "gcc", &["-g", "-O0", "-o", "full", "sig.c"]));
+    let objcopy = |args: &[&str]| assert!(try_run(&root, "objcopy", args), "objcopy {args:?}");
+    objcopy(&["--only-keep-debug", "full", "sig.debug"]);
+    objcopy(&[
+        "--strip-debug",
+        "--add-gnu-debuglink=sig.debug",
+        "full",
+        "linked",
+    ]);
+    let state = &fresh_state(&base, "linked");
+    let cwd = root.display().to_string();
+
+    let hold = crate::symbols::LINE_TABLE_HOLD.lock().unwrap();
+    let stopped = tokio::time::timeout(Duration::from_secs(10), async {
+        tool(state, "launch", json!({ "binary": "linked", "cwd": cwd })).await;
+        cont(state).await
+    })
+    .await;
+    drop(hold);
+    let stop = stopped.expect("the stop report waited for the debug file's line table");
+    assert_eq!(stop["stop_reason"]["signal"], "SIGUSR1", "{stop}");
+    let location = text(&stop["stop_reason"]["location"]).to_string();
+    assert!(location.starts_with("main+"), "{stop}");
+    assert!(!location.contains("sig.c"), "no line yet: {stop}");
+
+    // Read meanwhile: the frame has its line now.
+    let bt = tool(state, "backtrace", json!({})).await;
+    assert!(text(&bt["frames"][0]).contains("sig.c:"), "{bt}");
+    tool(state, "stop", json!({})).await;
+}
+
+/// The `faults` events on the IR process nodes (#504).
+async fn ir_faults(state: &Arc<Mutex<AppState>>) -> Vec<Value> {
+    let app = state.lock().await;
+    app.session
+        .ir
+        .nodes
+        .values()
+        .filter_map(|n| n.props.get("faults").and_then(Value::as_array))
+        .flatten()
+        .cloned()
+        .collect()
+}
+
+/// #892: a fault stopped while its debug file's line table is still being read keeps
+/// its line as evidence: the stop reply has the symbol only, and the IR fault record
+/// gets the line once the table is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// The hold is meant to stay held across the awaits: it is what keeps the read going.
+#[allow(clippy::await_holding_lock)]
+async fn a_fault_record_gets_its_line_once_the_line_table_is_read() {
+    use std::time::Duration;
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-892-fault-lines");
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("segv.c"),
+        "int main(void) {\n    volatile int *p = 0;\n    *p = 1;\n    return 0;\n}\n",
+    )
+    .unwrap();
+    assert!(try_run(
+        &root,
+        "gcc",
+        &["-g", "-O0", "-o", "full", "segv.c"]
+    ));
+    let objcopy = |args: &[&str]| assert!(try_run(&root, "objcopy", args), "objcopy {args:?}");
+    objcopy(&["--only-keep-debug", "full", "segv.debug"]);
+    objcopy(&[
+        "--strip-debug",
+        "--add-gnu-debuglink=segv.debug",
+        "full",
+        "linked",
+    ]);
+    let state = &fresh_state(&base, "linked");
+    let cwd = root.display().to_string();
+
+    let hold = crate::symbols::LINE_TABLE_HOLD.lock().unwrap();
+    let stopped = tokio::time::timeout(Duration::from_secs(10), async {
+        tool(state, "launch", json!({ "binary": "linked", "cwd": cwd })).await;
+        cont(state).await
+    })
+    .await;
+    drop(hold);
+    let stop = stopped.expect("the stop report waited for the debug file's line table");
+    assert_eq!(stop["stop_reason"]["signal"], "SIGSEGV", "{stop}");
+    let location = text(&stop["stop_reason"]["location"]).to_string();
+    assert!(location.starts_with("main+"), "{stop}");
+    assert!(!location.contains("segv.c"), "no line yet: {stop}");
+    let faults = ir_faults(state).await;
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert_eq!(faults[0]["location"], json!(location), "{faults:?}");
+
+    // The next call after the table is read fills the line in.
+    let bt = tool(state, "backtrace", json!({})).await;
+    assert!(text(&bt["frames"][0]).contains("segv.c:3"), "{bt}");
+    let faults = ir_faults(state).await;
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert!(
+        text(&faults[0]["location"]).contains("segv.c:3"),
+        "the IR fault record has its line: {faults:?}"
+    );
+    tool(state, "stop", json!({})).await;
+}
+
+/// A program that writes through NULL, built with its DWARF in a separate debug file
+/// (`.gnu_debuglink`), in `name`'s scratch: its state, and its directory for `cwd`.
+fn segv_with_debug_file(name: &str) -> (Arc<Mutex<AppState>>, String) {
+    let base = scratch(name);
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("segv.c"),
+        "int main(void) {\n    volatile int *p = 0;\n    *p = 1;\n    return 0;\n}\n",
+    )
+    .unwrap();
+    assert!(try_run(
+        &root,
+        "gcc",
+        &["-g", "-O0", "-o", "full", "segv.c"]
+    ));
+    let objcopy = |args: &[&str]| assert!(try_run(&root, "objcopy", args), "objcopy {args:?}");
+    objcopy(&["--only-keep-debug", "full", "segv.debug"]);
+    objcopy(&[
+        "--strip-debug",
+        "--add-gnu-debuglink=segv.debug",
+        "full",
+        "linked",
+    ]);
+    (fresh_state(&base, "linked"), root.display().to_string())
+}
+
+/// Holds every separate debug file's line table unread (`LINE_TABLE_HOLD`) on a thread
+/// of its own: from when this returns until `hold_ms` after the returned sender is
+/// sent to (or dropped). The calls in between run while it is held, without the test
+/// holding a lock across them.
+fn hold_lines(hold_ms: u64) -> std::sync::mpsc::Sender<()> {
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let hold = crate::symbols::LINE_TABLE_HOLD.lock();
+        let _ = held_tx.send(());
+        let _ = go_rx.recv();
+        std::thread::sleep(std::time::Duration::from_millis(hold_ms));
+        drop(hold);
+    });
+    held_rx.recv().expect("the line tables are held");
+    go_tx
+}
+
+/// Launch the `segv_with_debug_file` program and continue to its fault, its line table
+/// held unread (`hold_lines`): the pid and the fault stop, its location without a line.
+async fn fault_with_lines_held(state: &Arc<Mutex<AppState>>, launch: Value) -> (i64, Value) {
+    use std::time::Duration;
+    let stopped = tokio::time::timeout(Duration::from_secs(10), async {
+        let launched = tool(state, "launch", launch).await;
+        (launched["pid"].as_i64().unwrap(), cont(state).await)
+    })
+    .await;
+    let (pid, stop) = stopped.expect("the stop report waited for the debug file's line table");
+    assert_eq!(stop["stop_reason"]["signal"], "SIGSEGV", "{stop}");
+    let location = text(&stop["stop_reason"]["location"]).to_string();
+    assert!(location.starts_with("main+"), "{stop}");
+    assert!(!location.contains("segv.c"), "no line yet: {stop}");
+    (pid, stop)
+}
+
+/// #892 (#895 testing): a fault that kills the process still gets its line in the IR:
+/// the target's pending lines are read, waiting, before its slot goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_that_kills_the_process_gets_its_line() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, cwd) = segv_with_debug_file("debug-892-fault-exit");
+    let state = &state;
+    let launch = json!({ "binary": "linked", "cwd": cwd, "stop_at_exit": "never" });
+    let release = hold_lines(500);
+    let (_, stop) = fault_with_lines_held(state, launch).await;
+    let location = text(&stop["stop_reason"]["location"]).to_string();
+    // The table is still unread when the process dies; its line is read then.
+    release.send(()).unwrap();
+    let died = cont(state).await;
+    assert_eq!(died["stop_reason"]["kind"], "signaled", "{died}");
+    let faults = ir_faults(state).await;
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    let filled = text(&faults[0]["location"]);
+    assert!(
+        filled.starts_with(&format!("{location} (")) && filled.ends_with("segv.c:3)"),
+        "the IR fault record has its line: {faults:?}"
+    );
+}
+
+/// #892 (#895 testing): a pending fault line is read with its own target's module,
+/// never the active one's: with another target active, the fault's location is kept,
+/// and gets its line, not null.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_line_is_filled_from_its_own_target() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, cwd) = segv_with_debug_file("debug-892-fault-other");
+    let state = &state;
+    let launch = json!({ "binary": "linked", "cwd": cwd });
+    let release = hold_lines(1000);
+    let (a_pid, a) = fault_with_lines_held(state, launch).await;
+    let location = text(&a["stop_reason"]["location"]).to_string();
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    // Attached while A's table is still unread: the fill at the end of the call runs
+    // with the second target active.
+    release.send(()).unwrap();
+    let attached = call_tool("attach", json!({ "pid": child.id() }), state).await;
+    let checked = async {
+        attached.expect("attach the second target");
+        let faults = ir_faults(state).await;
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert!(
+            text(&faults[0]["location"]).starts_with(&location),
+            "kept, never replaced: {faults:?}"
+        );
+        // The line table is read (backtrace waits for it), then filled at the end of
+        // a call while the other target is active.
+        tool(state, "select_target", json!({ "pid": a_pid })).await;
+        let bt = tool(state, "backtrace", json!({})).await;
+        assert!(text(&bt["frames"][0]).contains("segv.c:3"), "{bt}");
+        tool(state, "select_target", json!({ "pid": child.id() })).await;
+        let faults = ir_faults(state).await;
+        let filled = text(&faults[0]["location"]);
+        assert!(
+            filled.starts_with(&format!("{location} (")) && filled.ends_with("segv.c:3)"),
+            "the IR fault record has its line: {faults:?}"
+        );
+    };
+    checked.await;
+    let _ = call_tool("reset", json!({}), state).await;
+    let _ = child.kill();
+    let _ = child.wait();
 }
