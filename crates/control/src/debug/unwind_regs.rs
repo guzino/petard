@@ -247,7 +247,7 @@ pub(super) fn step_regs(
                 next[5] = recover(5, edi);
             }
             next[RSP] = Some(cfa);
-            let far = super::unwind::far_call_eip(ra, rule.word, compat);
+            let far = super::unwind::far_call_eip(resolver, ra, rule.word, compat);
             let ra = far.unwrap_or(ra);
             next[RIP] = Some(ra);
             // Without a usable rbp rule keep the old behaviour: rbp unchanged.
@@ -303,7 +303,7 @@ pub(super) fn step_regs(
             ) {
                 (Some(ra), Some(saved)) => {
                     // Where this frame saved rbx or r12-r15, if it did, is unknown.
-                    let far = super::unwind::far_call_eip(ra, word, compat);
+                    let far = super::unwind::far_call_eip(resolver, ra, word, compat);
                     let how = if far.is_some() {
                         super::unwind::FAR_CALL
                     } else if super::unwind::frame_pointer_verified(

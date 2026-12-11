@@ -660,3 +660,62 @@ async fn m32_force_return_of_an_unknown_return_type_says_so() {
     let end = cont_to_exit(&state).await;
     assert_eq!(end["stop_reason"]["exit_code"], 178, "{end}");
 }
+
+/// #902: a JIT page mapped at 0x23_0040_1000 near-calls `target_fn`. Its return
+/// address 0x23_0040_1006 has 0x23 as its high dword, but it is executable: a near return,
+/// not a far call to EIP 0x401006 (which is `.text` in this `-no-pie` binary).
+const JIT_23_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <sys/mman.h>
+#include <string.h>
+__attribute__((noinline)) int target_fn(int x) { __asm__ volatile("" ::: "memory"); return x + 1; }
+typedef int (*tramp_t)(int, int (*)(int));
+int main(void) {
+    /* push rbp; mov rbp,rsp; call *rsi; pop rbp; ret */
+    static const unsigned char code[] = {0x55, 0x48, 0x89, 0xe5, 0xff, 0xd6, 0x5d, 0xc3};
+    unsigned char *p = mmap((void *)0x2300401000UL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (p == MAP_FAILED) return 99;
+    memcpy(p, code, sizeof code);
+    return ((tramp_t)p)(41, target_fn) == 42 ? 7 : 1;
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn near_return_into_code_mapped_at_0x23_is_no_far_call() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = build(
+        "debug-902-jit23",
+        "jit.c",
+        JIT_23_FIXTURE,
+        &["-O2", "-g", "-no-pie", "-o", "jit"],
+    );
+    let root = base.join("workspace").join("projects").join("p1");
+    let state = registered_state(&base, &root).await;
+    let ret = 0x23_0040_1006_u64;
+    for op in ["step_out", "force_return"] {
+        tool(
+            &state,
+            "launch",
+            json!({ "binary": "jit", "breakpoints": "none" }),
+        )
+        .await;
+        stop_at(&state, json!("target_fn"), false).await;
+        let bt = tool(&state, "backtrace", json!({ "detail": true })).await;
+        let frames = bt["frames"].as_array().unwrap();
+        assert!(frames.len() >= 2, "{op}: {bt}");
+        assert_eq!(frames[1]["pc"], ret, "{op}: a near return: {bt}");
+        assert_eq!(frames[1]["unwound_by"], "cfi", "{op}: {bt}");
+        if op == "step_out" {
+            let out = tool(&state, "step_out", json!({})).await;
+            assert_eq!(out["operation"]["completed"], true, "{out}");
+        } else {
+            let out = tool(&state, "force_return", json!({ "value": 42 })).await;
+            assert_eq!(out["exact"], true, "{out}");
+        }
+        let regs = tool(&state, "get_regs", json!({})).await;
+        assert_eq!(regs["regs"]["rip"], ret, "{op}: {regs}");
+        let end = cont_to_exit(&state).await;
+        assert_eq!(end["stop_reason"]["exit_code"], 7, "{op}: {end}");
+    }
+    tool(&state, "reset", json!({})).await;
+}

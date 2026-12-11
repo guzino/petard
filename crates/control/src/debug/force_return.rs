@@ -511,7 +511,7 @@ fn plan_frame_pop(
             ));
         }
         let word_read = if how == "cfi" { 8 } else { word };
-        if super::unwind::far_call_eip(ra, word_read, compat).is_some() {
+        if super::unwind::far_call_eip(resolver, ra, word_read, compat).is_some() {
             return Err(format!(
                 "frame {depth} ({name}) was entered by a far call from 32-bit code (lcall): \
                  force_return pops near frames only (force cannot override this)"

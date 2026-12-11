@@ -2006,11 +2006,17 @@ impl SymbolCache {
         extend_to_image_end(&mut modules);
         // Main program first so bare names resolve there before libc.
         modules.sort_by_key(|m| !m.is_main);
+        let executable = regions
+            .iter()
+            .filter(|r| r.perms.as_bytes().get(2) == Some(&b'x'))
+            .map(|r| (r.start, r.end))
+            .collect();
         Resolver {
             modules,
             main_missing,
             unloadable,
             perf_map: self.perf_map(pid, via),
+            executable: Some(executable),
         }
     }
 }
@@ -2746,9 +2752,19 @@ pub struct Resolver {
     /// Mapped files whose ELF could not be loaded: (path, why).
     unloadable: Vec<(String, String)>,
     perf_map: Option<PerfMap>,
+    /// The target's executable mappings `[start, end)` when the resolver was built from
+    /// them; `None` for one built otherwise (#902).
+    executable: Option<Vec<(u64, u64)>>,
 }
 
 impl Resolver {
+    /// Whether `addr` is in an executable mapping; `None` when the mappings are unknown.
+    pub fn executable(&self, addr: u64) -> Option<bool> {
+        self.executable
+            .as_ref()
+            .map(|r| r.iter().any(|&(start, end)| addr >= start && addr < end))
+    }
+
     fn module_at(&self, addr: u64) -> Option<&Module> {
         self.modules
             .iter()
@@ -2780,6 +2796,7 @@ impl Resolver {
             main_missing: None,
             unloadable: Vec::new(),
             perf_map: None,
+            executable: None,
         })
     }
 
@@ -4550,6 +4567,7 @@ int main(int argc, char **) {
                 main_missing: None,
                 unloadable: Vec::new(),
                 perf_map: None,
+                executable: None,
             };
             let at = |q: &str| {
                 r.resolve_str(q)
@@ -4638,6 +4656,7 @@ int main(int argc, char **) {
                 main_missing: None,
                 unloadable: Vec::new(),
                 perf_map: None,
+                executable: None,
             }
         };
         let cpp = build("g++", "twins", &["a.cpp", "b.cpp"]);
@@ -4750,6 +4769,7 @@ int main(int argc, char **) {
             main_missing: None,
             unloadable: Vec::new(),
             perf_map: None,
+            executable: None,
         }
     }
 
@@ -5274,6 +5294,7 @@ int main(int argc, char **) {
             main_missing: None,
             unloadable: Vec::new(),
             perf_map: Some(map),
+            executable: None,
         }
     }
 

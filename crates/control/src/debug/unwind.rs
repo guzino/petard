@@ -534,12 +534,22 @@ pub(super) fn frame_pointer_set_at(
     lookup: u64,
 ) -> Option<u64> {
     let (start, _) = resolver.function_bounds(lookup)?;
-    let mut b = [0u8; 16];
+    let mut b = [0u8; 40];
     b[..8].copy_from_slice(&read_u64(start)?.to_le_bytes());
-    b[8..].copy_from_slice(&read_u64(start + 8).unwrap_or(0).to_le_bytes());
+    for k in 1..5 {
+        let word = read_u64(start + 8 * k as u64).unwrap_or(0);
+        b[8 * k..8 * k + 8].copy_from_slice(&word.to_le_bytes());
+    }
     let mut i = 0;
     if b[..3] == [0xf3, 0x0f, 0x1e] && matches!(b[3], 0xfa | 0xfb) {
         i = 4;
+    } else if let Some((after, _)) = crate::disasm::go_stack_check(&b[..32], start) {
+        // Go: the stack check (`cmp rsp|r12,[r14+0x10]; jbe` to morestack) comes first,
+        // then `push rbp; mov rbp,rsp` (#902).
+        i = (after - start) as usize;
+        if i + 4 > b.len() {
+            return None;
+        }
     }
     if b[i] != 0x55 {
         return None;
@@ -566,10 +576,23 @@ pub(super) fn frame_pointer_verified(
 }
 
 /// A return address read as an 8-byte word in 64-bit code that is a far-call slot from
-/// 32-bit code: EIP below CS 0x23 (#902). The 32-bit EIP when it is one.
-pub(super) fn far_call_eip(ra: u64, word: u64, compat: bool) -> Option<u64> {
-    (word == 8 && !compat && ra >> 32 == USER32_CS && ra & 0xffff_ffff >= 0x1000)
-        .then_some(ra & 0xffff_ffff)
+/// 32-bit code: EIP below CS 0x23 (#902). The 32-bit EIP when it is one: only when the
+/// whole word is not executable and the EIP is, so a near return into code mapped at
+/// 0x23_xxxx_xxxx (a JIT page) stays a near return.
+pub(super) fn far_call_eip(
+    resolver: &crate::symbols::Resolver,
+    ra: u64,
+    word: u64,
+    compat: bool,
+) -> Option<u64> {
+    let eip = ra & 0xffff_ffff;
+    (word == 8
+        && !compat
+        && ra >> 32 == USER32_CS
+        && eip >= 0x1000
+        && resolver.executable(ra) == Some(false)
+        && resolver.executable(eip) == Some(true))
+    .then_some(eip)
 }
 
 /// [`unwind_step`] with the `.eh_frame` rule at an address from `rule_at`: a caller
@@ -604,7 +627,7 @@ pub(super) fn unwind_step_with(
                 .rbp_offset
                 .and_then(|o| read(cfa.wrapping_add_signed(o)))
                 .unwrap_or(bp);
-            if let Some(eip) = far_call_eip(ra, rule.word, compat) {
+            if let Some(eip) = far_call_eip(resolver, ra, rule.word, compat) {
                 return Ok((eip, cfa, saved_bp, FAR_CALL));
             }
             Ok((ra, cfa, saved_bp, "cfi"))
@@ -626,7 +649,7 @@ pub(super) fn unwind_step_with(
             ) {
                 (Some(ra), Some(saved)) => {
                     let cfa = bp.wrapping_add(2 * word);
-                    if let Some(eip) = far_call_eip(ra, word, compat) {
+                    if let Some(eip) = far_call_eip(resolver, ra, word, compat) {
                         return Ok((eip, cfa, saved, FAR_CALL));
                     }
                     let how = if frame_pointer_verified(resolver, read_u64, lookup) {
