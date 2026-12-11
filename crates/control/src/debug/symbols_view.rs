@@ -131,6 +131,14 @@ impl DebugSession {
         regions: &[memory::MemRegion],
         resolver: &Resolver,
     ) -> Result<memory::classify::AddrClass> {
+        let threads = self.classify_threads(resolver)?;
+        Ok(threads.classify(addr, regions, resolver))
+    }
+
+    /// The traced threads' stacks, TCBs and TLS, read once: a caller classifying many
+    /// addresses (`thread_census`, #830) reads every thread's registers once, not once per
+    /// address.
+    pub(super) fn classify_threads(&self, resolver: &Resolver) -> Result<ClassifyThreads> {
         let slot = self.active_slot()?;
         let via = slot.mem_task();
         let stacks: Vec<memory::classify::ThreadStack> = slot
@@ -151,18 +159,12 @@ impl DebugSession {
                 })
             })
             .collect();
-        let threads = memory::classify::Threads {
-            stacks: &stacks,
+        Ok(ClassifyThreads {
+            stacks,
             stack_cap: stack_rlimit(via.as_raw()).unwrap_or(memory::classify::DEFAULT_STACK_CAP),
             tcb_size: tcb_size(via, resolver),
             main: slot.pid.as_raw(),
-        };
-        Ok(memory::classify::classify(
-            addr,
-            regions,
-            Some(resolver),
-            &threads,
-        ))
+        })
     }
 
     /// `disassemble` (#311): decode `count` instructions from `addr`, or every instruction in
@@ -350,6 +352,31 @@ impl DebugSession {
 }
 
 /// Soft `RLIMIT_STACK` of `pid` in bytes, from `/proc/<pid>/limits`; `None` if unlimited.
+/// [`DebugSession::classify_threads`]: the threads an address is classified against.
+pub(super) struct ClassifyThreads {
+    stacks: Vec<memory::classify::ThreadStack>,
+    stack_cap: u64,
+    tcb_size: u64,
+    main: i32,
+}
+
+impl ClassifyThreads {
+    pub(super) fn classify(
+        &self,
+        addr: u64,
+        regions: &[memory::MemRegion],
+        resolver: &Resolver,
+    ) -> memory::classify::AddrClass {
+        let threads = memory::classify::Threads {
+            stacks: &self.stacks,
+            stack_cap: self.stack_cap,
+            tcb_size: self.tcb_size,
+            main: self.main,
+        };
+        memory::classify::classify(addr, regions, Some(resolver), &threads)
+    }
+}
+
 fn stack_rlimit(pid: i32) -> Option<u64> {
     let limits = fs::read_to_string(format!("/proc/{pid}/limits")).ok()?;
     let line = limits.lines().find(|l| l.starts_with("Max stack size"))?;

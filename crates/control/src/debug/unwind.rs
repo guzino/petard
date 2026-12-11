@@ -446,9 +446,32 @@ pub(super) fn unwind_step(
     sp: u64,
     bp: u64,
 ) -> std::result::Result<(u64, u64, u64, &'static str), &'static str> {
+    unwind_step_with(
+        resolver,
+        &|at| resolver.frame_rule(at),
+        read_u64,
+        depth,
+        pc,
+        sp,
+        bp,
+    )
+}
+
+/// [`unwind_step`] with the `.eh_frame` rule at an address from `rule_at`: a caller
+/// unwinding many threads through the same code caches it (`thread_census`, #830), as
+/// each lookup scans `.eh_frame`.
+pub(super) fn unwind_step_with(
+    resolver: &crate::symbols::Resolver,
+    rule_at: &dyn Fn(u64) -> Option<crate::symbols::FrameRule>,
+    read_u64: &dyn Fn(u64) -> Option<u64>,
+    depth: usize,
+    pc: u64,
+    sp: u64,
+    bp: u64,
+) -> std::result::Result<(u64, u64, u64, &'static str), &'static str> {
     // A return address points after the call; look up the call itself.
     let lookup = if depth == 0 { pc } else { pc.saturating_sub(1) };
-    match resolver.frame_rule(lookup) {
+    match rule_at(lookup) {
         Some(rule) => {
             let base = match rule.cfa_reg {
                 CfaReg::Rsp => sp,
