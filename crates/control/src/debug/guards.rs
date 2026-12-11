@@ -193,6 +193,19 @@ fn petard_touched(pid: i32, page: u64) -> bool {
         .any(|&(tid, p)| p == page && writes_into(tid, pid))
 }
 
+/// Whether thread `tid` catches SIGTRAP: bit 5 (signal 5) of `SigCgt` in its status.
+/// Unreadable counts as not caught.
+fn catches_sigtrap(tid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{tid}/status"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("SigCgt:"))
+                .and_then(|m| u64::from_str_radix(m.trim(), 16).ok())
+        })
+        .is_some_and(|mask| mask & (1 << (libc::SIGTRAP - 1)) != 0)
+}
+
 /// Who wrote a guarded page since Petard planted int3 there (#880).
 enum PageWriter {
     /// Petard alone, proven: its int3 can be taken out.
@@ -777,8 +790,9 @@ impl DebugSession {
                     true,
                     format!(
                         "{lead}; {evidence}: its 0xCC is taken for the program's own and left. \
-                         A trap there is the program's: reported as a SIGTRAP signal stop and \
-                         delivered to it (its handler, or its default action)"
+                         A trap there is the program's if it catches SIGTRAP: reported as a \
+                         SIGTRAP signal stop and delivered to its handler; if not, it is taken \
+                         as this breakpoint and stepped over"
                     ),
                 )
             }
@@ -1003,24 +1017,41 @@ impl DebugSession {
     /// A trap at `addr` of `pid` where a disabled breakpoint's site was left as the
     /// program has it (#880): the breakpoint and what the trap is. Noted for the stop's
     /// `breakpoint_disabled`.
-    pub(super) fn left_site_hit(&mut self, pid: i32, addr: u64) -> Option<(u64, LeftSite)> {
+    pub(super) fn left_site_hit(
+        &mut self,
+        pid: i32,
+        tid: i32,
+        addr: u64,
+    ) -> Option<(u64, LeftSite)> {
         let slot = self.targets.get(&pid)?;
-        let (id, kind) = slot
+        let (id, mut kind) = slot
             .breakpoints
             .values()
             .filter(|bp| bp.addr == addr && bp.original.is_some())
             .filter_map(|bp| Some((bp.id, *self.guards.left.get(&(pid, bp.id))?)))
             .min()?;
+        // The same bytes rewritten may also be a copy of the page with Petard's int3 in
+        // it (code that copies a function onto itself): a SIGTRAP the program does not
+        // catch would kill a program that runs fine natively. Only a program that
+        // catches SIGTRAP gets it; otherwise the trap is stepped over (#880).
+        let caught = kind == LeftSite::Program && catches_sigtrap(tid);
         let why = match kind {
             LeftSite::StepOver => {
                 "hit at a disabled site: the int3 left there may be Petard's, so the trap is \
                  taken as this breakpoint and stepped over with the original byte; the site \
                  keeps its 0xCC"
             }
+            LeftSite::Program if caught => {
+                "trap at a disabled site whose 0xCC the program wrote itself, and the program \
+                 catches SIGTRAP: the program's own int3, so its SIGTRAP is delivered to it \
+                 (not a hit of this breakpoint); the site keeps its 0xCC"
+            }
             LeftSite::Program => {
-                "trap at a disabled site whose 0xCC the program wrote itself: the program's \
-                 own int3, so its SIGTRAP is delivered to it (not a hit of this breakpoint); \
-                 the site keeps its 0xCC"
+                kind = LeftSite::StepOver;
+                "hit at a disabled site whose 0xCC may be the program's own (it rewrote the \
+                 page with the bytes there), but no SIGTRAP handler is installed: the trap \
+                 is taken as this breakpoint and stepped over with the original byte, so a \
+                 copy of Petard's int3 does not kill the program; the site keeps its 0xCC"
             }
         };
         self.guards

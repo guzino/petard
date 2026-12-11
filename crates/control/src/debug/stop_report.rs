@@ -558,12 +558,12 @@ impl DebugSession {
                         // A disabled site left with its 0xCC and Petard's record of the
                         // byte (#880): its trap is still this breakpoint's, never resumed
                         // one byte into the instruction, unless the program wrote that
-                        // 0xCC itself: then the trap is the program's, and its SIGTRAP
-                        // goes to it, as its own int3 would raise it.
+                        // 0xCC itself and catches SIGTRAP: then the trap is the program's,
+                        // and its SIGTRAP goes to it, as its own int3 would raise it.
                         let left = match self.active_slot() {
                             Ok(slot) if slot.software_ids_at(hit_addr).is_empty() => {
                                 let pid = slot.pid.as_raw();
-                                self.left_site_hit(pid, hit_addr)
+                                self.left_site_hit(pid, tid, hit_addr)
                             }
                             _ => None,
                         };

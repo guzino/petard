@@ -978,7 +978,10 @@ async fn memory_guards_check_every_human_guard_and_name_the_skipped() {
 /// checkpoint 3. `clobber_trap`: the same with a SIGTRAP handler, and `guarded_fn2` is
 /// called after checkpoint 2: its 0xCC traps into the handler, which jumps out; exit 0
 /// when it ran and the site still held 0xCC. `loop`: 200 calls of `hot`, then checkpoint
-/// 2; `hotloop`: 200 calls of `guarded_fn`, then checkpoint 2. `nowrite` / `otherwrite`:
+/// 2; `hotloop`: 200 calls of `guarded_fn`, then checkpoint 2. `copyback`: no handler;
+/// after `make_rwx` the program writes `guarded_fn2`'s first byte back as it reads it
+/// (Petard's 0xCC), checkpoint 2, calls `guarded_fn2(3)`, checkpoint 3; exit 0 when
+/// the call returned its result. `nowrite` / `otherwrite`:
 /// `make_rwx` (and a write elsewhere on the page), checkpoint 2, two calls of
 /// `guarded_fn`, the site's byte into `g_byte`, checkpoint 3.
 const REPLANT_FIXTURE: &str = r#"#define _GNU_SOURCE
@@ -1035,6 +1038,16 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 200; i++) hot(i);
         checkpoint(2);
         return 0;
+    }
+    if (!strcmp(mode, "copyback")) {
+        make_rwx();
+        volatile unsigned char *p = (volatile unsigned char *)guarded_fn2;
+        p[0] = p[0];
+        checkpoint(2);
+        g_x = 0;
+        int r = guarded_fn2(3);
+        checkpoint(3);
+        return r == 6 ? 0 : 5;
     }
     if (!strcmp(mode, "hotloop")) {
         for (int i = 0; i < 200; i++) guarded_fn(i);
@@ -1429,6 +1442,34 @@ async fn memory_guards_deliver_the_trap_of_the_programs_own_int3() {
         );
         let _ = call_tool("reset", json!({}), &state).await;
     }
+}
+
+// #880: the same bytes rewritten, site included, may be a copy of the page with Petard's
+// int3 in it (code copying a function onto itself), not a 0xCC of the program's own. With
+// no SIGTRAP handler installed, delivering the SIGTRAP would kill a program that runs
+// fine natively: the trap is taken as the breakpoint and stepped over with the original
+// byte, and the program completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_guards_step_over_a_copied_int3_without_a_sigtrap_handler() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, pid, _, f2) = replant_at_1("debug-guards-880-copyback", "copyback").await;
+    let bp2 = tool(&state, "set_breakpoint", json!({ "addr": "guarded_fn2" })).await;
+    stop_at(&state, 2).await;
+    let hit = cont(&state).await;
+    let reason = &hit["stop_reason"];
+    assert_eq!(reason["kind"], "breakpoint", "{hit}");
+    assert_eq!(reason["breakpoint_id"], bp2["id"], "{hit}");
+    let noted = reason["breakpoint_disabled"].as_array().is_some_and(|a| {
+        a.iter()
+            .any(|r| r["id"] == bp2["id"] && text(&r["why"]).contains("no SIGTRAP handler"))
+    });
+    assert!(noted, "{hit}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["regs"]["rip"].as_u64(), Some(f2), "{regs}");
+    stop_at(&state, 3).await;
+    assert_eq!(raw_target_bytes(pid, f2, 1).unwrap()[0], 0xCC);
+    assert_eq!(exit_code(&state).await, 0);
+    let _ = call_tool("reset", json!({}), &state).await;
 }
 
 // #880: a breakpoint hit again and again inside a guarded page costs no soft-dirty clear
