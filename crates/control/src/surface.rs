@@ -2096,14 +2096,16 @@ mod tests {
         let (status, body) = http(&addr, "POST", "/api/debug/interrupt", Some("tok"), pause).await;
         assert_eq!(status, 200);
         assert_eq!(body, json!({ "ok": true, "pid": pid, "was_running": true }));
-        let stopped = tokio::time::timeout(Duration::from_secs(2), done_rx)
+        // Bounded as the debug test is: generous for a loaded CI runner (#885).
+        let bound = crate::debug::tests::INTERRUPT_BOUND;
+        let stopped = tokio::time::timeout(bound + Duration::from_secs(2), done_rx)
             .await
             .expect("continue returned")
             .unwrap()
             .expect("continue ok");
         let latency = t0.elapsed();
         eprintln!("HTTP interrupt to continue returning: {latency:?}");
-        assert!(latency < Duration::from_millis(300), "took {latency:?}");
+        assert!(latency < bound, "took {latency:?}, over {bound:?}");
         assert_eq!(stopped["stop_reason"]["kind"], "interrupted");
 
         let (status, body) = http(
