@@ -857,8 +857,9 @@ impl DebugSession {
     ///   The same while `dirty_pages` is armed: the plant pass folded the bits into its
     ///   record before it cleared them (#878), so Petard's own int3 write, made before
     ///   or after the arm, does not count.
-    /// - `dirty_pages` armed (#869) since the copy: its arm cleared the bits. Set with no
-    ///   Petard write recorded since the arm, the program wrote the page.
+    /// - `dirty_pages` armed (#869) since the copy: its arm cleared the bits. Set (or set
+    ///   when a later plant pass folded them) with no Petard write recorded since the arm,
+    ///   the program wrote the page.
     ///
     /// Anything else cannot be told, and counts as the program's.
     fn page_writer(&self, pid: i32, via: Pid, addr: u64) -> PageWriter {
@@ -893,7 +894,10 @@ impl DebugSession {
         };
         let armed = memory::dirty::petard_wrote_page(pid, page);
         if let Some(wrote) = armed.filter(|_| !snap.soft_dirty_clean) {
-            return match (soft_dirty(), wrote) {
+            // A later plant pass may have folded and cleared the bits since the arm (#878):
+            // the bit is read as the kernel's and the fold's together.
+            let dirty = soft_dirty().map(|d| d || memory::dirty::folded_dirty(pid, page));
+            return match (dirty, wrote) {
                 (Some(true), false) => PageWriter::ProgramSite(
                     "the program wrote its page since the dirty_pages arm (soft-dirty, no Petard \
                      write recorded), with the bytes already there",

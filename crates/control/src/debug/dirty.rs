@@ -326,6 +326,7 @@ impl DebugSession {
         let mut compared = 0u64;
         let mut petard_only = 0u64;
         let mut petard_unknown = 0u64;
+        let mut fold_unread = 0u64;
         let mut now = vec![0u8; PAGE as usize];
         for r in regions.iter().filter(|r| writable(r)) {
             if !include_large && r.size > LARGE_REGION {
@@ -350,8 +351,9 @@ impl DebugSession {
             }
             let info = info_of(r);
             // What a clear by Petard after a plant wiped since the arm (#878).
-            let (folded, folded_flagged) = sd::folded_in(pid, r.start, end);
-            let flagged = info.is_some_and(|v| v.soft_dirty) || folded_flagged;
+            let kernel_flagged = info.is_some_and(|v| v.soft_dirty);
+            let folded = sd::folded_for(pid, &map_id(r), kernel_flagged, r.start, end);
+            let flagged = kernel_flagged || folded.flagged;
             let mut ranges = Vec::new();
             let read = if flagged {
                 sd::present_dirty_ranges(via.as_raw(), r.start, end, &mut ranges)
@@ -366,8 +368,18 @@ impl DebugSession {
                 }));
                 continue;
             }
-            if !folded.is_empty() {
-                ranges = sd::union_ranges(&ranges, &folded);
+            if !folded.ranges.is_empty() {
+                ranges = sd::union_ranges(&ranges, &folded.ranges);
+            }
+            // Bits cleared unread: every present page there may have been written, so
+            // none is taken for clean.
+            let mut unread = Vec::new();
+            for &(s, e) in &folded.unread {
+                let _ = sd::present_ranges(via.as_raw(), s, e, &mut unread);
+            }
+            if !unread.is_empty() {
+                fold_unread += unread.iter().map(|(s, e)| (e - s) / PAGE).sum::<u64>();
+                ranges = sd::union_ranges(&ranges, &unread);
             }
             if flagged {
                 // Only pages the copy shows changed are written; the others are new.
@@ -522,6 +534,10 @@ impl DebugSession {
             out["petard_unknown_pages"] = petard_unknown.into();
             out["petard_unknown_note"] = "pages Petard wrote whose other writer cannot be told (no copy from before Petard's first write or from the arm, or unreadable now): kept as also_petard, which may be Petard alone".into();
         }
+        if fold_unread > 0 {
+            out["fold_unread_pages"] = fold_unread.into();
+            out["fold_unread_note"] = "present pages whose soft-dirty bits Petard cleared after a breakpoint plant without reading them (past the pagemap method's 16 GiB cap): counted as written, as a write there cannot be told from none".into();
+        }
         if new_pages > 0 {
             out["new_or_grown_since_arm"] = new_rows.into();
             out["new_or_grown_pages"] = new_pages.into();
@@ -588,20 +604,21 @@ impl DebugSession {
         let (Ok(regions), Ok(vma_info)) = (memory::read_regions(via), sd::vma_info(via)) else {
             return false;
         };
-        let mut ranges = Vec::new();
-        let mut flagged = Vec::new();
-        // Every user mapping, not only writable ones: one may be made writable later.
+        let mut maps = Vec::new();
+        // Every user mapping, not only writable ones (one may be made writable later),
+        // and large ones too, whether or not the arm scans them: a large mapping may
+        // shrink below the cap before a report (#878).
         for r in regions.iter().filter(|r| r.start < 1 << 47) {
-            if !arm.include_large && r.size > LARGE_REGION {
-                continue;
-            }
             let mut end = r.end;
+            let mut unread = None;
             if arm.method == Method::Pagemap && r.size > PAGEMAP_SCAN_CAP {
+                // Past the cap the bits are cleared unread: marked so ([`sd::FoldedMap`]).
                 end = r.start + PAGEMAP_SCAN_CAP;
+                unread = Some((end, r.end));
             }
             let whole = vma_info.iter().any(|v| v.start == r.start && v.soft_dirty);
+            let mut ranges = Vec::new();
             let read = if whole {
-                flagged.push((r.start, r.end));
                 sd::present_dirty_ranges(via, r.start, end, &mut ranges)
             } else {
                 sd::dirty_ranges(via, r.start, end, arm.method, &mut ranges)
@@ -609,9 +626,26 @@ impl DebugSession {
             if read.is_err() {
                 return false;
             }
+            maps.push(sd::FoldedMap {
+                id: map_id(r),
+                flagged: whole,
+                ranges,
+                unread,
+            });
         }
-        sd::fold_soft_dirty(tgid, &ranges, &flagged);
+        sd::fold_soft_dirty(tgid, maps);
         true
+    }
+}
+
+/// The identity of mapping `r`, which a folded entry must match ([`sd::MapId`]).
+fn map_id(r: &memory::MemRegion) -> sd::MapId {
+    sd::MapId {
+        start: r.start,
+        end: r.end,
+        dev: r.dev.clone(),
+        inode: r.inode,
+        offset: r.offset,
     }
 }
 
