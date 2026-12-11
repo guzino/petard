@@ -834,11 +834,13 @@ fn first_pc_outside_libc(
             && resolver.locate(pc).is_some_and(|l| l.symbol.is_some())
     };
     let (mut pc, mut sp, mut bp) = (regs.rip, regs.rsp, regs.rbp);
+    let compat = regs.cs == super::unwind::USER32_CS;
     for depth in 0..EVENT_CALLER_MAX_FRAMES {
         if !in_libc(pc) {
             return is_code(pc).then_some(pc);
         }
-        let (ra, new_sp, new_bp, _) = unwind_step(resolver, &read_u64, depth, pc, sp, bp).ok()?;
+        let (ra, new_sp, new_bp, _) =
+            unwind_step(resolver, &read_u64, depth, pc, sp, bp, compat).ok()?;
         if ra < 0x1000 || new_sp <= sp {
             return None;
         }

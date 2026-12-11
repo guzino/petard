@@ -540,6 +540,7 @@ fn census_stack(tid: i32, walk: &mut Walk<'_>, shadow: &BTreeMap<u64, u8>, frame
     let read_u64 = |addr: u64| read_u64_unpatched(t, shadow, addr);
     let resolver = walk.resolver;
     let (mut pc, mut sp, mut bp) = (regs.rip, regs.rsp, regs.rbp);
+    let compat = regs.cs == super::unwind::USER32_CS;
     for depth in 0..MAX_FRAMES {
         if depth >= frames && stack.at.is_some() {
             break;
@@ -566,9 +567,9 @@ fn census_stack(tid: i32, walk: &mut Walk<'_>, shadow: &BTreeMap<u64, u8>, frame
                 .entry(at)
                 .or_insert_with(|| resolver.frame_rule(at))
         };
-        let Ok((ra, new_sp, new_bp, _)) =
-            super::unwind::unwind_step_with(resolver, &rule_at, &read_u64, depth, pc, sp, bp)
-        else {
+        let Ok((ra, new_sp, new_bp, _)) = super::unwind::unwind_step_with(
+            resolver, &rule_at, &read_u64, depth, pc, sp, bp, compat,
+        ) else {
             break;
         };
         if ra < 0x1000 || new_sp <= sp {

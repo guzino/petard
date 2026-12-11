@@ -200,15 +200,20 @@ fn delivered_signal(deliveries: &[crate::signals::Delivery], frame: &FrameRegs) 
         .map(|d| d.signo)
 }
 
-/// One step from `cur` (frame `depth`) to its caller, or why the walk ends.
+/// One step from `cur` (frame `depth`) to its caller, or why the walk ends. `compat`:
+/// the thread runs 32-bit code (`unwind::runs_32_bit`), so frames without CFI have
+/// 4-byte stack words (#899).
 pub(super) fn step_regs(
     resolver: &crate::symbols::Resolver,
     read_u64: &dyn Fn(u64) -> Option<u64>,
     depth: usize,
     cur: &FrameRegs,
+    compat: bool,
 ) -> std::result::Result<FrameRegs, &'static str> {
+    use super::unwind::{fallback_word, read_word};
     use crate::symbols::SavedRule;
     let (pc, sp) = (cur.pc(), cur.sp());
+    let word = fallback_word(resolver, cur.lookup(), compat);
     // A signal frame: the trampoline the handler returns to, on the kernel's frame.
     if is_sigreturn_trampoline(resolver, read_u64, pc) {
         return signal_frame(read_u64, sp).ok_or("unreadable_frame");
@@ -223,16 +228,23 @@ pub(super) fn step_regs(
             .ok_or("unreadable_frame")?;
             let cfa = base.wrapping_add_signed(rule.cfa_offset);
             let off = rule.ra_offset.ok_or("outermost_frame")?;
-            let ra = read_u64(cfa.wrapping_add_signed(off)).ok_or("unreadable_frame")?;
+            let read = |at: u64| read_word(read_u64, at, rule.word);
+            let ra = read(cfa.wrapping_add_signed(off)).ok_or("unreadable_frame")?;
+            let recover = |n: usize, saved: SavedRule| match saved {
+                SavedRule::Unchanged => cur.regs[n],
+                SavedRule::At(o) => read(cfa.wrapping_add_signed(o)),
+                SavedRule::CfaPlus(o) => Some(cfa.wrapping_add_signed(o)),
+                SavedRule::InRegister(r) => cur.regs.get(r as usize).copied().flatten(),
+                SavedRule::Unknown(_) => None,
+            };
             for (i, saved) in rule.saved.iter().enumerate() {
                 let n = CALLEE_DWARF[i];
-                next[n] = match *saved {
-                    SavedRule::Unchanged => cur.regs[n],
-                    SavedRule::At(o) => read_u64(cfa.wrapping_add_signed(o)),
-                    SavedRule::CfaPlus(o) => Some(cfa.wrapping_add_signed(o)),
-                    SavedRule::InRegister(r) => cur.regs.get(r as usize).copied().flatten(),
-                    SavedRule::Unknown(_) => None,
-                };
+                next[n] = recover(n, *saved);
+            }
+            // i386 code preserves esi and edi too: rsi and rdi in the 64-bit view.
+            if let Some([esi, edi]) = rule.esi_edi {
+                next[4] = recover(4, esi);
+                next[5] = recover(5, edi);
             }
             next[RSP] = Some(cfa);
             next[RIP] = Some(ra);
@@ -240,7 +252,7 @@ pub(super) fn step_regs(
             if next[6].is_none() {
                 next[6] = rule
                     .rbp_offset
-                    .and_then(|o| read_u64(cfa.wrapping_add_signed(o)))
+                    .and_then(|o| read(cfa.wrapping_add_signed(o)))
                     .or(cur.regs[6]);
             }
             Ok(FrameRegs {
@@ -263,9 +275,9 @@ pub(super) fn step_regs(
             for n in CALLEE_DWARF {
                 next[n] = cur.regs[n];
             }
-            let ra = read_u64(sp).ok_or("unreadable_frame")?;
+            let ra = read_word(read_u64, sp, word).ok_or("unreadable_frame")?;
             next[RIP] = Some(ra);
-            next[RSP] = Some(sp.wrapping_add(8));
+            next[RSP] = Some(sp.wrapping_add(word));
             Ok(FrameRegs {
                 exact_pc: is_sigreturn_trampoline(resolver, read_u64, ra),
                 regs: next,
@@ -279,11 +291,14 @@ pub(super) fn step_regs(
         }
         None if cur.bp() != 0 && cur.bp() > sp.saturating_sub(1) => {
             let bp = cur.bp();
-            match (read_u64(bp.wrapping_add(8)), read_u64(bp)) {
+            match (
+                read_word(read_u64, bp.wrapping_add(word), word),
+                read_word(read_u64, bp, word),
+            ) {
                 (Some(ra), Some(saved)) => {
                     // Where this frame saved rbx or r12-r15, if it did, is unknown.
                     next[RIP] = Some(ra);
-                    next[RSP] = Some(bp.wrapping_add(16));
+                    next[RSP] = Some(bp.wrapping_add(2 * word));
                     next[6] = Some(saved);
                     Ok(FrameRegs {
                         exact_pc: is_sigreturn_trampoline(resolver, read_u64, ra),
@@ -315,10 +330,11 @@ pub(super) fn unwind_frames(
     deliveries: &[crate::signals::Delivery],
 ) -> (Vec<FrameRegs>, Option<&'static str>) {
     let mut frames = vec![FrameRegs::innermost(regs)];
+    let compat = super::unwind::runs_32_bit(regs);
     let mut end = None;
     for depth in 0..upto {
         let cur = &frames[depth];
-        let next = match step_regs(resolver, read_u64, depth, cur) {
+        let next = match step_regs(resolver, read_u64, depth, cur, compat) {
             Ok(n) => n,
             Err(why) => {
                 end = Some(why);

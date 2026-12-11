@@ -9,6 +9,11 @@
 //! (non-compacted) XSAVE area, whose size comes from CPUID 0xD.0 `ebx` and whose
 //! YMM_Hi128 component offset comes from CPUID 0xD.2 `ebx`. AVX-512 state (opmask,
 //! ZMM_Hi256, Hi16_ZMM) is neither read nor written: this stops at AVX2.
+//!
+//! A 32-bit process's (`-m32`) `NT_PRFPREG` is the 108-byte i387 FSAVE area instead
+//! (#899): its FXSAVE area is read and written with `PTRACE_GETFPREGS` /
+//! `PTRACE_SETFPREGS`, which use the tracer's 64-bit layout for any tracee. 32-bit code
+//! has xmm0-7 only; xmm8-15 and ymm8-15 are refused for it.
 
 use super::*;
 use serde_json::{json, Map};
@@ -206,13 +211,48 @@ pub(super) fn xmm0_of(tid: Pid) -> Result<[u8; 16]> {
 }
 
 fn read_fxsave(tid: Pid) -> Result<Vec<u8>> {
+    read_fxsave_how(tid).map(|(buf, _)| buf)
+}
+
+/// The length of a 32-bit process's `NT_PRFPREG`: the i387 `user_i387_ia32_struct`.
+const I387_FSAVE_LEN: usize = 108;
+
+/// The FXSAVE area, and whether the thread is a 32-bit process's, read (and to be
+/// written) with `PTRACE_GETFPREGS` / `PTRACE_SETFPREGS` (#899).
+fn read_fxsave_how(tid: Pid) -> Result<(Vec<u8>, bool)> {
     let mut buf = vec![0u8; FXSAVE_LEN];
     let len = regset(libc::PTRACE_GETREGSET, tid, NT_PRFPREG, &mut buf)
         .map_err(|e| anyhow!("read the x87/SSE registers (NT_PRFPREG): {e}"))?;
-    if len != FXSAVE_LEN {
+    if len == FXSAVE_LEN {
+        return Ok((buf, false));
+    }
+    if len != I387_FSAVE_LEN {
         bail!("read the x87/SSE registers (NT_PRFPREG): {len} bytes, not {FXSAVE_LEN}");
     }
-    Ok(buf)
+    buf.fill(0);
+    fpregs(libc::PTRACE_GETFPREGS, tid, &mut buf).map_err(|e| {
+        anyhow!("read the x87/SSE registers of a 32-bit process (PTRACE_GETFPREGS): {e}")
+    })?;
+    Ok((buf, true))
+}
+
+/// `PTRACE_GETFPREGS` / `PTRACE_SETFPREGS`: the 512-byte FXSAVE area in the tracer's
+/// (64-bit) layout, whatever the tracee's.
+fn fpregs(op: libc::c_uint, tid: Pid, buf: &mut [u8]) -> Result<(), Errno> {
+    debug_assert_eq!(buf.len(), FXSAVE_LEN);
+    let ret = unsafe {
+        libc::ptrace(
+            op,
+            tid.as_raw(),
+            std::ptr::null_mut::<libc::c_void>(),
+            buf.as_mut_ptr() as *mut libc::c_void,
+        )
+    };
+    if ret == -1 {
+        Err(Errno::last())
+    } else {
+        Ok(())
+    }
 }
 
 /// The thread's XSAVE area, exactly as long as the kernel's regset (`PTRACE_SETREGSET`
@@ -644,32 +684,65 @@ pub(super) fn plan(given: &[(&String, &Value)]) -> Result<FpPlan> {
 
 /// The registers' state before an FP write, to put back if a later write fails.
 pub(super) struct FpUndo {
-    nt: usize,
+    /// The regset written; `None`: the FXSAVE area of a 32-bit process, by
+    /// `PTRACE_SETFPREGS`.
+    nt: Option<usize>,
     buf: Vec<u8>,
 }
 
 impl FpUndo {
     pub(super) fn restore(mut self, tid: Pid) -> Result<()> {
-        let nt = self.nt;
-        regset(libc::PTRACE_SETREGSET, tid, nt, &mut self.buf)
-            .map(drop)
-            .map_err(|e| anyhow!("restore the FP registers: {e}"))
+        match self.nt {
+            Some(nt) => regset(libc::PTRACE_SETREGSET, tid, nt, &mut self.buf).map(drop),
+            None => fpregs(libc::PTRACE_SETFPREGS, tid, &mut self.buf),
+        }
+        .map_err(|e| anyhow!("restore the FP registers: {e}"))
     }
+}
+
+/// xmm8-15 (and ymm8-15) exist only in 64-bit code: refuse them for a 32-bit process.
+fn check_i386_names(plan: &FpPlan) -> Result<()> {
+    let high_xmm = plan
+        .legacy
+        .iter()
+        .find(|(at, _)| *at >= XMM_OFF + 16 * 8 && *at < XMM_OFF + 16 * 16)
+        .map(|(at, _)| (at - XMM_OFF) / 16);
+    let high_ymm = plan.ymm_hi.iter().find(|(n, _)| *n >= 8).map(|(n, _)| *n);
+    if let Some(n) = high_ymm.or(high_xmm) {
+        let kind = if high_ymm.is_some() { "ymm" } else { "xmm" };
+        bail!(
+            "register {kind}{n}: a 32-bit process has {kind}0-{kind}7 only ({kind}8-{kind}15 \
+             exist in 64-bit code)"
+        );
+    }
+    Ok(())
 }
 
 /// Read-modify-write the thread's FP state with `plan`: `NT_PRFPREG` unless a ymm is
 /// written, then `NT_X86_XSTATE`. Checks that need the current state (mxcsr against
 /// `mxcsr_mask`, AVX being there) run before the one write.
 pub(super) fn write(tid: Pid, plan: &FpPlan) -> Result<FpUndo> {
+    let (before, i386) = read_fxsave_how(tid)?;
+    if i386 {
+        check_i386_names(plan)?;
+    }
     if plan.ymm_hi.is_empty() {
-        let before = read_fxsave(tid)?;
         let mut fx = before.clone();
         check_mxcsr(&fx, plan.mxcsr)?;
         apply(&mut fx, &plan.legacy);
+        if i386 {
+            fpregs(libc::PTRACE_SETFPREGS, tid, &mut fx).map_err(|e| {
+                anyhow!("write the x87/SSE registers of a 32-bit process (PTRACE_SETFPREGS): {e}")
+            })?;
+            return Ok(FpUndo {
+                nt: None,
+                buf: before,
+            });
+        }
         regset(libc::PTRACE_SETREGSET, tid, NT_PRFPREG, &mut fx)
             .map_err(|e| anyhow!("write the x87/SSE registers (NT_PRFPREG): {e}"))?;
         return Ok(FpUndo {
-            nt: NT_PRFPREG,
+            nt: Some(NT_PRFPREG),
             buf: before,
         });
     }
@@ -694,7 +767,7 @@ pub(super) fn write(tid: Pid, plan: &FpPlan) -> Result<FpUndo> {
     regset(libc::PTRACE_SETREGSET, tid, NT_X86_XSTATE, &mut xs)
         .map_err(|e| anyhow!("write the XSAVE area (NT_X86_XSTATE): {e}"))?;
     Ok(FpUndo {
-        nt: NT_X86_XSTATE,
+        nt: Some(NT_X86_XSTATE),
         buf: before,
     })
 }

@@ -90,9 +90,11 @@ impl DebugSession {
         let read_u64 = |addr: u64| read_u64_unpatched(via, &shadow, addr);
         let reg = |k: &str| regs.get(k).and_then(Value::as_u64).unwrap_or(0);
         let (mut pc, mut sp, mut bp) = (reg("rip"), reg("rsp"), reg("rbp"));
+        let compat = runs_32_bit(regs);
         let mut out = Vec::with_capacity(n);
         for depth in 0..n {
-            let Ok((ra, new_sp, new_bp, _)) = unwind_step(&resolver, &read_u64, depth, pc, sp, bp)
+            let Ok((ra, new_sp, new_bp, _)) =
+                unwind_step(&resolver, &read_u64, depth, pc, sp, bp, compat)
             else {
                 break;
             };
@@ -445,6 +447,7 @@ pub(super) fn unwind_step(
     pc: u64,
     sp: u64,
     bp: u64,
+    compat: bool,
 ) -> std::result::Result<(u64, u64, u64, &'static str), &'static str> {
     unwind_step_with(
         resolver,
@@ -454,12 +457,48 @@ pub(super) fn unwind_step(
         pc,
         sp,
         bp,
+        compat,
     )
+}
+
+/// The thread runs 32-bit code: its CS is the 32-bit user code segment (#899).
+pub(super) const USER32_CS: u64 = 0x23;
+
+/// Whether the registers (`get_user_regs` JSON) are of a thread running 32-bit code.
+pub(super) fn runs_32_bit(regs: &Value) -> bool {
+    regs.get("cs").and_then(Value::as_u64) == Some(USER32_CS)
+}
+
+/// One stack word at `addr`: 4 bytes in 32-bit code, 8 otherwise (#899). A 4-byte word
+/// in the stack's last 4 bytes is read as the high half of the 8 bytes before it.
+pub(super) fn read_word(
+    read_u64: &dyn Fn(u64) -> Option<u64>,
+    addr: u64,
+    word: u64,
+) -> Option<u64> {
+    if word == 8 {
+        return read_u64(addr);
+    }
+    read_u64(addr)
+        .map(|v| v & 0xffff_ffff)
+        .or_else(|| read_u64(addr.checked_sub(4)?).map(|v| v >> 32))
+}
+
+/// The stack word size of a frame at `pc` unwound without CFI: 4 in an ELF32 module or
+/// when the thread runs 32-bit code (`compat`, CS 0x23: a 64-bit ELF's `.code32` code),
+/// else 8.
+pub(super) fn fallback_word(resolver: &crate::symbols::Resolver, pc: u64, compat: bool) -> u64 {
+    if compat || resolver.is_elf32_at(pc) {
+        4
+    } else {
+        8
+    }
 }
 
 /// [`unwind_step`] with the `.eh_frame` rule at an address from `rule_at`: a caller
 /// unwinding many threads through the same code caches it (`thread_census`, #830), as
 /// each lookup scans `.eh_frame`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn unwind_step_with(
     resolver: &crate::symbols::Resolver,
     rule_at: &dyn Fn(u64) -> Option<crate::symbols::FrameRule>,
@@ -468,9 +507,11 @@ pub(super) fn unwind_step_with(
     pc: u64,
     sp: u64,
     bp: u64,
+    compat: bool,
 ) -> std::result::Result<(u64, u64, u64, &'static str), &'static str> {
     // A return address points after the call; look up the call itself.
     let lookup = if depth == 0 { pc } else { pc.saturating_sub(1) };
+    let word = fallback_word(resolver, lookup, compat);
     match rule_at(lookup) {
         Some(rule) => {
             let base = match rule.cfa_reg {
@@ -480,10 +521,11 @@ pub(super) fn unwind_step_with(
             let cfa = base.wrapping_add_signed(rule.cfa_offset);
             // No return-address rule: the outermost frame (e.g. _start).
             let off = rule.ra_offset.ok_or("outermost_frame")?;
-            let ra = read_u64(cfa.wrapping_add_signed(off)).ok_or("unreadable_frame")?;
+            let read = |at: u64| read_word(read_u64, at, rule.word);
+            let ra = read(cfa.wrapping_add_signed(off)).ok_or("unreadable_frame")?;
             let saved_bp = rule
                 .rbp_offset
-                .and_then(|o| read_u64(cfa.wrapping_add_signed(o)))
+                .and_then(|o| read(cfa.wrapping_add_signed(o)))
                 .unwrap_or(bp);
             Ok((ra, cfa, saved_bp, "cfi"))
         }
@@ -494,12 +536,17 @@ pub(super) fn unwind_step_with(
                 .function_bounds(pc)
                 .is_some_and(|(start, _)| at_entry_frame(read_u64, start, pc)) =>
         {
-            let ra = read_u64(sp).ok_or("unreadable_frame")?;
-            Ok((ra, sp.wrapping_add(8), bp, "entry"))
+            let ra = read_word(read_u64, sp, word).ok_or("unreadable_frame")?;
+            Ok((ra, sp.wrapping_add(word), bp, "entry"))
         }
         None if bp != 0 && bp > sp.saturating_sub(1) => {
-            match (read_u64(bp.wrapping_add(8)), read_u64(bp)) {
-                (Some(ra), Some(saved)) => Ok((ra, bp.wrapping_add(16), saved, "frame_pointer")),
+            match (
+                read_word(read_u64, bp.wrapping_add(word), word),
+                read_word(read_u64, bp, word),
+            ) {
+                (Some(ra), Some(saved)) => {
+                    Ok((ra, bp.wrapping_add(2 * word), saved, "frame_pointer"))
+                }
                 _ => Err("unreadable_frame"),
             }
         }

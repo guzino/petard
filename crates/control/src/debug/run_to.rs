@@ -64,10 +64,11 @@ impl DebugSession {
         let shadow = self.breakpoint_shadow();
         let read_u64 = |addr: u64| read_u64_unpatched(via, &shadow, addr);
         let (mut pc, mut sp, mut bp) = (regs.rip, regs.rsp, regs.rbp);
+        let compat = regs.cs == super::unwind::USER32_CS;
         let mut depth = 0;
         let (ret, caller_sp) = loop {
-            let (ra, new_sp, new_bp, _) = unwind_step(&resolver, &read_u64, depth, pc, sp, bp)
-                .map_err(|why| {
+            let (ra, new_sp, new_bp, _) =
+                unwind_step(&resolver, &read_u64, depth, pc, sp, bp, compat).map_err(|why| {
                     anyhow!("step_out: frame {depth} does not unwind ({why}); nothing was resumed")
                 })?;
             if ra < 0x1000 || new_sp <= sp {

@@ -61,8 +61,23 @@ impl DebugSession {
         let &(top_depth, top_pc, _, _) = pop.popped.last().expect("at least one popped frame");
         let mut warnings = Vec::new();
         let gave_int = req.rax.is_some() || req.rdx.is_some();
-        let (issue, float_width) =
-            return_type_issue(&resolver, top_pc, top_depth, gave_int, req.float.as_ref());
+        let i386 = super::unwind::fallback_word(
+            &resolver,
+            if top_depth == 0 {
+                top_pc
+            } else {
+                top_pc.saturating_sub(1)
+            },
+            super::unwind::runs_32_bit(&regs),
+        ) == 4;
+        let (issue, float_width) = return_type_issue(
+            &resolver,
+            top_pc,
+            top_depth,
+            gave_int,
+            req.float.as_ref(),
+            i386,
+        );
         match issue {
             Some(ReturnIssue::Unsafe(why)) => pop.unsafe_reasons.push(why),
             Some(ReturnIssue::Warn(why)) => warnings.push(why),
@@ -85,6 +100,12 @@ impl DebugSession {
         });
         for (name, v) in crate::symbols::CALLEE_SAVED.iter().zip(pop.callee) {
             new_regs[*name] = serde_json::json!(v);
+        }
+        // esi and edi, which i386 code preserves, when a popped frame saved them (#899).
+        for (name, v) in ["rsi", "rdi"].into_iter().zip(pop.esi_edi) {
+            if let Some(v) = v {
+                new_regs[name] = serde_json::json!(v);
+            }
         }
         if let Some(rax) = req.rax {
             new_regs["rax"] = serde_json::json!(rax);
@@ -175,6 +196,7 @@ impl DebugSession {
         for name in ["rip", "rsp", "rax", "rdx", "orig_rax"]
             .into_iter()
             .chain(crate::symbols::CALLEE_SAVED)
+            .chain(["rsi", "rdi"])
         {
             let (old, new) = (reg(name), after.get(name).and_then(Value::as_u64));
             if let Some(new) = new.filter(|&n| n != old) {
@@ -285,6 +307,9 @@ pub(super) struct FramePop {
     pub(super) callee: [u64; 6],
     /// Callee-saved registers recovered from the popped frames (not left as they were).
     pub(super) restored: Vec<&'static str>,
+    /// esi and edi as the caller sees them, when a popped i386 frame saved them (#899):
+    /// callee-saved in 32-bit code, held in rsi and rdi.
+    pub(super) esi_edi: [Option<u64>; 2],
     /// Each popped frame: depth, pc, sp and how its caller was found.
     popped: Vec<(usize, u64, u64, &'static str)>,
     /// Why the pop may leave the caller with wrong registers; empty when it is exact.
@@ -317,15 +342,18 @@ pub(super) fn at_entry_frame(read_u64: &dyn Fn(u64) -> Option<u64>, start: u64, 
 /// function's first instruction, or right after a Go stack check, pops exactly
 /// (`rip = [rsp]`, `rsp += 8`), and anything
 /// else falls back to the frame-pointer chain and is marked unsafe. Errors are frames
-/// that cannot be popped at all.
+/// that cannot be popped at all. In 32-bit code (an ELF32 module, or CS 0x23) stack
+/// words are 4 bytes and esi and edi are callee-saved too (#899).
 fn plan_frame_pop(
     resolver: &crate::symbols::Resolver,
     read_u64: &dyn Fn(u64) -> Option<u64>,
     regs: &Value,
     frame: usize,
 ) -> std::result::Result<FramePop, String> {
+    use super::unwind::{fallback_word, read_word};
     use crate::symbols::{dwarf_reg_name, SavedRule, CALLEE_SAVED};
     let reg = |k: &str| regs.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let compat = super::unwind::runs_32_bit(regs);
     let mut callee = CALLEE_SAVED.map(reg);
     let (mut pc, mut sp) = (reg("rip"), reg("rsp"));
     let mut out = FramePop {
@@ -333,6 +361,7 @@ fn plan_frame_pop(
         rsp: 0,
         callee,
         restored: Vec::new(),
+        esi_edi: [None; 2],
         popped: Vec::new(),
         unsafe_reasons: Vec::new(),
     };
@@ -342,6 +371,7 @@ fn plan_frame_pop(
             .map(|l| l.label())
             .unwrap_or_else(|| format!("0x{pc:x}"));
         let lookup = if depth == 0 { pc } else { pc.saturating_sub(1) };
+        let word = fallback_word(resolver, lookup, compat);
         let mut restore = |i: usize, v: u64, callee: &mut [u64; 6]| {
             callee[i] = v;
             if !out.restored.contains(&CALLEE_SAVED[i]) {
@@ -358,7 +388,8 @@ fn plan_frame_pop(
                 let off = rule.ra_offset.ok_or_else(|| {
                     format!("frame {depth} ({name}) is the outermost frame: no caller to return to")
                 })?;
-                let ra = read_u64(cfa.wrapping_add_signed(off)).ok_or_else(|| {
+                let read = |at: u64| read_word(read_u64, at, rule.word);
+                let ra = read(cfa.wrapping_add_signed(off)).ok_or_else(|| {
                     format!("return address of frame {depth} ({name}) is unreadable")
                 })?;
                 let before = callee;
@@ -368,7 +399,7 @@ fn plan_frame_pop(
                         SavedRule::Unchanged => continue,
                         SavedRule::At(o) => {
                             let at = cfa.wrapping_add_signed(o);
-                            read_u64(at).ok_or_else(|| {
+                            read(at).ok_or_else(|| {
                                 format!("{reg_name} saved by frame {depth} ({name}) at 0x{at:x} is unreadable")
                             })?
                         }
@@ -397,6 +428,29 @@ fn plan_frame_pop(
                     };
                     restore(i, value, &mut callee);
                 }
+                for (i, rule) in rule.esi_edi.iter().flatten().enumerate() {
+                    let reg_name = ["esi", "edi"][i];
+                    let value = match *rule {
+                        SavedRule::Unchanged => continue,
+                        SavedRule::At(o) => {
+                            let at = cfa.wrapping_add_signed(o);
+                            read(at).ok_or_else(|| {
+                                format!("{reg_name} saved by frame {depth} ({name}) at 0x{at:x} is unreadable")
+                            })?
+                        }
+                        SavedRule::CfaPlus(o) => cfa.wrapping_add_signed(o),
+                        _ => {
+                            out.unsafe_reasons.push(format!(
+                                "callee-saved {reg_name} of frame {depth} ({name}) is not restored by its CFI rule"
+                            ));
+                            continue;
+                        }
+                    };
+                    out.esi_edi[i] = Some(value);
+                    if !out.restored.contains(&reg_name) {
+                        out.restored.push(reg_name);
+                    }
+                }
                 (ra, cfa, "cfi")
             }
             Err(_)
@@ -408,29 +462,37 @@ fn plan_frame_pop(
                 // First instruction, or right past a Go stack check (where a breakpoint on
                 // a Go function's name sits, #622): nothing pushed yet, the return
                 // address is at [rsp].
-                let ra = read_u64(sp)
+                let ra = read_word(read_u64, sp, word)
                     .ok_or_else(|| format!("return address at [rsp] 0x{sp:x} is unreadable"))?;
-                (ra, sp.wrapping_add(8), "entry")
+                (ra, sp.wrapping_add(word), "entry")
             }
             Err(why) => {
                 let bp = callee[1];
                 // `no CFI`, or CFI whose CFA this unwinder cannot evaluate.
                 let why = why.unwrap_or("no CFI");
+                let saved = if word == 4 {
+                    "ebx, esi, edi"
+                } else {
+                    "rbx, r12-r15"
+                };
                 out.unsafe_reasons.push(format!(
-                    "{why} for frame {depth} ({name}) and it is past its first instruction: callee-saved registers it saved (rbx, r12-r15) cannot be restored"
+                    "{why} for frame {depth} ({name}) and it is past its first instruction: callee-saved registers it saved ({saved}) cannot be restored"
                 ));
                 if bp == 0 || bp < sp {
                     return Err(format!(
                         "{why} for frame {depth} ({name}) and rbp 0x{bp:x} is not a frame pointer above sp 0x{sp:x} (force cannot override this)"
                     ));
                 }
-                let (Some(ra), Some(saved)) = (read_u64(bp.wrapping_add(8)), read_u64(bp)) else {
+                let (Some(ra), Some(saved)) = (
+                    read_word(read_u64, bp.wrapping_add(word), word),
+                    read_word(read_u64, bp, word),
+                ) else {
                     return Err(format!(
                         "frame pointer chain of frame {depth} ({name}) is unreadable"
                     ));
                 };
                 restore(1, saved, &mut callee);
-                (ra, bp.wrapping_add(16), "frame_pointer")
+                (ra, bp.wrapping_add(2 * word), "frame_pointer")
             }
         };
         if ra < 0x1000 {
@@ -477,6 +539,7 @@ fn return_type_issue(
     depth: usize,
     gave_int: bool,
     float: Option<&ForceFloat>,
+    i386: bool,
 ) -> (Option<ReturnIssue>, u64) {
     use crate::symbols::{CallPassing, ScalarKind};
     let given_width = float.and_then(|f| f.size).unwrap_or(8);
@@ -485,6 +548,16 @@ fn return_type_issue(
         .locate_frame(pc, depth)
         .and_then(|l| l.symbol)
         .unwrap_or_else(|| format!("0x{pc:x}"));
+    // 32-bit code (#899) returns floating point in x87 st(0), never xmm0.
+    if i386 && float.is_some() {
+        return (
+            Some(ReturnIssue::Unsafe(format!(
+                "{func} is 32-bit code, which returns floating point in x87 st(0): \
+                 force_return sets only xmm0"
+            ))),
+            given_width,
+        );
+    }
     // Only an aggregate return is classified (it may read the whole DWARF), and only here,
     // not for every frame_variables call.
     let found = resolver
@@ -503,6 +576,20 @@ fn return_type_issue(
         return (None, given_width);
     };
     let s = size.map(|s| format!(" ({s} bytes)")).unwrap_or_default();
+    if i386 {
+        let issue = match kind {
+            Some(ScalarKind::Float) => Some(ReturnIssue::Unsafe(format!(
+                "{func} is 32-bit code and returns {name}{s} in x87 st(0), which force_return \
+                 does not set"
+            ))),
+            None => Some(ReturnIssue::Unsafe(format!(
+                "{func} is 32-bit code and returns {name}{s} through a hidden pointer it pops \
+                 on return (i386 ABI): the caller's buffer would not be filled"
+            ))),
+            Some(_) => None,
+        };
+        return (issue, given_width);
+    }
     match passing {
         CallPassing::Value => {}
         CallPassing::Reference(why) => {
