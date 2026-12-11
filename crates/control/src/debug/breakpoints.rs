@@ -605,6 +605,11 @@ impl DebugSession {
             return out;
         }
         let via = self.mem_pid()?;
+        // A site left as the program has it (#880): its 0xCC may be the program's, so
+        // removing the breakpoint writes nothing there.
+        let left_site = self
+            .require_pid()
+            .is_ok_and(|pid| self.forget_left_site(pid.as_raw(), id));
         let slot = self.active_slot_mut()?;
         let bp = slot
             .breakpoints
@@ -633,7 +638,7 @@ impl DebugSession {
                 }
             }
             clear_hw_breakpoint(via, hw).map_err(|e| self.escalate_gone(e))?;
-        } else if let (Some(original), None) = (bp.original, heir) {
+        } else if let (Some(original), None, false) = (bp.original, heir, left_site) {
             left = restore_int3(via, bp.addr, original).map_err(|e| self.escalate_gone(e))?;
         }
         let rewound = if bp.original.is_some() && heir.is_none() {

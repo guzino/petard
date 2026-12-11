@@ -1016,6 +1016,16 @@ int main(int argc, char **argv) {
         checkpoint(2);
         return 0;
     }
+    if (!strcmp(mode, "nowrite") || !strcmp(mode, "otherwrite")) {
+        make_rwx();
+        /* otherwrite: a program write elsewhere on the page (guarded_fn2 is not run). */
+        if (mode[0] == 'o') ((volatile unsigned char *)guarded_fn2)[0] = 0xC3;
+        checkpoint(2);
+        g_x = 0;
+        int r = guarded_fn(5);
+        checkpoint(3);
+        return r == 5 ? 0 : 3;
+    }
     if (!strcmp(mode, "runto")) {
         make_rwx();
         checkpoint(2);
@@ -1123,10 +1133,9 @@ async fn memory_guards_force_return_does_not_replant_in_code_made_writable() {
 }
 
 // #878 item 2: `step` plants every other breakpoint first; one in guarded code the
-// program made writable is disabled instead and nothing is written there: the site is
-// left as the program has it (#880), here still the int3 Petard planted while the page
-// was code. The first step is the step-off of the hit (#867 disables that one); the
-// second is the plant pass.
+// program made writable is disabled instead. The program wrote nothing on the page, so
+// the int3 Petard planted while it was code is taken out (#880). The first step is the
+// step-off of the hit (#867 disables that one); the second is the plant pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_guards_step_does_not_plant_other_int3s_in_code_made_writable() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
@@ -1142,10 +1151,10 @@ async fn memory_guards_step_does_not_plant_other_int3s_in_code_made_writable() {
         disabled.extend(disabled_ids(&step["stop_reason"]));
         steps.push(step);
     }
-    assert_eq!(
+    assert_ne!(
         raw_target_bytes(pid, f2, 1).unwrap()[0],
         0xCC,
-        "site left as it was: {steps:?}"
+        "int3 left in writable guarded code: {steps:?}"
     );
     assert!(disabled.contains(&bp2["id"].as_u64().unwrap()), "{steps:?}");
     let list = tool(&state, "list_breakpoints", json!({})).await;
@@ -1194,9 +1203,10 @@ async fn memory_guards_refuse_run_to_into_writable_guarded_code() {
 
 // #880: in guarded memory the program's bytes win. Petard planted int3 on `guarded_fn2`
 // while its page was code; the program then made the page RWX and wrote 0xCC there
-// itself. The plant pass before the next resume refuses the site and writes nothing:
-// the program reads back the 0xCC it wrote (restoring the old original byte would have
-// undone its write), and the breakpoint is listed as left as the program has it.
+// itself: the same bytes, told from Petard's by the page's soft-dirty bit. The plant pass
+// before the next resume refuses the site and writes nothing: the program reads back the
+// 0xCC it wrote (restoring the old original byte would have undone its write), and the
+// breakpoint is listed as left as the program has it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_guards_leave_a_site_the_program_wrote_as_it_is() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
@@ -1212,8 +1222,9 @@ async fn memory_guards_leave_a_site_the_program_wrote_as_it_is() {
         .iter()
         .find(|r| r["id"] == bp2["id"])
         .unwrap_or_else(|| panic!("{third}"));
+    let why = text(&row["why"]);
     assert!(
-        text(&row["why"]).contains("page became writable; site left as the program has it"),
+        why.contains("page became writable") && why.contains("site left as the program has it"),
         "{third}"
     );
     let g_byte = tool(&state, "read_memory", json!({ "addr": "g_byte", "len": 1 })).await;
@@ -1222,7 +1233,7 @@ async fn memory_guards_leave_a_site_the_program_wrote_as_it_is() {
         "the program reads its own write: {g_byte}"
     );
     assert_eq!(raw_target_bytes(pid, f2, 1).unwrap()[0], 0xCC);
-    // Removing it writes nothing back either: Petard dropped its record of the byte.
+    // Removing it writes nothing back either: the 0xCC may be the program's.
     tool(&state, "remove_breakpoint", json!({ "id": bp2["id"] })).await;
     assert_eq!(raw_target_bytes(pid, f2, 1).unwrap()[0], 0xCC);
     let _ = call_tool("reset", json!({}), &state).await;
@@ -1266,4 +1277,63 @@ async fn memory_guards_many_write_guards_keep_breakpoint_hits_cheap() {
         many < none * 3 + std::time::Duration::from_millis(1500),
         "200 hits: {none:?} with no write guard, {many:?} with 1000"
     );
+}
+
+/// The exit code of `replant` run on to its end from a stop.
+async fn exit_code(state: &Arc<Mutex<AppState>>) -> Value {
+    for _ in 0..6 {
+        let s = cont(state).await;
+        if s["stop_reason"]["kind"] == "exited" || !s["stop_reason"]["exit_code"].is_null() {
+            return s["stop_reason"]["exit_code"].clone();
+        }
+        assert_ne!(s["stop_reason"]["kind"], "signal", "{s}");
+    }
+    panic!("replant did not exit");
+}
+
+// #880: an int3 Petard planted while the page was code, the page then made RWX with no
+// program write on it. The plant pass before the call refuses the site; the page holds
+// the bytes Petard left, so the int3 is Petard's and is taken out. The function runs
+// whole and the program exits 0 (before: the 0xCC stayed with no record, its trap was a
+// bare SIGTRAP resumed one byte into the function, and the program crashed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_guards_take_out_their_own_int3_from_a_page_made_writable() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, pid, f, _) = replant_at_1("debug-guards-880-nowrite", "nowrite").await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "guarded_fn" })).await;
+    stop_at(&state, 2).await;
+    let third = stop_at(&state, 3).await;
+    assert!(
+        disabled_ids(&third).contains(&bp["id"].as_u64().unwrap()),
+        "{third}"
+    );
+    assert_ne!(raw_target_bytes(pid, f, 1).unwrap()[0], 0xCC);
+    assert_eq!(exit_code(&state).await, 0);
+    let _ = call_tool("reset", json!({}), &state).await;
+}
+
+// #880: the same, but the program wrote another byte of the page, so the 0xCC at the site
+// cannot be told Petard's: it stays, and Petard keeps its record of the original byte. The
+// call traps there: reported as the breakpoint (with a `breakpoint_disabled` note), RIP on
+// the site, and stepped over with the original byte on resume; the program exits 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_guards_take_a_hit_at_a_site_left_with_its_int3() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, pid, f, _) = replant_at_1("debug-guards-880-otherwrite", "otherwrite").await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "guarded_fn" })).await;
+    let second = stop_at(&state, 2).await;
+    let hit = cont(&state).await;
+    let reason = &hit["stop_reason"];
+    assert_eq!(reason["kind"], "breakpoint", "{second} {hit}");
+    assert_eq!(reason["breakpoint_id"], bp["id"], "{hit}");
+    assert!(
+        disabled_ids(reason).contains(&bp["id"].as_u64().unwrap()),
+        "{hit}"
+    );
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["regs"]["rip"].as_u64(), Some(f), "{regs}");
+    // Stopped there, the site holds the original byte, as at any hit.
+    assert_ne!(raw_target_bytes(pid, f, 1).unwrap()[0], 0xCC);
+    assert_eq!(exit_code(&state).await, 0);
+    let _ = call_tool("reset", json!({}), &state).await;
 }

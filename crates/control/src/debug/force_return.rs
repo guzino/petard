@@ -132,8 +132,11 @@ impl DebugSession {
                 true
             } else {
                 let gate = self.int3_gate(self.require_pid()?.as_raw());
-                self.plant_guarded_int3(via, gate.as_ref(), bp_id, addr)
-                    .map_err(|e| self.escalate_gone(e))?
+                let planted = self
+                    .plant_guarded_int3(via, gate.as_ref(), bp_id, addr)
+                    .map_err(|e| self.escalate_gone(e))?;
+                self.finish_int3_pass();
+                planted
             };
             self.sync_ir_breakpoints();
             if planted {

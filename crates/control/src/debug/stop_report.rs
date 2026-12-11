@@ -555,11 +555,24 @@ impl DebugSession {
                 if let Ok(regs) = get_user_regs(tp) {
                     if let Some(rip) = regs.get("rip").and_then(|v| v.as_u64()) {
                         let hit_addr = rip.saturating_sub(1);
+                        // A disabled site left with its 0xCC and Petard's record of the
+                        // byte (#880): its trap is still this breakpoint's, never resumed
+                        // one byte into the instruction.
+                        let left = match self.active_slot() {
+                            Ok(slot) if slot.software_ids_at(hit_addr).is_empty() => {
+                                let pid = slot.pid.as_raw();
+                                self.left_site_hit(pid, hit_addr)
+                            }
+                            _ => None,
+                        };
                         let hit = self.active_slot_mut().ok().and_then(|slot| {
                             // Several ids on one site: the hit counts for each; the
                             // lowest carries the step-off, `auto_resume` picks the
                             // reported id (#576).
-                            let ids = slot.software_ids_at(hit_addr);
+                            let ids = match left {
+                                Some(id) => vec![id],
+                                None => slot.software_ids_at(hit_addr),
+                            };
                             let first = *ids.first()?;
                             for id in &ids {
                                 // Not for a thread it is scoped away from (#459).

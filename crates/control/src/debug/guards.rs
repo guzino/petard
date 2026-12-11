@@ -102,6 +102,66 @@ pub(super) struct GuardStore {
     /// that follows it in the same resume, with no target code run in between, reuses
     /// it instead of reading the maps again (#880). Cleared before each step-off.
     fresh_gate: Option<(i32, Option<Int3Gate>)>,
+    /// Guarded pages Petard planted int3 into, by `(pid, page)`: their bytes at the end
+    /// of the plant pass, the evidence of who wrote the page since (#880).
+    snapshots: HashMap<(i32, u64), PageSnap>,
+    /// Pages planted into during the current pass, snapshot when it ends.
+    snap_pending: Vec<(i32, u64)>,
+    /// Disabled breakpoints `(pid, id)` whose int3 may still be Petard's: the restore was
+    /// declined, so the record of the original byte is kept and a hit there is still
+    /// taken as this breakpoint (#880).
+    left: HashSet<(i32, u64)>,
+}
+
+/// A guarded page as Petard left it at the end of a plant pass (#880).
+struct PageSnap {
+    bytes: Vec<u8>,
+    /// The process's soft-dirty bits were cleared right after: a set bit since is a write
+    /// by the program, unless Petard wrote the page again ([`petard_touched`]).
+    soft_dirty_clean: bool,
+}
+
+const PAGE: u64 = 4096;
+
+/// Pages Petard wrote since the last soft-dirty clear of a plant pass, while any guarded
+/// page is watched: their soft-dirty bit tells nothing of the program.
+static PETARD_TOUCHED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+static WATCH_TOUCHES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Every Petard write into a target ([`write_proc_mem`]): marks its pages touched.
+pub(super) fn note_petard_write(addr: u64, len: usize) {
+    if len == 0 || !WATCH_TOUCHES.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let mut touched = PETARD_TOUCHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let last = addr.saturating_add(len as u64 - 1) & !(PAGE - 1);
+    let mut page = addr & !(PAGE - 1);
+    loop {
+        if !touched.contains(&page) {
+            touched.push(page);
+        }
+        if page >= last {
+            break;
+        }
+        page += PAGE;
+    }
+}
+
+fn petard_touched(page: u64) -> bool {
+    PETARD_TOUCHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&page)
+}
+
+/// Who wrote a guarded page since Petard planted int3 there (#880).
+enum PageWriter {
+    /// Petard alone: its int3 can be taken out.
+    Petard(&'static str),
+    /// The program (or it cannot be told): the bytes stay as they are.
+    Program(&'static str),
 }
 
 impl GuardStore {
@@ -160,6 +220,11 @@ pub(super) struct Int3Gate {
 }
 
 impl Int3Gate {
+    /// Whether `addr` is in one of the target's own guarded ranges.
+    fn in_own(&self, addr: u64) -> bool {
+        self.own.iter().any(|&(a, n)| overlaps(addr, 1, a, n))
+    }
+
     fn needs_check(&self, addr: u64) -> bool {
         self.check_all
             || self.own.iter().any(|&(a, n)| overlaps(addr, 1, a, n))
@@ -482,6 +547,11 @@ impl DebugSession {
         let Ok(pid) = self.require_pid().map(Pid::as_raw) else {
             return true;
         };
+        // A site left as the program has it (#880): the step-off over its hit puts back
+        // the 0xCC that was there.
+        if self.guards.left.contains(&(pid, bp_id)) {
+            return true;
+        }
         let gate = self.int3_gate(pid);
         self.guards.fresh_gate = Some((pid, gate.clone()));
         let Some(gate) = gate else {
@@ -566,10 +636,14 @@ impl DebugSession {
     /// active target outside a step-off (#878): `force_return`, a step-off's fault, the
     /// plant passes before `continue` and `step`, the end of a vfork. `gate` is the
     /// pass's [`Int3Gate`] (`None`: no write guard anywhere). In a `no_agent_write` range
-    /// it must still land in code ([`Self::int3_in_code`]); if not, nothing is written,
-    /// the breakpoint is disabled with its record of the original byte dropped (the
-    /// program's bytes win, #880), and the next stop lists it in `breakpoint_disabled`.
-    /// Returns whether int3 was written.
+    /// it must still land in code ([`Self::int3_in_code`]); if not, the breakpoint is
+    /// disabled, the next stop lists it in `breakpoint_disabled`, and what is at the site
+    /// is decided by who wrote the page since Petard planted there
+    /// ([`Self::page_writer`], #880): Petard alone, its int3 is taken out; the program,
+    /// or it cannot be told, the bytes stay, and while the site holds 0xCC Petard keeps
+    /// its record of the original byte, so a hit there is still taken as this breakpoint.
+    /// Call [`Self::finish_int3_pass`] once the pass wrote everything. Returns whether
+    /// int3 was written.
     pub(super) fn plant_guarded_int3(
         &mut self,
         via: Pid,
@@ -577,49 +651,228 @@ impl DebugSession {
         bp_id: u64,
         addr: u64,
     ) -> Result<bool> {
-        let refusal = match (gate, self.require_pid().map(Pid::as_raw)) {
-            (Some(gate), Ok(pid)) => self.int3_refusal(gate, pid, addr),
+        let pid = self.require_pid().map(Pid::as_raw).ok();
+        let refusal = match (gate, pid) {
+            (Some(gate), Some(pid)) => self.int3_refusal(gate, pid, addr),
             _ => None,
         };
         let Some(not_code) = refusal else {
             write_proc_mem(via, addr, &[0xCCu8])?;
+            if let (Some(gate), Some(pid)) = (gate, pid) {
+                if gate.in_own(addr) {
+                    self.guards.snap_pending.push((pid, addr & !(PAGE - 1)));
+                }
+            }
             return Ok(true);
         };
-        // The program's bytes win in guarded memory (#880): the page became writable, so
-        // what is at the site now may be the program's own write (even a 0xCC of its own).
-        // Nothing is written there, and the record of the original byte is dropped, so no
-        // later removal writes it back either.
+        let Some(pid) = pid else {
+            return Ok(false);
+        };
+        let original = self
+            .active_slot()
+            .ok()
+            .and_then(|slot| slot.breakpoints.get(&bp_id))
+            .and_then(|bp| bp.original);
+        let writer = self.page_writer(pid, via, addr);
+        let lead = if not_code.contains("writable") {
+            "page became writable"
+        } else {
+            "no longer code"
+        };
+        let (keep, why) = match (writer, original) {
+            (PageWriter::Petard(evidence), Some(original)) => {
+                // Petard's own int3, the page otherwise as Petard left it: taken out.
+                restore_int3(via, addr, original)?;
+                (
+                    true,
+                    format!(
+                        "{lead}; {evidence}, so the int3 was Petard's alone and is taken out (original byte back)"
+                    ),
+                )
+            }
+            (writer, _) => {
+                let evidence = match writer {
+                    PageWriter::Petard(e) | PageWriter::Program(e) => e,
+                };
+                let mut now = [0u8; 1];
+                let holds_int3 = read_proc_mem(via, addr, &mut now).is_ok() && now[0] == 0xCC;
+                if holds_int3 && original.is_some() {
+                    self.guards.left.insert((pid, bp_id));
+                    (
+                        true,
+                        format!(
+                            "{lead}; {evidence}: site left as the program has it. Its 0xCC may \
+                             still be Petard's, so Petard keeps the original byte: a hit there \
+                             stops as this breakpoint and is stepped over with that byte"
+                        ),
+                    )
+                } else {
+                    (
+                        false,
+                        format!(
+                            "{lead}; {evidence}: site left as the program has it (the program \
+                             wrote over Petard's int3; Petard dropped its record of the byte)"
+                        ),
+                    )
+                }
+            }
+        };
         if let Some(bp) = self
             .active_slot_mut()
             .ok()
             .and_then(|slot| slot.breakpoints.get_mut(&bp_id))
         {
             bp.enabled = false;
-            bp.original = None;
+            if !keep {
+                bp.original = None;
+            }
         }
-        let lead = if not_code.contains("writable") {
-            "page became writable; site left as the program has it"
-        } else {
-            "site left as the program has it"
-        };
-        if let Ok(pid) = self.require_pid().map(Pid::as_raw) {
-            self.guards
-                .disabled
-                .entry(pid)
-                .or_default()
-                .push(serde_json::json!({
-                    "id": bp_id,
-                    "addr_hex": hex(addr),
-                    "why": format!(
-                        "{lead}: in memory guarded by no_agent_write, and {not_code}. Petard \
-                         writes nothing there and dropped its record of the original byte, so \
-                         an int3 still there (Petard's, planted while it was code, or the \
-                         program's) stays; executed, it traps as the program's own. Use kind: \
-                         hardware to stop there"
-                    ),
-                }));
-        }
+        self.guards
+            .disabled
+            .entry(pid)
+            .or_default()
+            .push(serde_json::json!({
+                "id": bp_id,
+                "addr_hex": hex(addr),
+                "why": format!(
+                    "{why}. Not planted: in memory guarded by no_agent_write, and {not_code}"
+                ),
+            }));
         Ok(false)
+    }
+
+    /// Who wrote the guarded page holding `addr` since Petard's last plant pass wrote it
+    /// (#880). The page is compared with its copy from then, Petard's int3 sites aside: any
+    /// other byte that differs is the program's. The same bytes, the soft-dirty bit tells
+    /// a program write of the very bytes already there (0xCC over Petard's 0xCC), when the
+    /// pass could clear the bits and Petard did not write the page since. With no copy, or
+    /// no page to read, it cannot be told, and that counts as the program's.
+    fn page_writer(&self, pid: i32, via: Pid, addr: u64) -> PageWriter {
+        let page = addr & !(PAGE - 1);
+        let Some(snap) = self.guards.snapshots.get(&(pid, page)) else {
+            return PageWriter::Program("Petard has no copy of the page from when it planted");
+        };
+        let mut now = vec![0u8; PAGE as usize];
+        if read_proc_mem(via, page, &mut now).is_err() {
+            return PageWriter::Program("the page cannot be read to compare");
+        }
+        let sites: Vec<usize> = self
+            .active_slot()
+            .map(|slot| {
+                slot.breakpoints
+                    .values()
+                    .filter(|bp| bp.original.is_some() && bp.addr & !(PAGE - 1) == page)
+                    .map(|bp| (bp.addr - page) as usize)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let same = (0..PAGE as usize).all(|i| sites.contains(&i) || now[i] == snap.bytes[i]);
+        if !same {
+            return PageWriter::Program("the program wrote the page since Petard planted");
+        }
+        if snap.soft_dirty_clean && !petard_touched(page) {
+            let mut dirty = Vec::new();
+            let method = memory::dirty::support().best();
+            if memory::dirty::dirty_ranges(pid, page, page + PAGE, method, &mut dirty).is_ok() {
+                return if dirty.is_empty() {
+                    PageWriter::Petard(
+                        "no write to its page since Petard planted (soft-dirty clear)",
+                    )
+                } else {
+                    PageWriter::Program(
+                        "the program wrote its page since Petard planted (soft-dirty), if only with the bytes already there",
+                    )
+                };
+            }
+        }
+        PageWriter::Petard("its page holds the bytes Petard left")
+    }
+
+    /// End of a pass that planted int3 ([`Self::plant_guarded_int3`]): copy each guarded
+    /// page planted into, then clear the soft-dirty bits, so the next pass can tell who
+    /// wrote those pages (#880). Not while `dirty_pages` is armed for the target: its
+    /// record owns the bits. Costs nothing when no guarded page was planted into.
+    pub(super) fn finish_int3_pass(&mut self) {
+        if self.guards.snap_pending.is_empty() {
+            return;
+        }
+        let mut pages = std::mem::take(&mut self.guards.snap_pending);
+        pages.sort_unstable();
+        pages.dedup();
+        let Ok(via) = self.active_slot().map(|slot| slot.mem_task()) else {
+            return;
+        };
+        for &(pid, page) in &pages {
+            let mut bytes = vec![0u8; PAGE as usize];
+            if read_proc_mem(via, page, &mut bytes).is_ok() {
+                self.guards.snapshots.insert(
+                    (pid, page),
+                    PageSnap {
+                        bytes,
+                        soft_dirty_clean: false,
+                    },
+                );
+            } else {
+                self.guards.snapshots.remove(&(pid, page));
+            }
+        }
+        let mut pids: Vec<i32> = pages.iter().map(|&(pid, _)| pid).collect();
+        pids.dedup();
+        for pid in pids {
+            // Any other page's copy no longer has its soft-dirty evidence.
+            for ((p, _), snap) in self.guards.snapshots.iter_mut() {
+                if *p == pid {
+                    snap.soft_dirty_clean = false;
+                }
+            }
+            let cleared = memory::dirty::support().soft_dirty.is_ok()
+                && !memory::dirty::petard_writes_armed(pid)
+                && memory::dirty::clear_refs(pid).is_ok();
+            if cleared {
+                for &(p, page) in pages.iter().filter(|&&(p, _)| p == pid) {
+                    if let Some(snap) = self.guards.snapshots.get_mut(&(p, page)) {
+                        snap.soft_dirty_clean = true;
+                    }
+                }
+                PETARD_TOUCHED
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
+                WATCH_TOUCHES.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    /// Breakpoint `id` of `pid` is gone or planted anew: its site is no longer one left
+    /// as the program has it. Returns whether it was one.
+    pub(super) fn forget_left_site(&mut self, pid: i32, id: u64) -> bool {
+        self.guards.left.remove(&(pid, id))
+    }
+
+    /// The disabled breakpoint whose site at `addr` was left with Petard's record kept
+    /// (#880): a trap there is taken as its hit. Noted for the stop's
+    /// `breakpoint_disabled`.
+    pub(super) fn left_site_hit(&mut self, pid: i32, addr: u64) -> Option<u64> {
+        let slot = self.targets.get(&pid)?;
+        let id = slot
+            .breakpoints
+            .values()
+            .filter(|bp| bp.addr == addr && bp.original.is_some())
+            .map(|bp| bp.id)
+            .filter(|id| self.guards.left.contains(&(pid, *id)))
+            .min()?;
+        self.guards
+            .disabled
+            .entry(pid)
+            .or_default()
+            .push(serde_json::json!({
+                "id": id,
+                "addr_hex": hex(addr),
+                "why": "hit at a disabled site: the int3 left there may be Petard's, so the trap is \
+                        taken as this breakpoint and stepped over with the original byte; the \
+                        site keeps its 0xCC",
+            }));
+        Some(id)
     }
 
     /// When guard `id` (just applied) is a `no_agent_write` range holding Petard int3s

@@ -590,6 +590,10 @@ impl DebugSession {
         );
         // In guarded memory only while it lands in code (#878): else it stays, disabled,
         // and the next stop lists it in `breakpoint_disabled`.
+        // A new image: no site of the old one is left as its program had it (#880).
+        if let Ok(pid) = self.require_pid() {
+            self.forget_left_site(pid.as_raw(), id);
+        }
         if software && self.guard_allows_replant(id, addr) {
             write_proc_mem(t, addr, &[0xCCu8]).map_err(|e| format!("{e:#}"))?;
         }
@@ -706,6 +710,7 @@ impl DebugSession {
                 tracing::warn!(addr, "re-plant after vfork: {e:#}");
             }
         }
+        self.finish_int3_pass();
     }
 
     /// The active target's leader (its tgid), else `tid`.

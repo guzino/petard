@@ -111,6 +111,7 @@ impl DebugSession {
                 self.plant_guarded_int3(via, gate.as_ref(), id, addr)?;
             }
         }
+        self.finish_int3_pass();
         let slot = self.active_slot()?;
         // DR slots are per thread.
         install_hw_all(via, slot)?;
@@ -157,6 +158,7 @@ impl DebugSession {
                 self.plant_guarded_int3(via, gate.as_ref(), id, addr)?;
             }
         }
+        self.finish_int3_pass();
         Ok(())
     }
 
@@ -1087,6 +1089,7 @@ impl DebugSession {
             let gate = self.int3_gate(pid.as_raw());
             self.plant_guarded_int3(via, gate.as_ref(), bp_id, addr)
                 .map_err(|e| self.escalate_gone(e))?;
+            self.finish_int3_pass();
         }
         self.sync_ir_breakpoints();
         self.report_task_stop(tid, status).map(Some)

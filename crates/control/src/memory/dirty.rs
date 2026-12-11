@@ -498,6 +498,12 @@ pub fn arm_petard_writes(tgid: i32) {
     ANY_ARMED.store(true, Ordering::Release);
 }
 
+/// Whether Petard's writes into `tgid` are being recorded (`dirty_pages` armed): its
+/// soft-dirty bits then belong to that record and must not be cleared by anyone else.
+pub fn petard_writes_armed(tgid: i32) -> bool {
+    ANY_ARMED.load(Ordering::Acquire) && recorder().lock().unwrap().armed.contains_key(&tgid)
+}
+
 /// Stop recording Petard's writes into `tgid`.
 pub fn disarm_petard_writes(tgid: i32) {
     let mut r = recorder().lock().unwrap();
