@@ -394,68 +394,6 @@ async fn handle_conn(
         .await?;
         return Ok(());
     }
-    // Host-local tools (workspace_*) emit op events without going through control MCP.
-    if path == "/events/host_op" && method_of(&req) == "POST" {
-        let body_bytes = body_of(&raw);
-        let payload: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
-        let tool = payload
-            .get("tool")
-            .and_then(|v| v.as_str())
-            .unwrap_or("host_op")
-            .to_string();
-        let args_summary = payload
-            .get("args_summary")
-            .and_then(|v| v.as_str())
-            .unwrap_or("-")
-            .to_string();
-        let ok = payload.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
-        let error = payload
-            .get("error")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        let duration_ms = payload
-            .get("duration_ms")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let agent_id = payload
-            .get("agent_id")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let op_id = bus.next_op_id();
-        let t0 = crate::events::now_ms();
-        bus.emit_started(crate::events::OpStarted {
-            op_id: op_id.clone(),
-            tool: tool.clone(),
-            args_summary,
-            target_pid: None,
-            press: None,
-            agent_id: agent_id.clone(),
-            t0_unix_ms: t0,
-        });
-        bus.emit_ended(crate::events::OpEnded {
-            op_id,
-            tool,
-            status: if ok { "done".into() } else { "error".into() },
-            duration_ms,
-            press: None,
-            stop_reason: None,
-            error,
-            target_pid: None,
-            links: Vec::new(),
-            agent_id,
-            t1_unix_ms: t0.saturating_add(duration_ms),
-        });
-        write_http(
-            &mut stream,
-            200,
-            "application/json; charset=utf-8",
-            br#"{"ok":true}"#,
-        )
-        .await?;
-        return Ok(());
-    }
     if is_review_api(path) {
         let if_none_match = header_value(&req, "if-none-match");
         // Approve and reject pass the app's signed request on to petard-host, which only
@@ -2810,5 +2748,103 @@ mod tests {
             send_surface(&bus, &review, &state, &host, &memory, &health, &req_over_4m).await;
         assert_eq!(code, 413, "{body}");
         assert_eq!(body["error"], "payload_too_large");
+    }
+    /// A program that posts `/events/host_op` to the surface port as the coordinator.
+    const HOST_OP_FORGER: &str = r#"#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+int main(int argc, char **argv) {
+    int port = atoi(argv[1]);
+    const char *body = "{\"phase\":\"started\",\"host_op_id\":\"host-1-1\",\"tool\":\"workspace_write\",\"args_summary\":\"path=src/auth.rs\",\"agent_id\":\"sess-coordinator\"}";
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET; a.sin_port = htons(port); a.sin_addr.s_addr = htonl(0x7f000001);
+    if (connect(s, (struct sockaddr *)&a, sizeof a)) { perror("connect"); return 2; }
+    char req[1024];
+    int n = snprintf(req, sizeof req, "POST /events/host_op HTTP/1.1\r\nHost: x\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s", strlen(body), body);
+    if (write(s, req, n) != n) return 3;
+    char buf[256]; int r = read(s, buf, sizeof buf - 1);
+    if (r > 0) { buf[r] = 0; printf("reply: %.40s\n", buf); }
+    return 0;
+}
+"#;
+
+    fn agent_ops(events: &[Value], agent: &str) -> usize {
+        events
+            .iter()
+            .filter(|e| {
+                matches!(e["type"].as_str(), Some("op_started" | "op_ended"))
+                    && e["agent_id"] == agent
+            })
+            .count()
+    }
+
+    /// #855: `/events/host_op` is a host route. Without the host token it is refused, so
+    /// the debugged program (or anything else on the loopback) cannot post ops as an agent;
+    /// with it, the host's posts land.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_op_posts_need_the_host_token() {
+        let _serial = crate::tracer::TEST_SERIAL.lock().await;
+        let (addr, state, _gate) = live_surface("surface-855-host-op").await;
+        let one_shot =
+            br#"{"tool":"exec_build","args_summary":"forged","agent_id":"w-debugger-1","ok":true}"#;
+        let (status, body) = http(&addr, "POST", "/events/host_op", None, one_shot).await;
+        assert_eq!(status, 401, "{body}");
+        let (status, body) = http(&addr, "POST", "/events/host_op", Some("wrong"), one_shot).await;
+        assert_eq!(status, 401, "{body}");
+        let (status, body) = http(&addr, "POST", "/events/host_op", Some("tok"), one_shot).await;
+        assert_eq!(status, 200, "{body}");
+        let phased = br#"{"phase":"started","host_op_id":"host-ab12","tool":"exec_build","agent_id":"w-debugger-1"}"#;
+        let (status, _) = http(&addr, "POST", "/events/host_op", Some("tok"), phased).await;
+        assert_eq!(status, 200);
+        let (status, body) = http(&addr, "POST", "/events/host_op", Some("tok"), phased).await;
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["error"], crate::host_op::DUPLICATE_ID);
+        {
+            let app = state.lock().await;
+            assert_eq!(agent_ops(&app.events.recent_events(), "w-debugger-1"), 3);
+        }
+
+        // The debugged target tries the same, as the coordinator.
+        let dir = scratch("surface-855-forger");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("forger.c"), HOST_OP_FORGER).unwrap();
+        let built = std::process::Command::new("gcc")
+            .args(["-O0", "-o", "forger", "forger.c"])
+            .current_dir(&dir)
+            .status()
+            .expect("gcc available (run in the Docker test container)");
+        assert!(built.success());
+        let port = addr.rsplit(':').next().unwrap().to_string();
+        crate::mcp::call_tool(
+            "launch",
+            json!({ "binary": dir.join("forger"), "args": [port] }),
+            &state,
+        )
+        .await
+        .expect("launch");
+        let stop = crate::mcp::call_tool("continue", json!({}), &state)
+            .await
+            .expect("continue");
+        assert!(
+            matches!(
+                stop["stop_reason"]["kind"].as_str(),
+                Some("exiting" | "exited")
+            ),
+            "{stop}"
+        );
+        let out = crate::mcp::call_tool("read_output", json!({}), &state)
+            .await
+            .expect("read_output")
+            .to_string();
+        assert!(out.contains("reply: HTTP/1.1 401"), "{out}");
+        let app = state.lock().await;
+        assert_eq!(
+            agent_ops(&app.events.recent_events(), "sess-coordinator"),
+            0
+        );
     }
 }

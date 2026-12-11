@@ -18,11 +18,13 @@ use crate::threads::SyscallEntry;
 
 const AUDIT_ARCH_I386: u32 = 0x4000_0003;
 
-/// `restart_syscall` on x86_64.
-const RESTART_SYSCALL: u64 = 219;
-
 /// The kernel's `-ERESTART_RESTARTBLOCK`: the call continues as `restart_syscall`.
 const ERESTART_RESTARTBLOCK: i64 = -516;
+
+/// Calls that never return to the caller, so they have no exit stop (#851):
+/// `rt_sigreturn` (after it `orig_rax` is -1 and the thread is back in the interrupted
+/// code), `exit` and `exit_group`.
+const NO_EXIT: [&str; 3] = ["rt_sigreturn", "exit", "exit_group"];
 
 /// Which stops of a call a catchpoint takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,17 +192,117 @@ fn syscall_info(tid: i32) -> Option<SysInfo> {
 }
 
 /// Reads for decoding: the stopped thread's memory and its fd table.
-struct TaskProbe(i32);
+///
+/// Memory is read with `process_vm_readv`, which obeys the target's page protections
+/// (#851, #871): a `PROT_NONE` page fails with EFAULT, as the kernel's own copy from user
+/// memory does, so a path running into one shows as cut (`<arg>_truncated`) at that page's
+/// boundary (`read_cstr` reads page by page). That is one call per read and no maps
+/// read, however many mappings the target has. `/proc/<pid>/mem` (and ptrace) would read
+/// pages the program cannot.
+///
+/// `process_vm_readv` also refuses a write-only mapping, which the kernel's copy reads on
+/// x86 (a writable page is readable in the page tables). So when it fails, the range is
+/// read through `/proc/<pid>/mem`: an unmapped address (a bad pointer) fails there too and
+/// costs nothing more (#871). Only when that read succeeds (a `PROT_NONE` or write-only
+/// page) is each page's mapping asked for, with `PROCMAP_QUERY` (Linux 6.11+), or from the
+/// maps (read once per decode) on an older kernel; the read counts when every page is
+/// mapped readable or writable.
+struct TaskProbe {
+    tid: i32,
+    /// `/proc/<tid>/maps` as `(start, end, the kernel can read it)`, read at the first
+    /// check `PROCMAP_QUERY` cannot answer. `None` inside: it could not be read.
+    maps: Option<Option<Vec<(u64, u64, bool)>>>,
+}
+
+impl TaskProbe {
+    fn new(tid: i32) -> Self {
+        TaskProbe { tid, maps: None }
+    }
+
+    /// Whether every page of `[addr, addr + len)` is mapped readable or writable: the
+    /// kernel's copy reads it on x86 though `process_vm_readv` refuses a write-only one.
+    fn kernel_readable(&mut self, addr: u64, len: usize) -> bool {
+        let end = addr.saturating_add(len as u64);
+        let mut at = addr;
+        while at < end {
+            match self.mapping_at(at) {
+                Some((e, true)) if e > at => at = e,
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// The end of the mapping holding `at` and whether the kernel can read it.
+    fn mapping_at(&mut self, at: u64) -> Option<(u64, bool)> {
+        use crate::memory::dirty::{vma_at, PROCMAP_VMA_READABLE, PROCMAP_VMA_WRITABLE};
+        if self.maps.is_none() {
+            if let Ok(found) = vma_at(self.tid, at) {
+                let readable =
+                    |flags: u64| flags & (PROCMAP_VMA_READABLE | PROCMAP_VMA_WRITABLE) != 0;
+                return found.map(|(end, flags)| (end, readable(flags)));
+            }
+        }
+        let tid = self.tid;
+        let maps = self.maps.get_or_insert_with(|| {
+            fs::read_to_string(format!("/proc/{tid}/maps"))
+                .ok()
+                .map(|t| kernel_readable_mappings(&t))
+        });
+        let maps = maps.as_ref()?;
+        maps.iter()
+            .find(|(s, e, _)| *s <= at && at < *e)
+            .map(|&(_, e, readable)| (e, readable))
+    }
+}
+
+/// `(start, end, readable or writable)` of each line of a `/proc/<pid>/maps` text.
+fn kernel_readable_mappings(maps: &str) -> Vec<(u64, u64, bool)> {
+    maps.lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let (a, b) = parts.next()?.split_once('-')?;
+            let start = u64::from_str_radix(a, 16).ok()?;
+            let end = u64::from_str_radix(b, 16).ok()?;
+            let perms = parts.next()?.as_bytes();
+            let readable = perms.first() == Some(&b'r') || perms.get(1) == Some(&b'w');
+            Some((start, end, readable))
+        })
+        .collect()
+}
 
 impl Probe for TaskProbe {
     fn read(&mut self, addr: u64, len: usize) -> Option<Vec<u8>> {
         let mut buf = vec![0u8; len];
-        read_proc_mem(Pid::from_raw(self.0), addr, &mut buf).ok()?;
-        Some(buf)
+        let local = std::io::IoSliceMut::new(&mut buf);
+        let remote = nix::sys::uio::RemoteIoVec {
+            base: addr as usize,
+            len,
+        };
+        let pid = Pid::from_raw(self.tid);
+        match nix::sys::uio::process_vm_readv(pid, &mut [local], &[remote]) {
+            Ok(n) if n == len => Some(buf),
+            // A page it refuses: unmapped or PROT_NONE (the kernel's copy fails there
+            // too) or write-only (the kernel's copy reads it). /proc/<pid>/mem fails on
+            // an unmapped one, so a bad pointer is settled without asking for mappings.
+            Ok(_) | Err(nix::errno::Errno::EFAULT) => {
+                read_proc_mem(pid, addr, &mut buf).ok()?;
+                self.kernel_readable(addr, len).then_some(buf)
+            }
+            // Not allowed in this sandbox (EPERM, ENOSYS): read through /proc/<pid>/mem
+            // instead, as before #851. A string that runs into a page the program cannot
+            // read may then show whole where the kernel saw EFAULT; the decode is a
+            // display of the call's arguments only, never fed back to the target, so
+            // that is acceptable where the precise read is not available.
+            Err(_) => {
+                read_proc_mem(pid, addr, &mut buf).ok()?;
+                Some(buf)
+            }
+        }
     }
 
     fn fd_path(&mut self, fd: i64) -> Option<String> {
-        fs::read_link(format!("/proc/{}/fd/{fd}", self.0))
+        fs::read_link(format!("/proc/{}/fd/{fd}", self.tid))
             .ok()
             .map(|p| p.to_string_lossy().into_owned())
     }
@@ -237,6 +339,19 @@ impl DebugSession {
             }
         }
         let when = CatchWhen::parse(a.when.as_deref())?;
+        let no_exit: Vec<&str> = NO_EXIT
+            .iter()
+            .copied()
+            .filter(|n| names.contains(*n))
+            .collect();
+        if when == CatchWhen::Exit && !no_exit.is_empty() {
+            bail!(
+                "{} never return{}, so there is no exit stop to catch: use when: \"entry\" \
+                 (or \"both\" with calls that return)",
+                no_exit.join(", "),
+                if no_exit.len() == 1 { "s" } else { "" }
+            );
+        }
         let log = match a.action.as_deref().map(str::trim) {
             None | Some("stop") => false,
             Some("log") => true,
@@ -288,11 +403,23 @@ impl DebugSession {
         };
         let mut out = catch.to_json();
         slot.syscall_catches.insert(id, catch);
-        out["note"] = Value::from(
+        let mut note = String::from(
             "every thread the catchpoint covers now runs with syscall stops (PTRACE_SYSCALL) \
              until it is removed: each of its system calls costs two extra stops. A thread \
-             already inside a call shows that call's exit with entry_seen: false.",
+             blocked in a call was interrupted by the stop: a call the kernel restarts from \
+             the start (read) is entered again and seen whole; one it continues as \
+             restart_syscall (nanosleep, clock_nanosleep, poll with a timeout) is seen as \
+             restart_syscall with restart_of naming it, and a catchpoint on that name \
+             matches it. An exit whose entry was not seen has entry_seen: false.",
         );
+        if when == CatchWhen::Both && !no_exit.is_empty() {
+            note.push_str(&format!(
+                " {} never return: only {} entry is reported.",
+                no_exit.join(", "),
+                if no_exit.len() == 1 { "its" } else { "their" }
+            ));
+        }
+        out["note"] = Value::from(note);
         Ok(out)
     }
 
@@ -363,8 +490,18 @@ impl DebugSession {
         let mut entry_seen = true;
         let call = if info.entry {
             // A call interrupted with -ERESTART_RESTARTBLOCK goes on as restart_syscall.
-            let restart_of = (info.abi == Abi::X86_64 && info.nr == RESTART_SYSCALL)
-                .then(|| task.restartable.take())
+            // Its exit with that code was seen when the thread ran with syscall stops;
+            // otherwise (blocked in it when the catchpoint was set, the all-stop
+            // interrupted it) the stop's registers named it at the resume (#851).
+            let restart_of = (info.nr == info.abi.restart_syscall_nr())
+                .then(|| {
+                    task.restartable.take().or_else(|| {
+                        task.restart_block
+                            .as_ref()
+                            .filter(|c| c.abi == info.abi)
+                            .map(|c| c.nr)
+                    })
+                })
                 .flatten();
             let call = SyscallEntry {
                 abi: info.abi,
@@ -438,7 +575,7 @@ impl DebugSession {
         let decoded = match (&call.decoded, name) {
             (Some(d), _) => Some(d.clone()),
             (None, Some(n)) if call.abi == Abi::X86_64 => {
-                syscall_decode::decode_args(n, &call.args, &mut TaskProbe(tid))
+                syscall_decode::decode_args(n, &call.args, &mut TaskProbe::new(tid))
             }
             _ => None,
         };
@@ -528,7 +665,7 @@ impl DebugSession {
                     name.unwrap_or(""),
                     &call.args,
                     r,
-                    &mut TaskProbe(tid),
+                    &mut TaskProbe::new(tid),
                 );
                 if !more.is_empty() {
                     let d = decoded.get_or_insert_with(|| Value::Object(Default::default()));
@@ -613,6 +750,24 @@ mod tests {
         assert!(CatchWhen::Both.takes(true) && CatchWhen::Both.takes(false));
         assert!(CatchWhen::Entry.takes(true) && !CatchWhen::Entry.takes(false));
         assert!(!CatchWhen::Exit.takes(true) && CatchWhen::Exit.takes(false));
+    }
+
+    /// #871: the kernel reads a write-only page on x86, not a PROT_NONE one.
+    #[test]
+    fn write_only_pages_are_readable_to_the_kernel() {
+        let maps = kernel_readable_mappings(
+            "7f000000-7f001000 rw-p 00000000 00:00 0\n\
+             7f001000-7f002000 -w-p 00000000 00:00 0\n\
+             7f002000-7f003000 ---p 00000000 00:00 0\n",
+        );
+        assert_eq!(
+            maps,
+            [
+                (0x7f00_0000, 0x7f00_1000, true),
+                (0x7f00_1000, 0x7f00_2000, true),
+                (0x7f00_2000, 0x7f00_3000, false),
+            ]
+        );
     }
 
     #[test]
