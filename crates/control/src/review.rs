@@ -819,6 +819,12 @@ impl ReviewStore {
                 .is_some_and(|s| s.state.root == root);
         let session = if existing_same_root {
             let mut s = self.load_session(&project_id)?;
+            // Stages a crashed propose left behind go now (#825). A stage that cannot be
+            // removed is logged and left: it never fails the registration.
+            let swept = sweep_stale_stages(&s.dir);
+            if swept != Swept::default() {
+                tracing::info!(?swept, "review store: stale stage directories");
+            }
             s.state.root_id = Some(root_id);
             if s.state.git_head.is_none() {
                 s.state.git_head = git_head.map(str::to_string);
@@ -1173,11 +1179,11 @@ impl ReviewStore {
         // was never proposed is left (#825). The root is held before anything is created,
         // and the files are copied through that one handle, as the scan read them.
         let held = beneath::hold(session.root_base())?;
-        let stage_name = format!(".rev-{n}.tmp-{}", std::process::id());
-        let stage = session.dir.join("revs").join(&stage_name);
-        if stage.exists() {
-            fs::remove_dir_all(&stage)?;
-        }
+        let stage = free_stage(&session.dir.join("revs"), n, "tmp")?;
+        let stage_name = stage
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let mut stage_guard = RemoveOnDrop(Some(stage.clone()));
         let tree = stage.join("tree");
         fs::create_dir_all(&tree)?;
@@ -1869,6 +1875,9 @@ impl ReviewStore {
     /// snapshots, and the working tree stay.
     pub fn delete_last_revision(&mut self) -> ReviewResult<Value> {
         self.require_session()?;
+        // The root is checked before anything is deleted (#825): a missing or replaced
+        // root answers `409` with the revision still in place, not after deleting it.
+        check_root(self.session.as_ref().expect("session").root_base())?;
         let session_dir = self.session.as_ref().expect("session").dir.clone();
         let stored = stored_revision_numbers(&session_dir)?;
         let Some(n) = stored.last().copied() else {
@@ -1879,7 +1888,11 @@ impl ReviewStore {
         };
         let dir = rev_dir(&session_dir, n);
         if dir.exists() {
-            fs::remove_dir_all(&dir)?;
+            // Moved aside first, the root checked again, and only then deleted: a root
+            // that went away meanwhile puts the revision back (#825).
+            let root = self.session.as_ref().expect("session").root_base();
+            let tomb = free_stage(&session_dir.join("revs"), n, "del")?;
+            delete_aside(&dir, &tomb, || check_root(root))?;
         }
         let review_root = self.review_root();
         let session = self.session.as_mut().expect("session");
@@ -2404,6 +2417,141 @@ fn rev_dir(session_dir: &Path, n: u32) -> PathBuf {
 
 /// Directory names under `revs/` that hold a `rev.json` (whether or not this build can
 /// parse it), not an in-memory counter.
+/// The pid in a stage directory's name (#825): `.rev-<N>.tmp-<pid>` is a revision
+/// `propose` is building, `.rev-<N>.del-<pid>` one `delete_last_revision` moved aside;
+/// either may end in `-<k>` when the plain name could not be cleared.
+fn stage_pid(name: &str) -> Option<&str> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let rest = name.strip_prefix(".rev-")?;
+    let (n, tail) = rest
+        .split_once(".tmp-")
+        .or_else(|| rest.split_once(".del-"))?;
+    let (pid, k) = tail
+        .split_once('-')
+        .map_or((tail, None), |(p, k)| (p, Some(k)));
+    (digits(n) && digits(pid) && k.is_none_or(digits)).then_some(pid)
+}
+
+fn is_stage_name(name: &str) -> bool {
+    stage_pid(name).is_some()
+}
+
+/// Whether the stage `name` belongs to a live process other than this one: a second
+/// control process may be writing it (#825).
+fn stage_of_another_live_process(name: &str) -> bool {
+    stage_pid(name)
+        .and_then(|p| p.parse::<u32>().ok())
+        .is_some_and(|pid| pid != std::process::id() && Path::new(&format!("/proc/{pid}")).exists())
+}
+
+/// What [`sweep_stale_stages`] did: stages removed, stages that could not be (each
+/// logged), and stages left to a live process.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Swept {
+    removed: usize,
+    failed: usize,
+    live: usize,
+}
+
+/// Removes the stage directories a crashed propose or delete left in `revs/` (#825).
+/// They are never revisions, only a small disk leak, so nothing here fails: an entry
+/// that cannot be removed is logged, counted and left. A `revs` that is not a directory
+/// (a symlink too) is left alone, a stage that is a link is removed as the link, and a
+/// stage of another live process is skipped.
+fn sweep_stale_stages(session_dir: &Path) -> Swept {
+    let mut swept = Swept::default();
+    let revs = session_dir.join("revs");
+    if !fs::symlink_metadata(&revs).is_ok_and(|m| m.is_dir()) {
+        return swept;
+    }
+    let failed = |swept: &mut Swept, what: &Path, e: std::io::Error| {
+        tracing::warn!("review store: cannot sweep {}: {e}", what.display());
+        swept.failed += 1;
+    };
+    let entries = match fs::read_dir(&revs) {
+        Ok(entries) => entries,
+        Err(e) => {
+            failed(&mut swept, &revs, e);
+            return swept;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                failed(&mut swept, &revs, e);
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|n| is_stage_name(n)) else {
+            continue;
+        };
+        if stage_of_another_live_process(name) {
+            swept.live += 1;
+            continue;
+        }
+        match remove_entry(&entry.path()) {
+            Ok(()) => swept.removed += 1,
+            Err(e) => failed(&mut swept, &entry.path(), e),
+        }
+    }
+    swept
+}
+
+/// Removes `path`: a directory with all it holds, anything else (a symlink too) itself.
+fn remove_entry(path: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(path)?.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+/// A stage path for revision `n` in `revs` that is free: `.rev-<n>.<kind>-<pid>`,
+/// removing what a crashed propose or delete of this pid left there, or with `-<k>`
+/// after it when that cannot be removed (#825).
+fn free_stage(revs: &Path, n: u32, kind: &str) -> ReviewResult<PathBuf> {
+    let base = format!(".rev-{n}.{kind}-{}", std::process::id());
+    for k in 0..64u32 {
+        let stage = match k {
+            0 => revs.join(&base),
+            _ => revs.join(format!("{base}-{k}")),
+        };
+        if fs::symlink_metadata(&stage).is_err() {
+            return Ok(stage);
+        }
+        match remove_entry(&stage) {
+            Ok(()) => return Ok(stage),
+            Err(e) => tracing::warn!("review store: cannot clear {}: {e}", stage.display()),
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "no free stage name for {base} in {}",
+        revs.display()
+    ))
+    .into())
+}
+
+/// Deletes the revision directory `dir` by moving it to `tomb`, running `check`, and
+/// only then removing it; a failed check moves it back and is the error (#825). A
+/// tombstone that cannot be removed is logged and left for the next sweep.
+fn delete_aside(
+    dir: &Path,
+    tomb: &Path,
+    check: impl FnOnce() -> ReviewResult<()>,
+) -> ReviewResult<()> {
+    fs::rename(dir, tomb)?;
+    if let Err(e) = check() {
+        fs::rename(tomb, dir)?;
+        return Err(e);
+    }
+    if let Err(e) = fs::remove_dir_all(tomb) {
+        tracing::warn!("review store: cannot remove {}: {e}", tomb.display());
+    }
+    Ok(())
+}
+
 fn stored_revision_numbers(session_dir: &Path) -> ReviewResult<Vec<u32>> {
     let revs = session_dir.join("revs");
     if !revs.is_dir() {
@@ -7244,6 +7392,272 @@ mod tests {
             .propose(&IrGraph::new(), &[], &args("fix bound"))
             .unwrap();
         assert_eq!(store.latest_rev(), 1);
+    }
+
+    /// #825 follow-up: stage directories a crashed propose left (`.rev-N.tmp-<pid>`)
+    /// are swept when the session is registered again; revisions and other names stay.
+    #[test]
+    fn registering_again_sweeps_stale_stage_directories() {
+        let env = Env::new("review-825-sweep");
+        env.write("src/a.c", "int a;\n");
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", "int a = 1;\n");
+        store
+            .propose(&IrGraph::new(), &[], &args("fix bound"))
+            .unwrap();
+        let revs = env.review.join("projects/p1/revs");
+        // Pids of processes that have exited: a live one's stage is left (#898).
+        let dead = dead_pid();
+        fs::create_dir_all(revs.join(format!(".rev-2.tmp-{dead}/tree/src"))).unwrap();
+        fs::write(revs.join(format!(".rev-2.tmp-{dead}/tree/src/a.c")), "x").unwrap();
+        fs::write(revs.join(format!(".rev-3.tmp-{dead}")), "x").unwrap();
+        fs::create_dir_all(revs.join(format!(".rev-5.del-{dead}-2"))).unwrap();
+        // Not stage names: kept.
+        fs::create_dir_all(revs.join(".rev-x.tmp-1")).unwrap();
+        fs::create_dir_all(revs.join("notes.tmp-1")).unwrap();
+        // A stage that is a link goes as the link; what it points at stays.
+        let outside = env.workspace.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, revs.join(format!(".rev-4.tmp-{dead}"))).unwrap();
+        for good in [
+            ".rev-12.tmp-345",
+            ".rev-12.tmp-345-2",
+            ".rev-3.del-7",
+            ".rev-3.del-7-1",
+        ] {
+            assert!(is_stage_name(good), "{good}");
+        }
+        for bad in [
+            ".rev-.tmp-1",
+            ".rev-1.tmp-",
+            ".rev-1.tmp-1x",
+            ".rev-1.tmp-1-",
+            ".rev-1.tmp-1-x",
+            ".rev-1.tmp-2.tmp-3",
+            ".rev-1.del-",
+            ".rev-1.gone-1",
+            "rev-1",
+            ".rev-1",
+        ] {
+            assert!(!is_stage_name(bad), "{bad}");
+        }
+
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+        assert_eq!(
+            rev_dir_names(&env),
+            [".rev-x.tmp-1", "notes.tmp-1", "rev-1"],
+            "stages swept"
+        );
+        assert!(outside.join("keep").is_file());
+        assert_eq!(store.latest_rev(), 1);
+    }
+
+    /// The pid of a process that has exited.
+    fn dead_pid() -> u32 {
+        let mut child = Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    /// #898: a stage that cannot be removed (a read-only directory inside it) never
+    /// fails registering the session again: it is logged, counted and left, the rest
+    /// are swept, and `propose` takes a fresh stage name beside one of its own pid that
+    /// it cannot clear.
+    #[test]
+    fn a_stage_that_cannot_be_removed_never_fails_registration() {
+        use std::os::unix::fs::PermissionsExt;
+        let env = Env::new("review-898-stuck-stage");
+        env.write("src/a.c", "int a;\n");
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", "int a = 1;\n");
+        store
+            .propose(&IrGraph::new(), &[], &args("fix bound"))
+            .unwrap();
+        let revs = env.review.join("projects/p1/revs");
+        let dead = dead_pid();
+        let stuck = revs.join(format!(".rev-8.tmp-{dead}"));
+        fs::create_dir_all(stuck.join("ro")).unwrap();
+        fs::write(stuck.join("ro/f"), "x").unwrap();
+        fs::create_dir_all(revs.join(format!(".rev-9.tmp-{dead}"))).unwrap();
+        // This process's own stage for the next revision, stuck the same way.
+        let own = revs.join(format!(".rev-2.tmp-{}", std::process::id()));
+        fs::create_dir_all(own.join("ro")).unwrap();
+        fs::write(own.join("ro/f"), "x").unwrap();
+        let read_only = |dir: &Path, mode| {
+            fs::set_permissions(dir.join("ro"), fs::Permissions::from_mode(mode)).unwrap()
+        };
+        read_only(&stuck, 0o555);
+        read_only(&own, 0o555);
+        // Root removes it anyway: then only the registration is checked.
+        let enforced = fs::remove_file(stuck.join("ro/f")).is_err();
+
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .expect("a stuck stage does not fail the registration");
+        assert_eq!(store.latest_rev(), 1);
+        let names = rev_dir_names(&env);
+        assert!(!names.contains(&format!(".rev-9.tmp-{dead}")), "{names:?}");
+        if enforced {
+            assert!(stuck.is_dir() && own.is_dir(), "{names:?}");
+            let again = sweep_stale_stages(&env.review.join("projects/p1"));
+            assert_eq!(again.failed, 2, "{again:?}");
+            assert_eq!(again.removed, 0, "{again:?}");
+            // `propose` builds revision 2 under a fresh name and renames it in place.
+            env.write("src/a.c", "int a = 2;\n");
+            store
+                .propose(&IrGraph::new(), &[], &args("fix bound again"))
+                .expect("a stuck stage of this pid does not fail propose");
+            assert_eq!(store.latest_rev(), 2);
+            assert!(revs.join("rev-2/rev.json").is_file());
+        } else {
+            eprintln!("running as root: a read-only directory does not stop removal");
+        }
+        read_only(&stuck, 0o755);
+        read_only(&own, 0o755);
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+        let names = rev_dir_names(&env);
+        assert!(!names.iter().any(|n| n.starts_with(".rev-")), "{names:?}");
+    }
+
+    /// #898: a stage whose pid is a live process other than this one may be another
+    /// control process writing it: the sweep leaves it; once that process is gone it
+    /// goes.
+    #[test]
+    fn a_stage_of_another_live_process_is_left_alone() {
+        let env = Env::new("review-898-live-stage");
+        env.write("src/a.c", "int a;\n");
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+        let revs = env.review.join("projects/p1/revs");
+        let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+        let live = revs.join(format!(".rev-1.tmp-{}", other.id()));
+        fs::create_dir_all(live.join("tree")).unwrap();
+        let dead = revs.join(format!(".rev-1.tmp-{}", dead_pid()));
+        fs::create_dir_all(&dead).unwrap();
+        let own = revs.join(format!(".rev-1.tmp-{}", std::process::id()));
+        fs::create_dir_all(&own).unwrap();
+
+        let swept = sweep_stale_stages(&env.review.join("projects/p1"));
+        assert_eq!(
+            swept,
+            Swept {
+                removed: 2,
+                failed: 0,
+                live: 1
+            }
+        );
+        assert!(live.join("tree").is_dir() && !dead.exists() && !own.exists());
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+        assert!(live.is_dir(), "kept while its process runs");
+
+        other.kill().unwrap();
+        other.wait().unwrap();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+        assert!(!live.exists(), "swept once its process is gone");
+    }
+
+    /// #898: `delete_last_revision` moves the revision aside, checks the root again and
+    /// only then deletes it; a failed second check moves it back whole and is the
+    /// error. No tombstone is left either way.
+    #[test]
+    fn a_delete_whose_second_root_check_fails_puts_the_revision_back() {
+        let env = Env::new("review-898-tombstone");
+        let revs = env.workspace.join("revs");
+        let dir = revs.join("rev-3");
+        fs::create_dir_all(dir.join("tree/src")).unwrap();
+        fs::write(dir.join("rev.json"), "{}").unwrap();
+        fs::write(dir.join("tree/src/a.c"), "int a;\n").unwrap();
+        let tomb = free_stage(&revs, 3, "del").unwrap();
+        assert!(is_stage_name(&tomb.file_name().unwrap().to_string_lossy()));
+
+        let gone = || Err(root_missing("the project root /p is gone"));
+        let err = delete_aside(&dir, &tomb, gone).unwrap_err();
+        assert_eq!((err.status, reason(&err)), (409, "root_missing"));
+        assert_eq!(fs::read(dir.join("tree/src/a.c")).unwrap(), b"int a;\n");
+        assert!(dir.join("rev.json").is_file() && !tomb.exists());
+
+        // While moved aside it is not a revision, and the check sees it so.
+        let seen = std::cell::Cell::new(false);
+        delete_aside(&dir, &tomb, || {
+            seen.set(!dir.exists() && tomb.join("rev.json").is_file());
+            Ok(())
+        })
+        .unwrap();
+        assert!(seen.get(), "the check ran with the revision moved aside");
+        assert!(!dir.exists() && !tomb.exists());
+
+        // Through the store: deleted, and no tombstone left in `revs/`.
+        let env = Env::new("review-898-tombstone-store");
+        env.write("src/a.c", "int a;\n");
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", "int a = 1;\n");
+        store
+            .propose(&IrGraph::new(), &[], &args("fix bound"))
+            .unwrap();
+        store.delete_last_revision().unwrap();
+        assert_eq!(rev_dir_names(&env), Vec::<String>::new());
+    }
+
+    /// #825 follow-up: deleting the last revision with the root gone (or replaced) is
+    /// refused before anything is deleted: the revision and `state.json` stay, and it
+    /// deletes once the root is back.
+    #[test]
+    fn delete_last_revision_checks_the_root_first() {
+        let env = Env::new("review-825-delete-missing-root");
+        env.write("src/a.c", "int a;\n");
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", "int a = 1;\n");
+        store
+            .propose(&IrGraph::new(), &[], &args("fix bound"))
+            .unwrap();
+        let state = env.review.join("projects/p1/state.json");
+        let state_before = fs::read(&state).unwrap();
+        let away = env.workspace.join("p1.away");
+        fs::rename(&env.root, &away).unwrap();
+        let err = store.delete_last_revision().unwrap_err();
+        assert_eq!((err.status, reason(&err)), (409, "root_missing"));
+        assert_eq!(rev_dir_names(&env), ["rev-1"], "not deleted");
+        assert_eq!(fs::read(&state).unwrap(), state_before);
+        assert_eq!(store.latest_rev(), 1);
+        // Replaced by a symlink to another tree: refused too.
+        std::os::unix::fs::symlink(&away, &env.root).unwrap();
+        let err = store.delete_last_revision().unwrap_err();
+        assert_eq!(err.status, 409, "{err:?}");
+        assert_eq!(rev_dir_names(&env), ["rev-1"], "not deleted");
+        fs::remove_file(&env.root).unwrap();
+        fs::rename(&away, &env.root).unwrap();
+        let ok = store.delete_last_revision().unwrap();
+        assert_eq!(ok["deleted_revision"], 1);
+        assert_eq!(store.latest_rev(), 0);
     }
 
     /// #825: a base directory that does not exist is an error, never an empty tree.
