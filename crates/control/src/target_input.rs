@@ -626,11 +626,12 @@ mod tests {
         assert!(handle.write(b"x", false).is_err(), "written after eof");
     }
 
-    /// Wait (up to 10 s) until the pipe whose write end is `fd` has no reader left. The
+    /// Wait (up to 30 s) until the pipe whose write end is `fd` has no reader left. The
     /// read end is close-on-exec, but a process another test forks holds a copy of it
-    /// until its exec: dropping ours closes the pipe only then (#922).
+    /// until it execs or exits (several tests fork helpers that never exec and live for
+    /// their test): dropping ours closes the pipe only then (#922).
     fn wait_for_no_reader(fd: RawFd) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
             let mut pfd = libc::pollfd {
                 fd,
@@ -644,7 +645,7 @@ mod tests {
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "the pipe kept a reader 10 s after ours was closed"
+                "the pipe kept a reader 30 s after ours was closed"
             );
         }
     }
