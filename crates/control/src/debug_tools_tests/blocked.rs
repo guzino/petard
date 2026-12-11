@@ -9,8 +9,10 @@ use super::*;
 /// Forks a child that ticks every millisecond (`child_tick`) until `child_stop` is set
 /// or `argv[2]` ms passed (20 s by default), then exits 7. The parent calls `marker`
 /// with the child's pid, then by `argv[1]`: `wait4` (waitpid), `waitid` (P_PID),
-/// `threaded` (a thread sleeping in nanosleep, then waitpid) or `nanosleep` (20 s, no
-/// wait). The parent exits 42 when it reaped the child's exit 7.
+/// `threaded` (a thread sleeping in nanosleep, then waitpid), `nanosleep` (20 s, no
+/// wait), `i386` (the i386 `waitpid`, number 7, by `int 0x80`, #821) or `any2` (a second
+/// child, passed to `marker2`, then `waitpid(-1)` for both, #821). The parent exits 42
+/// when it reaped the child's exit 7 (each child's, for `any2`).
 const BLOCKED_FIXTURE: &str = r#"#include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -23,6 +25,22 @@ volatile int child_stop = 0;
 volatile int child_ticks = 0;
 __attribute__((noinline)) void child_tick(void) { child_ticks++; }
 __attribute__((noinline)) void marker(int child) { __asm__ volatile("" ::"r"(child)); }
+__attribute__((noinline)) void marker2(int child) { __asm__ volatile("" ::"r"(child)); }
+
+static long i386_waitpid(long pid) {
+    long r;
+    __asm__ volatile("int $0x80" : "=a"(r) : "a"(7L), "b"(pid), "c"(0L), "d"(0L) : "memory");
+    return r;
+}
+
+static void child_loop(int life_ms) {
+    struct timespec t = {0, 1000000};
+    for (int i = 0; i < life_ms && !child_stop; i++) {
+        child_tick();
+        nanosleep(&t, 0);
+    }
+    _exit(7);
+}
 
 static void *sleeper(void *a) {
     for (;;) {
@@ -36,15 +54,20 @@ int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "wait4";
     int life_ms = argc > 2 ? atoi(argv[2]) : 20000;
     pid_t c = fork();
-    if (c == 0) {
-        struct timespec t = {0, 1000000};
-        for (int i = 0; i < life_ms && !child_stop; i++) {
-            child_tick();
-            nanosleep(&t, 0);
-        }
-        _exit(7);
-    }
+    if (c == 0) child_loop(life_ms);
     marker(c);
+    if (!strcmp(mode, "i386")) return i386_waitpid(c) == c ? 42 : 2;
+    if (!strcmp(mode, "any2")) {
+        pid_t c2 = fork();
+        if (c2 == 0) child_loop(life_ms);
+        marker2(c2);
+        int ok = 0;
+        for (int i = 0; i < 2; i++) {
+            int st = 0;
+            if (waitpid(-1, &st, 0) > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 7) ok++;
+        }
+        return ok == 2 ? 42 : 1;
+    }
     if (!strcmp(mode, "nanosleep")) {
         struct timespec t = {20, 0};
         nanosleep(&t, 0);
@@ -129,6 +152,7 @@ async fn blocked_then_released(name: &str, mode: &str) {
     assert_eq!(reason["kind"], "blocked_on_stopped_target", "{stop}");
     assert_eq!(reason["signal"], "SIGSTOP", "{stop}");
     assert_eq!(reason["blocked_on"]["child_pid"], child, "{stop}");
+    assert_eq!(reason["blocked_on"]["children"], json!([child]), "{stop}");
     assert_eq!(
         reason["blocked_on"]["syscall"],
         mode_syscall(mode),
@@ -136,6 +160,8 @@ async fn blocked_then_released(name: &str, mode: &str) {
     );
     let note = reason["note"].as_str().unwrap_or_default();
     assert!(note.contains(&format!("select_target {child}")), "{note}");
+    // Not "never": a signal may still end the wait (#821).
+    assert!(note.contains("unless a signal"), "{note}");
     assert!(elapsed < 3000, "found in {elapsed} ms: {stop}");
 
     tool(&state, "select_target", json!({ "pid": child })).await;
@@ -157,6 +183,7 @@ async fn blocked_then_released(name: &str, mode: &str) {
 fn mode_syscall(mode: &str) -> &str {
     match mode {
         "waitid" => "waitid",
+        "i386" => "waitpid",
         _ => "wait4",
     }
 }
@@ -171,6 +198,61 @@ async fn continue_returns_when_parent_waits_on_a_stopped_traced_child() {
 async fn continue_returns_when_parent_waitids_on_a_stopped_traced_child() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     blocked_then_released("debug-468-blocked-waitid", "waitid").await;
+}
+
+// #821: the i386 waitpid (int 0x80, number 7) is found too, and named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_returns_when_parent_waits_in_the_i386_abi() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    blocked_then_released("debug-821-blocked-i386", "i386").await;
+}
+
+// #821: a wait for any child names every held child.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wait_for_any_child_names_every_held_child() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, parent, child) = to_marker("debug-821-any-child", &["any2"]).await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "marker2" })).await;
+    let stop = tool(&state, "continue", json!({ "timeout_ms": 10000 })).await;
+    assert_eq!(stop["stop_reason"]["breakpoint_id"], bp["id"], "{stop}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    let child2 = regs["regs"]["rdi"].as_i64().expect("rdi");
+    tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    let bp1 = hold_child(&state, parent, child).await;
+    let bp2 = hold_child(&state, parent, child2).await;
+
+    let stop = tool(&state, "continue", json!({ "timeout_ms": 10000 })).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "blocked_on_stopped_target", "{stop}");
+    let mut both = [child, child2];
+    both.sort_unstable();
+    assert_eq!(reason["blocked_on"]["children"], json!(both), "{stop}");
+    assert_eq!(reason["blocked_on"]["child_pid"], both[0], "{stop}");
+    let note = reason["note"].as_str().unwrap_or_default();
+    assert!(
+        note.contains(&format!("any of pids {}, {}", both[0], both[1])),
+        "{note}"
+    );
+
+    for (c, b) in [(child, bp1), (child2, bp2)] {
+        tool(&state, "select_target", json!({ "pid": c })).await;
+        tool(&state, "remove_breakpoint", json!({ "id": b })).await;
+        tool(
+            &state,
+            "write_memory",
+            json!({ "addr": "child_stop", "data": "01000000" }),
+        )
+        .await;
+        let stop = tool(&state, "continue", json!({ "timeout_ms": 10000 })).await;
+        assert_eq!(stop["stop_reason"]["exit_code"], 7, "child {c}: {stop}");
+    }
+    tool(&state, "select_target", json!({ "pid": parent })).await;
+    let stop = tool(&state, "continue", json!({ "timeout_ms": 10000 })).await;
+    assert_eq!(stop["stop_reason"]["exit_code"], 42, "parent: {stop}");
+    kill_both(&state, parent, child).await;
+    unsafe {
+        libc::kill(child2 as i32, libc::SIGKILL);
+    }
 }
 
 /// `continue {timeout_ms: 3000}` on the parent: not a deadlock, so it times out (the

@@ -682,14 +682,25 @@ impl DebugSession {
 /// SIGSTOPped it, as nothing else could ever have ended the `continue`.
 fn blocked_reason(pid: i32, tid: i32, blocked: blocked::BlockedOn) -> StopReason {
     let child = blocked.child_pid;
+    // Every held child an any-child wait is for (#821), not only the first.
+    let held = match &blocked.children[..] {
+        [] | [_] => format!("pid {child}, which Petard holds"),
+        many => {
+            let pids: Vec<String> = many.iter().map(i32::to_string).collect();
+            format!("any of pids {}, which Petard all holds", pids.join(", "))
+        }
+    };
+    // Not "never": a signal from outside the wait (an alarm, a timer, a kill) may still
+    // end it (#821).
     StopReason {
         kind: "blocked_on_stopped_target".into(),
         signal: Some("SIGSTOP".into()),
         tid: Some(tid),
         note: Some(format!(
-            "pid {pid} is waiting ({}) for pid {child}, which Petard holds stopped: this \
-             continue could never have returned. select_target {child} and continue or \
-             detach it, then select_target {pid} and continue",
+            "pid {pid} is waiting ({}) for {held} stopped: this continue would not \
+             return unless a signal (an alarm, a timer, a kill) ends the wait. \
+             select_target {child} and continue or detach it, then select_target {pid} \
+             and continue",
             blocked.syscall
         )),
         blocked_on: Some(blocked),
