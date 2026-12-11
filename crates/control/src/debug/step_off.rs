@@ -554,7 +554,7 @@ impl DebugSession {
             let Some((bp_id, site)) = self.restart_onto_site(tid, &shadow) else {
                 continue;
             };
-            if let Some(reason) = self.step_into_restarted_call(tid, bp_id, site)? {
+            if let Some(reason) = self.step_into_restarted_call(tid, bp_id, site, false)? {
                 return Ok(Some(reason));
             }
         }
@@ -671,7 +671,7 @@ impl DebugSession {
         }
         let shadow = self.breakpoint_shadow();
         match self.restart_onto_site(tid, &shadow) {
-            Some((bp_id, site)) => self.step_into_restarted_call(tid, bp_id, site),
+            Some((bp_id, site)) => self.step_into_restarted_call(tid, bp_id, site, true),
             None => Ok(None),
         }
     }
@@ -715,11 +715,15 @@ impl DebugSession {
     /// `step_into_restarted_calls` for thread `tid`, restarting onto breakpoint `bp_id`
     /// at `site`. Returns a stop to report instead of resuming (the process ended, a
     /// fault of the step-off).
+    ///
+    /// `hold_passed` (a `step`, #901): a signal the resume would deliver without a stop
+    /// is held instead, so the step reports it as a step from that stop does.
     fn step_into_restarted_call(
         &mut self,
         tid: i32,
         bp_id: u64,
         site: u64,
+        hold_passed: bool,
     ) -> Result<Option<StopReason>> {
         let pid = self.require_live_pid()?;
         let original = self
@@ -780,7 +784,10 @@ impl DebugSession {
                 if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
                     if own_stop || dropped {
                         // Absorbed, or dropped as a resume drops it.
-                    } else if sig == Signal::SIGTRAP || sig == Signal::SIGSTOP || policy.stops(sig)
+                    } else if sig == Signal::SIGTRAP
+                        || sig == Signal::SIGSTOP
+                        || policy.stops(sig)
+                        || hold_passed
                     {
                         if t.held.is_none() {
                             t.hold(status);

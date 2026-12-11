@@ -146,6 +146,17 @@ impl DebugSession {
         if let Some(reason) = self.step_into_restarted_call_of(tid)? {
             return Ok(reason);
         }
+        // A signal that came first was held for reporting (a program signal with
+        // `stop: true`, #901): report it as above, without resuming; the int3 is back
+        // and the call not restarted yet.
+        let held = self
+            .active_slot_mut()?
+            .tasks
+            .get_mut(tid)
+            .and_then(|t| t.held.take());
+        if let Some(status) = held {
+            return self.report_task_stop(tid, status);
+        }
         self.pass_restarted_hw_sites(&[tid]);
         self.apply_breakpoints_except_rip(Pid::from_raw(tid))
             .map_err(|e| self.escalate_gone(e))?;

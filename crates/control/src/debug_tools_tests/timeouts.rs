@@ -1405,7 +1405,8 @@ async fn step_over_a_blocking_syscall_is_bounded() {
 /// One call through `raw_sc`'s `syscall` that waits for a byte on a pipe
 /// only the test writes to (`wfd`), by `argv[1]`: `epoll` (`epoll_wait(-1)`), `poll`
 /// (`poll(-1)`), `select` (no timeout) or `read`. `alarm`: an `epoll_wait(-1)` that a
-/// SIGALRM 300 ms on interrupts, its handler installed without `SA_RESTART`. The raw
+/// SIGALRM 300 ms on interrupts, its handler installed without `SA_RESTART`
+/// (`readalarm`: the same around a `read`, which the kernel restarts). The raw
 /// return goes to `result`; exit 7 when it is 1 (one fd ready, one byte read), 4 for
 /// -EINTR, 3 otherwise (#722). With a SIGUSR1 handler (no `SA_RESTART`) counting in
 /// `hits`: `usr1` (`epoll_wait(-1)`) and `pause` exit 8 for -EINTR after one handler
@@ -1434,7 +1435,7 @@ int main(int argc, char **argv) {
     long r;
     if (pipe(p) != 0) return 1;
     wfd = (unsigned long)p[1];
-    if (!strcmp(mode, "alarm")) {
+    if (!strcmp(mode, "alarm") || !strcmp(mode, "readalarm")) {
         struct sigaction sa;
         memset(&sa, 0, sizeof sa);
         sa.sa_handler = on_alarm;
@@ -1468,7 +1469,7 @@ int main(int argc, char **argv) {
         FD_ZERO(&s);
         FD_SET(p[0], &s);
         r = raw_sc(23, p[0] + 1, (long)&s, 0, 0);
-    } else if (!strcmp(mode, "read")) {
+    } else if (!strcmp(mode, "read") || !strcmp(mode, "readalarm")) {
         r = raw_sc(0, p[0], (long)&c, 1, 0);
     } else {
         int ep = epoll_create1(0);
@@ -1732,4 +1733,115 @@ async fn a_hardware_breakpoint_on_a_bounded_syscall_is_one_hit_per_call() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     one_hit_per_call("epoll", "hardware").await;
     one_hit_per_call("pause", "hardware").await;
+}
+
+/// #901 (B3): a program signal sent while a thread is stopped in a call that a timeout
+/// interrupted, with a breakpoint (`kind`) on its `syscall`: the `step` that follows
+/// (`first` the timed-out command) reports that signal once, the restart is no second
+/// hit, and the handler runs once (exit 8: EINTR after one handler run).
+async fn a_signal_before_a_restart_is_reported_once(first: &str, kind: &str) {
+    let name = format!("debug-step-sig-901-{first}-{kind}");
+    let (state, _root) = pthread_state(&name, "stepintr", STEP_EINTR_FIXTURE).await;
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "stepintr", "args": ["usr1"] }),
+    )
+    .await;
+    let pid = launched["pid"].as_i64().unwrap() as i32;
+    let site = symbol_addr(&state, "raw_sc").await + 15;
+    let bp = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": format!("{site:#x}"), "kind": kind }),
+    )
+    .await;
+    let id = bp["id"].as_u64().unwrap();
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["breakpoint_id"], bp["id"], "{stop}");
+    if first == "continue" {
+        // Off the site first, so the continue's own timeout interrupts the call.
+        let stop = tool(&state, "step", json!({ "timeout_ms": 200 })).await;
+        assert_eq!(stop["stop_reason"]["kind"], "timeout", "{stop}");
+    }
+    let stop = tool(&state, first, json!({ "timeout_ms": 300 })).await;
+    assert_eq!(
+        stop["stop_reason"]["kind"], "timeout",
+        "{first}/{kind}: {stop}"
+    );
+    unsafe {
+        libc::kill(pid, libc::SIGUSR1);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let stop = tool(&state, "step", json!({ "timeout_ms": 5000 })).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(
+        (reason["kind"].as_str(), reason["signal"].as_str()),
+        (Some("signal"), Some("SIGUSR1")),
+        "{first}/{kind}: {stop}"
+    );
+    assert_eq!(
+        state.lock().await.session.hit_count(id),
+        Some(1),
+        "{first}/{kind}"
+    );
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(
+        exit["stop_reason"]["exit_code"], 8,
+        "{first}/{kind}: one signal stop, one handler run: {exit}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signal_before_a_restart_onto_a_breakpoint_is_reported_once() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for first in ["step", "continue"] {
+        for kind in ["software", "hardware"] {
+            a_signal_before_a_restart_is_reported_once(first, kind).await;
+        }
+    }
+}
+
+/// #901: a pass-through signal (SIGALRM) that interrupts a `read` stepped from a
+/// breakpoint on its `syscall` is still reported as a `signal` stop by a step, as
+/// before the restart was stepped into first, and the handler then ends the call with
+/// EINTR (exit 4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_passed_signal_during_a_restart_is_still_a_signal_stop() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-step-alarm-901", "stepintr", STEP_EINTR_FIXTURE).await;
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "stepintr", "args": ["readalarm"] }),
+    )
+    .await;
+    let site = symbol_addr(&state, "raw_sc").await + 15;
+    let bp = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": format!("{site:#x}") }),
+    )
+    .await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["breakpoint_id"], bp["id"], "{stop}");
+    let mut kinds = vec![];
+    for _ in 0..2 {
+        let stop = tool(&state, "step", json!({ "timeout_ms": 5000 })).await;
+        let reason = &stop["stop_reason"];
+        kinds.push(format!("{}/{}", reason["kind"], reason["signal"]));
+        if reason["kind"] == "signal" {
+            break;
+        }
+    }
+    assert_eq!(
+        kinds.last().map(String::as_str),
+        Some(r#""signal"/"SIGALRM""#),
+        "{kinds:?}"
+    );
+    let id = bp["id"].as_u64().unwrap();
+    assert_eq!(state.lock().await.session.hit_count(id), Some(1));
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["exit_code"], 4, "{exit}");
 }
