@@ -6536,6 +6536,23 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_hanging_git_costs_one_timeout_and_the_next_view_none() {
+        a_hanging_git_costs_one_timeout_and_the_next_view_none_with(Duration::from_secs(3));
+    }
+
+    /// The same with the tight bound (#892). Ignored: wall-clock latency is only
+    /// meaningful without other tests competing for the CPUs. On the test VM:
+    /// `cargo test -p petard-control -- --ignored --test-threads=1 a_hanging_git_costs_one_timeout_and_the_next_view_none_is_tight`.
+    #[test]
+    #[cfg(unix)]
+    #[ignore = "latency check: run alone on an idle machine (#892)"]
+    fn a_hanging_git_costs_one_timeout_and_the_next_view_none_is_tight_on_an_idle_machine() {
+        a_hanging_git_costs_one_timeout_and_the_next_view_none_with(Duration::from_secs(1));
+    }
+
+    /// With git timing out after `timeout`, the first view takes about that long and the
+    /// next one runs no git, so it takes well under it.
+    #[cfg(unix)]
+    fn a_hanging_git_costs_one_timeout_and_the_next_view_none_with(timeout: Duration) {
         let env = Env::new("review-782-fifo2");
         env.write("src/a.c", &c_source("<"));
         let head = env.commit_all();
@@ -6555,7 +6572,7 @@ mod tests {
         text.push_str(&format!("[include]\n\tpath = {}\n", fifo.display()));
         fs::write(&cfg, text).unwrap();
         env.write("src/a.c", &c_source("<="));
-        crate::git_base::TEST_GIT_TIMEOUT.with(|t| t.set(Some(Duration::from_secs(1))));
+        crate::git_base::TEST_GIT_TIMEOUT.with(|t| t.set(Some(timeout)));
         let timed = |store: &mut ReviewStore| {
             let started = Instant::now();
             let v = live_view(store);
@@ -6564,8 +6581,14 @@ mod tests {
         let (first, first_took) = timed(&mut store);
         let (second, second_took) = timed(&mut store);
         crate::git_base::TEST_GIT_TIMEOUT.with(|t| t.set(None));
-        assert!(first_took < Duration::from_millis(2_500), "{first_took:?}");
-        assert!(second_took < Duration::from_millis(500), "{second_took:?}");
+        // Under load (a timeout of 3 s) the bounds are generous; a second view that
+        // ran git would still take the whole timeout.
+        let (first_bound, second_bound) = match timeout > Duration::from_secs(1) {
+            true => (timeout + Duration::from_secs(5), timeout / 2),
+            false => (timeout * 5 / 2, timeout / 2),
+        };
+        assert!(first_took < first_bound, "{first_took:?}");
+        assert!(second_took < second_bound, "{second_took:?}");
         for v in [&first, &second] {
             assert!(v.tree_sha256.is_empty());
         }

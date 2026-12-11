@@ -1943,6 +1943,24 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn runaway_continue_keeps_surface_live_and_is_interrupted_over_http() {
+        runaway_continue_keeps_surface_live_and_is_interrupted_over_http_with(SURFACE_BOUND).await;
+    }
+
+    /// The same with the tight bound (#892). Ignored: wall-clock latency is only
+    /// meaningful without other tests competing for the CPUs. On the test VM:
+    /// `cargo test -p petard-control -- --ignored --test-threads=1 runaway_continue_keeps_surface_live_and_is_interrupted_over_http_is_tight`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "latency check: run alone on an idle machine (#892)"]
+    async fn runaway_continue_keeps_surface_live_and_is_interrupted_over_http_is_tight_on_an_idle_machine(
+    ) {
+        runaway_continue_keeps_surface_live_and_is_interrupted_over_http_with(SURFACE_BOUND_IDLE)
+            .await;
+    }
+
+    /// `/health` and `/events/recent` answer within `quick` during a runaway `continue`.
+    async fn runaway_continue_keeps_surface_live_and_is_interrupted_over_http_with(
+        quick: Duration,
+    ) {
         use std::time::Instant;
         let base = scratch("surface-runaway");
         let state = Arc::new(Mutex::new(AppState::new(
@@ -2016,7 +2034,7 @@ mod tests {
             let took = t.elapsed();
             eprintln!("{path} during runaway continue: {took:?}");
             assert_eq!(status, 200, "{path}");
-            assert!(took < Duration::from_millis(100), "{path} took {took:?}");
+            assert!(took < quick, "{path} took {took:?}");
             if path == "/health" {
                 assert_eq!(body["host_guard"], "on");
                 assert_eq!(body["sandbox_backend"], "strong-docker");
@@ -2076,6 +2094,13 @@ mod tests {
     }
 
     /// Serves the surface over HTTP for a fresh `AppState`, with host token `tok`.
+    /// How long a surface route may take during a runaway `continue` in the normal
+    /// tests: generous for a loaded CI runner (#892). A route that waited for the
+    /// `continue` holding the session would wait until the test interrupts it.
+    const SURFACE_BOUND: Duration = Duration::from_secs(2);
+    /// The same on an idle machine, for the ignored latency tests.
+    const SURFACE_BOUND_IDLE: Duration = Duration::from_millis(100);
+
     async fn live_surface(name: &str) -> (String, Arc<Mutex<AppState>>, Arc<InterruptGate>) {
         let base = scratch(name);
         let state = Arc::new(Mutex::new(AppState::new(
@@ -2195,7 +2220,8 @@ mod tests {
         .await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(body, json!({ "ok": true, "killed": [pid] }));
-        let stopped = tokio::time::timeout(Duration::from_secs(2), cont)
+        let bound = crate::debug::tests::INTERRUPT_BOUND + Duration::from_secs(2);
+        let stopped = tokio::time::timeout(bound, cont)
             .await
             .expect("continue returned")
             .unwrap()
@@ -2219,6 +2245,27 @@ mod tests {
     /// its tracee (`ESRCH`, or SIGKILL through `PTRACE_O_EXITKILL`) after any idle gap.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ptrace_survives_an_idle_gap_longer_than_the_blocking_pool_keepalive() {
+        ptrace_survives_an_idle_gap_longer_than_the_blocking_pool_keepalive_with(SURFACE_BOUND)
+            .await;
+    }
+
+    /// The same with the tight bound (#892). Ignored: wall-clock latency is only
+    /// meaningful without other tests competing for the CPUs. On the test VM:
+    /// `cargo test -p petard-control -- --ignored --test-threads=1 ptrace_survives_an_idle_gap_longer_than_the_blocking_pool_keepalive_is_tight`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "latency check: run alone on an idle machine (#892)"]
+    async fn ptrace_survives_an_idle_gap_longer_than_the_blocking_pool_keepalive_is_tight_on_an_idle_machine(
+    ) {
+        ptrace_survives_an_idle_gap_longer_than_the_blocking_pool_keepalive_with(
+            Duration::from_millis(50),
+        )
+        .await;
+    }
+
+    /// The tracer keeps its tracee over an idle gap; `interrupt()` returns within `quick`.
+    async fn ptrace_survives_an_idle_gap_longer_than_the_blocking_pool_keepalive_with(
+        quick: Duration,
+    ) {
         let _serial = crate::tracer::TEST_SERIAL.lock().await;
         let (addr, state, gate) = live_surface("surface-idle-gap").await;
         let pid = launch_busy_loop(&state).await;
@@ -2239,11 +2286,9 @@ mod tests {
         let fired = t0.elapsed();
         eprintln!("interrupt during continue after idle gap: {fired:?}");
         assert!(out.was_running && out.pid == Some(pid), "{out:?}");
-        assert!(
-            fired < Duration::from_millis(50),
-            "interrupt took {fired:?}"
-        );
-        let stopped = tokio::time::timeout(Duration::from_secs(2), cont)
+        assert!(fired < quick, "interrupt took {fired:?}");
+        let bound = crate::debug::tests::INTERRUPT_BOUND + Duration::from_secs(2);
+        let stopped = tokio::time::timeout(bound, cont)
             .await
             .expect("continue returned")
             .unwrap()

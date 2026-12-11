@@ -129,7 +129,9 @@ impl DebugSession {
             if let Ok((regions, resolver)) = self.regions_and_resolver() {
                 // The label of `pc` itself (#685): a stop without a pc has no location,
                 // and the location never names another thread's position.
-                reason.location = reason.pc.and_then(|pc| resolver.label(pc));
+                // Not waiting for a separate debug file's line table (#892): glibc's
+                // takes ~225 ms, which the reply to an interrupt would wait for.
+                reason.location = reason.pc.and_then(|pc| resolver.label_now(pc));
                 let details = reason
                     .watch
                     .iter_mut()

@@ -1150,3 +1150,58 @@ async fn debug_info_status_keeps_glibc_readability() {
     );
     tool(&state, "stop", json!({})).await;
 }
+
+/// Sends itself SIGUSR1 with a raw `kill` syscall, so the stop's pc is in `main`.
+const SELF_SIGNAL_FIXTURE: &str = r#"#include <signal.h>
+#include <unistd.h>
+int main(void) {
+    long pid = getpid(), r;
+    __asm__ volatile("syscall" : "=a"(r) : "0"(62L), "D"(pid), "S"((long)SIGUSR1)
+                     : "rcx", "r11", "memory");
+    return (int)r;
+}
+"#;
+
+/// #892: a stop report does not wait for a separate debug file's line table (glibc's
+/// takes ~225 ms): while it is still being read, the stop's location has the symbol
+/// only, and the table is read on a worker thread for what comes next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// The hold is meant to stay held across the awaits: it is what keeps the read going.
+#[allow(clippy::await_holding_lock)]
+async fn a_stop_report_does_not_wait_for_a_debug_files_line_table() {
+    use std::time::Duration;
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-892-lines");
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("sig.c"), SELF_SIGNAL_FIXTURE).unwrap();
+    assert!(try_run(&root, "gcc", &["-g", "-O0", "-o", "full", "sig.c"]));
+    let objcopy = |args: &[&str]| assert!(try_run(&root, "objcopy", args), "objcopy {args:?}");
+    objcopy(&["--only-keep-debug", "full", "sig.debug"]);
+    objcopy(&[
+        "--strip-debug",
+        "--add-gnu-debuglink=sig.debug",
+        "full",
+        "linked",
+    ]);
+    let state = &fresh_state(&base, "linked");
+    let cwd = root.display().to_string();
+
+    let hold = crate::symbols::LINE_TABLE_HOLD.lock().unwrap();
+    let stopped = tokio::time::timeout(Duration::from_secs(10), async {
+        tool(state, "launch", json!({ "binary": "linked", "cwd": cwd })).await;
+        cont(state).await
+    })
+    .await;
+    drop(hold);
+    let stop = stopped.expect("the stop report waited for the debug file's line table");
+    assert_eq!(stop["stop_reason"]["signal"], "SIGUSR1", "{stop}");
+    let location = text(&stop["stop_reason"]["location"]).to_string();
+    assert!(location.starts_with("main+"), "{stop}");
+    assert!(!location.contains("sig.c"), "no line yet: {stop}");
+
+    // Read meanwhile: the frame has its line now.
+    let bt = tool(state, "backtrace", json!({})).await;
+    assert!(text(&bt["frames"][0]).contains("sig.c:"), "{bt}");
+    tool(state, "stop", json!({})).await;
+}
