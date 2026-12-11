@@ -968,3 +968,204 @@ async fn memory_guards_check_every_human_guard_and_name_the_skipped() {
     assert!(skipped[0].as_str().unwrap().starts_with('a'), "{second}");
     followups_exit(&state, bp).await;
 }
+
+/// #878: `guarded_fn` and `guarded_fn2` share one page, which the program makes RWX
+/// (`make_rwx`) inside a run, after Petard planted its int3s there while it was code.
+/// Default mode: both are called right after, then checkpoint 2. `vfork`: a vfork after
+/// `make_rwx`, then checkpoint 2. `runto`: checkpoint 2 after `make_rwx`, then
+/// `guarded_fn`, then checkpoint 3.
+const REPLANT_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <stdint.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+volatile unsigned g_x;
+__attribute__((noinline)) void checkpoint(int n) { __asm__ volatile("" : : "r"(n) : "memory"); }
+__attribute__((noinline, aligned(4096))) int guarded_fn(int a) { g_x += a; return (int)g_x; }
+__attribute__((noinline)) int guarded_fn2(int a) { g_x += 2 * a; return (int)g_x; }
+__attribute__((noinline)) void make_rwx(void) {
+    mprotect((void *)((uintptr_t)guarded_fn & ~(uintptr_t)4095), 4096,
+             PROT_READ | PROT_WRITE | PROT_EXEC);
+}
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "";
+    checkpoint(1);
+    if (!strcmp(mode, "vfork")) {
+        make_rwx();
+        pid_t c = vfork();
+        if (c == 0) _exit(0);
+        waitpid(c, 0, 0);
+        checkpoint(2);
+        return 0;
+    }
+    if (!strcmp(mode, "runto")) {
+        make_rwx();
+        checkpoint(2);
+        guarded_fn(1);
+        checkpoint(3);
+        return 0;
+    }
+    make_rwx();
+    int r = guarded_fn(1);
+    r += guarded_fn2(2);
+    checkpoint(2);
+    return r & 1;
+}
+"#;
+
+/// Launch `replant [mode]` to checkpoint 1, with a person's `no_agent_write` guard over
+/// `guarded_fn`'s page. Returns the state, pid and the two functions' addresses.
+async fn replant_at_1(name: &str, mode: &str) -> (Arc<Mutex<AppState>>, i64, u64, u64) {
+    let (state, _root) = pthread_state(name, "replant", REPLANT_FIXTURE).await;
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "replant", "args": [mode], "stop_at_exit": "never" }),
+    )
+    .await;
+    let pid = launched["pid"].as_i64().unwrap();
+    tool(&state, "set_breakpoint", json!({ "addr": "checkpoint" })).await;
+    stop_at(&state, 1).await;
+    let f = addr_of(&state, "guarded_fn").await;
+    let f2 = addr_of(&state, "guarded_fn2").await;
+    assert_eq!(f / 4096, f2 / 4096, "one page");
+    human_guard(&state, "page", pid, f, 4096, "no_agent_write", None).await;
+    (state, pid, f, f2)
+}
+
+fn disabled_ids(stop: &Value) -> Vec<u64> {
+    stop["breakpoint_disabled"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|r| r["id"].as_u64()).collect())
+        .unwrap_or_default()
+}
+
+// #878 item 1: applying a person's `no_agent_write` guard looks at that guard alone, not
+// at every guard: with 1000 value guards in place, 500 of them apply in well under a
+// second (1000 took 11 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_guards_apply_many_write_guards_in_linear_time() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, pid, f, _) = replant_at_1("debug-guards-878-apply", "").await;
+    for i in 0..1000 {
+        human_guard(
+            &state,
+            &format!("v{i:04}"),
+            pid,
+            f,
+            4,
+            "invariant",
+            Some("1".into()),
+        )
+        .await;
+    }
+    let t = std::time::Instant::now();
+    for i in 0..500 {
+        human_guard(
+            &state,
+            &format!("w{i:03}"),
+            pid,
+            f + i,
+            1,
+            "no_agent_write",
+            None,
+        )
+        .await;
+    }
+    let took = t.elapsed();
+    assert!(
+        took < std::time::Duration::from_millis(1500),
+        "500 no_agent_write guards took {took:?}"
+    );
+    let _ = call_tool("reset", json!({}), &state).await;
+}
+
+// #878 item 2: a breakpoint hit in guarded code the program made writable during the
+// run: `force_return` does not put its int3 back (the original byte stays) and the next
+// stop names it in `breakpoint_disabled`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_guards_force_return_does_not_replant_in_code_made_writable() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, pid, f, _) = replant_at_1("debug-guards-878-fr", "").await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "guarded_fn" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["breakpoint_id"], bp["id"], "{hit}");
+    let fr = tool(&state, "force_return", json!({ "value": 0 })).await;
+    assert_ne!(
+        raw_target_bytes(pid, f, 1).unwrap()[0],
+        0xCC,
+        "int3 put back into writable guarded code: {fr}"
+    );
+    let next = stop_at(&state, 2).await;
+    assert!(
+        disabled_ids(&next).contains(&bp["id"].as_u64().unwrap()),
+        "{next}"
+    );
+    let _ = call_tool("reset", json!({}), &state).await;
+}
+
+// #878 item 2: `step` plants every other breakpoint first; one in guarded code the
+// program made writable is disabled instead, and its int3, planted while the page was
+// code, is taken out. The first step is the step-off of the hit (#867 disables that
+// one); the second plants the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_guards_step_does_not_plant_other_int3s_in_code_made_writable() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, pid, _, f2) = replant_at_1("debug-guards-878-step", "").await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "guarded_fn" })).await;
+    let bp2 = tool(&state, "set_breakpoint", json!({ "addr": "guarded_fn2" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["breakpoint_id"], bp["id"], "{hit}");
+    let mut disabled = Vec::new();
+    let mut steps = Vec::new();
+    for _ in 0..2 {
+        let step = tool(&state, "step", json!({})).await;
+        disabled.extend(disabled_ids(&step["stop_reason"]));
+        steps.push(step);
+    }
+    assert_ne!(
+        raw_target_bytes(pid, f2, 1).unwrap()[0],
+        0xCC,
+        "int3 left in writable guarded code: {steps:?}"
+    );
+    assert!(disabled.contains(&bp2["id"].as_u64().unwrap()), "{steps:?}");
+    let next = stop_at(&state, 2).await;
+    assert_ne!(next["breakpoint_id"], bp2["id"], "{next}");
+    let _ = call_tool("reset", json!({}), &state).await;
+}
+
+// #878 item 2: the end of a vfork puts int3s back; one in guarded code the program made
+// writable before the vfork is disabled instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_guards_vfork_end_does_not_replant_in_code_made_writable() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, pid, f, _) = replant_at_1("debug-guards-878-vfork", "vfork").await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "guarded_fn" })).await;
+    let next = stop_at(&state, 2).await;
+    assert_ne!(raw_target_bytes(pid, f, 1).unwrap()[0], 0xCC, "{next}");
+    assert!(
+        disabled_ids(&next).contains(&bp["id"].as_u64().unwrap()),
+        "{next}"
+    );
+    let _ = call_tool("reset", json!({}), &state).await;
+}
+
+// #878 item 2: `run_to` into guarded code that is writable is refused, as
+// `set_breakpoint` is: its internal int3 would be written into memory the program can
+// write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_guards_refuse_run_to_into_writable_guarded_code() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, pid, f, _) = replant_at_1("debug-guards-878-runto", "runto").await;
+    stop_at(&state, 2).await;
+    let err = call_tool("run_to", json!({ "addr": "guarded_fn" }), &state)
+        .await
+        .expect_err("run_to into writable guarded code");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("guarded"), "{msg}");
+    assert!(msg.contains("writable and executable"), "{msg}");
+    assert_ne!(raw_target_bytes(pid, f, 1).unwrap()[0], 0xCC);
+    stop_at(&state, 3).await;
+    let _ = call_tool("reset", json!({}), &state).await;
+}

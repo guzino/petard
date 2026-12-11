@@ -459,6 +459,40 @@ impl DebugSession {
         false
     }
 
+    /// Whether any `no_agent_write` guard is active, for any target: without one, the
+    /// int3 checks of [`Self::guard_allows_replant`] are skipped (one scan per plant pass,
+    /// not one per breakpoint).
+    pub(super) fn any_write_guard(&self) -> bool {
+        self.ir
+            .active_memory_guards(None)
+            .iter()
+            .any(|g| g["rule"] == "no_agent_write")
+    }
+
+    /// The one path that puts int3 back on user breakpoint `bp_id` at `addr` of the
+    /// active target outside a step-off (#878): `force_return`, a step-off's fault, the
+    /// plant passes before `continue` and `step`, the end of a vfork. In a
+    /// `no_agent_write` range it must still land in code
+    /// ([`Self::guard_allows_replant`]); if not, the breakpoint is disabled and listed in
+    /// the next stop's `breakpoint_disabled`, and an int3 planted there while it was
+    /// code is taken out again (its original byte, only while the site still holds
+    /// 0xCC). Returns whether int3 was written.
+    pub(super) fn plant_guarded_int3(&mut self, via: Pid, bp_id: u64, addr: u64) -> Result<bool> {
+        if !self.guard_allows_replant(bp_id, addr) {
+            let original = self
+                .active_slot()
+                .ok()
+                .and_then(|s| s.breakpoints.get(&bp_id))
+                .and_then(|bp| bp.original);
+            if let Some(original) = original {
+                restore_int3(via, addr, original)?;
+            }
+            return Ok(false);
+        }
+        write_proc_mem(via, addr, &[0xCCu8])?;
+        Ok(true)
+    }
+
     /// When guard `id` (just applied) is a `no_agent_write` range holding Petard int3s
     /// planted in data before it existed (#850): those sites and a warning. The guard does
     /// not lift them; the program reads 0xCC there until they are removed.
@@ -469,11 +503,12 @@ impl DebugSession {
         if rule != "no_agent_write" {
             return None;
         }
+        // This guard's row only: listing every guard per apply made applying many
+        // `no_agent_write` guards quadratic (#878).
         let g = self
             .ir
-            .active_memory_guards(None)
-            .into_iter()
-            .find(|g| g["id"] == id && g["rule"] == "no_agent_write")?;
+            .active_memory_guard(id)
+            .filter(|g| g["rule"] == "no_agent_write")?;
         let pid = pid_of(&g)?;
         let (addr, len) = range_of(&g);
         let end = addr.saturating_add(len);

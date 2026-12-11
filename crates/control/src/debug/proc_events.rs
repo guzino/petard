@@ -570,7 +570,6 @@ impl DebugSession {
                         byte[0]
                     }
                 };
-                write_proc_mem(t, addr, &[0xCCu8]).map_err(|e| format!("{e:#}"))?;
                 Some(original)
             }
             _ => {
@@ -580,6 +579,7 @@ impl DebugSession {
                 None
             }
         };
+        let (id, software) = (bp.id, original.is_some());
         slot.breakpoints.insert(
             bp.id,
             Breakpoint {
@@ -588,6 +588,11 @@ impl DebugSession {
                 ..bp
             },
         );
+        // In guarded memory only while it lands in code (#878): else it stays, disabled,
+        // and the next stop lists it in `breakpoint_disabled`.
+        if software && (!self.any_write_guard() || self.guard_allows_replant(id, addr)) {
+            write_proc_mem(t, addr, &[0xCCu8]).map_err(|e| format!("{e:#}"))?;
+        }
         Ok(addr)
     }
 
@@ -678,14 +683,26 @@ impl DebugSession {
         }
         let t = Pid::from_raw(tid);
         let stepping_off = slot.pending_rearm.map(|(id, _)| id);
-        for bp in slot.breakpoints.values() {
-            if bp.enabled
-                && matches!(bp.kind, BreakpointKind::Software)
-                && Some(bp.id) != stepping_off
-            {
-                if let Err(e) = write_proc_mem(t, bp.addr, &[0xCCu8]) {
-                    tracing::warn!(addr = bp.addr, "re-plant after vfork: {e:#}");
-                }
+        let sites: Vec<(u64, u64)> = slot
+            .breakpoints
+            .values()
+            .filter(|bp| {
+                bp.enabled
+                    && matches!(bp.kind, BreakpointKind::Software)
+                    && Some(bp.id) != stepping_off
+            })
+            .map(|bp| (bp.id, bp.addr))
+            .collect();
+        // In guarded memory only while it is still code (#878).
+        let guarded = self.any_write_guard();
+        for (id, addr) in sites {
+            let planted = if guarded && !is_internal_bp(id) {
+                self.plant_guarded_int3(t, id, addr).map(|_| ())
+            } else {
+                write_proc_mem(t, addr, &[0xCCu8])
+            };
+            if let Err(e) = planted {
+                tracing::warn!(addr, "re-plant after vfork: {e:#}");
             }
         }
     }

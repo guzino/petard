@@ -83,15 +83,30 @@ impl DebugSession {
             .unwrap_or(false)
     }
 
-    pub(super) fn apply_all_breakpoints(&self) -> Result<()> {
+    /// Plant every enabled breakpoint before a resume. A user software breakpoint in a
+    /// `no_agent_write` range goes back only while it still lands in code (#878,
+    /// [`Self::plant_guarded_int3`]).
+    pub(super) fn apply_all_breakpoints(&mut self) -> Result<()> {
+        let guarded = self.any_write_guard();
         let slot = self.active_slot()?;
         let via = slot.mem_task();
-        let lifted = slot.int3_lifted();
-        for bp in slot.breakpoints.values() {
-            if bp.enabled && !lifted && matches!(bp.kind, BreakpointKind::Software) {
-                write_proc_mem(via, bp.addr, &[0xCCu8])?;
+        let sites: Vec<(u64, u64)> = if slot.int3_lifted() {
+            Vec::new()
+        } else {
+            slot.breakpoints
+                .values()
+                .filter(|bp| bp.enabled && matches!(bp.kind, BreakpointKind::Software))
+                .map(|bp| (bp.id, bp.addr))
+                .collect()
+        };
+        for (id, addr) in sites {
+            if guarded && !is_internal_bp(id) {
+                self.plant_guarded_int3(via, id, addr)?;
+            } else {
+                write_proc_mem(via, addr, &[0xCCu8])?;
             }
         }
+        let slot = self.active_slot()?;
         // DR slots are per thread.
         install_hw_all(via, slot)?;
         for tid in slot.tasks.tids() {
@@ -107,7 +122,9 @@ impl DebugSession {
     /// (#636) runs the call, not the instruction at RIP (the one after the `syscall`):
     /// the step ends before it, so a breakpoint there is planted too, and the step lands
     /// on it as a hit instead of the next `continue` reporting it.
-    pub(super) fn apply_breakpoints_except_rip(&self, tid: Pid) -> Result<()> {
+    /// A user software breakpoint in a `no_agent_write` range goes back only while it
+    /// still lands in code (#878, [`Self::plant_guarded_int3`]).
+    pub(super) fn apply_breakpoints_except_rip(&mut self, tid: Pid) -> Result<()> {
         let regs = get_user_regs(tid)?;
         let rip = regs.get("rip").and_then(|v| v.as_u64()).unwrap_or(u64::MAX);
         let rip = if at_syscall_entry_stop(tid.as_raw()) {
@@ -115,17 +132,24 @@ impl DebugSession {
         } else {
             rip
         };
+        let guarded = self.any_write_guard();
         let slot = self.active_slot()?;
         let via = slot.mem_task();
-        for bp in slot.breakpoints.values() {
-            if !bp.enabled || !matches!(bp.kind, BreakpointKind::Software) {
-                continue;
-            }
-            let original = bp.original.unwrap_or(0x90);
-            if bp.addr == rip {
-                write_proc_mem(via, bp.addr, &[original])?;
-            } else if !slot.int3_lifted() {
-                write_proc_mem(via, bp.addr, &[0xCCu8])?;
+        let lifted = slot.int3_lifted();
+        let sites: Vec<(u64, u64, u8)> = slot
+            .breakpoints
+            .values()
+            .filter(|bp| bp.enabled && matches!(bp.kind, BreakpointKind::Software))
+            .map(|bp| (bp.id, bp.addr, bp.original.unwrap_or(0x90)))
+            .collect();
+        for (id, addr, original) in sites {
+            if addr == rip {
+                write_proc_mem(via, addr, &[original])?;
+            } else if lifted {
+            } else if guarded && !is_internal_bp(id) {
+                self.plant_guarded_int3(via, id, addr)?;
+            } else {
+                write_proc_mem(via, addr, &[0xCCu8])?;
             }
         }
         Ok(())
@@ -1051,9 +1075,12 @@ impl DebugSession {
                 .get_mut(&bp_id)
                 .map(|bp| bp.enabled = true)
                 .is_some();
-        // While a vfork child shares the memory, `end_vfork` plants it.
-        if rearm && !slot.int3_lifted() {
-            write_proc_mem(slot.mem_task(), addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+        // While a vfork child shares the memory, `end_vfork` plants it. In guarded
+        // memory only while it is still code (#878).
+        let (lifted, via) = (slot.int3_lifted(), slot.mem_task());
+        if rearm && !lifted {
+            self.plant_guarded_int3(via, bp_id, addr)
+                .map_err(|e| self.escalate_gone(e))?;
         }
         self.sync_ir_breakpoints();
         self.report_task_stop(tid, status).map(Some)
