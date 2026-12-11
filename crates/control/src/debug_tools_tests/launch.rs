@@ -1,7 +1,8 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! `launch` options, sanitizers, runtime detection, ASLR and compressed DWARF.
+//! `launch` options, sanitizers, runtime detection, ASLR, compressed DWARF and separate
+//! debug files.
 
 use super::*;
 
@@ -595,14 +596,15 @@ async fn compressed_dwarf_reads_like_plain_dwarf() {
     let why = "no .debug_line section (stripped or built without -g)";
     let note = text(&lookup["note"]);
     assert!(note.contains(&format!("/p1/stripped: {why}")), "{lookup}");
-    // Libraries without DWARF are counted, not listed.
-    assert!(note.ends_with("libraries without DWARF"), "{lookup}");
-    assert!(!note.contains("libc"), "{lookup}");
+    // Libraries without DWARF are counted, not listed (with libc6-dbg installed, glibc's
+    // come from its debug files, #433).
+    assert!(!note.contains("libc.so"), "{lookup}");
+    assert!(!note.contains("ld-linux"), "{lookup}");
     let why = "has no DWARF: no .debug_info section (stripped or built without -g)";
     assert!(locals.contains(&format!("/p1/stripped {why}")), "{locals}");
     assert!(layout.contains(why), "{layout}");
 
-    // .gnu_debuglink: the debug info is in another file, which is named.
+    // .gnu_debuglink to a debug file that is gone: the file it names is said.
     assert!(objcopy("--only-keep-debug", "fixture.debug"));
     let args = [
         "--strip-debug",
@@ -611,8 +613,9 @@ async fn compressed_dwarf_reads_like_plain_dwarf() {
         "linked",
     ];
     assert!(try_run(&root, "objcopy", &args));
+    std::fs::rename(root.join("fixture.debug"), root.join("moved.debug")).unwrap();
     let (lookup, locals, layout) = dwarf_report(&base, &root, "linked").await;
-    let why = "its debug info is in `fixture.debug` (.gnu_debuglink), which Petard does not load";
+    let why = "its debug info is in `fixture.debug` (.gnu_debuglink), which was not found";
     assert!(text(&lookup["note"]).contains(why), "{lookup}");
     assert!(locals.contains(why), "{locals}");
     assert!(layout.contains(why), "{layout}");
@@ -661,6 +664,310 @@ async fn compressed_dwarf_reads_like_plain_dwarf() {
     let lookup = tool(&state, "lookup_symbol", json!({ "query": at })).await;
     let note = text(&lookup["note"]);
     assert!(note.contains("/p1/truncated: unreadable ELF"), "{lookup}");
+    tool(&state, "stop", json!({})).await;
+}
+
+/// The `debug_info_status` row of `bin`'s main module, read at its launch stop.
+async fn main_debug_status(base: &Path, root: &Path, bin: &str) -> Value {
+    let state = &fresh_state(base, &format!("{bin}-status"));
+    let cwd = root.display().to_string();
+    tool(state, "launch", json!({ "binary": bin, "cwd": cwd })).await;
+    let status = tool(state, "debug_info_status", json!({})).await;
+    tool(state, "stop", json!({})).await;
+    let main = status["modules"][0].clone();
+    assert_eq!(main["main"], true, "{bin}: {status}");
+    assert!(
+        text(&main["path"]).ends_with(&format!("/p1/{bin}")),
+        "{bin}: {status}"
+    );
+    main
+}
+
+/// The GNU build-id of the ELF at `path`, hex.
+fn build_id_hex(path: &Path) -> String {
+    use object::Object;
+    let data = std::fs::read(path).unwrap();
+    let file = object::File::parse(&*data).unwrap();
+    hex::encode(file.build_id().unwrap().expect("gcc links with --build-id"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn separate_debug_file_by_debuglink_and_build_id() {
+    // #433: a binary stripped of its DWARF reads it from a separate debug file, found by
+    // .gnu_debuglink or by build-id: lines, backtrace, locals and types as unstripped. A
+    // debug file whose CRC32 does not match is rejected, and debug_info_status says so.
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-separate-file");
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixture(&root);
+    let debug_dir = base.join("debug");
+    let _dirs = crate::symbols::debug_file::TestDebugDirs::set(&debug_dir.display().to_string());
+    let objcopy = |args: &[&str]| assert!(try_run(&root, "objcopy", args), "objcopy {args:?}");
+    objcopy(&["--only-keep-debug", "fixture", "fixture.debug"]);
+    objcopy(&[
+        "--strip-debug",
+        "--add-gnu-debuglink=fixture.debug",
+        "fixture",
+        "linked",
+    ]);
+    objcopy(&["--strip-debug", "fixture", "bare"]);
+    let plain = dwarf_view(&base, &root, "fixture").await;
+    assert_eq!(plain["lookup"][2], LEAF_LINE, "{plain}");
+    let status = main_debug_status(&base, &root, "fixture").await;
+    assert_eq!(status["debug_source"], "inline", "{status}");
+
+    // .gnu_debuglink: fixture.debug beside the binary.
+    assert_eq!(dwarf_view(&base, &root, "linked").await, plain);
+    let status = main_debug_status(&base, &root, "linked").await;
+    assert_eq!(status["debug_source"], "debuglink", "{status}");
+    assert!(
+        text(&status["debug_file"]).ends_with("/p1/fixture.debug"),
+        "{status}"
+    );
+    assert_eq!(status["has_lines"], true, "{status}");
+    assert_eq!(status["has_types"], true, "{status}");
+    assert_eq!(status["note"], Value::Null, "{status}");
+
+    // Build-id, no debuglink: nothing until the debug file is at
+    // <debug dir>/.build-id/xx/rest.debug, which the note names.
+    let id = build_id_hex(&root.join("bare"));
+    assert_eq!(id, build_id_hex(&root.join("fixture.debug")));
+    let by_id = debug_dir
+        .join(".build-id")
+        .join(&id[..2])
+        .join(format!("{}.debug", &id[2..]));
+    let status = main_debug_status(&base, &root, "bare").await;
+    assert_eq!(status["debug_source"], "none", "{status}");
+    assert_eq!(status["has_lines"], false, "{status}");
+    assert!(
+        text(&status["note"]).contains(&by_id.display().to_string()),
+        "{status}"
+    );
+    std::fs::create_dir_all(by_id.parent().unwrap()).unwrap();
+    std::fs::copy(root.join("fixture.debug"), &by_id).unwrap();
+    assert_eq!(dwarf_view(&base, &root, "bare").await, plain);
+    let status = main_debug_status(&base, &root, "bare").await;
+    assert_eq!(status["debug_source"], "build-id", "{status}");
+    assert_eq!(
+        status["debug_file"],
+        by_id.display().to_string(),
+        "{status}"
+    );
+    assert_eq!(status["build_id"], id, "{status}");
+
+    // Wrong CRC: fixture.debug changed after it was linked (and no build-id copy).
+    std::fs::remove_file(&by_id).unwrap();
+    let mut debug = std::fs::read(root.join("fixture.debug")).unwrap();
+    debug.push(0);
+    std::fs::write(root.join("fixture.debug"), debug).unwrap();
+    let status = main_debug_status(&base, &root, "linked").await;
+    assert_eq!(status["debug_source"], "none", "{status}");
+    assert_eq!(status["has_lines"], false, "{status}");
+    let rejected = &status["rejected"][0];
+    assert!(
+        text(&rejected["path"]).ends_with("/p1/fixture.debug"),
+        "{status}"
+    );
+    assert_eq!(rejected["via"], "debuglink", "{status}");
+    let crc = "does not match the";
+    assert!(
+        text(&rejected["reason"]).starts_with("CRC32 0x")
+            && text(&rejected["reason"]).contains(crc),
+        "{status}"
+    );
+    assert!(text(&status["note"]).contains("rejected"), "{status}");
+    std::fs::copy(root.join("linked"), root.join("badcrc")).unwrap();
+    let (lookup, locals, layout) = dwarf_report(&base, &root, "badcrc").await;
+    for out in [text(&lookup["note"]), locals.as_str(), layout.as_str()] {
+        assert!(out.contains("CRC32 0x") && out.contains(crc), "{out}");
+    }
+}
+
+/// Makes a FIFO at `path`.
+fn mkfifo(path: &Path) {
+    let c = std::ffi::CString::new(path.display().to_string()).unwrap();
+    assert_eq!(
+        unsafe { libc::mkfifo(c.as_ptr(), 0o644) },
+        0,
+        "mkfifo {path:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn debug_file_candidates_that_are_fifos_are_refused_without_blocking() {
+    // #862 review: a FIFO (or a symlink to one) where a debug file is looked for is
+    // refused, not opened: opening a FIFO with no writer blocks, and would wedge the
+    // session for good. A debug file whose CRC matches but whose DWARF is corrupt does
+    // not claim types.
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-separate-fifo");
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixture(&root);
+    let debug_dir = base.join("debug");
+    let _dirs = crate::symbols::debug_file::TestDebugDirs::set(&debug_dir.display().to_string());
+    let objcopy = |args: &[&str]| assert!(try_run(&root, "objcopy", args), "objcopy {args:?}");
+    objcopy(&["--only-keep-debug", "fixture", "fixture.debug"]);
+    objcopy(&[
+        "--strip-debug",
+        "--add-gnu-debuglink=fixture.debug",
+        "fixture",
+        "linked",
+    ]);
+    objcopy(&["--strip-debug", "fixture", "bare"]);
+    let good = std::fs::read(root.join("fixture.debug")).unwrap();
+    let id = build_id_hex(&root.join("bare"));
+    let by_id = debug_dir
+        .join(".build-id")
+        .join(&id[..2])
+        .join(format!("{}.debug", &id[2..]));
+    std::fs::create_dir_all(by_id.parent().unwrap()).unwrap();
+    let fifo = base.join("elsewhere.fifo");
+    mkfifo(&fifo);
+    std::fs::remove_file(root.join("fixture.debug")).unwrap();
+    mkfifo(&root.join("fixture.debug"));
+    mkfifo(&by_id);
+    let fifos = [root.join("fixture.debug"), by_id.clone(), fifo.clone()];
+    // A regression blocks in open(2): fail instead of hanging, freeing the opener.
+    let status = |bin: &'static str| {
+        let (base, root, fifos) = (base.clone(), root.clone(), fifos.clone());
+        async move {
+            let call = main_debug_status(&base, &root, bin);
+            match tokio::time::timeout(std::time::Duration::from_secs(20), call).await {
+                Ok(status) => status,
+                Err(_) => {
+                    for f in &fifos {
+                        let _ = std::fs::OpenOptions::new().read(true).write(true).open(f);
+                    }
+                    panic!("debug_info_status of {bin} blocked on a FIFO");
+                }
+            }
+        }
+    };
+    let refused = |status: &Value, via: &str, path: &Path| {
+        assert_eq!(status["debug_source"], "none", "{status}");
+        let row = status["rejected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["path"] == path.display().to_string())
+            .unwrap_or_else(|| panic!("{path:?} not rejected: {status}"));
+        assert_eq!(row["via"], via, "{status}");
+        assert!(
+            text(&row["reason"]).contains("not a regular file"),
+            "{status}"
+        );
+    };
+
+    // .gnu_debuglink beside the binary, and build-id: each a FIFO.
+    refused(
+        &status("linked").await,
+        "debuglink",
+        &root.join("fixture.debug"),
+    );
+    refused(&status("bare").await, "build-id", &by_id);
+    // A symlink to a FIFO at the build-id path.
+    std::fs::remove_file(&by_id).unwrap();
+    std::os::unix::fs::symlink(&fifo, &by_id).unwrap();
+    refused(&status("bare").await, "build-id", &by_id);
+
+    // A regular file again is read: the session was never wedged.
+    std::fs::remove_file(&by_id).unwrap();
+    std::fs::write(&by_id, &good).unwrap();
+    let ok = status("bare").await;
+    assert_eq!(ok["debug_source"], "build-id", "{ok}");
+    assert_eq!(ok["has_types"], true, "{ok}");
+
+    // Found by build-id but its DWARF is corrupt: present, not claimed as types.
+    let mut bad = good.clone();
+    let at = {
+        use object::{Object, ObjectSection};
+        let elf = object::File::parse(&*good).unwrap();
+        let s = elf.section_by_name(".debug_info").unwrap();
+        s.file_range().unwrap().0 as usize
+    };
+    bad[at..at + 16].fill(0xff);
+    std::fs::remove_file(&by_id).unwrap();
+    std::fs::write(&by_id, &bad).unwrap();
+    let corrupt = status("bare").await;
+    assert_eq!(corrupt["debug_source"], "build-id", "{corrupt}");
+    assert_eq!(corrupt["has_types"], false, "{corrupt}");
+    assert!(
+        text(&corrupt["note"]).contains("debug info present but unreadable"),
+        "{corrupt}"
+    );
+}
+
+/// Frees a small block, so `_int_free` runs once after `main` starts.
+const FREE_FIXTURE: &str = r#"#include <stdlib.h>
+int main(void) {
+    void *volatile p = malloc(64);
+    free(p);
+    return 0;
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn glibc_frames_read_libc6_dbg() {
+    // #433: with libc6-dbg in the image, glibc's static functions have names (from its
+    // debug file's .symtab) and lines in malloc.c.
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let state = cc_state(
+        "gcc",
+        "c",
+        "debug-libc-dbg",
+        "frees",
+        FREE_FIXTURE,
+        &["-O0"],
+    )
+    .await;
+    tool(&state, "launch", json!({ "binary": "frees" })).await;
+    stop_at(&state, json!("main"), false).await;
+    let status = tool(&state, "debug_info_status", json!({})).await;
+    let libc = status["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| text(&m["path"]).contains("/libc.so"))
+        .unwrap_or_else(|| panic!("libc is mapped: {status}"))
+        .clone();
+    assert_eq!(
+        libc["debug_source"], "build-id",
+        "glibc's debug file (install libc6-dbg: rebuild the sandbox image): {libc}"
+    );
+    assert!(
+        text(&libc["debug_file"]).starts_with("/usr/lib/debug/.build-id/"),
+        "{libc}"
+    );
+    assert_eq!(libc["has_lines"], true, "{libc}");
+    stop_at(&state, json!("_int_free"), false).await;
+    let bt = tool(&state, "backtrace", json!({})).await;
+    // `#0 0x7ffff7e73840 _int_free (./malloc/malloc.c:4417)`, then `free+0x6f (...)`.
+    let frames: Vec<&str> = bt["frames"].as_array().unwrap().iter().map(text).collect();
+    assert!(
+        frames[0].contains(" _int_free (") && frames[0].contains("malloc/malloc.c:"),
+        "{bt}"
+    );
+    assert!(frames[1].contains("malloc/malloc.c:"), "{bt}");
+    assert!(frames.iter().any(|f| f.contains(" main+")), "{bt}");
+    // Its types too: the compressed DWARF of glibc's debug file names the parameters.
+    let locals = tool(&state, "frame_locals", json!({})).await;
+    assert_eq!(locals["function"], "_int_free", "{locals}");
+    let vars: Vec<&str> = locals["vars"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(text)
+        .collect();
+    assert!(
+        vars.iter().any(|v| v.starts_with("param av: mstate")),
+        "{locals}"
+    );
+    assert!(
+        vars.iter().any(|v| v.starts_with("param p: mchunkptr")),
+        "{locals}"
+    );
     tool(&state, "stop", json!({})).await;
 }
 
