@@ -364,6 +364,111 @@ pub(super) fn dequeues_sigstop_first(pending: u64, blocked: u64) -> bool {
 /// The leftover poller and an `int3` trap (#618): only one at a session's software
 /// breakpoint is rewound and dropped; the program's own `int3` (`CC`) and `int $3`
 /// (`CD 03`) are delivered with RIP left where the kernel put it.
+/// Targets this process launched (its own children) while a session holds them (#842).
+static LAUNCHED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+/// Launched targets a `detach` let go of (#842). They are still this process's
+/// children, so one that exits stays a zombie until it is waited for: the tracer thread
+/// reaps it between jobs (`reap_detached_children`).
+static DETACHED_CHILDREN: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+/// `pid` was just spawned by `launch`: a child of this process.
+pub(super) fn note_launched(pid: i32) {
+    let mut launched = LAUNCHED.lock().unwrap_or_else(|e| e.into_inner());
+    if !launched.contains(&pid) {
+        launched.push(pid);
+    }
+}
+
+/// `pid` left its session (`state` as `forget_pid` has it). A launched target let go
+/// alive by `detach` is kept to be reaped once it exits; any other end was waited for
+/// already (or the pid was not ours).
+pub(super) fn note_let_go(pid: i32, state: &str) {
+    let launched = {
+        let mut launched = LAUNCHED.lock().unwrap_or_else(|e| e.into_inner());
+        let had = launched.contains(&pid);
+        launched.retain(|&p| p != pid);
+        had
+    };
+    if launched && state == "detached" {
+        let mut detached = DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+        if !detached.contains(&pid) {
+            detached.push(pid);
+        }
+    }
+}
+
+/// Reap every detached launched target that has exited (#842), so none stays a zombie.
+/// Runs on the tracer thread between jobs, so it never races a `waitpid` of the ptrace
+/// loop. Only a zombie whose parent is this process is waited for, and only while no
+/// thread of this process traces it and the leftover poller does not hold it: a pid
+/// attached again is the session's to wait for, and `waitpid` would take its ptrace
+/// stops. A pid that is no longer this process's child is dropped.
+pub fn reap_detached_children() {
+    let mut detached = DETACHED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+    if detached.is_empty() {
+        return;
+    }
+    let me = std::process::id() as i32;
+    detached.retain(|&pid| {
+        let Some((state, ppid)) = state_and_parent(pid) else {
+            return false;
+        };
+        if ppid != me {
+            return false;
+        }
+        if state != 'Z' || is_traced_by_us(pid) || queued_to_detach(pid) {
+            return true;
+        }
+        let mut status = 0;
+        // SAFETY: `status` is writable; `pid` is a zombie child of this process.
+        match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } {
+            0 => true,
+            r if r == pid => {
+                #[cfg(test)]
+                note_reaped(pid, status);
+                false
+            }
+            _ => Errno::last() != Errno::ECHILD,
+        }
+    });
+}
+
+/// The raw wait statuses `reap_detached_children` took, newest last, for the tests
+/// that check how a detached target ended.
+#[cfg(test)]
+static REAPED: Mutex<Vec<(i32, i32)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn note_reaped(pid: i32, status: i32) {
+    let mut reaped = REAPED.lock().unwrap_or_else(|e| e.into_inner());
+    reaped.retain(|&(p, _)| p != pid);
+    if reaped.len() >= 64 {
+        reaped.remove(0);
+    }
+    reaped.push((pid, status));
+}
+
+/// The raw wait status of `pid` if `reap_detached_children` reaped it.
+#[cfg(test)]
+pub(crate) fn reaped_status(pid: i32) -> Option<i32> {
+    REAPED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .rev()
+        .find(|&&(p, _)| p == pid)
+        .map(|&(_, s)| s)
+}
+
+/// `pid`'s state letter and parent pid, from `/proc/<pid>/stat`.
+fn state_and_parent(pid: i32) -> Option<(char, i32)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut rest = stat.rsplit_once(')')?.1.split_whitespace();
+    let state = rest.next()?.chars().next()?;
+    let ppid = rest.next()?.parse().ok()?;
+    Some((state, ppid))
+}
+
 #[cfg(test)]
 mod leftover_trap_tests {
     use super::*;

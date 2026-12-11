@@ -683,14 +683,29 @@ impl DebugSession {
 /// SIGSTOPped it, as nothing else could ever have ended the `continue`.
 fn blocked_reason(pid: i32, tid: i32, blocked: blocked::BlockedOn) -> StopReason {
     let child = blocked.child_pid;
+    // Every held child an any-child wait is for (#821), not only the first.
+    let held = match &blocked.children[..] {
+        [] | [_] => format!("pid {child}, which Petard holds"),
+        many => {
+            // At most 8 named; `blocked_on.children` lists them all (#897).
+            let mut pids: Vec<String> = many.iter().take(8).map(i32::to_string).collect();
+            if many.len() > 8 {
+                pids.push(format!("and {} more", many.len() - 8));
+            }
+            format!("any of pids {}, which Petard all holds", pids.join(", "))
+        }
+    };
+    // Not "never": a signal from outside the wait (an alarm, a timer, a kill) may still
+    // end it (#821).
     StopReason {
         kind: "blocked_on_stopped_target".into(),
         signal: Some("SIGSTOP".into()),
         tid: Some(tid),
         note: Some(format!(
-            "pid {pid} is waiting ({}) for pid {child}, which Petard holds stopped: this \
-             continue could never have returned. select_target {child} and continue or \
-             detach it, then select_target {pid} and continue",
+            "pid {pid} is waiting ({}) for {held} stopped: this continue would not \
+             return unless a signal (an alarm, a timer, a kill) ends the wait. \
+             select_target {child} and continue or detach it, then select_target {pid} \
+             and continue",
             blocked.syscall
         )),
         blocked_on: Some(blocked),
@@ -816,5 +831,32 @@ impl DebugSession {
             });
         }
         Ok(reached)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // #897: the note names at most 8 children; `blocked_on.children` keeps them all.
+    #[test]
+    fn blocked_note_caps_the_children_it_names() {
+        let children: Vec<i32> = (100..150).collect();
+        let reason = blocked_reason(
+            10,
+            10,
+            blocked::BlockedOn {
+                child_pid: 100,
+                syscall: "wait4".into(),
+                children: children.clone(),
+            },
+        );
+        let note = reason.note.unwrap();
+        assert!(
+            note.contains("any of pids 100, 101, 102, 103, 104, 105, 106, 107, and 42 more,"),
+            "{note}"
+        );
+        assert!(!note.contains("108"), "{note}");
+        assert_eq!(reason.blocked_on.unwrap().children, children);
     }
 }

@@ -41,6 +41,8 @@ fn sender() -> &'static mpsc::Sender<Job> {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                     crate::debug::detach_stopped_leftovers();
+                    // Launched targets let go by `detach` that have exited (#842).
+                    crate::debug::reap_detached_children();
                 }
             })
             .expect("spawn tracer thread");

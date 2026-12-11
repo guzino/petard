@@ -139,8 +139,6 @@ async fn step_on_a_thread_holding_a_trap_reports_that_hit_first() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn detach_rewinds_threads_holding_a_trap() {
-    use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
-    use nix::unistd::Pid;
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let (state, leader, _, _, _) = hold_a_tick_trap("debug-threads-held-detach").await;
 
@@ -153,16 +151,13 @@ async fn detach_rewinds_threads_holding_a_trap() {
     )
     .await;
     assert_eq!(tool(&state, "detach", json!({})).await["ok"], true);
-    let pid = Pid::from_raw(leader as i32);
-    let mut status = WaitStatus::StillAlive;
-    for _ in 0..200 {
-        status = waitpid(pid, Some(WaitPidFlag::WNOHANG)).expect("detached child");
-        if status != WaitStatus::StillAlive {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    assert_eq!(status, WaitStatus::Exited(pid, 0));
+    let status = detached_exit_status(leader as i32, std::time::Duration::from_secs(10))
+        .await
+        .expect("detached child ended");
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "status {status:#x}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
