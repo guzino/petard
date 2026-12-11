@@ -132,8 +132,8 @@ pub use self::hit_log::HitLogQuery;
 use self::hit_log::*;
 use self::hwdebug::*;
 use self::launch::*;
-pub use self::leftover::detach_stopped_leftovers;
 use self::leftover::*;
+pub use self::leftover::{detach_stopped_leftovers, reap_detached_children};
 use self::mem_regs::*;
 pub use self::print_value::PrintValueArgs;
 use self::proc_events::*;
@@ -1045,6 +1045,8 @@ impl DebugSession {
     }
 
     fn forget_pid(&mut self, pid: i32, state: &str) {
+        // A launched target let go alive is reaped once it exits (#842).
+        note_let_go(pid, state);
         // Its pins never bind to a later target with this pid (#837).
         self.pins.forget(pid, state);
         // Its dirty_pages arm and copy go with it (#841).
