@@ -38,31 +38,30 @@ pub fn clean_text(s: &str, max: usize) -> String {
     out.trim().to_string()
 }
 
-/// Words that name a secret, as the last `-`/`_`/`.` part of a key (`X-Api-Key`,
-/// `db_pass`). Longer ones also count inside a word (`aws_secret_access_key`,
-/// `DB_PASSPHRASE`, `PGPASSWORD`).
-const SECRET_WORDS: &[&str] = &[
-    "token",
-    "secret",
+/// Words that name a secret wherever they are a part of a key (split at `-`, `_`, `.`),
+/// or end one: `aws_secret_access_key`, `PGPASSWORD`, `clientsecret`. Alone in prose
+/// (`password hunter2`) the next word is taken as their value.
+const STRONG_SECRET_WORDS: &[&str] = &[
     "password",
     "passwd",
     "passphrase",
     "passcode",
-    "pass",
-    "pwd",
-    "key",
-    "apikey",
-    "privatekey",
-    "private_key",
-    "bearer",
-    "authorization",
-    "auth",
+    "secret",
     "credential",
     "credentials",
+    "apikey",
+    "privatekey",
+    "authorization",
     "cookie",
-    "session",
-    "otp",
-    "pin",
+];
+
+/// Words that name a secret only as the last part of a key (`X-Api-Key`, `db_pass`,
+/// `access_token`; `token` also ends one: `accessToken`), never inside an identifier
+/// (`tokenizer`, `max_tokens`, `session_id_roundtrip`). Alone in prose (`unexpected
+/// token`, `duplicate key value`) they take a value only with a separator after them
+/// (`token: x`, `key = x`).
+const WEAK_SECRET_WORDS: &[&str] = &[
+    "token", "pass", "pwd", "key", "auth", "bearer", "session", "otp", "pin",
 ];
 
 /// A character that reads as an ASCII letter or sign, as that one: full-width ASCII
@@ -100,18 +99,49 @@ fn key_form(word: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Does `word` name a strong secret word (`STRONG_SECRET_WORDS`) as a part or a part's end?
+fn names_strong_secret(word: &str) -> bool {
+    key_form(word)
+        .split(['-', '_', '.'])
+        .any(|p| STRONG_SECRET_WORDS.iter().any(|s| p.ends_with(s)))
+}
+
 /// Does `word` (a key, or a word of text) name a secret?
 pub fn names_secret(word: &str) -> bool {
     let w = key_form(word);
     let last = w.rsplit(['-', '_', '.']).next().unwrap_or("");
-    SECRET_WORDS.contains(&last) || SECRET_WORDS.iter().any(|h| h.len() >= 5 && w.contains(h))
+    names_strong_secret(&w) || WEAK_SECRET_WORDS.contains(&last) || last.ends_with("token")
 }
 
-/// `names_secret`, by the last part only: a word that is a key, not one that only
-/// holds a secret word (`mytoken123` could be the value).
+/// A word that is itself a key naming a secret, by its last part (`mytoken123` could
+/// be the value).
 fn is_secret_key(word: &str) -> bool {
     let w = key_form(word);
-    SECRET_WORDS.contains(&w.rsplit(['-', '_', '.']).next().unwrap_or(""))
+    let last = w.rsplit(['-', '_', '.']).next().unwrap_or("");
+    WEAK_SECRET_WORDS.contains(&last) || STRONG_SECRET_WORDS.contains(&last)
+}
+
+/// A part of a `a:b` or `a=b` word that is a path or a file name, never a key:
+/// `src/lexer/token.rs` in `src/lexer/token.rs:12:5`, `auth.example.com` in
+/// `auth.example.com:443`. An extension that is itself a secret word (`db.pass`) keeps
+/// it a key.
+fn is_path_like(part: &str) -> bool {
+    // Escapes around a key (`\"password\"`) are not part of it.
+    let part = part.trim_matches(|c: char| !c.is_alphanumeric());
+    if part.contains(['/', '\\']) {
+        return true;
+    }
+    let Some((_, ext)) = part.rsplit_once('.') else {
+        return false;
+    };
+    (1..=4).contains(&ext.len())
+        && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        && !is_secret_key(ext)
+}
+
+/// A part of a `key=value` word that is a key naming a secret.
+fn secret_key_part(part: &str) -> bool {
+    !is_path_like(part) && names_secret(part)
 }
 
 /// A run that reads as a key or token rather than a word: 20+ characters of base64,
@@ -193,47 +223,95 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// A word that only joins a key to its value: `=`, `:`, `=>`, `:=`, `->`.
+/// A word that only joins a key to its value: `=`, `:`, `=>`, `:=`, `->`, also with the
+/// backslashes of escaped JSON (`\"password\":\"x\"`).
 fn is_separator(w: &str) -> bool {
-    w.chars().all(|c| matches!(c, '=' | ':' | '>' | '-'))
+    w.chars().all(|c| matches!(c, '=' | ':' | '>' | '-' | '\\'))
 }
 
 /// An HTTP authorization scheme: the word after it is the credential, whatever its
-/// length (`Bearer abc`, `Basic dXNl...`).
+/// length (`Bearer abc`, `Basic dXNl...`). `Basic` in other cases (`basic`, `BASIC`) is
+/// one only right after a key (`Authorization: basic x`): alone it is a word.
 fn is_auth_scheme(w: &str) -> bool {
-    key_form(w) == "bearer" || w == "Basic"
+    key_form(w) == "bearer" || w == "Basic" || w == "BASIC"
 }
 
-/// One word of free text, redacted. `value_next`: the word before named a secret, so
-/// this one is its value (separators, an auth scheme and `is` between them pass).
-/// A `key=value` or `key:value` (also `a=key=value`, also percent-encoded) whose key
-/// names a secret keeps the key; a token-shaped run or a JWT-shaped one (three
-/// dot-joined runs of 8+) is gone.
-fn redact_word(w: &str, value_next: &mut bool) -> String {
+/// An auth scheme after a key, in any case.
+fn is_auth_scheme_after_key(w: &str) -> bool {
+    matches!(
+        key_form(w).as_str(),
+        "bearer" | "basic" | "digest" | "negotiate" | "token"
+    )
+}
+
+/// Where `redact_text` is between words.
+#[derive(Default)]
+struct WordState {
+    /// The word before named a secret: this one is its value (separators, an auth
+    /// scheme and `is` between them pass).
+    value_next: bool,
+    /// The word before was a weak secret word alone (`key`, `token`): a separator next
+    /// makes the word after it a value (`key = x`, `"key": "x"`), and so does a
+    /// `k=v` next (`pass word=x`); anything else does not (`duplicate key value`).
+    weak_key: bool,
+    /// Inside brackets that opened right after a key (`"secret": {"value": "x"}`): every
+    /// word is the value, down to the matching close.
+    depth: usize,
+}
+
+/// One word of free text, redacted. A `key=value` or `key:value` (also `a=key=value`,
+/// also percent-encoded) whose key names a secret keeps the key; a token-shaped run or
+/// a JWT-shaped one (three dot-joined runs of 8+) is gone.
+fn redact_word(w: &str, st: &mut WordState) -> String {
+    if st.depth > 0 {
+        return if is_separator(w) {
+            w.to_string()
+        } else {
+            REDACTED.into()
+        };
+    }
     if is_separator(w) {
+        if std::mem::take(&mut st.weak_key) {
+            st.value_next = true;
+        }
         return w.to_string();
     }
+    let weak_key = std::mem::take(&mut st.weak_key);
     let d = percent_decode(w);
     let parts: Vec<&str> = d.split(['=', ':']).collect();
-    if let Some(i) = parts.iter().position(|p| names_secret(p)) {
+    if weak_key && parts.len() > 1 && parts[1..].iter().any(|p| !p.is_empty()) {
+        // `pass word=x`: the value after the weak word's key.
+        return format!("{}={REDACTED}", parts[0]);
+    }
+    if let Some(i) = parts.iter().position(|p| secret_key_part(p)) {
         if parts[i + 1..].iter().any(|p| !p.is_empty()) {
-            *value_next = false;
+            st.value_next = false;
             return format!("{}={REDACTED}", parts[..=i].join("="));
         }
     }
-    if *value_next {
-        // `redacted`: a value an earlier pass took (the host's, on an auth scheme too),
-        // so the credential may still follow.
-        if is_auth_scheme(w) || matches!(key_form(w).as_str(), "is" | "was" | "redacted") {
+    if st.value_next {
+        if is_auth_scheme_after_key(w) || matches!(key_form(w).as_str(), "is" | "was") {
             return w.to_string();
         }
         // A key right after a key (`"api key","key":"x"`): its value is next.
-        *value_next = is_secret_key(&d);
+        st.value_next = is_secret_key(&d);
         return REDACTED.into();
     }
     let last = parts.iter().rev().find(|p| !p.is_empty());
-    if last.is_some_and(|p| names_secret(p)) || is_auth_scheme(w) {
-        *value_next = true;
+    if last.is_some_and(|p| secret_key_part(p)) || is_auth_scheme(w) {
+        // Glued to a separator (`token:`), a flag (`--token`), a strong word
+        // (`password`) or an auth scheme: the next word is the value. A weak word alone
+        // waits for a separator.
+        let glued = parts.len() > 1 && parts.last().is_some_and(|p| p.is_empty());
+        if glued
+            || w.starts_with('-')
+            || is_auth_scheme(w)
+            || last.is_some_and(|p| names_strong_secret(p))
+        {
+            st.value_next = true;
+        } else {
+            st.weak_key = true;
+        }
         return w.to_string();
     }
     if d.split(['=', ':']).any(token_shaped) || d.split('.').filter(|p| p.len() >= 8).count() >= 3 {
@@ -242,12 +320,27 @@ fn redact_word(w: &str, value_next: &mut bool) -> String {
     w.to_string()
 }
 
+/// `s` cut to at most `n` characters, back to the last whitespace when cut, so a word
+/// (a token) is never cut in two. `redact_text` and the host's redaction cut what they
+/// are given to a few times what they show (#887).
+pub fn cut_input(s: &str, n: usize) -> &str {
+    match s.char_indices().nth(n) {
+        None => s,
+        Some((end, _)) => {
+            let head = &s[..end];
+            head.rfind(char::is_whitespace).map_or(head, |i| &head[..i])
+        }
+    }
+}
+
 /// Free text (an error, a summary) with secret-looking parts redacted, then cleaned and
 /// capped at `max` characters. URLs lose userinfo, query and fragment; the rest is cut
 /// into words at whitespace, brackets, quotes and `,&?;`, each as `redact_word` does, so
 /// JSON (`{"password": "x"}`), Python dicts, queries (`?a=1&token=x`), spaced separators
 /// (`password = x`), `Bearer x` and `password is x` lose their values.
 pub fn redact_text(s: &str, max: usize) -> String {
+    // Only the first `max` characters show: redacting far past them is wasted (#887).
+    let s = cut_input(s, max.saturating_mul(4).max(256));
     let flat: String = s
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -256,17 +349,39 @@ pub fn redact_text(s: &str, max: usize) -> String {
     let flat = redact_urls(&flat);
     let mut out = String::with_capacity(flat.len());
     let mut word = String::new();
-    let mut value_next = false;
-    for c in flat.chars() {
+    let mut st = WordState::default();
+    for (i, c) in flat.char_indices() {
         if c.is_whitespace() || WORD_ENDS.contains(c) {
-            if word == "redacted" && (out.ends_with("=[") || out.ends_with(":[")) {
-                // `KEY=[redacted]` from an earlier pass: that was the value.
+            if word == "redacted" && out.ends_with('[') && c == ']' {
+                // `[redacted]` from an earlier pass: that was the value, so a second
+                // pass changes nothing (#887).
                 out.push_str(&word);
-                value_next = false;
+                if st.depth == 0 {
+                    st = WordState::default();
+                }
                 word.clear();
             } else if !word.is_empty() {
-                out.push_str(&redact_word(&word, &mut value_next));
+                out.push_str(&redact_word(&word, &mut st));
                 word.clear();
+            }
+            let placeholder = flat[i..].starts_with("[redacted]");
+            match c {
+                // A value in brackets right after a key: all of it, nested ones too.
+                '{' | '[' | '(' if st.depth > 0 => st.depth += 1,
+                '{' | '[' | '(' if st.value_next && !placeholder => {
+                    st.value_next = false;
+                    st.depth = 1;
+                }
+                // A closing bracket ends what a key before it named (`token '}' at`).
+                // Not `>`: it is the arrow of `otp => x` as often as a bracket.
+                '}' | ']' | ')' => {
+                    if st.depth > 1 {
+                        st.depth -= 1;
+                    } else {
+                        st = WordState::default();
+                    }
+                }
+                _ => {}
             }
             out.push(c);
         } else {
@@ -274,7 +389,7 @@ pub fn redact_text(s: &str, max: usize) -> String {
         }
     }
     if !word.is_empty() {
-        out.push_str(&redact_word(&word, &mut value_next));
+        out.push_str(&redact_word(&word, &mut st));
     }
     clean_text(&out, max)
 }
@@ -415,7 +530,14 @@ mod tests {
             (format!("MYSQL_PWD={s} PGPASSWORD={s}"), s.clone()),
             (format!("CLIENT_SECRET={s} PRIVATE_KEY={s}"), s.clone()),
             (format!("Cookie: sid={s}"), s.clone()),
-            (format!("session {s}"), s.clone()),
+            (format!("session: {s}"), s.clone()),
+            (format!("session={s}"), s.clone()),
+            (format!("token: {s}"), s.clone()),
+            (format!("key = {s}"), s.clone()),
+            (format!("--token {s}"), s.clone()),
+            (format!("accessToken={s}"), s.clone()),
+            (format!("db.pass={s}"), s.clone()),
+            (format!("x-api-key:{s}"), s.clone()),
             (format!("credentials: {s}"), s.clone()),
             (format!("otp => {s}"), s.clone()),
             (format!("DATABASE_URL=postgres://u:{s}@h/db"), s.clone()),
@@ -456,11 +578,6 @@ mod tests {
             redact_text(&format!("q=1&access_token={s}&r=2"), 200),
             "q=1&access_token=[redacted]&r=2"
         );
-        // A value an earlier pass took is kept as it is, and what follows still goes.
-        assert_eq!(
-            redact_text(&format!("Authorization: [redacted] {s}"), 200),
-            "Authorization: [redacted] [redacted]"
-        );
         assert_eq!(
             redact_text("PGPASSWORD=[redacted] psql -h db", 200),
             "PGPASSWORD=[redacted] psql -h db"
@@ -472,5 +589,104 @@ mod tests {
             ),
             "url=https://api.example/v1 x"
         );
+    }
+
+    /// #887: identifiers, paths and prose that only hold a secret word keep their text.
+    #[test]
+    fn redact_text_leaves_identifiers_paths_and_prose_alone() {
+        for text in [
+            "src/lexer/token.rs:12:5: error[E0308]: mismatched types",
+            "panicked at crates/x/src/key.rs:41:9: called unwrap on None",
+            "token.rs:12 expected one of",
+            "connect auth.example.com:443 refused",
+            "tokenizer::parse failed at col 4",
+            "max_tokens=4096 exceeds the limit",
+            "unexpected token '}' at line 3",
+            "duplicate key value violates unique constraint",
+            "key not found: foo",
+            "3 tests pass, 0 fail",
+            "test session_id_roundtrip ... FAILED",
+            "tokens: 12 of 40 used",
+            "the pin count is 3",
+        ] {
+            assert_eq!(redact_text(text, 200), text);
+        }
+    }
+
+    /// #887: a second pass (control redacts what the host already did) changes nothing,
+    /// and takes no word after a value an earlier pass took.
+    #[test]
+    fn redact_text_twice_is_redact_text_once() {
+        let s = format!("hunter{}pw", 2);
+        let gh = format!("gh{}_{}", "p", "aBcD1234".repeat(5));
+        for input in [
+            format!("auth failed: password {s} for user bob"),
+            format!("Authorization: Bearer {s} then retry"),
+            format!("{{\"password\": \"{s}\", \"user\": \"bob\"}}"),
+            format!("{{\"secret\": {{\"value\": \"{s}\", \"n\": [1, 2]}}, \"ok\": true}}"),
+            format!("request failed: \"{{\\\"password\\\":\\\"{s}\\\"}}\""),
+            format!("Authorization: basic {s}"),
+            format!("pass word={s}"),
+            format!("env={{'API_KEY': '{s}', 'HOME': '/root'}}"),
+            format!("token {gh} rejected by host"),
+            format!("PGPASSWORD={s} psql -h db"),
+            format!("GET /cb?code=x&access_token={s} failed"),
+        ] {
+            let once = redact_text(&input, 200);
+            assert!(
+                !once.contains(&s) && !once.contains(&gh),
+                "{input} -> {once}"
+            );
+            assert_eq!(redact_text(&once, 200), once, "{input}");
+        }
+        assert_eq!(
+            redact_text(&format!("auth failed: password {s} for user bob"), 200),
+            "auth failed: password [redacted] for user bob"
+        );
+        assert_eq!(
+            redact_text("password [redacted] for user bob", 200),
+            "password [redacted] for user bob"
+        );
+        // A bracketed value goes whole; what follows its close stays.
+        assert_eq!(
+            redact_text(
+                &format!("{{\"secret\": {{\"value\": \"{s}\"}}, \"ok\": true}}"),
+                200
+            ),
+            "{\"secret\": {\"[redacted]\": \"[redacted]\"}, \"ok\": true}"
+        );
+    }
+
+    /// #887: the input is cut before redaction to a few times what shows, at a word
+    /// boundary, so a long input costs no more than a short one and no token is halved.
+    #[test]
+    fn redact_text_cuts_long_input_first() {
+        let gh = format!("gh{}_{}", "p", "aBcD1234".repeat(5));
+        assert_eq!(cut_input("abc def", 100), "abc def");
+        assert_eq!(cut_input("abc def ghi", 9), "abc def");
+        assert_eq!(cut_input("abcdefghij", 4), "abcd");
+        let big = format!("{} {gh} {}", "word ".repeat(1000), "x".repeat(4_000_000));
+        let head = cut_input(&big, 800);
+        assert!(
+            head.chars().count() <= 800 && !head.ends_with(' '),
+            "{}",
+            head.len()
+        );
+        let out = redact_text(&big, 200);
+        assert_eq!(out, redact_text(head, 200));
+        assert!(out.chars().count() <= 203, "{out}");
+        // Bounded work: a 7 MB input of secret-shaped words takes what 800 characters
+        // do. Seconds without the cut in a debug build; the bound only catches that.
+        let heavy = "password = hunter2 ".repeat(400_000);
+        let t = std::time::Instant::now();
+        let out = redact_text(&heavy, 200);
+        let took = t.elapsed();
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        assert!(!out.contains("hunter2"), "{out}");
+        // A token right at the cut is whole or gone, never half shown.
+        let at_cut = format!("{}{gh}", "w ".repeat(399));
+        assert!(at_cut.chars().count() > 800);
+        let out = redact_text(&at_cut, 200);
+        assert!(!out.contains(&gh[..6]), "{out}");
     }
 }

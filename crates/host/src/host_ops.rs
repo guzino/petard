@@ -91,13 +91,28 @@ pub(crate) fn external_summary(args: &Value) -> String {
     clean_text(&parts.join(", "), MAX_SUMMARY)
 }
 
-/// The longest plain prefix an external MCP error shows.
+/// The longest plain prefix an external MCP error shows, and its most words: enough for
+/// `connection refused` or `Service Unavailable`, too few to carry a sentence with a
+/// password in it (#887).
 const MAX_EXTERNAL_PREFIX: usize = 40;
+const MAX_EXTERNAL_WORDS: usize = 3;
+
+/// Words that drop an external error's prefix besides those naming a secret: an auth
+/// scheme and short or non-English names for a password, after which a server puts the
+/// credential.
+fn external_prefix_unsafe(word: &str) -> bool {
+    names_secret(word)
+        || matches!(
+            word.to_ascii_lowercase().as_str(),
+            "basic" | "bearer" | "digest" | "pw" | "passwort" | "kennwort" | "contrasena" | "mdp"
+        )
+}
 
 /// An external MCP server's error for an op event: no free text, as its summary has
 /// none. `external tool error (N chars)`, with a leading HTTP-like status code
-/// (`^\d{3}\b`) and a plain prefix: the words up to the first character outside
-/// `[A-Za-z ]`, at most 40 characters, none naming a secret. When unsure, left out.
+/// (`^\d{3}\b`) and a plain prefix: the first words up to the first character outside
+/// `[A-Za-z ]`, at most 3 and 40 characters, none naming a secret or an auth scheme.
+/// When unsure, left out.
 pub(crate) fn external_error(error: &str) -> String {
     let n = error.chars().count();
     let t = error.trim_start();
@@ -112,8 +127,10 @@ pub(crate) fn external_error(error: &str) -> String {
         Some(_) => t[3..].trim_start_matches([':', ' ', '-']),
         None => t,
     };
+    // Bounded: a megabyte of letters costs what a prefix does (#887).
     let plain: String = rest
         .chars()
+        .take(4 * MAX_EXTERNAL_PREFIX)
         .take_while(|c| c.is_ascii_alphabetic() || *c == ' ')
         .collect();
     // Whole words only: a word the cut ran into (`apikey2`) is dropped.
@@ -122,6 +139,7 @@ pub(crate) fn external_error(error: &str) -> String {
     if !plain.ends_with(' ') && next.is_some_and(|c| c.is_alphanumeric() || c == '_') {
         words.pop();
     }
+    words.truncate(MAX_EXTERNAL_WORDS);
     let mut prefix = String::new();
     for w in words {
         if prefix.len() + w.len() + 1 > MAX_EXTERNAL_PREFIX {
@@ -132,7 +150,7 @@ pub(crate) fn external_error(error: &str) -> String {
         }
         prefix.push_str(w);
     }
-    let safe = !prefix.is_empty() && !prefix.split(' ').any(names_secret);
+    let safe = !prefix.is_empty() && !prefix.split(' ').any(external_prefix_unsafe);
     let mut out = String::from("external tool error");
     if let Some(c) = code {
         out.push(' ');
@@ -146,12 +164,11 @@ pub(crate) fn external_error(error: &str) -> String {
     out
 }
 
-/// An error for an op event: redacted (the host's `redact_args` per word, then the shared
-/// text redaction), cleaned and capped.
+/// A host-local error for an op event: the shared text redaction (control runs it again,
+/// and changes nothing), cleaned and capped. Not the argument redaction too: on prose it
+/// takes words that are no value (#887).
 pub(crate) fn redact_error(error: &str) -> String {
-    let words: Vec<String> = error.split_whitespace().map(str::to_string).collect();
-    let red = crate::facts::index::redact_args(&words).join(" ");
-    redact_text(&red, MAX_ERROR)
+    redact_text(error, MAX_ERROR)
 }
 
 /// A summary for an op event: `s` cleaned and capped, then redacted.
@@ -257,6 +274,8 @@ pub(crate) fn summary(tool: &str, args: &Value) -> String {
         ),
         "cancel_agent" => format!("agent={}", s("agent_id")),
         "handoff_debugger_lease" => format!("to={}", s("to_agent_id")),
+        // Its own session id, checked as an id: `session` names no secret here (#887).
+        "terminal_input" => return format!("session={}", s("session_id")),
         _ => crate::turn::host_local_args_summary(tool, args),
     };
     clean_summary(&raw)
@@ -720,7 +739,7 @@ mod tests {
             ),
             (
                 format!("connection refused by db at {s}.internal"),
-                "external tool error: connection refused by db at".into(),
+                "external tool error: connection refused by".into(),
             ),
             (format!("my password is {s}"), "external tool error".into()),
             (
@@ -737,8 +756,29 @@ mod tests {
             ("timeout".into(), "external tool error: timeout".into()),
             (
                 "the quick brown fox jumps over the lazy dog again and again".into(),
-                "external tool error: the quick brown fox jumps over the lazy".into(),
+                "external tool error: the quick brown".into(),
             ),
+            // #887: an all-letters credential after a few words never shows.
+            (
+                "Unauthorized user bob supplied hunterpw".into(),
+                "external tool error: Unauthorized user bob".into(),
+            ),
+            (
+                "wrong Passwort letmeinnow".into(),
+                "external tool error".into(),
+            ),
+            (
+                "unauthorized Basic ZGVtbw".into(),
+                "external tool error".into(),
+            ),
+            ("bad pw letmein".into(), "external tool error".into()),
+            // One word longer than the scan: cut, so dropped.
+            ("a".repeat(100_000), "external tool error".into()),
+            (
+                format!("timeout {}", "b".repeat(1000)),
+                "external tool error: timeout".into(),
+            ),
+            ("401 Bearer abcdef".into(), "external tool error 401".into()),
             (
                 format!("invalid apikey{s}"),
                 "external tool error: invalid".into(),
@@ -750,6 +790,42 @@ mod tests {
             assert_eq!(out, format!("{head} ({} chars)", n(&input)), "{input:?}");
             assert!(!out.contains(&s) && !out.contains(&long), "{out}");
         }
+    }
+
+    /// #887: host-local errors keep what is no secret, and control's second pass takes
+    /// no more words.
+    #[test]
+    fn host_local_errors_keep_their_detail() {
+        let s = format!("hunter{}pw", 2);
+        for (input, want) in [
+            (
+                "src/lexer/token.rs:12:5: error[E0308]: mismatched types".to_string(),
+                "src/lexer/token.rs:12:5: error[E0308]: mismatched types".to_string(),
+            ),
+            (
+                "thread 'main' panicked at src/key.rs:41:9: unexpected token '}' at line 3".into(),
+                "thread 'main' panicked at src/key.rs:41:9: unexpected token '}' at line 3".into(),
+            ),
+            (
+                "test session_id_roundtrip ... FAILED; 3 tests pass, 0 fail".into(),
+                "test session_id_roundtrip ... FAILED; 3 tests pass, 0 fail".into(),
+            ),
+            (
+                format!("auth failed: password {s} for user bob"),
+                "auth failed: password [redacted] for user bob".into(),
+            ),
+        ] {
+            let host = redact_error(&input);
+            assert_eq!(host, want, "{input}");
+            assert_eq!(crate::text_guard::redact_text(&host, 200), want, "{input}");
+        }
+        // Cut before it is redacted: a megabyte costs what 800 characters do.
+        let big = format!("{} password {s}", "error ".repeat(200_000));
+        let out = redact_error(&big);
+        assert!(
+            out.chars().count() <= MAX_ERROR + 3 && !out.contains(&s),
+            "{out}"
+        );
     }
 
     /// The tester's table for host-local errors (#855 re-test): `redact_error`, then
@@ -930,6 +1006,36 @@ mod tests {
             &json!({ "command": format!("PGPASSWORD={} psql -h db", "hunter2pw") }),
         );
         assert_eq!(s, "command=PGPASSWORD=[redacted] psql -h db");
+        // #887: `terminal_input` says its own session id; a command keeps its words.
+        assert_eq!(
+            summary(
+                "terminal_input",
+                &json!({ "session_id": "term-3", "input": "ls" })
+            ),
+            "session=term-3"
+        );
+        assert_eq!(
+            summary("terminal_input", &json!({ "session_id": "a b" })),
+            "session=-"
+        );
+        let s = summary(
+            "terminal",
+            &json!({ "command": format!("curl -H 'Authorization: Bearer {}' https://h.example/x then echo done", "abc123def456") }),
+        );
+        assert!(!s.contains("abc123def456"), "{s}");
+        assert!(s.ends_with("https://h.example/x then echo done"), "{s}");
+        assert_eq!(
+            summary(
+                "terminal",
+                &json!({ "command": "cargo test tokenizer::parse -- --max_tokens=4096" })
+            ),
+            "command=cargo test tokenizer::parse -- --max_tokens=4096"
+        );
+        let s = summary(
+            "terminal",
+            &json!({ "command": format!("mysql -uroot -p{} db", "hunter2pw") }),
+        );
+        assert!(!s.contains("hunter2pw"), "{s}");
         assert_eq!(
             crate::turn::host_local_args_summary(
                 "web_fetch",
