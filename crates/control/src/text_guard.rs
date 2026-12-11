@@ -890,10 +890,8 @@ fn identifier_like(part: &str) -> bool {
                     // `ISel`: the last capital starts the next segment.
                     i -= 1;
                 }
-                if !next_lower
-                    || i > start + 1
-                    || (next_lower && i == start + 1 && c[i].is_ascii_uppercase())
-                {
+                // An acronym, unless one capital starts a lower-case run.
+                if !next_lower || c[i].is_ascii_uppercase() {
                     if i - start > if cased { 4 } else { 5 } {
                         return false;
                     }
