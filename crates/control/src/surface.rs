@@ -662,7 +662,9 @@ impl ConstraintReq {
         Ok((key, kind.to_string()))
     }
 
-    fn apply(&self, app: &mut AppState) -> std::result::Result<String, Reply> {
+    /// The constraint's id, and the warning of a memory guard over Petard int3s already
+    /// in its data (#850).
+    fn apply(&self, app: &mut AppState) -> std::result::Result<(String, Option<Value>), Reply> {
         let (key, kind) = self.validated()?;
         let project_id = app.review.active_project_id().map(str::to_string);
         let (id, _) = app
@@ -679,11 +681,13 @@ impl ConstraintReq {
                 project_id.as_deref(),
             )
             .map_err(Reply::bad)?;
-        if self.memory.is_some() {
-            // Applied again: it binds the target it names now (#845).
-            app.session.guard_applied(&id);
-        }
-        Ok(id)
+        // Applied again: it binds the target it names now (#845).
+        let warned = self
+            .memory
+            .is_some()
+            .then(|| app.session.guard_applied(&id))
+            .flatten();
+        Ok((id, warned))
     }
 }
 
@@ -1015,7 +1019,11 @@ async fn post_reject(body: &[u8], state: &Arc<Mutex<AppState>>, signed: Signed<'
             .reject(req.revision, &req.reason, &req.hunk_ids, None)
             .map_err(Reply::error)?;
         if let Some(c) = &req.constraint {
-            feedback["constraint_id"] = json!(c.apply(app)?);
+            let (id, warned) = c.apply(app)?;
+            feedback["constraint_id"] = json!(id);
+            if let Some(w) = warned {
+                feedback["constraint_warning"] = w;
+            }
             app.emit_constraints();
         }
         app.events
@@ -1037,11 +1045,14 @@ async fn post_reject(body: &[u8], state: &Arc<Mutex<AppState>>, signed: Signed<'
 async fn post_constraint(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
     let req: ConstraintReq = parse_body(body)?;
     with_app(state, move |app| {
-        let id = req.apply(app)?;
+        let (id, warned) = req.apply(app)?;
         app.emit_constraints();
         let mut out = constraints_body(app, None);
         out["ok"] = json!(true);
         out["id"] = json!(id);
+        if let Some(Value::Object(w)) = warned {
+            out.as_object_mut().unwrap().extend(w);
+        }
         Ok(Reply::ok(out))
     })
     .await?
