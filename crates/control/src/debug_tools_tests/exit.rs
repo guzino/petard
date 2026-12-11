@@ -705,8 +705,14 @@ async fn watchpoint_fires_in_any_thread_and_reset_never_hangs() {
     .expect("reset returned");
     assert_eq!(reset["ok"], true);
 
-    // Control is still usable afterwards.
-    tool(&state, "launch", json!({ "binary": "threads" })).await;
+    // Control is still usable afterwards; the watchpoint's spec is not planted again
+    // (#438).
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "threads", "breakpoints": "none" }),
+    )
+    .await;
     let exit = cont_to_exit(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
 }

@@ -271,6 +271,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "remove_breakpoint"
             | "catch_syscall"
             | "breakpoint_limits"
+            | "list_breakpoints"
             | "read_memory"
             | "write_memory"
             | "asan_shadow"
@@ -529,6 +530,7 @@ pub fn tool_schemas() -> Value {
                     "memory_profile": { "description": "Allocator and environment profile, a name or an array of names to combine (#506). strict: glibc malloc fills freed memory with 0xa5, tcache off, heap checks (GLIBC_TUNABLES glibc.malloc.perturb=165, tcache_count=0, check=3; LD_PRELOAD libc_malloc_debug.so.0 when the image has it; MALLOC_PERTURB_=165). deterministic: LC_ALL=C and TZ=UTC, ASLR off (refused with aslr: true; the launch fails when ASLR cannot be turned off). Merged with env and the inherited environment: a value from either wins on conflicts, an empty one too (nothing is added to an empty GLIBC_TUNABLES or LD_PRELOAD), and a set MALLOC_PERTURB_ keeps the perturb tunable out. asan (AddressSanitizer builds only; refused for any other binary): ASAN_OPTIONS detect_leaks=0:abort_on_error=1:halt_on_error=1 and LSAN_OPTIONS detect_leaks=0, each key only when env or the inherited value does not set it (the options launch sets for a detected ASan build anyway, applied with sanitizer=off too), echoed in env_applied. With asan or a detected ASan build, strict leaves its glibc malloc settings out (skipped). The result echoes profile {name, env_applied, aslr, skipped?, note?}, also kept on the IR process node.", "oneOf": [ { "type": "string", "enum": ["default", "strict", "deterministic", "asan"] }, { "type": "array", "items": { "type": "string", "enum": ["default", "strict", "deterministic", "asan"] } } ], "default": "default" },
                     "stop_at_exit": { "type": "string", "enum": ["process", "threads", "never"], "default": "process", "description": "Stop at the process exit (kind=exiting, after atexit handlers ran; cannot be cancelled), also at each thread exit (threads: kind=thread_exiting), or never" },
                     "sanitizer": { "type": "string", "enum": ["auto", "off"], "default": "auto", "description": "auto: detect AddressSanitizer and stop at the bad access of its report (kind=sanitizer). off: no abort_on_error/halt_on_error defaults, no run to the entry point, no internal breakpoint (detect_leaks=0 is still set)" },
+                    "breakpoints": { "type": "string", "enum": ["keep", "none"], "default": "keep", "description": "keep: plant the breakpoint specs kept for this binary (set by symbol, symbol+off, module!symbol or file:line, and syscall catchpoints) in earlier runs, with their kind, condition, action and capture, through set_breakpoint's own checks; the result lists each under breakpoints [{plan_id, spec, kind, status: planted|unresolved|refused|failed, id, addr_hex, location, runs, hits_total, error}]. unresolved: the spec does not resolve now (a shared library is not mapped yet at the exec stop); refused: a memory guard refused the int3. none: plant nothing and keep the specs for the next launch" },
                     "stdin": { "type": ["string", "object"], "description": "The target's stdin (#495). Absent or \"null\": /dev/null. {\"text\": string}: the text through a pipe, then end of file (a large text is flushed as the target reads; launch never waits). {\"file\": path}: a regular file of the project, relative to the project root, opened read-only (seekable): no absolute path, no .., no symlink on the way, no hard-linked file (nlink > 1 is refused); hashed as a stream up to 256 MiB, above that sha256 is null with a note. \"pipe\": a pipe that write_stdin feeds. \"pty\": a new pseudo-terminal of the sandbox (never a host terminal) as the target's controlling terminal and its stdin, stdout and stderr (isatty is true; its output, echo included, is read_output's stdout and stderr is merged into it; write_stdin \"\\u0003\" sends SIGINT through the line discipline). The result's stdin {mode, bytes, sha256 (text and file), file, tty, writes} is also on the IR process node; write_stdin appends {bytes, sha256, eof} to writes." },
                     "audit_sandbox": { "type": "boolean", "default": false, "description": "Turn the sandbox audit on at the launch stop (#492; see sandbox_audit): record every syscall the container's seccomp profile denies the target from then on (calls made before the launch stop, such as the dynamic loader's before a sanitizer run to the entry point, are not seen). The result has sandbox_audit {enabled, profile_hash, seccomp_filters, ...}" }
                 },
@@ -554,7 +556,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "detach",
-            "description": "Detach from the live target (restores soft-BP bytes) and clear the session so launch can run again. Every thread takes the signal held for its next resume with it, as continue would deliver it (signal_policy pass=false signals are dropped, a SIGTRAP the program sent is delivered): at a kind=signal stop (a SIGSEGV too) the target receives that signal unless signal says otherwise: a SIGSEGV kills it even with rip moved past the fault. signal acts on the current thread only; other threads keep their own held signals. A SIGSTOP someone else sent (a user's kill -STOP), reported at the stop or queued while the target was stopped, is kept: the target is left stopped until its SIGCONT. One sent to a single thread (tgkill) while a SIGSTOP of Petard's is still queued for that thread merges into it and is lost at detach, as the kernel queues one SIGSTOP per thread: common with multi-threaded targets.",
+            "description": "Detach from the live target (restores soft-BP bytes) and clear the session so launch can run again. Every thread takes the signal held for its next resume with it, as continue would deliver it (signal_policy pass=false signals are dropped, a SIGTRAP the program sent is delivered): at a kind=signal stop (a SIGSEGV too) the target receives that signal unless signal says otherwise: a SIGSEGV kills it even with rip moved past the fault. signal acts on the current thread only; other threads keep their own held signals. A SIGSTOP someone else sent (a user's kill -STOP), reported at the stop or queued while the target was stopped, is kept: the target is left stopped until its SIGCONT. One sent to a single thread (tgkill) while a SIGSTOP of Petard's is still queued for that thread merges into it and is lost at detach, as the kernel queues one SIGSTOP per thread: common with multi-threaded targets. Kept breakpoint specs survive it (list_breakpoints; the next launch plants them).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -564,7 +566,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "reset",
-            "description": "SIGKILL the target if alive and clear the session. Use after a wedged/dead target.",
+            "description": "SIGKILL the target if alive and clear the session. Use after a wedged/dead target. Kept breakpoint specs survive it (list_breakpoints; the next launch plants them).",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -829,7 +831,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "set_breakpoint",
-            "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line, address or register expression; *(u64)$rsp at a function entry is the return address). A bare Go function name (main.main) is placed right after its stack check (cmp [r14+0x10]; jbe to runtime.morestack), so a goroutine that grows its stack or is preempted at the check does not stop twice for one call; the frame there is still the entry's (*(u64)$rsp is the return address, arguments in registers) and the result adds function_entry_hex and placement. name+0 stops at the entry itself; a Go function without the check (optimized leaf, nosplit) stays at its entry. kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access. An address inside an instruction of its function is refused for software (pass force) and warned for hardware. Software breakpoints at one address share one int3 (the result lists shares_site_with): a hit raises hit_count of every id there (raw hits, also for an id whose condition is false), each id's condition and action is evaluated, and the stop reports the lowest stopping id as breakpoint_id with the others in also_hit. A hardware and a software breakpoint at one address work the same way: one stop per pass, counted for each id. One instruction that hits several watchpoints is one stop: the lowest stopping id as breakpoint_id, the others in also_hit, and watches with each one's old/new bytes. A hardware execute breakpoint on the instruction after a watched access is folded into that same stop (counted, its condition and action evaluated, its id in also_hit or breakpoint_id). When the target execs, a breakpoint set by symbol or file:line in the main executable is looked up in the new image and planted there; any other breakpoint or watchpoint is removed (the next stop lists both). A software breakpoint inside a no_agent_write memory guard is refused unless the address is in an executable mapping (error guarded); removing one restores the saved byte only while the site still holds 0xCC (original_not_restored otherwise).",
+            "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line, address or register expression; *(u64)$rsp at a function entry is the return address). The result has spec (what addr named; null for an address) and portable: a spec (symbol, symbol+off, module!symbol, file:line, not scoped to threads) is kept per project and binary with its kind, condition, action and capture, and every later launch of the binary plants it again (launch breakpoints, list_breakpoints, #438); an address or register expression is portable: false (portable_note) and is not kept. A bare Go function name (main.main) is placed right after its stack check (cmp [r14+0x10]; jbe to runtime.morestack), so a goroutine that grows its stack or is preempted at the check does not stop twice for one call; the frame there is still the entry's (*(u64)$rsp is the return address, arguments in registers) and the result adds function_entry_hex and placement. name+0 stops at the entry itself; a Go function without the check (optimized leaf, nosplit) stays at its entry. kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access. An address inside an instruction of its function is refused for software (pass force) and warned for hardware. Software breakpoints at one address share one int3 (the result lists shares_site_with): a hit raises hit_count of every id there (raw hits, also for an id whose condition is false), each id's condition and action is evaluated, and the stop reports the lowest stopping id as breakpoint_id with the others in also_hit. A hardware and a software breakpoint at one address work the same way: one stop per pass, counted for each id. One instruction that hits several watchpoints is one stop: the lowest stopping id as breakpoint_id, the others in also_hit, and watches with each one's old/new bytes. A hardware execute breakpoint on the instruction after a watched access is folded into that same stop (counted, its condition and action evaluated, its id in also_hit or breakpoint_id). When the target execs, a breakpoint set by symbol or file:line in the main executable is looked up in the new image and planted there; any other breakpoint or watchpoint is removed (the next stop lists both). A software breakpoint inside a no_agent_write memory guard is refused unless the address is in an executable mapping (error guarded); removing one restores the saved byte only while the site still holds 0xCC (original_not_restored otherwise).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1026,16 +1028,18 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "remove_breakpoint",
-            "description": "Remove a software or hardware breakpoint, a watchpoint or a syscall catchpoint (catch_syscall) by id.",
+            "description": "Remove a software or hardware breakpoint, a watchpoint or a syscall catchpoint (catch_syscall) by id. Its kept spec goes too (spec_dropped): later launches no longer plant it; another project's spec is kept (spec_kept). With plan_id instead (\"plan:N\", from launch or list_breakpoints), drop a kept spec of this project, planted or not (an unresolved one has no id), with the active target's breakpoints from it: {plan_id, spec_dropped, removed: [ids]}.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "id": { "type": "integer" } },
-                "required": ["id"]
+                "properties": {
+                    "id": { "type": "integer", "description": "A breakpoint's, watchpoint's or catchpoint's runtime id" },
+                    "plan_id": { "type": "string", "description": "A kept spec's id, \"plan:N\" (never a runtime id)" }
+                }
             }
         },
         {
             "name": "catch_syscall",
-            "description": "Stop (or log) when the target makes chosen system calls, at their entry, exit or both (default exit), whichever way they are made: libc wrappers, raw syscall instructions, static or Go binaries, int 0x80. Returns {id} in the breakpoint id space: remove_breakpoint removes it, hit_summary and hit_log show its logged hits, breakpoint_limits lists it under syscall_catches. A stop has stop_reason.kind \"syscall\", breakpoint_id the catchpoint (also_hit others), tid the calling thread (the current thread), and syscall {nr, name, abi, when, args (raw, 6), decoded?, ret?, ret_hex?, errno?, errno_name?, restart_of?, entry_seen?, note?}. decoded names the arguments of common calls (read/write/open/openat/close/stat/mmap/mprotect/munmap/ioctl/pipe/dup/socket/connect/bind/accept/send*/recv*/clone/execve/exit/kill/futex/poll/epoll/unlink/mkdir/rename/...): fds with fd_path (from /proc/<pid>/fd: \"pipe:[123]\", a file path, \"socket:[..]\"), path strings (up to 256 bytes, <name>_truncated past that), execve argv (16 elements), socket addresses {family, addr}, and flags by name (O_*, PROT_*, MAP_*, CLONE_*, signals); buffers a call reads or writes show only their address and length, never their bytes. At exit, ret is the signed result; a failed call has errno and errno_name (\"EPIPE\"; the kernel's ERESTARTSYS etc. for a call a signal interrupted, which the kernel restarts), a new fd its ret_fd_path, pipe/pipe2/socketpair their fds. Unknown calls show raw args only; i386 (int 0x80) calls are named but not decoded. condition sees the registers plus nr, arg0..arg5 and, at the exit stop, ret (raw 64-bit) and errno (0 unless the call failed); comparisons are unsigned, so test failures with errno == 32 rather than ret < 0. action \"log\" resumes past each hit without a stop and records a hit_log row, and hit_summary.syscalls counts hits per call digest (the call, its path, fd path or address, and its outcome). A hit that does not stop resumes the thread at once, without stopping the other threads. Cost: every thread the catchpoint covers (tid limits it to one) runs with syscall stops (PTRACE_SYSCALL) while it exists, two stops per system call; with no catchpoint, threads resume with PTRACE_CONT. vDSO calls (clock_gettime, gettimeofday, time, getcpu) never enter the kernel and are never caught. A step (single-step) over a syscall instruction does not report the call.",
+            "description": "Stop (or log) when the target makes chosen system calls, at their entry, exit or both (default exit), whichever way they are made: libc wrappers, raw syscall instructions, static or Go binaries, int 0x80. Returns {id} in the breakpoint id space: remove_breakpoint removes it, hit_summary and hit_log show its logged hits, breakpoint_limits lists it under syscall_catches. Unless scoped to a tid it is kept per project and binary, and later launches of the binary set it again (portable, plan_id; launch breakpoints, #438). A stop has stop_reason.kind \"syscall\", breakpoint_id the catchpoint (also_hit others), tid the calling thread (the current thread), and syscall {nr, name, abi, when, args (raw, 6), decoded?, ret?, ret_hex?, errno?, errno_name?, restart_of?, entry_seen?, note?}. decoded names the arguments of common calls (read/write/open/openat/close/stat/mmap/mprotect/munmap/ioctl/pipe/dup/socket/connect/bind/accept/send*/recv*/clone/execve/exit/kill/futex/poll/epoll/unlink/mkdir/rename/...): fds with fd_path (from /proc/<pid>/fd: \"pipe:[123]\", a file path, \"socket:[..]\"), path strings (up to 256 bytes, <name>_truncated past that), execve argv (16 elements), socket addresses {family, addr}, and flags by name (O_*, PROT_*, MAP_*, CLONE_*, signals); buffers a call reads or writes show only their address and length, never their bytes. At exit, ret is the signed result; a failed call has errno and errno_name (\"EPIPE\"; the kernel's ERESTARTSYS etc. for a call a signal interrupted, which the kernel restarts), a new fd its ret_fd_path, pipe/pipe2/socketpair their fds. Unknown calls show raw args only; i386 (int 0x80) calls are named but not decoded. condition sees the registers plus nr, arg0..arg5 and, at the exit stop, ret (raw 64-bit) and errno (0 unless the call failed); comparisons are unsigned, so test failures with errno == 32 rather than ret < 0. action \"log\" resumes past each hit without a stop and records a hit_log row, and hit_summary.syscalls counts hits per call digest (the call, its path, fd path or address, and its outcome). A hit that does not stop resumes the thread at once, without stopping the other threads. Cost: every thread the catchpoint covers (tid limits it to one) runs with syscall stops (PTRACE_SYSCALL) while it exists, two stops per system call; with no catchpoint, threads resume with PTRACE_CONT. vDSO calls (clock_gettime, gettimeofday, time, getcpu) never enter the kernel and are never caught. A step (single-step) over a syscall instruction does not report the call.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1047,6 +1051,11 @@ pub fn tool_schemas() -> Value {
                     "action": { "type": "string", "enum": ["stop", "log"], "default": "stop" }
                 }
             }
+        },
+        {
+            "name": "list_breakpoints",
+            "description": "The active target's breakpoints, watchpoints and syscall catchpoints with what they were set with, and the kept specs not planted in it (#438). breakpoints [{id, kind, addr_hex, location, spec (the symbol or file:line it was set with, null for an address), portable (its spec is kept: the next launch of the binary plants it again), plan_id, runs, hits_total, condition, action, capture, threads, enabled, hit_count, status}], syscall_catches [{id, syscalls, when, condition, action, hit_count, portable, plan_id}], plan_only [{plan_id, spec, binary, kind, condition, action, runs, hits_total, status: not_planted}] (without a target: every kept spec of the project), binary. Specs are kept per project and binary for the session (not across a petard-control restart): an exit, detach or reset keeps them, remove_breakpoint drops one.",
+            "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "breakpoint_limits",
@@ -1630,12 +1639,39 @@ pub(crate) async fn call_tool(
     call_tool_with_meta(name, args, meta, state).await
 }
 
+/// Builds the type indexes a `print_value` or `type_layout` call is about to read, on a
+/// worker thread with the session unlocked (#852): the first lookup in a large binary
+/// takes seconds, and only this call waits for it, not every other tool call.
+async fn warm_type_indexes(args: &Value, state: &Arc<Mutex<AppState>>) {
+    let addr = args.get("addr").cloned();
+    let state = Arc::clone(state);
+    let paths = crate::tracer::run(move || {
+        state
+            .blocking_lock()
+            .session
+            .type_index_paths(addr.as_ref())
+    })
+    .await
+    .unwrap_or_default();
+    if !paths.is_empty() {
+        let _ = tokio::task::spawn_blocking(move || {
+            for path in paths {
+                crate::symbols::dwarf_types::warm_type_index(&path);
+            }
+        })
+        .await;
+    }
+}
+
 pub(crate) async fn call_tool_with_meta(
     name: &str,
     args: Value,
     meta: OpMeta,
     state: &Arc<Mutex<AppState>>,
 ) -> Result<Value> {
+    if matches!(name, "print_value" | "type_layout") {
+        warm_type_indexes(&args, state).await;
+    }
     let state = Arc::clone(state);
     let name = name.to_string();
     crate::tracer::run(move || {
@@ -1664,6 +1700,9 @@ pub(crate) async fn call_tool_with_meta(
         };
 
         let mut pending_memory_op: Option<Value> = None;
+        // Kept breakpoint specs are per project (#438).
+        let project = app.review.active_project_id().map(str::to_string);
+        app.session.set_plan_project(project);
 
         let result = match lease_guard {
             Err(e) => Err(e),
@@ -1715,6 +1754,7 @@ pub(crate) async fn call_tool_with_meta(
                 let stdin = crate::target_input::StdinSpec::parse(args.get("stdin"), |rel| {
                     review.open_project_file(rel)
                 })?;
+                let keep = crate::debug::launch_breakpoints_arg(args.get("breakpoints"))?;
                 let audit_sandbox = match args.get("audit_sandbox") {
                     None | Some(Value::Null) => false,
                     Some(Value::Bool(b)) => *b,
@@ -1733,6 +1773,15 @@ pub(crate) async fn call_tool_with_meta(
                 )?;
                 if audit_sandbox {
                     out["sandbox_audit"] = app.session.sandbox_audit(Some(true))?;
+                }
+                // The kept specs of this binary, planted again (#438).
+                if keep {
+                    out["breakpoints"] = json!(app.session.replant_plan());
+                } else {
+                    out["breakpoints"] = json!([]);
+                    out["breakpoints_kept"] = json!(
+                        "breakpoints: none: nothing was planted; the kept specs stay for the next launch"
+                    );
                 }
                 Ok(out)
             }
@@ -2203,6 +2252,20 @@ pub(crate) async fn call_tool_with_meta(
                 let spec = args.get("addr").and_then(crate::debug::symbolic_spec);
                 // Checked before anything is planted (#459).
                 let threads = app.session.thread_scope_arg(args.get("threads"))?;
+                let scoped = threads.is_some();
+                // Set again after a relaunch that planted it already (#438).
+                if let Some(out) = app.session.claim_replanted_breakpoint(
+                    spec.as_deref(),
+                    kind,
+                    len,
+                    condition,
+                    log,
+                    &capture,
+                    force,
+                    scoped,
+                ) {
+                    return Ok(out);
+                }
                 let mut out = app.session.set_breakpoint(
                     addr,
                     kind,
@@ -2224,6 +2287,17 @@ pub(crate) async fn call_tool_with_meta(
                         out["note"] = json!("Stops after the access in the listed threads only (the stop names the tid); the stop's pc is the next instruction.");
                     }
                 }
+                // A spec is kept for the next launches of the binary (#438).
+                app.session.plan_breakpoint(
+                    &mut out,
+                    spec.as_deref(),
+                    kind,
+                    len,
+                    log,
+                    &capture,
+                    force,
+                    scoped,
+                );
                 Ok(out)
             }
             "hit_summary" => {
@@ -2404,10 +2478,22 @@ pub(crate) async fn call_tool_with_meta(
                 app.session.read_output(max)
             }
             "remove_breakpoint" => {
-                let id = args
-                    .get("id")
-                    .and_then(|v| v.as_u64())
-                    .ok_or_else(|| anyhow::anyhow!("id required"))?;
+                // A kept spec by its own id, "plan:N" (#865): never a runtime id.
+                let plan = args
+                    .get("plan_id")
+                    .filter(|v| !v.is_null())
+                    .or_else(|| args.get("id").filter(|v| v.is_string()));
+                if let Some(plan) = plan {
+                    let plan = plan.as_str().ok_or_else(|| {
+                        anyhow::anyhow!("plan_id is a kept spec's id like \"plan:3\", got {plan}")
+                    })?;
+                    return app.session.forget_breakpoint_spec(plan);
+                }
+                let id = args.get("id").and_then(|v| v.as_u64()).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "id (a breakpoint's runtime id) or plan_id (a kept spec, \"plan:N\") required"
+                    )
+                })?;
                 app.session.remove_breakpoint(id)
             }
             "catch_syscall" => {
@@ -2439,16 +2525,24 @@ pub(crate) async fn call_tool_with_meta(
                     .transpose()?
                     .unwrap_or_default();
                 let text = |k: &str| args.get(k).and_then(|v| v.as_str()).map(str::to_string);
-                app.session.catch_syscall(crate::debug::CatchSyscallArgs {
+                let catch = crate::debug::CatchSyscallArgs {
                     names,
                     numbers,
                     tid: args.get("tid").and_then(|v| v.as_i64()).map(|t| t as i32),
                     when: text("when"),
                     condition: text("condition"),
                     action: text("action"),
-                })
+                };
+                if let Some(out) = app.session.claim_replanted_catch(&catch) {
+                    return Ok(out);
+                }
+                let mut out = app.session.catch_syscall(catch.clone())?;
+                // Kept for the next launches of the binary (#438).
+                app.session.plan_catch(&mut out, &catch);
+                Ok(out)
             }
             "breakpoint_limits" => app.session.breakpoint_limits(),
+            "list_breakpoints" => app.session.list_breakpoints(),
             "runtime_info" => app.session.runtime_info(),
             "debug_info_status" => app.session.debug_info_status(),
             "evaluate" => {
