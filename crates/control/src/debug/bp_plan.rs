@@ -60,11 +60,167 @@ pub(super) fn plan_ref(id: u64) -> String {
     format!("plan:{id}")
 }
 
-/// `"plan:N"` -> N.
+/// `"plan:N"` -> N, N in plain digits as `plan_ref` writes them: no sign, no leading
+/// zero (#874).
 fn parse_plan_ref(v: &str) -> Result<u64> {
     v.strip_prefix("plan:")
+        .filter(|n| {
+            !n.is_empty()
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && (*n == "0" || !n.starts_with('0'))
+        })
         .and_then(|n| n.parse().ok())
         .ok_or_else(|| anyhow!("plan_id is a kept spec's id like \"plan:3\", got {v:?}"))
+}
+
+/// A condition as specs compare it (#874): its normalized text without the spaces that
+/// separate nothing, those between a word and an operator or beside a bracket, so
+/// `rdi==1` and `  rdi  ==  1 ` are one spec and one breakpoint. A space between two
+/// words (`a and b`) or two operators (`a & &b` is not `a && b`) stays, and string
+/// literals and backticked names are kept whole.
+fn condition_key(c: &str) -> String {
+    let norm = crate::eval::normalize_expr(c).unwrap_or_else(|_| c.trim().to_string());
+    let chars: Vec<char> = norm.chars().collect();
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.' | '"' | '`');
+    let op = |c: char| !word(c) && !matches!(c, '(' | ')' | '[' | ']' | ',' | ' ');
+    let mut out = String::with_capacity(norm.len());
+    let (mut quoted, mut ticked, mut escaped) = (false, false, false);
+    for (i, &c) in chars.iter().enumerate() {
+        if quoted {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = false;
+            }
+            continue;
+        }
+        if ticked {
+            out.push(c);
+            ticked = c != '`';
+            continue;
+        }
+        match c {
+            '"' => {
+                quoted = true;
+                out.push(c);
+            }
+            '`' => {
+                ticked = true;
+                out.push(c);
+            }
+            ' ' => {
+                let (prev, next) = (out.chars().last(), chars.get(i + 1).copied());
+                let both = |f: &dyn Fn(char) -> bool| prev.is_some_and(f) && next.is_some_and(f);
+                if both(&word) || both(&op) {
+                    out.push(' ');
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Whether two conditions are the same for a spec: both absent (or empty), or equal as
+/// [`condition_key`]s.
+fn same_condition(a: Option<&str>, b: Option<&str>) -> bool {
+    let key = |c: Option<&str>| c.map(condition_key).filter(|k| !k.is_empty());
+    key(a) == key(b)
+}
+
+/// Whether two plan entries plant the same thing: equal but for how their conditions
+/// are spaced (#874).
+fn same_what(a: &PlanWhat, b: &PlanWhat) -> bool {
+    match (a, b) {
+        (
+            PlanWhat::Breakpoint {
+                spec,
+                kind,
+                len,
+                condition,
+                log,
+                capture,
+                force,
+            },
+            PlanWhat::Breakpoint {
+                spec: s,
+                kind: k,
+                len: l,
+                condition: c,
+                log: g,
+                capture: cap,
+                force: f,
+            },
+        ) => {
+            spec == s
+                && kind == k
+                && len == l
+                && log == g
+                && capture == cap
+                && force == f
+                && same_condition(condition.as_deref(), c.as_deref())
+        }
+        (PlanWhat::Catch(x), PlanWhat::Catch(y)) => {
+            let bare = |a: &CatchSyscallArgs| CatchSyscallArgs {
+                condition: None,
+                ..a.clone()
+            };
+            bare(x) == bare(y) && same_condition(x.condition.as_deref(), y.condition.as_deref())
+        }
+        _ => false,
+    }
+}
+
+/// `launch`'s one-line `breakpoints_note` when it planted kept specs again (#874): how
+/// many, the syscall catchpoints among them by plan id and spec (they add syscall stops
+/// to every thread), and how to start without them. `None` when nothing was planted.
+pub fn launch_breakpoints_note(rows: &[Value]) -> Option<String> {
+    let planted: Vec<&Value> = rows.iter().filter(|r| r["status"] == "planted").collect();
+    if planted.is_empty() {
+        return None;
+    }
+    let catches: Vec<String> = planted
+        .iter()
+        .filter(|r| r["kind"] == "syscall")
+        .map(|r| {
+            let spec: String = r["spec"].as_str().unwrap_or("?").chars().take(60).collect();
+            format!("{} {spec}", r["plan_id"].as_str().unwrap_or("?"))
+        })
+        .collect();
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    let n = planted.len();
+    let bps = n - catches.len();
+    let mut note = format!(
+        "{n} kept spec{} from earlier runs planted: {bps} breakpoint{}",
+        s(n),
+        s(bps)
+    );
+    if !catches.is_empty() {
+        const SHOWN: usize = 8;
+        let mut named = catches
+            .iter()
+            .take(SHOWN)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        if catches.len() > SHOWN {
+            named.push_str(&format!(", +{} more", catches.len() - SHOWN));
+        }
+        note.push_str(&format!(
+            " and {} syscall catchpoint{} ({named}), which stop{} the target at system calls on every thread",
+            catches.len(),
+            s(catches.len()),
+            if catches.len() == 1 { "s" } else { "" }
+        ));
+    }
+    note.push_str(
+        ". Launch with breakpoints:\"none\" for an empty table, or drop one with \
+         remove_breakpoint {plan_id}.",
+    );
+    Some(note)
 }
 
 /// The size and mtime of `binary`, to tell a rebuild.
@@ -268,7 +424,7 @@ impl DebugSession {
             .entries
             .iter()
             .find(|(_, e)| {
-                e.project == self.bp_plan.project && e.binary == binary && e.what == what
+                e.project == self.bp_plan.project && e.binary == binary && same_what(&e.what, &what)
             })
             .map(|(id, _)| *id);
         if let Some(id) = found {
@@ -349,7 +505,7 @@ impl DebugSession {
                 if s == spec
                     && k.trim().eq_ignore_ascii_case(kind.trim())
                     && *l == len
-                    && *c == condition
+                    && same_condition(c.as_deref(), condition.as_deref())
                     && *g == log
                     && cap.as_slice() == capture
                     && *f == force)
@@ -419,7 +575,7 @@ impl DebugSession {
                         if a.names == args.names
                             && a.numbers == args.numbers
                             && a.when == args.when
-                            && a.condition == args.condition
+                            && same_condition(a.condition.as_deref(), args.condition.as_deref())
                             && a.action == args.action)
                 }) && self.active_slot().is_ok_and(|s| {
                     s.syscall_catches
@@ -874,5 +1030,114 @@ mod tests {
         assert_eq!(plan_ref(3), "plan:3");
         assert_eq!(parse_plan_ref("plan:3").unwrap(), 3);
         assert!(parse_plan_ref("3").is_err());
+    }
+
+    /// #874, 4: plan ids are plain digits, as `plan_ref` writes them.
+    #[test]
+    fn plan_ids_are_plain_digits() {
+        assert_eq!(parse_plan_ref("plan:12").unwrap(), 12);
+        assert_eq!(parse_plan_ref("plan:0").unwrap(), 0);
+        for bad in [
+            "plan:+1",
+            "plan:01",
+            "plan:007",
+            "plan:-1",
+            "plan: 1",
+            "plan:1 ",
+            "plan:",
+            "plan:1e3",
+            "plan:0x1",
+            "plan:99999999999999999999",
+            "PLAN:1",
+        ] {
+            assert!(parse_plan_ref(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// #874, 3: conditions that differ only in spacing are one spec; other differences
+    /// are not.
+    #[test]
+    fn conditions_compare_without_their_spacing() {
+        for (a, b) in [
+            ("rdi==1", "  rdi  ==  1 "),
+            ("rdi == 1", "rdi==1"),
+            ("*(u64*)(rsp + 8) != 0", "*(u64*)(rsp+8)!=0"),
+            ("rdi == 1 && rsi < 3", "rdi==1&&rsi<3"),
+            ("rdi == 1 and rsi < 3", "rdi==1   and rsi<3"),
+            ("rdi & &g_flag", "rdi& &g_flag"),
+            ("*( u64 * ) ( rsp )", "*(u64*)(rsp)"),
+            ("thread_name == \"w 1\"", "thread_name==\"w 1\""),
+        ] {
+            assert!(same_condition(Some(a), Some(b)), "{a:?} vs {b:?}");
+        }
+        for (a, b) in [
+            ("rdi == 1", "rdi == 2"),
+            ("rdi == 1 and rsi", "rdi == 1 andrsi"),
+            ("rdi & &g_flag", "rdi && g_flag"),
+            ("rdi - -1", "rdi --1"),
+            ("thread_name == \"w 1\"", "thread_name == \"w  1\""),
+            ("thread_name == \"w 1\"", "thread_name == \"w1\""),
+        ] {
+            assert!(!same_condition(Some(a), Some(b)), "{a:?} vs {b:?}");
+        }
+        assert!(same_condition(None, Some("  ")));
+        assert!(!same_condition(None, Some("rdi")));
+        let bp = |c: &str| PlanWhat::Breakpoint {
+            spec: "work".into(),
+            kind: "sw".into(),
+            len: None,
+            condition: Some(c.into()),
+            log: true,
+            capture: vec![],
+            force: false,
+        };
+        assert!(same_what(&bp("rdi==1"), &bp("rdi == 1")));
+        assert!(!same_what(&bp("rdi==1"), &bp("rdi==2")));
+        let catch = |c: &str| {
+            PlanWhat::Catch(CatchSyscallArgs {
+                names: vec!["write".into()],
+                condition: Some(c.into()),
+                ..Default::default()
+            })
+        };
+        assert!(same_what(&catch("arg0==1"), &catch(" arg0 == 1")));
+        assert!(!same_what(&catch("arg0==1"), &bp("arg0==1")));
+    }
+
+    /// #874, 1 and 2: the note counts what was planted, names each catchpoint, and is
+    /// absent when nothing was planted.
+    #[test]
+    fn launch_note_counts_and_names_catchpoints() {
+        let row = |plan: &str, spec: &str, kind: &str, status: &str| serde_json::json!({ "plan_id": plan, "spec": spec, "kind": kind, "status": status });
+        assert_eq!(launch_breakpoints_note(&[]), None);
+        assert_eq!(
+            launch_breakpoints_note(&[row("plan:1", "lib!f", "sw", "unresolved")]),
+            None
+        );
+        let note = launch_breakpoints_note(&[
+            row("plan:1", "work", "sw", "planted"),
+            row("plan:2", "plan.c:5", "sw", "planted"),
+            row("plan:3", "syscall:write", "syscall", "planted"),
+            row("plan:4", "libc.so.6!getpid", "sw", "unresolved"),
+        ])
+        .unwrap();
+        assert!(note.starts_with("3 kept specs from earlier runs planted: 2 breakpoints and 1 syscall catchpoint (plan:3 syscall:write)"), "{note}");
+        assert!(note.contains("breakpoints:\"none\""), "{note}");
+        assert!(note.contains("remove_breakpoint {plan_id}"), "{note}");
+        let one = launch_breakpoints_note(&[row("plan:9", "work", "sw", "planted")]).unwrap();
+        assert!(
+            one.starts_with("1 kept spec from earlier runs planted: 1 breakpoint."),
+            "{one}"
+        );
+        assert!(!one.contains("catchpoint"), "{one}");
+        let many: Vec<Value> = (0..10)
+            .map(|i| row(&format!("plan:{i}"), "syscall:read", "syscall", "planted"))
+            .collect();
+        let note = launch_breakpoints_note(&many).unwrap();
+        assert!(
+            note.contains("0 breakpoints and 10 syscall catchpoints"),
+            "{note}"
+        );
+        assert!(note.contains(", +2 more)"), "{note}");
     }
 }
