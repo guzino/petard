@@ -15,19 +15,27 @@
 //!   another target that shares its address space (`clone(CLONE_VM)`, told by
 //!   `kcmp(KCMP_VM)`), or through another mapping of the same file pages (a `MAP_SHARED`
 //!   memfd, shm or file mapped twice, told by device, inode and file offset). What
-//!   cannot be told is refused, saying why. A guard binds whoever set it: the agent
-//!   cannot move, drop or retire one (`ir.rs`), only a person can, over HTTP.
-//! - Software breakpoints: an int3 in a guarded range is refused unless the address is
-//!   in an executable mapping (#845): in data it would change what the program reads.
-//!   One in guarded code is allowed and listed: `list_memory_guards` shows
-//!   `petard_int3_sites` per guard. Removing an int3 restores the saved byte only while
-//!   the site still holds 0xCC, so it never undoes a later program write.
+//!   cannot be told is refused, saying why. A guarded `MAP_PRIVATE` view counts as the
+//!   file's even after copy-on-write: the program can drop its copy and read the file
+//!   page again, so writes through other views of the file stay refused (#850). A guard
+//!   binds whoever set it: the agent cannot move, drop or retire one (`ir.rs`), only a
+//!   person can, over HTTP.
+//! - Software breakpoints: an int3 in a guarded range is refused unless it lands in code
+//!   (#845, #850): a mapping that is executable and not writable, inside a sized function
+//!   symbol. In data it would change what the program reads, and RWX memory (a JIT
+//!   buffer, data the program made executable) and executable bytes outside any function
+//!   are not taken for code; a hardware breakpoint writes nothing there. One in guarded
+//!   code is allowed and listed: `list_memory_guards` shows `petard_int3_sites` per guard.
+//!   Applying a guard over Petard int3s already planted in data warns
+//!   (`petard_int3_in_data`): the guard does not lift them. Removing an int3 restores the
+//!   saved byte only while the site still holds 0xCC, so it never undoes a later program
+//!   write.
 //! - `value_eq`, `value_in`, `invariant`: checked at every stop handed back to the
 //!   agent, never on auto-resumed hits, so `continue` over log breakpoints stays fast. A
 //!   failed check is a `stop_reason.guard_violations` row and a `violates` IR edge from
-//!   the guard to the process. A person's guards are checked first, at most
-//!   [`MAX_HUMAN_CHECKS`] per stop, and the agent's have their own [`MAX_CHECKS`], so the
-//!   agent cannot crowd a person's guard out (#845). Each has at most [`MAX_VALUES`]
+//!   the guard to the process. A person's guards are all checked, first (#845, #850);
+//!   the agent's are checked after them, at most [`MAX_CHECKS`] per stop, and the ones
+//!   left out are named (`guard_checks_skipped_keys`). Each has at most [`MAX_VALUES`]
 //!   expressions, each bounded by the evaluator's load cap.
 //!
 //! An exec makes a target's guards stale: they name the old image's memory. Their value
@@ -43,8 +51,8 @@ use std::collections::HashSet;
 /// At most this many of the agent's value guards are checked per stop; the rest are
 /// counted.
 const MAX_CHECKS: usize = 32;
-/// At most this many of a person's value guards are checked per stop, before the agent's.
-const MAX_HUMAN_CHECKS: usize = 64;
+/// At most this many skipped guards are named on a stop.
+const MAX_SKIPPED_KEYS: usize = 64;
 /// `value_in` takes at most this many values.
 const MAX_VALUES: usize = 16;
 /// `observed_hex` shows at most this many bytes of the range.
@@ -87,6 +95,9 @@ pub(super) struct GuardStore {
     notices: HashMap<i32, Vec<Value>>,
     /// Guards whose check could not be evaluated, reported once.
     errored: HashSet<String>,
+    /// Breakpoints a step-off did not re-plant in guarded memory that is no longer
+    /// code, for the next stop's `breakpoint_disabled` (#850).
+    disabled: HashMap<i32, Vec<Value>>,
 }
 
 impl GuardStore {
@@ -210,17 +221,30 @@ fn truncate(v: u64, len: usize) -> u64 {
     }
 }
 
-/// The value guards to check at a stop, a person's first: at most [`MAX_HUMAN_CHECKS`]
-/// of theirs and [`MAX_CHECKS`] of the agent's. Also how many were left out.
-fn checks_in_order(mut checks: Vec<Value>) -> (Vec<Value>, usize) {
+/// The value guards to check at a stop: every one of a person's, first, then at most
+/// [`MAX_CHECKS`] of the agent's (#850). Also the keys of those left out (the agent's
+/// only), in key order.
+fn checks_in_order(mut checks: Vec<Value>) -> (Vec<Value>, Vec<String>) {
     checks.sort_by_key(|g| g["author"] != "human");
     let humans = checks.iter().filter(|g| g["author"] == "human").count();
-    let total = checks.len();
-    let agents: Vec<Value> = checks.split_off(humans);
-    checks.truncate(MAX_HUMAN_CHECKS);
-    checks.extend(agents.into_iter().take(MAX_CHECKS));
-    let skipped = total - checks.len();
+    let mut agents: Vec<Value> = checks.split_off(humans);
+    let left_out = agents.split_off(agents.len().min(MAX_CHECKS));
+    checks.extend(agents);
+    let skipped = left_out
+        .iter()
+        .map(|g| g["key"].as_str().unwrap_or_default().to_string())
+        .collect();
     (checks, skipped)
+}
+
+/// How a write reaches a guard, for the refusal message: ` by <via>`, or a reach that
+/// could not be told on its own (`: cannot tell ...`, #850).
+fn reach(via: &str) -> String {
+    if via.starts_with("cannot") {
+        format!(": {via}")
+    } else {
+        format!(" by {via}")
+    }
 }
 
 impl DebugSession {
@@ -280,7 +304,7 @@ impl DebugSession {
                         hits.push((
                             g,
                             format!(
-                                "cannot tell whether pid {pid} shares the address space of guarded pid {gpid} ({why}); refused"
+                                "cannot tell whether pid {pid} shares the address space of guarded pid {gpid} ({why})"
                             ),
                         ));
                         continue;
@@ -293,7 +317,7 @@ impl DebugSession {
                 Err(why) => {
                     hits.push((
                         g,
-                        format!("cannot read the maps of pid {pid} to tell which file pages the write reaches ({why}); refused"),
+                        format!("cannot read the maps of pid {pid} to tell which file pages the write reaches ({why})"),
                     ));
                     continue;
                 }
@@ -304,19 +328,31 @@ impl DebugSession {
             let Some(maps) = maps else {
                 continue;
             };
-            let guarded = file_spans(maps, gaddr, glen, false);
-            let shared = spans.iter().find(|(dev, ino, off, n)| {
-                guarded.iter().any(|(gdev, gino, goff, gn)| {
-                    dev == gdev && ino == gino && overlaps(*off, *n, *goff, *gn)
-                })
-            });
-            if let Some((dev, ino, off, _)) = shared {
-                hits.push((
-                    g,
-                    format!(
-                        "the same file pages (dev {dev}, inode {ino}, offset 0x{off:x}) as the guarded range of pid {gpid}"
+            // A `MAP_PRIVATE` guarded view counts as the file's even where the program
+            // wrote it since (copy-on-write): it can drop its copy (`MADV_DONTNEED`, or
+            // unmap and map again) and read the file page again, so a write through
+            // another view could reach it (#850).
+            let reaches = |guarded: &[(String, u64, u64, u64)]| {
+                spans
+                    .iter()
+                    .find(|(dev, ino, off, n)| {
+                        guarded.iter().any(|(gdev, gino, goff, gn)| {
+                            dev == gdev && ino == gino && overlaps(*off, *n, *goff, *gn)
+                        })
+                    })
+                    .cloned()
+            };
+            if let Some((dev, ino, off, _)) = reaches(&file_spans(maps, gaddr, glen, false)) {
+                let pages = format!(
+                    "the same file pages (dev {dev}, inode {ino}, offset 0x{off:x}) as the guarded range of pid {gpid}"
+                );
+                let via = match reaches(&file_spans(maps, gaddr, glen, true)) {
+                    Some(_) => pages,
+                    None => format!(
+                        "{pages}, which is a private mapping of this file; a write through another view could reach it"
                     ),
-                ));
+                };
+                hits.push((g, via));
             }
         }
         hits
@@ -336,27 +372,134 @@ impl DebugSession {
         self.guarded_error(hits, addr, len, tool, None)
     }
 
+    /// Whether an int3 at `addr` of `pid` lands in code (#850): in a mapping that is
+    /// executable and not writable, inside a sized function symbol. Else why not.
+    fn int3_in_code(&mut self, pid: i32, addr: u64) -> std::result::Result<(), &'static str> {
+        let maps = memory::read_regions(pid).map_err(|_| "no mapping shows it is code")?;
+        let m = maps
+            .iter()
+            .find(|m| m.start <= addr && addr < m.end)
+            .ok_or("no mapping shows it is code")?;
+        let perms = m.perms.as_bytes();
+        if perms.get(2) != Some(&b'x') {
+            return Err("it is not code");
+        }
+        if perms.get(1) == Some(&b'w') {
+            return Err(
+                "it is writable and executable memory (a JIT buffer or data made executable), \
+                 not taken for code; a hardware breakpoint writes nothing there",
+            );
+        }
+        // Symbols are the active target's: another target's int3 is not taken for code.
+        let active = self.require_pid().ok().map(Pid::as_raw) == Some(pid);
+        let in_function = active
+            .then(|| self.resolver_in(&maps).ok())
+            .flatten()
+            .and_then(|r| r.function_bounds(addr))
+            .is_some_and(|(start, size)| addr >= start && addr - start < size);
+        if !in_function {
+            return Err(
+                "it is executable but inside no function symbol, so not taken for code; a \
+                 hardware breakpoint writes nothing there",
+            );
+        }
+        Ok(())
+    }
+
     /// Refuse a software breakpoint at `addr` in `pid` inside a `no_agent_write` range
-    /// unless `addr` is in an executable mapping (#845): an int3 in data changes what
-    /// the program reads. In code it is allowed, and listed by `list_memory_guards`.
-    pub(super) fn refuse_guarded_int3(&self, pid: i32, addr: u64, tool: &str) -> Result<()> {
+    /// unless it lands in code ([`Self::int3_in_code`], #845, #850): an int3 in data
+    /// changes what the program reads. In code it is allowed, and listed by
+    /// `list_memory_guards`.
+    pub(super) fn refuse_guarded_int3(&mut self, pid: i32, addr: u64, tool: &str) -> Result<()> {
         let hits = self.write_guard_hits(pid, addr, 1);
         if hits.is_empty() {
             return Ok(());
         }
-        let exec = memory::read_regions(pid).ok().and_then(|maps| {
-            maps.iter()
-                .find(|m| m.start <= addr && addr < m.end)
-                .map(|m| m.perms.as_bytes().get(2) == Some(&b'x'))
-        });
-        if exec == Some(true) {
+        let Err(not_code) = self.int3_in_code(pid, addr) else {
             return Ok(());
-        }
-        let why = match exec {
-            Some(_) => "a software breakpoint writes 0xCC there, and it is not code",
-            None => "a software breakpoint writes 0xCC there, and no mapping shows it is code",
         };
-        self.guarded_error(hits, addr, 1, tool, Some(why))
+        let why = format!("a software breakpoint writes 0xCC there, and {not_code}");
+        self.guarded_error(hits, addr, 1, tool, Some(&why))
+    }
+
+    /// Whether a step-off may put int3 back on breakpoint `bp_id` at `addr` of the active
+    /// target (#850): in a `no_agent_write` range it must still land in code, as when it
+    /// was set ([`Self::int3_in_code`]); the program may have made the page writable
+    /// since (`mprotect` to RWX). If not, the breakpoint is disabled, its original byte
+    /// left in place, and the next stop names it in `breakpoint_disabled`.
+    pub(super) fn guard_allows_replant(&mut self, bp_id: u64, addr: u64) -> bool {
+        let Ok(pid) = self.require_pid().map(Pid::as_raw) else {
+            return true;
+        };
+        if self.write_guard_hits(pid, addr, 1).is_empty() {
+            return true;
+        }
+        let Err(not_code) = self.int3_in_code(pid, addr) else {
+            return true;
+        };
+        if let Some(bp) = self
+            .active_slot_mut()
+            .ok()
+            .and_then(|slot| slot.breakpoints.get_mut(&bp_id))
+        {
+            bp.enabled = false;
+        }
+        self.guards
+            .disabled
+            .entry(pid)
+            .or_default()
+            .push(serde_json::json!({
+                "id": bp_id,
+                "addr_hex": hex(addr),
+                "why": format!(
+                    "in memory guarded by no_agent_write, and {not_code}; not re-planted, the \
+                     original byte stays. Use kind: hardware to stop there"
+                ),
+            }));
+        false
+    }
+
+    /// When guard `id` (just applied) is a `no_agent_write` range holding Petard int3s
+    /// planted in data before it existed (#850): those sites and a warning. The guard does
+    /// not lift them; the program reads 0xCC there until they are removed.
+    pub fn guard_int3_warning(&mut self, id: &str) -> Option<Value> {
+        // Only a `no_agent_write` guard can warn: looked up by id first, so applying
+        // many value guards does not list every guard per apply (quadratic, #850).
+        let rule = self.ir.nodes.get(id)?.props.get("memory")?.get("rule")?;
+        if rule != "no_agent_write" {
+            return None;
+        }
+        let g = self
+            .ir
+            .active_memory_guards(None)
+            .into_iter()
+            .find(|g| g["id"] == id && g["rule"] == "no_agent_write")?;
+        let pid = pid_of(&g)?;
+        let (addr, len) = range_of(&g);
+        let end = addr.saturating_add(len);
+        let mut sites: Vec<(u64, u64)> = self
+            .targets
+            .get(&pid)?
+            .breakpoints
+            .values()
+            .filter(|bp| !is_internal_bp(bp.id))
+            .filter(|bp| bp.original.is_some() && bp.addr >= addr && bp.addr < end)
+            .map(|bp| (bp.id, bp.addr))
+            .collect();
+        sites.sort_unstable();
+        sites.retain(|&(_, at)| self.int3_in_code(pid, at).is_err());
+        if sites.is_empty() {
+            return None;
+        }
+        Some(serde_json::json!({
+            "petard_int3_in_data": sites
+                .into_iter()
+                .map(|(id, at)| serde_json::json!({ "breakpoint": id, "addr_hex": hex(at) }))
+                .collect::<Vec<_>>(),
+            "warning": "Petard software breakpoints planted before this guard write 0xCC into \
+                        the guarded data, which the program reads; the guard does not lift \
+                        them. Remove them (remove_breakpoint), or use kind: hardware",
+        }))
     }
 
     fn guarded_error(
@@ -375,6 +518,7 @@ impl DebugSession {
         let id = g["id"].as_str().unwrap_or_default();
         let author = g["author"].as_str().unwrap_or_default();
         let end = addr.saturating_add(len as u64);
+        let how = reach(via);
         let mut data = serde_json::json!({
             "error": "guarded",
             "tool": tool,
@@ -401,9 +545,8 @@ impl DebugSession {
         Err(GuardedWrite {
             message: format!(
                 "guarded: {tool} of [{}, {}) reaches memory guard `{key}` ({id}, \
-                 no_agent_write, set by {author}) on [{}, {}) of {} by {via}{}; refused, \
-                 nothing was written. Write outside the range; only a person can retire a \
-                 guard",
+                 no_agent_write, set by {author}) on [{}, {}) of {}{how}{}; refused, nothing \
+                 was written. Write outside the range; only a person can retire a guard",
                 hex(addr),
                 hex(end),
                 hex(gaddr),
@@ -416,9 +559,11 @@ impl DebugSession {
         .into())
     }
 
-    /// A guard was applied (again) over MCP or HTTP: it binds as named now (#845).
-    pub fn guard_applied(&mut self, id: &str) {
+    /// A guard was applied (again) over MCP or HTTP: it binds as named now (#845). The
+    /// answer carries [`Self::guard_int3_warning`] when it covers Petard int3s in data.
+    pub fn guard_applied(&mut self, id: &str) -> Option<Value> {
         self.guards.applied(id);
+        self.guard_int3_warning(id)
     }
 
     /// Mark `pid`'s active guards stale (`exec` or `exited`), each once, and queue them
@@ -485,6 +630,9 @@ impl DebugSession {
         if let Some(stale) = self.guards.notices.remove(&pid) {
             reason.guards_stale = Some(stale);
         }
+        if let Some(disabled) = self.guards.disabled.remove(&pid) {
+            reason.breakpoint_disabled = Some(disabled);
+        }
         if gone || !self.targets.contains_key(&pid) {
             return;
         }
@@ -499,8 +647,10 @@ impl DebugSession {
             return;
         }
         let (checks, skipped) = checks_in_order(checks);
-        if skipped > 0 {
-            reason.guard_checks_skipped = Some(skipped);
+        if !skipped.is_empty() {
+            reason.guard_checks_skipped = Some(skipped.len());
+            reason.guard_checks_skipped_keys =
+                Some(skipped.into_iter().take(MAX_SKIPPED_KEYS).collect());
         }
         let Some(via) = self.targets.get(&pid).map(TargetSlot::mem_task) else {
             return;
@@ -753,13 +903,35 @@ mod tests {
         let (order, skipped) = checks_in_order(checks);
         assert_eq!(order[0]["key"], "q-bound");
         assert_eq!(order.len(), 1 + MAX_CHECKS);
-        assert_eq!(skipped, 40 - MAX_CHECKS);
-        let humans: Vec<Value> = (0..70).map(|i| row(&format!("h{i}"), "human")).collect();
-        let (order, skipped) = checks_in_order(humans);
+        assert_eq!(skipped.len(), 40 - MAX_CHECKS);
+        assert_eq!(skipped[0], format!("a{MAX_CHECKS:02}"));
+        // A person's are never skipped (#850), and the agent's left out are named.
+        let mut many: Vec<Value> = (0..100)
+            .map(|i| row(&format!("h{i:03}"), "human"))
+            .collect();
+        many.extend((0..40).map(|i| row(&format!("a{i:02}"), "agent")));
+        let (order, skipped) = checks_in_order(many);
+        assert_eq!(order.len(), 100 + MAX_CHECKS);
+        assert!(order[..100].iter().all(|g| g["author"] == "human"));
         assert_eq!(
-            (order.len(), skipped),
-            (MAX_HUMAN_CHECKS, 70 - MAX_HUMAN_CHECKS)
+            skipped,
+            (MAX_CHECKS..40)
+                .map(|i| format!("a{i:02}"))
+                .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn a_reach_that_cannot_be_told_reads_once_without_by() {
+        assert_eq!(reach("address"), " by address");
+        let told = reach(
+            "cannot tell whether pid 1 shares the address space of guarded pid 2 (kcmp: EPERM)",
+        );
+        assert_eq!(
+            told,
+            ": cannot tell whether pid 1 shares the address space of guarded pid 2 (kcmp: EPERM)"
+        );
+        assert!(!told.contains("refused"), "{told}");
     }
 
     #[test]

@@ -159,7 +159,7 @@ impl DebugSession {
         write_proc_mem(via, addr, &[original]).map_err(|e| self.escalate_gone(e))?;
         if !self.active_slot()?.tasks.contains(tid) {
             // The thread that hit it is gone; just re-plant.
-            if !self.int3_lifted() {
+            if !self.int3_lifted() && self.guard_allows_replant(bp_id, addr) {
                 write_proc_mem(via, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
             }
             return Ok(None);
@@ -460,13 +460,17 @@ impl DebugSession {
         } else {
             self.active_slot()?.mem_task()
         };
-        if let Ok(slot) = self.active_slot_mut() {
+        let replant_at = self.active_slot_mut().ok().and_then(|slot| {
             let lifted = slot.int3_lifted();
             let addr = slot.breakpoints.get_mut(&bp_id).map(|bp| {
                 bp.enabled = true;
                 bp.addr
             });
-            if let Some(addr) = addr.filter(|_| !lifted) {
+            addr.filter(|_| !lifted)
+        });
+        let replant_at = replant_at.filter(|&at| self.guard_allows_replant(bp_id, at));
+        if let Ok(slot) = self.active_slot_mut() {
+            if let Some(addr) = replant_at {
                 #[cfg(test)]
                 let forced = replant_esrch_forced_for_test(pid);
                 #[cfg(not(test))]
@@ -697,7 +701,7 @@ impl DebugSession {
             passes += 1;
         };
         let replant = |this: &mut Self, via: Pid| -> Result<()> {
-            if this.int3_lifted() {
+            if this.int3_lifted() || !this.guard_allows_replant(bp_id, site) {
                 return Ok(());
             }
             write_proc_mem(via, site, &[0xCCu8]).map_err(|e| this.escalate_gone(e))

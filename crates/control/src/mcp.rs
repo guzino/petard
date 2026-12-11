@@ -741,7 +741,7 @@ pub fn tool_schemas() -> Value {
                     "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)" },
                     "len": { "type": "integer", "minimum": 1, "description": "Bytes to pin; default sizeof(type)" },
                     "type": { "type": "string", "description": "Struct/union/typedef of the object at addr: gives len and names changed fields" },
-                    "label": { "type": "string", "maxLength": 128, "description": "Shown on every row of this pin; at most 128 characters" }
+                    "label": { "type": "string", "maxLength": 128, "description": "Shown on every row of this pin; at most 128 characters, not empty or only whitespace, no control characters other than tab" }
                 },
                 "required": ["addr"]
             }
@@ -759,7 +759,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "list_pins",
-            "description": "The session's pins (#501): [{pin_id, target, live, addr, addr_hex, len, type, fields, label, unreadable, error, ended}] (ended: how its target left, exited or signaled), count, pinned_bytes, max_pins (32), max_pinned_bytes (65536).",
+            "description": "The session's pins (#501): [{pin_id, target, live, addr, addr_hex, len, type, fields, label, unreadable, error, ended}] (ended: how its target left: exited, signaled, gone (a call found the process gone, ESRCH, with no exit status seen) or dead (a sweep found it no longer alive)), count, pinned_bytes, max_pins (32), max_pinned_bytes (65536).",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -2618,17 +2618,23 @@ pub(crate) async fn call_tool_with_meta(
                         project_id.as_deref(),
                     )
                     .map_err(|e| anyhow::anyhow!(e))?;
-                if memory.is_some() {
-                    // Applied again: it binds the target it names now (#845).
-                    app.session.guard_applied(&node_id);
-                }
+                // Applied again: it binds the target it names now (#845); it warns of
+                // Petard int3s already in the data it guards (#850).
+                let warned = memory
+                    .is_some()
+                    .then(|| app.session.guard_applied(&node_id))
+                    .flatten();
                 app.emit_constraints();
-                Ok(json!({
+                let mut out = json!({
                     "ok": true,
                     "node_id": node_id,
                     "edge_id": edge_id,
                     "ir_version": app.session.ir.version,
-                }))
+                });
+                if let Some(Value::Object(w)) = warned {
+                    out.as_object_mut().unwrap().extend(w);
+                }
+                Ok(out)
             }
             "list_memory_guards" => {
                 let target = args.get("target").and_then(|v| v.as_str());
