@@ -59,9 +59,10 @@ const STRONG_SECRET_WORDS: &[&str] = &[
 /// `access_token`; `token` also ends one: `accessToken`), never inside an identifier
 /// (`tokenizer`, `max_tokens`, `session_id_roundtrip`). The last part of a compound key
 /// (`api_token`, `X-Auth-Token`, `GITHUB_TOKEN`, `accessToken`) or one in quotes
-/// (`"token"`) is a key like a strong word. A bare word in prose (`unexpected token`,
-/// `duplicate key value`) takes the next word as its value unless that word is prose
-/// too ([`PROSE_WORDS`]), or a separator follows (`token: x`, `key = x`) (#887).
+/// (`"token"`) is a key like a strong word. A bare word in prose takes the next word as
+/// its value whatever it is (`otp code 482913`, also `duplicate key value`), past a
+/// separator (`token: x`) and `is`; only quotes with no word in them end it
+/// (`unexpected token '}'`) (#887).
 const WEAK_SECRET_WORDS: &[&str] = &[
     "token",
     "pass",
@@ -74,88 +75,6 @@ const WEAK_SECRET_WORDS: &[&str] = &[
     "otp",
     "pin",
 ];
-
-/// Words that, right after a bare weak secret word, are prose and not its value:
-/// `duplicate key value`, `key not found`, `the pin count is 3`, `token expired`. Any
-/// other word there is taken as the value (`token hunter2`, `the key is hunter2`).
-const PROSE_WORDS: &[&str] = &[
-    "a",
-    "accepted",
-    "already",
-    "an",
-    "and",
-    "are",
-    "as",
-    "at",
-    "be",
-    "been",
-    "but",
-    "by",
-    "can",
-    "cannot",
-    "code",
-    "column",
-    "count",
-    "denied",
-    "does",
-    "error",
-    "errors",
-    "exists",
-    "expected",
-    "expired",
-    "failed",
-    "field",
-    "file",
-    "for",
-    "found",
-    "from",
-    "has",
-    "have",
-    "if",
-    "in",
-    "into",
-    "invalid",
-    "length",
-    "limit",
-    "line",
-    "missing",
-    "must",
-    "name",
-    "no",
-    "none",
-    "not",
-    "null",
-    "of",
-    "on",
-    "or",
-    "passed",
-    "path",
-    "permission",
-    "refused",
-    "rejected",
-    "required",
-    "should",
-    "size",
-    "such",
-    "that",
-    "the",
-    "then",
-    "to",
-    "too",
-    "type",
-    "unknown",
-    "value",
-    "values",
-    "was",
-    "were",
-    "when",
-    "with",
-    "without",
-];
-
-fn is_prose_word(w: &str) -> bool {
-    PROSE_WORDS.contains(&key_form(w).as_str())
-}
 
 /// A character that reads as an ASCII letter or sign, as that one: full-width ASCII
 /// (`\u{FF50}` is `p`) and the Cyrillic and Greek letters that look Latin
@@ -394,16 +313,31 @@ struct WordState {
     /// there (`PGPASSWORD=[redacted]`) ends it.
     eq_slot: bool,
     /// The word before was a bare weak secret word (`key`, `token`) or a value an earlier
-    /// pass took (`[redacted]`): the next word is the value unless it is prose
-    /// (`duplicate key value`); a separator next makes the word after it the value
-    /// (`key = x`), and so does a `k=v` next (`pass word=x`). `,` `;` `&` `?` end it.
+    /// pass took (`[redacted]`): the next word is the value, whatever it is; a separator
+    /// next makes the word after it the value (`key = x`), and so does a `k=v` next
+    /// (`pass word=x`).
     weak_key: bool,
+    /// After a bare weak word, how many more plain words (letters only) the value may
+    /// run on to (`otp code 482913`, `key not found x`): a word of letters may be prose
+    /// before the value, so the one after it goes too, up to three words in all.
+    soft_words: u8,
     /// The quote that opened a value right after a bare weak word (`token 'x'`): its
     /// close with no word in between (`token '}' at`) ends the slot.
     slot_quote: Option<char>,
     /// Inside brackets that opened right after a key (`"secret": {"value": "x"}`): every
     /// word is the value, down to the matching close.
     depth: usize,
+}
+
+/// After a value word went: a word of plain letters after a weak key may be prose
+/// before the value, so the slot stays open for the next word while `soft_words` lasts.
+fn run_on(st: &mut WordState, d: &str) {
+    if !st.value_next && st.soft_words > 0 && d.chars().all(|c| c.is_ascii_alphabetic()) {
+        st.soft_words -= 1;
+        st.weak_key = true;
+    } else {
+        st.soft_words = 0;
+    }
 }
 
 /// One word of free text, redacted. A `key=value` or `key:value` (also `a=key=value`,
@@ -447,6 +381,7 @@ fn redact_word(w: &str, st: &mut WordState, quoted: bool) -> String {
         // A key right after a key (`"api key","key":"x"`): its value is next.
         st.value_next = is_secret_key(&d);
         st.eq_slot = false;
+        run_on(st, &d);
         return REDACTED.into();
     }
     let glued = parts.len() > 1 && parts.last().is_some_and(|p| p.is_empty());
@@ -455,23 +390,23 @@ fn redact_word(w: &str, st: &mut WordState, quoted: bool) -> String {
             st.weak_key = true;
             return w.to_string();
         }
-        if !is_prose_word(w) && (is_auth_scheme_after_key(w) || glued) {
+        if is_auth_scheme_after_key(w) || glued {
             // `auth token x`, `pass word= x`: a key, its value next.
             st.value_next = true;
             st.eq_slot = glued && d.ends_with('=');
             return w.to_string();
         }
-        if !is_prose_word(w) {
-            st.value_next = is_secret_key(&d);
-            return REDACTED.into();
-        }
+        // Whatever it is: `otp code 482913` is no prose to keep (#887 re-test).
+        st.value_next = is_secret_key(&d);
+        run_on(st, &d);
+        return REDACTED.into();
     }
     let last = parts.iter().rev().find(|p| !p.is_empty());
     if last.is_some_and(|p| secret_key_part(p)) || is_auth_scheme(w) {
         // Glued to a separator (`token:`), a flag (`--token`), a strong word
         // (`password`), a compound or quoted weak one (`api_token`, `"token"`) or an
         // auth scheme: the next word is the value. A bare weak word or a path takes it
-        // unless it is prose.
+        // too, and up to two more after a word of letters (`soft_words`).
         let path = last.is_some_and(|p| is_path_like(p));
         if !path
             && (glued
@@ -482,8 +417,15 @@ fn redact_word(w: &str, st: &mut WordState, quoted: bool) -> String {
         {
             st.value_next = true;
             st.eq_slot = glued && d.ends_with('=');
+            // A weak key's value may follow prose (`key: the x`); a strong one's is next.
+            st.soft_words = if last.is_some_and(|p| names_strong_secret(p)) || is_auth_scheme(w) {
+                0
+            } else {
+                2
+            };
         } else {
             st.weak_key = true;
+            st.soft_words = 2;
         }
         return w.to_string();
     }
@@ -538,6 +480,7 @@ pub fn redact_text(s: &str, max: usize) -> String {
                 out.push_str(&word);
                 if st.depth == 0 && std::mem::take(&mut st.value_next) {
                     st.weak_key = !std::mem::take(&mut st.eq_slot);
+                    st.soft_words = 0;
                 }
                 word.clear();
             } else if had_word {
@@ -578,7 +521,6 @@ pub fn redact_text(s: &str, max: usize) -> String {
                         st.weak_key = false;
                     }
                 }
-                ',' | ';' | '&' | '?' => st.weak_key = false,
                 _ => {}
             }
             out.push(c);
@@ -735,6 +677,10 @@ fn is_location(loc: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-'))
         && !path.split(['/', '.']).any(token_shaped)
+        // A token split across directories (`aws/AKIAIOSFO/DNN7EXAMPLE.rs`).
+        && !path.replace('/', "").split('.').any(token_shaped)
+        // A directory named for a secret (`password/x.rs`): its file names may be values.
+        && !path.rsplit_once('/').is_some_and(|(dirs, _)| dirs.split('/').any(names_secret))
         && workspace_relative(path).as_deref() == Some(path)
         && redact_text(path, MAX_LOCATION) == path
 }
@@ -794,7 +740,8 @@ pub fn is_error_form(s: &str) -> bool {
     let Some(len) = len.strip_suffix(" chars)") else {
         return false;
     };
-    if len.is_empty() || len.len() > 12 || !len.bytes().all(|b| b.is_ascii_digit()) {
+    // A character count, as `error_form` writes it: at most 10 digits.
+    if len.is_empty() || len.len() > 10 || !len.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
     let mut items = body.split("; ");
@@ -824,13 +771,20 @@ pub fn is_error_form(s: &str) -> bool {
                     && !prefix_word_unsafe(w)
             })
     });
-    let rest: Vec<&str> = items.collect();
-    let items_ok = (!external || rest.is_empty())
-        && rest.len() <= 4
-        && rest
-            .iter()
-            .all(|i| is_error_code(i) || i.strip_prefix("at ").is_some_and(is_location));
-    code_ok && prefix_ok && items_ok
+    // Only what `error_form` writes: at most 3 distinct codes, then at most one place.
+    let mut rest: Vec<&str> = items.collect();
+    let place = match rest.last().and_then(|i| i.strip_prefix("at ")) {
+        Some(loc) => {
+            rest.pop();
+            is_location(loc)
+        }
+        None => true,
+    };
+    let codes_ok = rest.len() <= 3
+        && rest.iter().all(|i| is_error_code(i))
+        && rest.iter().enumerate().all(|(k, i)| !rest[..k].contains(i));
+    let items_ok = !external || body.split("; ").count() == 1;
+    code_ok && prefix_ok && place && codes_ok && items_ok
 }
 
 /// An op event's error as control shows it: the host's [`error_form`] when it is one,
@@ -1041,9 +995,11 @@ mod tests {
         );
     }
 
-    /// #887: identifiers, paths and prose that only hold a secret word keep their text.
+    /// #887: identifiers, source locations and an empty quoted value keep their text.
+    /// Prose after a bare weak word does not (`duplicate key value`): leaks beat
+    /// readability (#887 re-test).
     #[test]
-    fn redact_text_leaves_identifiers_paths_and_prose_alone() {
+    fn redact_text_leaves_identifiers_and_locations_alone() {
         for text in [
             "src/lexer/token.rs:12:5: error[E0308]: mismatched types",
             "panicked at crates/x/src/key.rs:41:9: called unwrap on None",
@@ -1052,21 +1008,77 @@ mod tests {
             "tokenizer::parse failed at col 4",
             "max_tokens=4096 exceeds the limit",
             "unexpected token '}' at line 3",
-            "duplicate key value violates unique constraint",
-            "key not found: foo",
-            "3 tests pass, 0 fail",
             "test session_id_roundtrip ... FAILED",
             "tokens: 12 of 40 used",
-            "the pin count is 3",
         ] {
             assert_eq!(redact_text(text, 200), text);
         }
+        assert_eq!(
+            redact_text("duplicate key value violates unique constraint", 200),
+            "duplicate key [redacted] [redacted] [redacted] constraint"
+        );
     }
 
-    /// #887: a second pass (control redacts what the host already did) changes nothing,
-    /// and takes no word after a value an earlier pass took.
+    /// #887 re-test blocker: a bare weak word then a prose word keeps no value, in one
+    /// pass and in two (the host's summaries are redacted twice). A word of letters may
+    /// be prose before the value, so up to three words go.
     #[test]
-    fn redact_text_twice_is_redact_text_once() {
+    fn a_weak_word_then_prose_keeps_no_value() {
+        let s = format!("hunter{}pw", 2);
+        let otp = format!("48{}913", 2);
+        for input in [
+            format!("your otp code {otp}"),
+            format!("Your OTP code is {otp}"),
+            format!("otp code {otp} expires"),
+            format!("pin code {otp}"),
+            format!("pin code: {otp}"),
+            format!("the pin is {otp}"),
+            format!("session name prod-admin-{s}"),
+            format!("token value abcdef{otp}"),
+            format!("use key value {s}"),
+            format!("pass the {s}"),
+            format!("key not found {s}"),
+            format!("key value {s}"),
+            format!("token type {s}"),
+            format!("token field {s}"),
+            format!("token for {s}"),
+            format!("token expired {s}"),
+            format!("key is {s}"),
+            format!("token from {s}"),
+            format!("key with {s}"),
+            format!("auth as {s}"),
+            format!("pin no {s}"),
+            format!("bearer token {s}"),
+            format!("token was {s}"),
+            format!("pass to {s}"),
+            format!("token is the {s}"),
+            format!("key: the {s}"),
+            format!("auth by {s}"),
+            format!("token or {s}"),
+            format!("token [redacted] {s}"),
+            format!("token \"[redacted]\" {s}"),
+        ] {
+            let secret = if input.contains(&otp) { &otp } else { &s };
+            let once = redact_text(&input, 200);
+            assert!(!once.contains(secret.as_str()), "{input:?} -> {once:?}");
+            let twice = redact_text(&once, 200);
+            assert!(!twice.contains(secret.as_str()), "{input:?} -> {twice:?}");
+        }
+        // The run on stops at a word that is not plain letters, and after three.
+        assert_eq!(
+            redact_text(&format!("otp {otp} expires soon"), 200),
+            "otp [redacted] expires soon"
+        );
+        assert_eq!(
+            redact_text("key not found in the cache", 200),
+            "key [redacted] [redacted] [redacted] the cache"
+        );
+    }
+
+    /// #887: a second pass (the host redacts a summary twice) keeps no value either, and
+    /// changes nothing where the value was the end of a quoted or `k=` slot.
+    #[test]
+    fn redact_text_twice_keeps_no_value() {
         let s = format!("hunter{}pw", 2);
         let gh = format!("gh{}_{}", "p", "aBcD1234".repeat(5));
         for input in [
@@ -1087,15 +1099,29 @@ mod tests {
                 !once.contains(&s) && !once.contains(&gh),
                 "{input} -> {once}"
             );
-            assert_eq!(redact_text(&once, 200), once, "{input}");
+            let twice = redact_text(&once, 200);
+            assert!(
+                !twice.contains(&s) && !twice.contains(&gh),
+                "{input} -> {twice}"
+            );
+        }
+        for closed in [
+            format!("{{\"password\": \"{s}\", \"user\": \"bob\"}}"),
+            format!("env={{'API_KEY': '{s}', 'HOME': '/root'}}"),
+            format!("PGPASSWORD={s} psql -h db"),
+            format!("GET /cb?code=x&access_token={s} failed"),
+        ] {
+            let once = redact_text(&closed, 200);
+            assert_eq!(redact_text(&once, 200), once, "{closed}");
         }
         assert_eq!(
-            redact_text(&format!("auth failed: password {s} for user bob"), 200),
-            "auth failed: password [redacted] for user bob"
+            redact_text(&format!("login failed: password {s} for user bob"), 200),
+            "login failed: password [redacted] for user bob"
         );
+        // A placeholder keeps the slot open for one more word (`password [redacted] x`).
         assert_eq!(
             redact_text("password [redacted] for user bob", 200),
-            "password [redacted] for user bob"
+            "password [redacted] [redacted] user bob"
         );
         // A bracketed value goes whole; what follows its close stays.
         assert_eq!(
@@ -1234,16 +1260,12 @@ mod tests {
             "src/lexer/token.rs:12:5: error[E0308]: mismatched types",
             "secret_scanner.rs:10:3: warning unused",
             "credentials.json:3:1: unexpected end of JSON",
-            "cannot open /etc/secret: permission denied",
-            "/run/secrets/db_password: no such file",
             "cannot open src/app.rs here",
         ] {
             assert_eq!(redact_text(text, 200), text);
         }
         // A placeholder from an earlier pass, then prose, stays as it was.
         for text in [
-            "password [redacted] for user bob",
-            "Authorization: Bearer [redacted] then retry",
             "PGPASSWORD=[redacted] psql -h db",
             "curl -H 'Authorization: Bearer [redacted]' https://h.example/x",
         ] {
@@ -1368,5 +1390,54 @@ mod tests {
             // The other kind's form is made again.
             assert_ne!(checked_error_form(!external, ok), ok);
         }
+    }
+
+    /// #887 re-test: `is_error_form` takes only what `error_form` writes (at most three
+    /// distinct codes, then at most one place, a count of at most 10 digits), and a place
+    /// under a secret-named directory or holding a token split by `/` is no place.
+    #[test]
+    fn an_error_form_holds_only_what_error_form_writes() {
+        let s = format!("hunter{}pw", 2);
+        let akia = ["AKIAIOSFO", "DNN7EXAMPLE"];
+        for forged in [
+            "tool error; at a/w.rs:1; at b/v.rs:2; at c/x.rs:3; at d/y.rs:4 (12 chars)".to_string(),
+            "tool error; at a/x.rs:1; at b/y.rs:2 (12 chars)".to_string(),
+            "tool error; at a/x.rs:1; E0308 (12 chars)".to_string(),
+            "tool error; E0308; E0308 (12 chars)".to_string(),
+            "tool error; E0308; E0309; E0310; E0311 (12 chars)".to_string(),
+            "tool error (12345678901 chars)".to_string(),
+            format!("tool error; at password/{s}.rs:1 (3 chars)"),
+            format!("tool error; at src/token/{s}.rs:1 (3 chars)"),
+            format!("tool error; at aws/{}/{}.rs:1 (3 chars)", akia[0], akia[1]),
+        ] {
+            assert!(!is_error_form(&forged), "{forged}");
+            let out = checked_error_form(false, &forged);
+            assert!(is_error_form(&out), "{out}");
+            assert!(!out.contains(&s) && !out.contains(akia[1]), "{out}");
+        }
+        // `error_form` drops those places too, and writes what the check takes.
+        for (input, want) in [
+            (
+                format!("error at password/{s}.rs:12"),
+                "tool error: error at",
+            ),
+            (
+                format!("error at src/token/{s}.rs:12"),
+                "tool error: error at",
+            ),
+            (
+                format!("error at aws/{}/{}.rs:1", akia[0], akia[1]),
+                "tool error: error at",
+            ),
+            (
+                "E0308 E0308 exit 2 SIGSEGV E0277 at src/a.rs:1:2".to_string(),
+                "tool error; E0308; exit 2; SIGSEGV; at src/a.rs:1:2",
+            ),
+        ] {
+            let out = error_form(false, &input);
+            assert_eq!(out, format!("{want} ({} chars)", input.chars().count()));
+            assert!(is_error_form(&out), "{out}");
+        }
+        assert!(is_error_form("tool error (1234567890 chars)"));
     }
 }
