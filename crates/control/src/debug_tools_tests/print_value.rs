@@ -381,7 +381,7 @@ async fn print_value_finds_abi_tagged_globals() {
     has(t, r#""hello""#);
     let v = tool(&state, "print_value", json!({ "addr": "app::name" })).await;
     has(text(&v["text"]), "_M_string_length = 2");
-    let v = tool(&state, "print_value", json!({ "addr": "&g_map" })).await;
+    let v = tool(&state, "print_value", json!({ "addr": "&g_map", "depth": 5 })).await;
     has(text(&v["text"]), "_M_node_count = 1");
 
     cont_to_exit(&state).await;
