@@ -1681,6 +1681,22 @@ fn dwz_miss(path: &str, alt: &str) -> String {
     )
 }
 
+/// Waits until `path` has been left alone long enough for its stamps to tell its bytes
+/// apart ([`settled`]), so a lookup knows its identity and keeps what it works out
+/// (#808): a test reading a file it just wrote.
+#[cfg(test)]
+pub(crate) fn wait_settled(path: &std::path::Path) {
+    let deadline = std::time::Instant::now() + SETTLE_WHOLE_SECONDS * 2;
+    while !fs::metadata(path).is_ok_and(|m| settled(&m, SystemTime::now())) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} never settled",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// How long after its last change a file read at `started` must have been left alone for
 /// its mtime and ctime to tell its bytes apart. The kernel stamps files from a coarse
 /// clock (one jiffy, up to 10 ms), so a write in the same tick as the last change keeps
@@ -5621,17 +5637,6 @@ int main(int argc, char **) {
         panic!("indexes kept being evicted");
     }
 
-    /// Waits until `path` was last changed long enough ago for its DWARF to be cached.
-    fn wait_settled(path: &Path) {
-        for _ in 0..400 {
-            if settled(&fs::metadata(path).unwrap(), SystemTime::now()) {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        panic!("{} never settled", path.display());
-    }
-
     /// A file changed less than a clock tick before it is read, or stamped in the future,
     /// is not cached: a write in the same tick would keep its mtime and ctime (#629).
     #[test]
@@ -7905,6 +7910,98 @@ int other() { return b2.t + o2.n.c[0] + n2.v + (int)an2.m.a + (int)m2.size(); }
         }
     }
 
+    /// Each DIE [`for_each_named_type`] visits for `head`: name, scoped name, unit, offset.
+    fn named_type_visits(dwarf: &gimli::Dwarf<Reader<'_>>, head: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for_each_named_type(dwarf, head, &mut |name, full, unit, at| {
+            let unit_at = unit.header.offset();
+            out.push(format!("{name} {full:?} {unit_at:?} {:#x}", at.0));
+            true
+        })
+        .unwrap();
+        out
+    }
+
+    /// Needs g++ (clang++ too when installed). #808: a lookup reads the same whether or
+    /// not the file has settled. With its identity unknown (a file just written) the
+    /// lookup used to walk the units, which took clang's type unit stubs in the ordinary
+    /// units for types of their own, so `S` named 3 types instead of 1. The walk and the
+    /// name index now visit the same DIEs, and an unsettled file gets an index of its
+    /// own; `type_layout`'s answers agree, asked again and again either way.
+    #[test]
+    fn named_types_read_alike_whether_or_not_the_file_has_settled() {
+        let chain = (0..70).fold("int K::*".to_string(), |t, _| format!("{t} K::*"));
+        let shared = format!(
+            "typedef struct {{ int k; }} K;\nstruct S {{ {chain} p; }};\n\
+             struct Outer {{ struct Node {{ char c[7]; }}; Node n; }};\n\
+             struct Node {{ int v; Node *next; }};\n"
+        );
+        let u1 = format!(
+            "{shared}S s1; Outer o1; Node n1; int other();\n\
+             int main() {{ return o1.n.c[0] + n1.v + other(); }}\n"
+        );
+        let u2 = format!(
+            "{shared}S s2; Outer o2; Node n2;\nint other() {{ return o2.n.c[0] + n2.v; }}\n"
+        );
+        let types4: &[&str] = &["-gdwarf-4", "-fdebug-types-section"];
+        let types5: &[&str] = &["-gdwarf-5", "-fdebug-types-section"];
+        for (cc, flags) in cxx_runs(&[types4, types5, &["-gdwarf-5"]]) {
+            let ctx = format!("{cc} {flags:?}");
+            let dir = crate::review::test_support::scratch("808-settle");
+            fs::write(dir.join("u1.cpp"), &u1).unwrap();
+            fs::write(dir.join("u2.cpp"), &u2).unwrap();
+            for unit in ["u1", "u2"] {
+                let (src, obj) = (format!("{unit}.cpp"), format!("{unit}.o"));
+                let mut args = vec!["-O0", "-g", "-c"];
+                args.extend(flags.iter().copied());
+                args.extend([src.as_str(), "-o", obj.as_str()]);
+                compile(&dir, cc, &args);
+            }
+            compile(&dir, "g++", &["u1.o", "u2.o", "-o", "m"]);
+            let path = dir.join("m").display().to_string();
+            let data = fs::read(&path).unwrap();
+            let file = object::File::parse(&*data).unwrap();
+            let sections = open_dwarf(&path, &file).unwrap();
+            let dwarf = borrow_dwarf(&sections, file.is_little_endian());
+            let id = DwarfFileId::new(&path, &fs::metadata(&path).unwrap(), None);
+
+            for head in ["S", "K", "Outer", "Node"] {
+                let walked = named_type_visits(&dwarf, head);
+                let indexed = {
+                    let _open = OpenDwarf::enter(&dwarf, Some(&id), None);
+                    named_type_visits(&dwarf, head)
+                };
+                assert_eq!(walked, indexed, "{ctx}: {head}");
+            }
+            let answers = |known: bool| -> Vec<String> {
+                ["S", "::S", "Outer::Node", "::Node", "Node", "K"]
+                    .iter()
+                    .map(|asked| {
+                        let _open = OpenDwarf::enter(&dwarf, known.then_some(&id), None);
+                        match find_type_layout(&dwarf, asked, 0, None) {
+                            Ok(Some(Ok((name, size, members)))) => {
+                                format!("{asked}: {name} {size:?} {}", members.len())
+                            }
+                            Ok(Some(Err(e))) => format!("{asked}: {e}"),
+                            Ok(None) => format!("{asked}: none"),
+                            Err(e) => format!("{asked}: {e:#}"),
+                        }
+                    })
+                    .collect()
+            };
+            let settled = answers(true);
+            if flags.contains(&"-fdebug-types-section") {
+                assert!(
+                    settled[0].starts_with("S: S Some(8) 1"),
+                    "{ctx}: {settled:?}"
+                );
+            }
+            for known in [false, true, false, false] {
+                assert_eq!(answers(known), settled, "{ctx}: identity known: {known}");
+            }
+        }
+    }
+
     /// Needs g++ (clang++ too when installed). Every name a refusal lists asks for its
     /// entry (#757): beside a namespace's class of the same name, a class at global scope
     /// is listed with its `::` even when the namespace's is not among those listed.
@@ -9952,8 +10049,10 @@ type NamedTypeVisit<'v, 'a> =
 /// unit stub; not a bare declaration) whose own name has the head `head`: `.debug_info`
 /// (with DWARF 5 type units), then DWARF 4 `.debug_types`, where gcc's
 /// -fdebug-types-section leaves the only definition of a type. Read through the file's
-/// [`TypeNameIndex`] when a lookup over a file of known identity is running, so only
-/// those DIEs are touched (#757); else by walking every unit.
+/// [`TypeNameIndex`] when a lookup over it is running, so only those DIEs are touched
+/// (#757); else by walking every unit, which visits the same DIEs (#808): a nameless type
+/// unit stub (clang's, standing for a class in a type unit) is a scope there, not a type
+/// of its own, as the index has it.
 fn for_each_named_type<'a>(
     dwarf: &gimli::Dwarf<Reader<'a>>,
     head: &str,
@@ -9990,7 +10089,8 @@ fn for_each_named_type<'a>(
     let mut each = |unit: gimli::Unit<Reader<'a>>| {
         let mut go = true;
         walk_scopes(dwarf, &unit, |e, path| {
-            if !is_named_type(e) {
+            // A nameless stub is named after its class for the scopes inside it only.
+            if !is_named_type(e) || e.attr_value(gimli::DW_AT_name).is_none() {
                 return true;
             }
             let name = match path.last() {
@@ -14526,10 +14626,11 @@ impl OpenDwarf {
 
     /// The [`TypeUnitIndex`] of `dwarf` when a lookup over it is running on this thread,
     /// built on first use; `None` outside one.
-    /// The [`TypeNameIndex`] of `dwarf` when a lookup over a file of known identity is
-    /// running on this thread: the file's cached one, built on first use. `None` outside
-    /// one, or for bytes whose identity is unknown (a file changing while read), which
-    /// are walked instead.
+    /// The [`TypeNameIndex`] of `dwarf` when a lookup over it is running on this thread:
+    /// the file's cached one, built on first use. Bytes whose identity is unknown (a file
+    /// just written, or changing while read) get an index of their own that is not kept,
+    /// so a lookup reads the same whether or not the file has settled (#808). `None`
+    /// outside a lookup.
     fn type_names(dwarf: &gimli::Dwarf<Reader<'_>>) -> Option<Arc<TypeNameIndex>> {
         let at = Self::address(dwarf);
         let known = OPEN_DWARF.with_borrow(|open| {
@@ -14541,14 +14642,12 @@ impl OpenDwarf {
         })?;
         let index = match known {
             Ok(index) => return Some(index),
-            Err(file) => {
-                let file = file?;
-                TYPE_NAME_INDEXES.get_or_build(&file, || {
-                    #[cfg(test)]
-                    test_slow_index_build(&file.path);
-                    TypeNameIndex::build(dwarf)
-                })
-            }
+            Err(Some(file)) => TYPE_NAME_INDEXES.get_or_build(&file, || {
+                #[cfg(test)]
+                test_slow_index_build(&file.path);
+                TypeNameIndex::build(dwarf)
+            }),
+            Err(None) => Arc::new(TypeNameIndex::build(dwarf)),
         };
         OPEN_DWARF.with_borrow_mut(|open| {
             if let Some(o) = open.iter_mut().rev().find(|o| o.at == at) {
