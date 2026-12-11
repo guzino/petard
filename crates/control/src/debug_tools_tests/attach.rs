@@ -921,11 +921,13 @@ int main(int argc, char **argv) {
 /// attached once the exec had begun checks that; attempts that attached before it are
 /// dropped. At least one must have attached mid-exec (`exec_during_attach`).
 ///
-/// Where the window falls against the attach depends on load (#906: under the suite on
-/// a 16-vCPU VM every attach came after the exec). So each attempt moves the exec onto
-/// the attach: an attach that came before the exec delays the next exec less, one that
-/// came after it delays the next more (doubling, then halving the step), until one
-/// lands inside.
+/// Where the window falls against the attach depends on the machine and its load (#906:
+/// on a 16-vCPU VM, kernel 7.0, it is a few tens of microseconds around an exec delay of
+/// 250-300 us, and under the suite every attach with no delay came after the exec). So
+/// the attempts bisect the exec's delay after the byte between one whose attach came
+/// after the exec (`lo`) and one whose attach came before it (`hi`); once the two meet,
+/// they widen again and the search goes on around the edge, until an attach lands
+/// inside.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attach_mid_exec_absorbs_the_exec_sigtrap_and_its_own_sigstop() {
     use std::io::Read;
@@ -940,8 +942,22 @@ async fn attach_mid_exec_absorbs_the_exec_sigtrap_and_its_own_sigstop() {
     assert!(status.success(), "xn fixture build failed");
     let new_image = root.join("xn");
     let (mut mid_exec, mut after_exec, mut before_exec) = (0, 0, 0);
-    // The exec's delay after the byte, in microseconds, and how far the next one moves.
-    let (mut delay, mut step): (u64, u64) = (0, 1000);
+    // The exec's delay after the byte, in microseconds: the last one too short (`lo`)
+    // and the last one too long (`hi`, None before the first).
+    let (mut delay, mut lo, mut hi): (u64, u64, Option<u64>) = (0, 0, None);
+    let next = |lo: &mut u64, hi: &mut Option<u64>| -> u64 {
+        match *hi {
+            None => (*lo * 2).max(50),
+            Some(h) => {
+                if h <= *lo + 4 {
+                    // Met: the edge moves with load, so look around it again.
+                    *lo = lo.saturating_sub(50);
+                    *hi = Some(h + 50);
+                }
+                (*lo + hi.unwrap()) / 2
+            }
+        }
+    };
     let mut tried = Vec::new();
     for attempt in 0..ATTEMPTS {
         tried.push(delay);
@@ -960,8 +976,9 @@ async fn attach_mid_exec_absorbs_the_exec_sigtrap_and_its_own_sigstop() {
         if !Path::new(text(&attached["binary"])).ends_with("xn") {
             // Attached before the exec began: not this case. Exec sooner next time.
             before_exec += 1;
-            step = (step / 2).max(100);
-            delay = delay.saturating_sub(step);
+            hi = Some(delay);
+            lo = lo.min(delay);
+            delay = next(&mut lo, &mut hi);
             tool(&state, "reset", json!({})).await;
             let _ = child.wait();
             continue;
@@ -971,8 +988,11 @@ async fn attach_mid_exec_absorbs_the_exec_sigtrap_and_its_own_sigstop() {
             mid_exec += 1;
         } else {
             // Attached after the exec was over: exec later next time.
-            delay += step;
-            step = (step * 2).min(200_000);
+            lo = delay;
+            if hi.is_some_and(|h| h < delay) {
+                hi = None;
+            }
+            delay = next(&mut lo, &mut hi);
         }
         tool(&state, "set_breakpoint", json!({ "addr": "after_exec" })).await;
         let stop = cont(&state).await;
