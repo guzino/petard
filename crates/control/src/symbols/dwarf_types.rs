@@ -858,6 +858,17 @@ pub(super) fn graph_in(
     Ok(Some(Ok(b.g)))
 }
 
+/// Builds the type and variable index of `path` when it is not cached yet, so the
+/// [`graph_for_name`] or [`graph_for_variable`] lookup that follows finds it built (#852:
+/// `print_value` and `type_layout` build it here, off the tracer thread and outside the
+/// session lock, instead of holding every other tool call for the seconds a large
+/// binary takes). Errors are left for that lookup to report.
+pub fn warm_type_index(path: &str) {
+    if regular_file(path).is_ok() {
+        let _ = with_dwarf(path, |dwarf| Ok(OpenDwarf::type_names(dwarf).map(|_| ())));
+    }
+}
+
 /// The type of the global, static or namespace-scope variable `name` (`g_obj`,
 /// `ns::table`) in the DWARF of `path`, records expanded `depth` levels deep.
 pub fn graph_for_variable(path: &str, name: &str, depth: usize) -> Result<Option<TypeGraph>> {

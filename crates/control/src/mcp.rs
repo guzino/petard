@@ -1639,12 +1639,39 @@ pub(crate) async fn call_tool(
     call_tool_with_meta(name, args, meta, state).await
 }
 
+/// Builds the type indexes a `print_value` or `type_layout` call is about to read, on a
+/// worker thread with the session unlocked (#852): the first lookup in a large binary
+/// takes seconds, and only this call waits for it, not every other tool call.
+async fn warm_type_indexes(args: &Value, state: &Arc<Mutex<AppState>>) {
+    let addr = args.get("addr").cloned();
+    let state = Arc::clone(state);
+    let paths = crate::tracer::run(move || {
+        state
+            .blocking_lock()
+            .session
+            .type_index_paths(addr.as_ref())
+    })
+    .await
+    .unwrap_or_default();
+    if !paths.is_empty() {
+        let _ = tokio::task::spawn_blocking(move || {
+            for path in paths {
+                crate::symbols::dwarf_types::warm_type_index(&path);
+            }
+        })
+        .await;
+    }
+}
+
 pub(crate) async fn call_tool_with_meta(
     name: &str,
     args: Value,
     meta: OpMeta,
     state: &Arc<Mutex<AppState>>,
 ) -> Result<Value> {
+    if matches!(name, "print_value" | "type_layout") {
+        warm_type_indexes(&args, state).await;
+    }
     let state = Arc::clone(state);
     let name = name.to_string();
     crate::tracer::run(move || {
