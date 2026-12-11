@@ -668,7 +668,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "write_stdin",
-            "description": "Write to the active target's stdin when it was launched with stdin \"pipe\" or \"pty\" (#495); any other target is refused. What the pipe (or the pty's input queue) has room for is written at once, the rest is kept and flushed by a writer thread as the target reads: the call never waits for the target, which may be stopped. Returns written (bytes in the pipe now), pending (bytes still waiting), closed, mode and record {bytes, sha256, eof}, also appended to the launch's stdin.writes and the IR process node (at most 256 records; writes_not_recorded counts the rest). eof: after data, close the pipe once it is flushed, so the target reads end of file (later writes fail); on a pty it sends the end-of-file character ^D instead. On a pty the line discipline applies: \"\\u0003\" (^C) sends SIGINT to the target, which stops continue as a signal under signal_policy, and input is echoed into the output. read_output's stdin {mode, accepted, delivered, pending, closed} shows the progress. reset and detach close the write end. A write after the target closed its end fails (EPIPE) and leaves nothing pending. While a continue runs, write_stdin is not refused as target_running: it goes straight to the pipe or pty (the tracer is not involved), with while_running true, so a target blocked in read(0) is fed and that continue returns at its next stop. Op events show only bytes=N [hex] [eof], never the data.",
+            "description": "Write to the active target's stdin when it was launched with stdin \"pipe\" or \"pty\" (#495); any other target is refused. What the pipe (or the pty's input queue) has room for is written at once, the rest is kept and flushed by a writer thread as the target reads: the call never waits for the target, which may be stopped. Returns written (bytes in the pipe now), pending (bytes still waiting), closed, mode and record {bytes, sha256, eof}, also appended to the launch's stdin.writes and the IR process node (at most 256 records; writes_not_recorded counts the rest). eof: after data, close the pipe once it is flushed, so the target reads end of file (later writes fail); on a pty it sends the end-of-file character ^D instead. On a pty the line discipline applies: \"\\u0003\" (^C) sends SIGINT to the target, which stops continue as a signal under signal_policy, and input is echoed into the output. read_output's stdin {mode, accepted, delivered, pending, closed} shows the progress. reset and detach close the write end. A write after the target closed its end fails (EPIPE) and leaves nothing pending. While a continue runs, write_stdin is not refused as target_running: it goes straight to the pipe or pty (the tracer is not involved), with while_running true, so a target blocked in read(0) is fed and that continue returns at its next stop. Op events show only bytes=N [hex] [eof], never the data. One request is at most 4 MiB (the MCP request limit), so one call carries at most about 4 MB of data (about 2 MB as hex, less where JSON escapes it): split a larger input across calls, eof on the last.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1683,6 +1683,21 @@ async fn warm_type_indexes(
     }
 }
 
+/// Hashes the `stdin.file` a `launch` is about to read, on a worker thread with the
+/// session unlocked (#842): a large file takes seconds, and only this call waits for it,
+/// not every other tool call. The lock is held only to open the file under the project's
+/// path rules; the launch checks the file is unchanged before it uses the digest. Any
+/// error is left to the launch, which opens the file again and reports it.
+async fn prehash_stdin_file(args: &Value, state: &Arc<Mutex<AppState>>) {
+    let Some(rel) = args.pointer("/stdin/file").and_then(Value::as_str) else {
+        return;
+    };
+    let Ok(file) = state.lock().await.review.open_project_file(rel) else {
+        return;
+    };
+    let _ = tokio::task::spawn_blocking(move || crate::target_input::prehash_file(file)).await;
+}
+
 pub(crate) async fn call_tool_with_meta(
     name: &str,
     args: Value,
@@ -1691,6 +1706,9 @@ pub(crate) async fn call_tool_with_meta(
 ) -> Result<Value> {
     if matches!(name, "print_value" | "type_layout") {
         warm_type_indexes(name, &args, meta.agent_id.clone(), state).await;
+    }
+    if name == "launch" {
+        prehash_stdin_file(&args, state).await;
     }
     let state = Arc::clone(state);
     let name = name.to_string();
@@ -3304,6 +3322,22 @@ mod tests {
             current == expected,
             "tools/list changed; MCP tools are agent-visible, so update the snapshot only on purpose"
         );
+    }
+
+    /// #842: `write_stdin` says how much one call can carry, from the request limit.
+    #[test]
+    fn write_stdin_description_says_to_split_large_inputs() {
+        let schemas = tool_schemas();
+        let tool = schemas
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "write_stdin")
+            .unwrap();
+        let text = tool["description"].as_str().unwrap();
+        let limit = format!("{} MiB", MAX_MCP_LINE_BYTES >> 20);
+        assert!(text.contains(&limit), "{text}");
+        assert!(text.contains("split a larger input across calls"), "{text}");
     }
 
     /// The schema's `memory.rule` enum is exactly the set `MemoryConstraintSpec::validate` accepts.

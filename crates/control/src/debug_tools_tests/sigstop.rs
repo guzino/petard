@@ -1185,9 +1185,9 @@ async fn detach_keeps_a_users_sigstop_held_beside_a_pass_through_signal() {
     }
     bounded(&state, "detach", json!({}), pid as i32).await;
     stopped_untraced_then_continued(pid as i32);
-    let mut status = 0;
-    // SAFETY: `pid` is this process's child (launched), and `status` is writable.
-    unsafe { libc::waitpid(pid as i32, &mut status, 0) };
+    let status = detached_exit_status(pid as i32, std::time::Duration::from_secs(20))
+        .await
+        .unwrap_or(-1);
     assert!(
         libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
         "status {status:#x}: the SIGUSR1 was lost or changed; stops {seen:?}"

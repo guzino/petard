@@ -202,6 +202,7 @@ impl DebugSession {
         input.pty_slave = None;
         let mut child_proc = spawned.context("spawn target under ptrace")?;
         let child = Pid::from_raw(child_proc.id() as i32);
+        note_launched(child.as_raw());
         let output = match input.pty_output.take() {
             // The pty's output (stdout and stderr merged) is the target's stdout.
             Some(master) => OutputCapture::spawn(Some(master), None::<OwnedFd>),

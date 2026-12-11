@@ -1074,6 +1074,9 @@ async fn debug_info_status_reads_every_unit_and_keeps_its_answer() {
         &["-g", "-O0", "-o", "two", "a.c", "b.c"]
     ));
     corrupt_last_unit_root(&root.join("two"), &root.join("bad"));
+    // Only DWARF read from a file left alone for a moment is kept (#629): a binary
+    // written a few milliseconds before the call is read but not cached.
+    std::thread::sleep(std::time::Duration::from_millis(200));
 
     let bad = main_debug_status(&base, &root, "bad").await;
     assert_eq!(bad["has_types"], false, "a later unit is corrupt: {bad}");
