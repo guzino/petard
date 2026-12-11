@@ -23,6 +23,7 @@
 
 use super::type_layout::kind_value;
 use super::*;
+use unicode_properties::{GeneralCategoryGroup, UnicodeEmoji, UnicodeGeneralCategory};
 
 /// At most this many pins in the session.
 pub(super) const MAX_PINS: usize = 32;
@@ -169,7 +170,8 @@ fn read_pin_pages(
 /// a line or paragraph separator, the bidi controls, which reorder the text around them
 /// (an override can make a label read backwards), and the Unicode tag characters
 /// (U+E0000..U+E007F), which render as nothing and can carry hidden text after visible
-/// text.
+/// text, and the unassigned rest of that block but the variation selectors supplement
+/// (U+E0080..U+E00FF, U+E01F0..U+E0FFF): default-ignorable, so they too render as nothing.
 fn label_refuses(c: char) -> bool {
     (c.is_control() && c != '\t')
         || matches!(
@@ -183,6 +185,14 @@ fn label_refuses(c: char) -> bool {
                 | '\u{2066}'..='\u{2069}'
                 | '\u{E0000}'..='\u{E007F}'
         )
+        || is_unassigned_ignorable(c)
+}
+
+/// The unassigned code points of the tags and variation selectors block (U+E0080..U+E00FF,
+/// U+E01F0..U+E0FFF): Default_Ignorable_Code_Point, so shown as nothing even by a
+/// renderer that does not know them (#864).
+fn is_unassigned_ignorable(c: char) -> bool {
+    matches!(c, '\u{E0080}'..='\u{E00FF}' | '\u{E01F0}'..='\u{E0FFF}')
 }
 
 /// Whether `c` is a format character, General_Category=Cf (Unicode 15.1): invisible,
@@ -273,20 +283,76 @@ fn label_blank(label: &str) -> bool {
     })
 }
 
-/// A variation selector: the standardized ones, the Mongolian free ones and the
-/// supplement. Each picks a glyph for the character before it; a second one in a row
-/// selects nothing and only carries data (#864).
-fn is_variation_selector(c: char) -> bool {
+/// Whether `c` is Extended_Pictographic as an emoji sequence uses it: an emoji character
+/// (Emoji=Yes) that is not ASCII (the keycap bases), a regional indicator or a skin-tone
+/// modifier.
+fn is_pictographic(c: char) -> bool {
+    !c.is_ascii()
+        && c.is_emoji_char()
+        && !matches!(c, '\u{1F1E6}'..='\u{1F1FF}' | '\u{1F3FB}'..='\u{1F3FF}')
+}
+
+/// A CJK unified or compatibility ideograph: the only bases an ideographic variation
+/// selector (U+E0100..U+E01EF) picks a glyph for.
+fn is_cjk_ideograph(c: char) -> bool {
     matches!(
         c,
-        '\u{180B}'..='\u{180D}' | '\u{180F}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'
+        '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}'
     )
+}
+
+/// A Mongolian (or Todo, Sibe, Manchu) letter: the only bases a Mongolian free variation
+/// selector picks a glyph for.
+fn is_mongolian_letter(c: char) -> bool {
+    matches!(c, '\u{1820}'..='\u{1878}' | '\u{1880}'..='\u{1884}' | '\u{1887}'..='\u{18A8}' | '\u{18AA}')
+}
+
+/// Where a variation selector may stand (#864): it picks a glyph for the character right
+/// before it, so that one must be a base it can pick for: a standardized one (U+FE00..
+/// U+FE0F) a visible character that is not a mark (a letter, symbol, digit or emoji), an
+/// ideographic one (U+E0100..U+E01EF) a CJK ideograph, a Mongolian free one a Mongolian
+/// letter. Anywhere else it selects nothing and only carries data. `None` for a character
+/// that is not a variation selector.
+fn variation_selector_fits(c: char, prev: Option<char>) -> Option<bool> {
+    let fits = |base: fn(char) -> bool| prev.is_some_and(base);
+    match c {
+        '\u{FE00}'..='\u{FE0F}' => Some(fits(|p| {
+            !renders_blank(p) && p.general_category_group() != GeneralCategoryGroup::Mark
+        })),
+        '\u{E0100}'..='\u{E01EF}' => Some(fits(is_cjk_ideograph)),
+        '\u{180B}'..='\u{180D}' | '\u{180F}' => Some(fits(is_mongolian_letter)),
+        _ => None,
+    }
+}
+
+/// Whether the invisible `chars[i]` is part of a well-formed emoji sequence (#864): a
+/// zero-width joiner between two pictographs (the left one may carry VS16 or a skin-tone
+/// modifier), or VS16 or VS15 right after a pictograph or a keycap base (0-9, #, *).
+fn in_emoji_sequence(chars: &[char], i: usize) -> bool {
+    let before = |k: usize| i.checked_sub(k).map(|j| chars[j]);
+    match chars[i] {
+        '\u{200D}' => {
+            let left = match before(1) {
+                Some('\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}') => before(2),
+                other => other,
+            };
+            left.is_some_and(is_pictographic)
+                && chars.get(i + 1).copied().is_some_and(is_pictographic)
+        }
+        '\u{FE0E}' | '\u{FE0F}' => {
+            before(1).is_some_and(|p| is_pictographic(p) || matches!(p, '0'..='9' | '#' | '*'))
+        }
+        _ => false,
+    }
 }
 
 /// A label as stored. Refused: one longer than [`MAX_LABEL_CHARS`] (#837), one that
 /// renders blank (empty, whitespace or invisible characters only), and one with a
 /// control, separator or bidi control character (#864): it is shown on every row, where
-/// it would only read as escapes, blank or reordered.
+/// it would only read as escapes, blank or reordered. Also refused, as they can carry
+/// hidden text after visible text: a variation selector not right after a base it applies
+/// to ([`variation_selector_fits`]), and more invisible characters than visible ones,
+/// those of a well-formed emoji sequence aside ([`in_emoji_sequence`]).
 fn pin_label(label: Option<&str>) -> Result<Option<String>> {
     let Some(label) = label else {
         return Ok(None);
@@ -294,6 +360,14 @@ fn pin_label(label: Option<&str>) -> Result<Option<String>> {
     // Refused characters first: a label of tag characters only is named as such, not
     // as blank.
     if let Some(c) = label.chars().find(|&c| label_refuses(c)) {
+        if is_unassigned_ignorable(c) {
+            bail!(
+                "label has the unassigned code point U+{:04X}: the rest of the tags and \
+                 variation selectors block renders as nothing and can carry hidden text, so \
+                 none of it is allowed",
+                c as u32
+            );
+        }
         if ('\u{E0000}'..='\u{E007F}').contains(&c) {
             bail!(
                 "label has the tag character U+{:04X}: tag characters render as nothing and \
@@ -316,16 +390,38 @@ fn pin_label(label: Option<&str>) -> Result<Option<String>> {
         );
     }
     let chars: Vec<char> = label.chars().collect();
-    if let Some(w) = chars
-        .windows(2)
-        .find(|w| is_variation_selector(w[0]) && is_variation_selector(w[1]))
-    {
+    for (i, &c) in chars.iter().enumerate() {
+        let prev = i.checked_sub(1).map(|j| chars[j]);
+        if variation_selector_fits(c, prev) == Some(false) {
+            let after = match prev {
+                Some(p) => format!("after U+{:04X}", p as u32),
+                None => "at the start".to_string(),
+            };
+            bail!(
+                "label has the variation selector U+{:04X} {after}: a variation selector picks \
+                 a glyph for the character right before it (U+FE00..U+FE0F a visible \
+                 character that is not a mark, U+E0100..U+E01EF a CJK ideograph, a Mongolian \
+                 one a Mongolian letter); anywhere else it selects nothing and can carry \
+                 hidden text",
+                c as u32
+            );
+        }
+    }
+    // Invisible characters carry data unless a visible one is there for each (#864):
+    // whitespace shows as space, and the joiners and selectors of a well-formed emoji
+    // sequence are part of the emoji.
+    let visible = chars.iter().filter(|&&c| !renders_blank(c)).count();
+    let invisible = (0..chars.len())
+        .filter(|&i| {
+            let c = chars[i];
+            renders_blank(c) && !c.is_whitespace() && !in_emoji_sequence(&chars, i)
+        })
+        .count();
+    if invisible > visible {
         bail!(
-            "label has the variation selector U+{:04X} right after another (U+{:04X}): one \
-             selects a glyph for the character before it, a second selects nothing and can \
-             carry hidden text",
-            w[1] as u32,
-            w[0] as u32
+            "label has {invisible} invisible characters for {visible} visible ones: at most \
+             one per visible character (joiners and selectors inside an emoji sequence do \
+             not count), more can carry hidden text"
         );
     }
     let chars = chars.len();
@@ -1270,12 +1366,9 @@ mod tests {
             "\u{845B}\u{E0100}\u{E0101}",
         ] {
             let err = format!("{:#}", pin_label(Some(bad)).unwrap_err());
-            assert!(err.contains("right after another"), "{bad:?}: {err}");
+            assert!(err.contains("has the variation selector"), "{bad:?}: {err}");
         }
         for blank in [
-            "\u{E0080}",
-            "\u{E01F0}",
-            "\u{E0FFF}",
             "\u{2065}",
             "\u{FFF0}",
             "\u{FFF8}",
@@ -1315,6 +1408,166 @@ mod tests {
                 Some(kept),
                 "{kept:?}"
             );
+        }
+    }
+
+    /// #864 (from #917's testing): interleaving variation selectors with other invisibles,
+    /// or the unassigned rest of plane 14, still carried hidden text after one letter. A
+    /// variation selector must follow a base it picks a glyph for, the unassigned plane-14
+    /// code points are refused, and invisibles outside emoji sequences are capped at one
+    /// per visible character.
+    #[test]
+    fn pin_labels_cap_invisibles_and_place_variation_selectors() {
+        let x = |unit: &str, n: usize| format!("x{}", unit.repeat(n));
+        let refused = |label: &str, why: &str| {
+            let err = format!("{:#}", pin_label(Some(label)).unwrap_err());
+            assert!(err.contains(why), "{label:?}: {err}");
+        };
+        for (unit, n) in [
+            ("\u{E0100}\u{200D}", 60),
+            ("\u{E01EF}\u{200C}", 60),
+            ("\u{FE0F}\u{200B}", 60),
+            ("\u{034F}\u{E0105}", 60),
+            ("\u{0301}\u{E0100}", 60),
+            ("\u{0301}\u{FE00}", 60),
+            ("\u{180B}\u{180E}", 60),
+            ("\u{200B}\u{FE0F}", 1),
+        ] {
+            refused(&x(unit, n), "has the variation selector");
+        }
+        for c in [
+            "\u{E0200}",
+            "\u{E01F0}",
+            "\u{E0080}",
+            "\u{E00FF}",
+            "\u{E0FFF}",
+        ] {
+            refused(&x(c, 120), "unassigned code point");
+            refused(c, "unassigned code point");
+        }
+        for (unit, n) in [
+            ("\u{200D}", 2),
+            ("\u{200D}", 120),
+            ("\u{034F}", 120),
+            ("\u{200B}\u{200C}\u{2060}", 40),
+            ("\u{00AD}", 2),
+            ("\u{2800}", 2),
+        ] {
+            refused(&x(unit, n), "invisible characters for");
+        }
+        // A ZWJ or VS16 that is not inside an emoji sequence counts.
+        for label in [
+            "\u{2764}\u{FE0F}\u{200D}\u{200D}",
+            "\u{1F600}\u{200D}x\u{200D}\u{200D}",
+            "1\u{20E3}\u{200D}\u{200D}\u{200D}",
+        ] {
+            refused(label, "invisible characters for");
+        }
+
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
+        let kiss =
+            "\u{1F9D1}\u{1F3FB}\u{200D}\u{2764}\u{FE0F}\u{200D}\u{1F48B}\u{200D}\u{1F9D1}\u{1F3FF}";
+        let eye = "\u{1F441}\u{FE0F}\u{200D}\u{1F5E8}\u{FE0F}";
+        let rainbow = "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}";
+        let kept = [
+            rainbow.repeat(8),
+            eye.repeat(8),
+            kiss.repeat(6),
+            family.repeat(10),
+            "\u{1F3CC}\u{FE0F}\u{200D}\u{2642}\u{FE0F}".into(),
+            "\u{1F3F4}\u{200D}\u{2620}\u{FE0F}".into(),
+            "\u{1F9D1}\u{1F3FD}\u{200D}\u{1F4BB}".into(),
+            "\u{1F44D}\u{1F3FD}".into(),
+            "\u{1F1E9}\u{1F1EA}".into(),
+            "1\u{FE0F}\u{20E3}#\u{FE0F}\u{20E3}*\u{FE0F}\u{20E3}".into(),
+            "\u{263A}\u{FE0E}".into(),
+            "\u{845B}\u{E0100}\u{8FBB}\u{E0101}".into(),
+            "\u{1820}\u{180B}\u{1821}\u{180C}".into(),
+            "\u{1820}\u{180E}\u{1820}".into(),
+            "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}".into(),
+            "\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645}".into(),
+            "\u{0915}\u{094D}\u{200D}\u{0937}".into(),
+            "co\u{00AD}operate".into(),
+            "\u{D55C}\u{AE00}".into(),
+            "x\u{FE0F}y\u{FE0F}".into(),
+            "x\u{200B}".into(),
+            "a  b\tc".into(),
+        ];
+        for label in &kept {
+            assert_eq!(
+                pin_label(Some(label)).unwrap().as_deref(),
+                Some(label.as_str()),
+                "{label:?}"
+            );
+        }
+    }
+
+    /// #864 property: one visible character followed by any interleaving of two or more
+    /// invisible characters (three or more after an emoji or keycap base, whose first
+    /// VS16 belongs to it) is refused, whatever the mix.
+    #[test]
+    fn interleaved_invisibles_after_one_visible_character_are_always_refused() {
+        let pool: Vec<char> = [
+            '\u{00AD}',
+            '\u{034F}',
+            '\u{115F}',
+            '\u{1160}',
+            '\u{17B4}',
+            '\u{17B5}',
+            '\u{180B}',
+            '\u{180C}',
+            '\u{180D}',
+            '\u{180E}',
+            '\u{180F}',
+            '\u{200B}',
+            '\u{200C}',
+            '\u{200D}',
+            '\u{2060}',
+            '\u{2061}',
+            '\u{2064}',
+            '\u{2065}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{FE00}',
+            '\u{FE0E}',
+            '\u{FE0F}',
+            '\u{FEFF}',
+            '\u{FFA0}',
+            '\u{FFF0}',
+            '\u{1BCA0}',
+            '\u{1D173}',
+            '\u{E0100}',
+            '\u{E0105}',
+            '\u{E01EF}',
+            '\u{E0080}',
+            '\u{E0200}',
+            '\u{E0FFF}',
+        ]
+        .into();
+        let bases = [
+            'x',
+            '\u{845B}',
+            '\u{1820}',
+            '\u{2764}',
+            '\u{1F600}',
+            '1',
+            '\u{0645}',
+        ];
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..20_000 {
+            let base = bases[next(bases.len())];
+            let len = 3 + next(MAX_LABEL_CHARS - 3);
+            let mut label = String::from(base);
+            for _ in 0..len {
+                label.push(pool[next(pool.len())]);
+            }
+            assert!(pin_label(Some(&label)).is_err(), "{label:?}");
         }
     }
 
