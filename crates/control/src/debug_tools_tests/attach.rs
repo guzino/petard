@@ -947,7 +947,8 @@ async fn attach_mid_exec_absorbs_the_exec_sigtrap_and_its_own_sigstop() {
     let (mut delay, mut lo, mut hi): (u64, u64, Option<u64>) = (0, 0, None);
     let next = |lo: &mut u64, hi: &mut Option<u64>| -> u64 {
         match *hi {
-            None => (*lo * 2).max(50),
+            // Capped: a fixture that sleeps longer only stretches the test.
+            None => (*lo * 2).clamp(50, 200_000),
             Some(h) => {
                 if h <= *lo + 4 {
                     // Met: the edge moves with load, so look around it again.
