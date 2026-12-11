@@ -1022,3 +1022,131 @@ async fn a_character_a_child_splits_after_the_exit_is_not_garbled() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
+
+/// `bin` with the root DIE of its last compilation unit corrupted (an abbreviation code
+/// no table defines), written to `out` (a copy, so it keeps its mode).
+fn corrupt_last_unit_root(bin: &Path, out: &Path) {
+    use object::{Object, ObjectSection};
+    let mut data = std::fs::read(bin).unwrap();
+    let (at, info) = {
+        let elf = object::File::parse(&*data).unwrap();
+        let s = elf.section_by_name(".debug_info").expect(".debug_info");
+        assert_eq!(
+            s.compressed_file_range().unwrap().format,
+            object::CompressionFormat::None
+        );
+        (
+            s.file_range().unwrap().0 as usize,
+            s.data().unwrap().to_vec(),
+        )
+    };
+    let debug_info = gimli::DebugInfo::new(&info, gimli::LittleEndian);
+    let mut units = debug_info.units();
+    let mut roots = Vec::new();
+    while let Some(h) = units.next().unwrap() {
+        let start = h.offset().to_debug_info_offset(&h).unwrap().0;
+        roots.push(start + h.size_of_header());
+    }
+    assert!(roots.len() >= 2, "two units: {roots:?}");
+    data[at + roots[roots.len() - 1]] = 0x7f;
+    std::fs::copy(bin, out).unwrap();
+    std::fs::write(out, data).unwrap();
+}
+
+/// #873: `has_types` holds only when every unit's root DIE reads, so DWARF corrupt past
+/// the first unit is not claimed as types; and the answer is kept while the file is the
+/// same, and checked again once it is replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn debug_info_status_reads_every_unit_and_keeps_its_answer() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-873-units");
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a.c"), "int helper(int x) { return x + 1; }\n").unwrap();
+    std::fs::write(
+        root.join("b.c"),
+        "int helper(int);\nint main(void) { return helper(-1); }\n",
+    )
+    .unwrap();
+    assert!(try_run(
+        &root,
+        "gcc",
+        &["-g", "-O0", "-o", "two", "a.c", "b.c"]
+    ));
+    corrupt_last_unit_root(&root.join("two"), &root.join("bad"));
+
+    let bad = main_debug_status(&base, &root, "bad").await;
+    assert_eq!(bad["has_types"], false, "a later unit is corrupt: {bad}");
+    assert!(
+        text(&bad["note"]).contains("debug info present but unreadable"),
+        "{bad}"
+    );
+
+    let good = main_debug_status(&base, &root, "two").await;
+    assert_eq!(good["has_types"], true, "{good}");
+    let hits = crate::symbols::readable_dwarf_hits();
+    let again = main_debug_status(&base, &root, "two").await;
+    assert_eq!(again["has_types"], true, "{again}");
+    assert!(
+        crate::symbols::readable_dwarf_hits() > hits,
+        "the second call reuses the first's answer"
+    );
+
+    // Replaced by the corrupt build (a binary just run cannot be written in place):
+    // its kept answer no longer applies.
+    std::fs::copy(root.join("bad"), root.join("two.new")).unwrap();
+    std::fs::rename(root.join("two.new"), root.join("two")).unwrap();
+    let rewritten = main_debug_status(&base, &root, "two").await;
+    assert_eq!(rewritten["has_types"], false, "{rewritten}");
+}
+
+/// #873: glibc's debug file (libc6-dbg) is decompressed for the readability check once;
+/// a second `debug_info_status` reuses the answer and is much faster.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn debug_info_status_keeps_glibc_readability() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let state = cc_state(
+        "gcc",
+        "c",
+        "debug-873-libc",
+        "frees",
+        FREE_FIXTURE,
+        &["-O0"],
+    )
+    .await;
+    tool(&state, "launch", json!({ "binary": "frees" })).await;
+    stop_at(&state, json!("main"), false).await;
+    let libc_row = |status: &Value| {
+        status["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| text(&m["path"]).contains("/libc.so"))
+            .unwrap_or_else(|| panic!("libc is mapped: {status}"))
+            .clone()
+    };
+    let started = std::time::Instant::now();
+    let first = tool(&state, "debug_info_status", json!({})).await;
+    let first_took = started.elapsed();
+    let libc = libc_row(&first);
+    if libc["debug_source"] != "build-id" {
+        eprintln!("no libc6-dbg in this image: skipped ({libc})");
+        return;
+    }
+    assert_eq!(libc["has_types"], true, "{libc}");
+    let hits = crate::symbols::readable_dwarf_hits();
+    let started = std::time::Instant::now();
+    let second = tool(&state, "debug_info_status", json!({})).await;
+    let second_took = started.elapsed();
+    eprintln!("873 debug_info_status: first {first_took:?}, second {second_took:?}");
+    assert_eq!(libc_row(&second), libc, "the same answer");
+    assert!(
+        crate::symbols::readable_dwarf_hits() > hits,
+        "the second call reuses the readability answer"
+    );
+    assert!(
+        second_took * 3 < first_took + std::time::Duration::from_millis(30),
+        "the second call is much faster: {first_took:?} then {second_took:?}"
+    );
+    tool(&state, "stop", json!({})).await;
+}

@@ -470,10 +470,14 @@ impl ElfInfo {
             (Some(p), _) => Some(p.text.clone()),
             _ => None,
         };
-        // A `.debug_info` section only counts once its unit headers parse: a debug file
-        // whose CRC matches can still hold corrupt DWARF.
+        // A `.debug_info` section only counts once every unit's header and root DIE
+        // parse: a debug file whose CRC matches can still hold corrupt DWARF. Kept per
+        // file while the debug lookup would find the same files (#873).
         let types_error = match self.has_types {
-            true => readable_debug_info(&self.path).err(),
+            true => {
+                let current = lookup.is_none_or(DebugLookup::still_current);
+                readable_debug_info(&self.path, current).err()
+            }
             false => None,
         };
         let note = match (&types_error, note) {
@@ -1260,28 +1264,92 @@ fn with_dwarf<T>(
     with_identified_dwarf(path, |dwarf, _| find(dwarf))
 }
 
+/// A [`readable_debug_info`] answer (#873): for the module file as it was (`module`, no
+/// build-id) and the DWARF file read (`dwarf`, the module itself or its debug file).
+struct ReadableDwarf {
+    module: DwarfFileId,
+    dwarf: DwarfFileId,
+    result: std::result::Result<(), String>,
+}
+
+/// [`readable_debug_info`] answers by module path: a check decompresses the whole DWARF
+/// (~110 ms for glibc's debug file), and `debug_info_status` asks on every call.
+static READABLE_DWARF: std::sync::LazyLock<Mutex<HashMap<String, ReadableDwarf>>> =
+    std::sync::LazyLock::new(Default::default);
+/// Answers [`readable_debug_info`] took from [`READABLE_DWARF`], for tests.
+static READABLE_DWARF_HITS: AtomicU64 = AtomicU64::new(0);
+
+/// How many [`readable_debug_info`] answers came from its cache.
+#[cfg(test)]
+pub fn readable_dwarf_hits() -> u64 {
+    READABLE_DWARF_HITS.load(Ordering::Relaxed)
+}
+
+/// The remembered answer for `path`, while the module file and the DWARF file it read
+/// are the same bytes (inode, size, mtime, ctime; the debug file's build-id was read with
+/// it).
+fn remembered_readable(
+    path: &str,
+    module: &DwarfFileId,
+) -> Option<std::result::Result<(), String>> {
+    let cache = READABLE_DWARF.lock().unwrap();
+    let r = cache.get(path)?;
+    if r.module != *module {
+        return None;
+    }
+    let meta = fs::metadata(&r.dwarf.path).ok()?;
+    (DwarfFileId::new(&r.dwarf.path, &meta, r.dwarf.build_id.as_deref()) == r.dwarf)
+        .then(|| r.result.clone())
+}
+
 /// Whether the DWARF of `path` (its separate debug file's, when it has one) reads: every
-/// unit header parses, and the first unit's abbreviations and root DIE do.
-fn readable_debug_info(path: &str) -> std::result::Result<(), String> {
-    let read = with_dwarf(path, |dwarf| {
+/// unit header parses, and so do every unit's abbreviations and root DIE (#873), so DWARF
+/// corrupted past the first unit is not claimed as types. The answer is kept while the
+/// files are unchanged and `lookup_current` (the debug lookup would find the same files).
+fn readable_debug_info(path: &str, lookup_current: bool) -> std::result::Result<(), String> {
+    let module = fs::metadata(path)
+        .ok()
+        .map(|meta| DwarfFileId::new(path, &meta, None));
+    if let (Some(module), true) = (&module, lookup_current) {
+        if let Some(answer) = remembered_readable(path, module) {
+            READABLE_DWARF_HITS.fetch_add(1, Ordering::Relaxed);
+            return answer;
+        }
+    }
+    let mut read_from: Option<DwarfFileId> = None;
+    let read = with_identified_dwarf(path, |dwarf, id| {
+        read_from = id.cloned();
         let mut units = dwarf.units();
-        let mut first = true;
         let mut count = 0usize;
         while let Some(header) = units.next()? {
-            if first {
-                let unit = dwarf.unit(header)?;
-                unit.entries().next_dfs()?;
-                first = false;
-            }
+            // The root DIE only: no line program, no further entries.
+            let abbrevs = dwarf.abbreviations(&header)?;
+            header.entries(&abbrevs).next_dfs()?;
             count += 1;
         }
         Ok(Some(count))
     });
-    match read {
+    let result = match read {
         Ok(Some(0)) => Err("no compilation units".into()),
         Ok(_) => Ok(()),
         Err(e) => Err(format!("{e:#}")),
+    };
+    // Only bytes known to be the ones stat describes are remembered.
+    if let (Some(module), Some(dwarf), true) = (module, read_from, lookup_current) {
+        let mut cache = READABLE_DWARF.lock().unwrap();
+        if cache.len() >= MAX_REMEMBERED_FAILURES {
+            cache.clear();
+        }
+        cache.insert(
+            path.to_string(),
+            ReadableDwarf {
+                module,
+                dwarf,
+                result: result.clone(),
+            },
+        );
     }
+    result
 }
 
 /// Opens `path` for reading only when it is a regular file, symlinks followed: a FIFO,
