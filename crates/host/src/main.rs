@@ -37,6 +37,10 @@ mod sandbox_env;
 mod sweep;
 mod terminal;
 mod terminal_session;
+// Shared with petard-control (`#[path]`): op event text redaction (#855).
+#[path = "../../control/src/text_guard.rs"]
+#[allow(dead_code)]
+mod text_guard;
 mod todos;
 mod toolchain;
 mod turn;

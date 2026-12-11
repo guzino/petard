@@ -12,6 +12,7 @@
 //! keeps only the same kinds of fields.
 
 use crate::ir::{IrGraph, NodeKind};
+use crate::text_guard::{token_shaped, workspace_relative};
 use serde_json::{json, Map, Value};
 
 /// Tools whose `addr` and `len` arguments name the memory they act on.
@@ -24,9 +25,6 @@ const MEMORY_TOOLS: &[&str] = &[
     "heap_chunk",
     "addr_info",
 ];
-
-/// The longest string a focus field keeps (paths, ids).
-const MAX_STR: usize = 512;
 
 /// Add `focus` to an op event when it has a field.
 pub fn attach(event: &mut Value, focus: Option<Value>) {
@@ -175,47 +173,27 @@ pub fn on_end(tool: &str, args: &Value, result: &Value, ir: &IrGraph) -> Option<
     finish(out)
 }
 
-/// A workspace-relative path, or `None` for one that is absolute or leaves the project
-/// (`..` past its root). Separators become `/`, `.` parts go.
-pub fn workspace_relative(path: &str) -> Option<String> {
-    let p = path.trim().replace('\\', "/");
-    if p.is_empty()
-        || p.starts_with('/')
-        || p.chars().nth(1) == Some(':')
-        || p.len() > MAX_STR
-        || p.chars().any(char::is_control)
-    {
-        return None;
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    for part in p.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            other => parts.push(other),
-        }
-    }
-    Some(if parts.is_empty() {
-        ".".into()
-    } else {
-        parts.join("/")
-    })
+/// An id a focus may carry: at most `max` characters from `[A-Za-z0-9._:-]` plus
+/// `extra`, no part of it token-shaped.
+fn focus_id(v: Option<&Value>, extra: &str, max: usize) -> Option<String> {
+    let s = v?.as_str()?;
+    let ok = !s.is_empty()
+        && s.len() <= max
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-') || extra.contains(c)
+        })
+        && !s.split([':', '/', '@']).any(token_shaped);
+    ok.then(|| s.to_string())
 }
 
-/// The focus a host sent with a host op, kept to the fields a focus has (ids, numbers,
-/// a workspace-relative path), each bounded.
+/// The focus a host sent with a host op, kept to the fields a focus has (ids from a
+/// fixed character set, numbers, a workspace-relative path), each bounded.
 pub fn sanitize_host(focus: Option<&Value>) -> Option<Value> {
     let src = focus?.as_object()?;
     let mut out = Map::new();
-    for key in ["facts_id", "worker_id", "ir_node_id"] {
-        if let Some(s) = src
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= MAX_STR && !s.chars().any(char::is_control))
-        {
+    // Facts ids name files (`rule:cursor:.cursor/rules/a+b.mdc`); IR ids hold `@`.
+    for (key, extra) in [("facts_id", "/+@"), ("worker_id", ""), ("ir_node_id", "/@")] {
+        if let Some(s) = focus_id(src.get(key), extra, 256) {
             out.insert(key.into(), json!(s));
         }
     }
@@ -330,5 +308,54 @@ mod tests {
         assert_eq!(workspace_relative("src\\lib.rs"), Some("src/lib.rs".into()));
         assert_eq!(workspace_relative("."), Some(".".into()));
         assert_eq!(sanitize_host(Some(&json!("x"))), None);
+    }
+    #[test]
+    fn host_focus_ids_paths_and_hidden_characters() {
+        let fake = format!("gh{}_{}", "p", "aBcD1234".repeat(5));
+        let f = sanitize_host(Some(&json!({
+            "facts_id": fake, "worker_id": "w\u{202e}evil", "path": "~/.ssh/id_rsa",
+            "ir_node_id": "x".repeat(600), "addr": 1, "pid": 5, "extra": "dropped",
+        })));
+        assert_eq!(f, Some(json!({ "addr": 1, "addr_hex": "0x1", "pid": 5 })));
+        for id in ["w-1/../../x", "w\u{202e}1", "<script>", "w 1", "w-1\n"] {
+            assert_eq!(
+                sanitize_host(Some(&json!({ "worker_id": id }))),
+                None,
+                "{id:?}"
+            );
+        }
+        let kept = sanitize_host(Some(&json!({
+            "worker_id": "w-debugger-1",
+            "facts_id": "rule:cursor:.cursor/rules/a+b.mdc",
+            "ir_node_id": "breakpoint:3@0x401000",
+        })));
+        assert_eq!(
+            kept,
+            Some(json!({
+                "worker_id": "w-debugger-1",
+                "facts_id": "rule:cursor:.cursor/rules/a+b.mdc",
+                "ir_node_id": "breakpoint:3@0x401000",
+            }))
+        );
+        let cases = [
+            ("../etc/passwd", None),
+            ("a/../../b", None),
+            ("/abs", None),
+            ("C:\\Windows\\x", None),
+            ("\\\\srv\\share\\x", None),
+            ("\\\\?\\C:\\x", None),
+            ("c:x", None),
+            ("..", None),
+            ("~/.ssh/id_rsa", None),
+            ("a\u{0}b", None),
+            ("src/\u{202e}cod.rs", None),
+            ("src\\main.c", Some("src/main.c")),
+            ("a/./b//c", Some("a/b/c")),
+            ("x/..", Some(".")),
+            ("ünï/çødé.rs", Some("ünï/çødé.rs")),
+        ];
+        for (p, want) in cases {
+            assert_eq!(workspace_relative(p).as_deref(), want, "{p:?}");
+        }
     }
 }

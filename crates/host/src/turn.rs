@@ -5367,13 +5367,14 @@ pub(crate) fn host_local_args_summary(name: &str, args: &Value) -> String {
             let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("-");
             format!("id={id}")
         }
+        // URLs lose userinfo, query and fragment; commands their secret-looking words.
         "web_fetch" => {
             let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("-");
-            format!("url={url}")
+            crate::host_ops::clean_summary(&format!("url={url}"))
         }
         "github_read" => {
             if let Some(u) = args.get("url").and_then(|v| v.as_str()) {
-                format!("url={u}")
+                crate::host_ops::clean_summary(&format!("url={u}"))
             } else {
                 let owner = args.get("owner").and_then(|v| v.as_str()).unwrap_or("-");
                 let repo = args.get("repo").and_then(|v| v.as_str()).unwrap_or("-");
@@ -5394,8 +5395,12 @@ pub(crate) fn host_local_args_summary(name: &str, args: &Value) -> String {
         }
         "terminal" | "sweep" => {
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("-");
-            let shown: String = cmd.chars().take(80).collect();
-            format!("command={shown}")
+            let words: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
+            let red = crate::facts::index::redact_args(&words).join(" ");
+            crate::host_ops::clean_summary(&format!(
+                "command={}",
+                crate::text_guard::clean_text(&red, 80)
+            ))
         }
         _ => {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
@@ -5700,9 +5705,9 @@ async fn emit_host_op_as(
 ) {
     let mut body = json!({
         "tool": tool,
-        "args_summary": args_summary,
+        "args_summary": crate::host_ops::clean_summary(args_summary),
         "ok": ok,
-        "error": error,
+        "error": error.map(crate::host_ops::redact_error),
         "duration_ms": duration_ms,
     });
     if let Some(a) = agent_id {
@@ -5711,17 +5716,34 @@ async fn emit_host_op_as(
     post_host_op(&body).await;
 }
 
-/// POST one body to control's `/events/host_op` (a failure is logged, never fatal).
+/// POST one body to control's `/events/host_op`, a host route, with the host token (a
+/// failure is logged, never fatal).
 pub(crate) async fn post_host_op(body: &Value) {
     let surface = crate::review_client::surface_url_from_env();
     let url = format!("{}/events/host_op", surface.trim_end_matches('/'));
-    if let Err(e) = post_json_loopback(&url, body).await {
+    let token = crate::review_client::host_token_from_env();
+    if let Err(e) = post_json_loopback(&url, body, token.as_deref(), HOST_OP_TIMEOUT).await {
         let tool = body.get("tool").and_then(Value::as_str).unwrap_or("-");
         tracing::warn!(%tool, "failed to emit host_op to board: {e:#}");
     }
 }
 
-async fn post_json_loopback(url: &str, body: &Value) -> Result<()> {
+/// How long a host op post may take: a stuck control must not stall the tool.
+const HOST_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// POST `body` to `url` with `token` as the host token, giving up after `limit`.
+pub(crate) async fn post_json_loopback(
+    url: &str,
+    body: &Value,
+    token: Option<&str>,
+    limit: std::time::Duration,
+) -> Result<()> {
+    tokio::time::timeout(limit, post_json_loopback_inner(url, body, token))
+        .await
+        .map_err(|_| anyhow!("timed out after {} ms", limit.as_millis()))?
+}
+
+async fn post_json_loopback_inner(url: &str, body: &Value, token: Option<&str>) -> Result<()> {
     let payload = serde_json::to_vec(body)?;
     let rest = url
         .strip_prefix("http://")
@@ -5733,8 +5755,11 @@ async fn post_json_loopback(url: &str, body: &Value) -> Result<()> {
     let mut stream = TcpStream::connect(&addr)
         .await
         .map_err(|e| anyhow!("connect {addr}: {e}"))?;
+    let auth = token
+        .map(|t| format!("{}: {t}\r\n", crate::review_client::HOST_TOKEN_HEADER))
+        .unwrap_or_default();
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
     );
     stream.write_all(req.as_bytes()).await?;

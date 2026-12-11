@@ -41,6 +41,7 @@ mod syscall_decode;
 mod syscalls;
 mod target_input;
 mod target_output;
+mod text_guard;
 mod threads;
 mod tracer;
 mod trigger;
