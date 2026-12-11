@@ -19,7 +19,10 @@ impl DebugSession {
             if reason.kind == "timeout" {
                 reason.timeout_ms = timeout.map(|t| t.as_millis() as u64);
                 reason.elapsed_ms = Some(started.elapsed().as_millis() as u64);
-                reason.thread_summary = self.thread_summary();
+                reason.thread_summary = self
+                    .step_timeout_summary
+                    .take()
+                    .or_else(|| self.thread_summary());
                 (reason.idle, reason.wakes_by_itself) = reason
                     .thread_summary
                     .as_ref()
@@ -156,6 +159,7 @@ impl DebugSession {
         // Bounded (#722): only a system call can keep a single step from ending.
         self.step_deadline = timeout.map(|t| Instant::now() + t);
         self.step_timed_out = None;
+        self.step_timeout_summary = None;
         let end = self.single_step_task(tid);
         self.step_deadline = None;
         let end = end?;
@@ -163,9 +167,10 @@ impl DebugSession {
             let mut reason = self.timeout_reason(stopped);
             reason.note = Some(format!(
                 "the step did not end within timeout_ms: thread {stopped} is blocked in a \
-                 system call (thread_summary), so Petard stopped it with SIGSTOP. Its pc is \
-                 past the call, which restarts when the thread resumes: step or continue \
-                 again (with a longer timeout_ms) to let it run"
+                 system call (thread_summary), so Petard stopped it with SIGSTOP. The call \
+                 is made again when the thread resumes (its pc is on or just past the \
+                 system call instruction), without an EINTR the program would see: step or \
+                 continue again (with a longer timeout_ms) to let it run"
             ));
             return Ok(reason);
         }
@@ -641,7 +646,8 @@ impl DebugSession {
                 // signal is dequeued first), with the call's restart still to be made
                 // (rax -ERESTART*). The SIGSTOP stays queued, for the next resume.
                 WaitStatus::Stopped(_, Signal::SIGTRAP)
-                    if bound_stop_sent && call_awaits_restart(tid) =>
+                    if bound_stop_sent
+                        && (call_awaits_restart(tid) || self.rewind_bound_eintr(tid)) =>
                 {
                     self.step_timed_out = Some(tid);
                     return Ok(StepEnd::Stopped(tid, status));
@@ -669,6 +675,42 @@ impl DebugSession {
             task.wchan_before_stop = wchan;
         }
         Ok(())
+    }
+
+    /// The step's trap after the bound's SIGSTOP (#722), the call it ran returning
+    /// `-EINTR`: a call the kernel does not restart after a signal (`epoll_wait`, a
+    /// `read` of some files, `sigtimedwait`, ...) failed because Petard stopped the
+    /// thread, and the program must not see that. When no signal of the program's is
+    /// pending to account for it (one that is would have interrupted the call anyway, so
+    /// that EINTR is the program's own), the call is rewound as the kernel rewinds a
+    /// restarted one: RIP back onto its system call instruction and RAX its number again,
+    /// so the next resume makes it anew. True when it was.
+    ///
+    /// A call made anew waits its whole timeout again (an `epoll_wait` of 1000 ms waits
+    /// 1000 ms more); `select` and `pselect6` wait what the kernel left in their timeout.
+    fn rewind_bound_eintr(&mut self, tid: i32) -> bool {
+        let tp = Pid::from_raw(tid);
+        let Ok(mut regs) = read_user_regs(tp) else {
+            return false;
+        };
+        if regs.rax as i64 != -(libc::EINTR as i64) || (regs.orig_rax as i64) < 0 {
+            return false;
+        }
+        let Some(insn) = regs.rip.checked_sub(SYSCALL_INSN_LEN) else {
+            return false;
+        };
+        if !self.syscall_insn_at(insn) || program_signal_pending(tid) {
+            return false;
+        }
+        // The summary names the call only while rax still holds its -EINTR.
+        let summary = self.thread_summary();
+        regs.rip = insn;
+        regs.rax = regs.orig_rax;
+        let rewound = write_user_regs(tp, &regs).is_ok();
+        if rewound {
+            self.step_timeout_summary = summary;
+        }
+        rewound
     }
 
     /// PTRACE_SINGLESTEP (PTRACE_SYSCALL for `StepHow::ToSyscallEntry`). A task killed
@@ -769,6 +811,20 @@ pub(super) const SYSCALL_INSN_LEN: u64 = 2;
 fn call_awaits_restart(tid: i32) -> bool {
     read_user_regs(Pid::from_raw(tid))
         .is_ok_and(|r| matches!(r.rax as i64, -516 | -514 | -513 | -512))
+}
+
+/// A signal other than SIGSTOP is pending for thread `tid` (its own or its process's)
+/// and not blocked by it: one that interrupts a call by itself.
+fn program_signal_pending(tid: i32) -> bool {
+    let status = fs::read_to_string(format!("/proc/{tid}/status")).unwrap_or_default();
+    let mask = |key: &str| {
+        status
+            .lines()
+            .find_map(|l| u64::from_str_radix(l.strip_prefix(key)?.trim(), 16).ok())
+            .unwrap_or(0)
+    };
+    let stop = 1u64 << (libc::SIGSTOP - 1);
+    (mask("SigPnd:") | mask("ShdPnd:")) & !mask("SigBlk:") & !stop != 0
 }
 
 /// `signo` is pending on thread `tid` itself (`SigPnd` in /proc, not the process's).

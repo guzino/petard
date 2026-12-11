@@ -1358,7 +1358,7 @@ async fn step_over_a_blocking_syscall_is_bounded() {
         reason["thread_summary"][0]["syscall"], "nanosleep",
         "{stop}"
     );
-    assert!(text(&reason["note"]).contains("restarts"), "{stop}");
+    assert!(text(&reason["note"]).contains("made again"), "{stop}");
     assert_eq!(reason["pc"].as_u64(), Some(sleep + 7), "{stop}");
     let (stop, elapsed) = timed(&state, "step", json!({ "timeout_ms": 5000 })).await;
     assert_eq!(stop["stop_reason"]["kind"], "step", "{stop}");
@@ -1400,4 +1400,140 @@ async fn step_over_a_blocking_syscall_is_bounded() {
     let exit = cont_to_exit(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
     assert_eq!(exit["stop_reason"]["exit_code"], 7, "{exit}");
+}
+
+/// One call through `raw_sc`'s `syscall` that waits for a byte on a pipe
+/// only the test writes to (`wfd`), by `argv[1]`: `epoll` (`epoll_wait(-1)`), `poll`
+/// (`poll(-1)`), `select` (no timeout) or `read`. `alarm`: an `epoll_wait(-1)` that a
+/// SIGALRM 300 ms on interrupts, its handler installed without `SA_RESTART`. The raw
+/// return goes to `result`; exit 7 when it is 1 (one fd ready, one byte read), 4 for
+/// -EINTR, 3 otherwise (#722).
+const STEP_EINTR_FIXTURE: &str = r#"#include <signal.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/select.h>
+#include <poll.h>
+#include <sys/time.h>
+#include <unistd.h>
+volatile unsigned long wfd;
+volatile long result = 99;
+int p[2];
+__asm__(".text\n.globl raw_sc\n.type raw_sc,@function\nraw_sc:\n mov %rdi, %rax\n"
+        " mov %rsi, %rdi\n mov %rdx, %rsi\n mov %rcx, %rdx\n mov %r8, %r10\n"
+        " syscall\n ret\n");
+long raw_sc(long nr, long a, long b, long c, long d);
+static void on_alarm(int s) { (void)s; }
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "epoll";
+    char c = 0;
+    long r;
+    if (pipe(p) != 0) return 1;
+    wfd = (unsigned long)p[1];
+    if (!strcmp(mode, "alarm")) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_handler = on_alarm;
+        sigaction(SIGALRM, &sa, 0);
+        struct itimerval t = {{0, 0}, {0, 300000}};
+        setitimer(ITIMER_REAL, &t, 0);
+    }
+    if (!strcmp(mode, "poll")) {
+        struct pollfd f = {p[0], POLLIN, 0};
+        r = raw_sc(7, (long)&f, 1, -1, 0);
+    } else if (!strcmp(mode, "select")) {
+        fd_set s;
+        FD_ZERO(&s);
+        FD_SET(p[0], &s);
+        r = raw_sc(23, p[0] + 1, (long)&s, 0, 0);
+    } else if (!strcmp(mode, "read")) {
+        r = raw_sc(0, p[0], (long)&c, 1, 0);
+    } else {
+        int ep = epoll_create1(0);
+        struct epoll_event ev = {EPOLLIN, {.fd = p[0]}}, out;
+        epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev);
+        r = raw_sc(232, ep, (long)&out, 1, -1);
+    }
+    result = r;
+    return r == 1 ? 7 : r == -4 ? 4 : 3;
+}
+"#;
+
+/// Launch the fixture in `mode` and step its thread onto `raw_sc`'s `syscall`: the pid
+/// and that address.
+async fn onto_raw_syscall(state: &Arc<Mutex<AppState>>, mode: &str) -> (i64, u64) {
+    let launched = tool(
+        state,
+        "launch",
+        json!({ "binary": "stepintr", "args": [mode] }),
+    )
+    .await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let bp = tool(state, "set_breakpoint", json!({ "addr": "raw_sc" })).await;
+    let stop = cont(state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{mode}: {stop}");
+    tool(state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    for _ in 0..8 {
+        let stop = tool(state, "step", json!({})).await;
+        if stop["instruction"]["text"] == "syscall" {
+            return (pid, stop["stop_reason"]["pc"].as_u64().expect("pc"));
+        }
+    }
+    panic!("{mode}: never reached raw_sc's syscall");
+}
+
+/// #722 (#901 review): Petard's SIGSTOP at a step's bound interrupts the call; one the
+/// kernel does not restart after a signal (`epoll_wait`) returned EINTR to the program,
+/// and the step came back as a plain step with rax -4. Each of these calls now times
+/// out, and once the test writes the byte the program gets the real result (1), never
+/// EINTR.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bounded_step_never_hands_the_program_an_eintr() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-step-eintr-722", "stepintr", STEP_EINTR_FIXTURE).await;
+    for mode in ["epoll", "poll", "select", "read"] {
+        let (pid, insn) = onto_raw_syscall(&state, mode).await;
+        let stop = tool(&state, "step", json!({ "timeout_ms": 200 })).await;
+        let reason = &stop["stop_reason"];
+        assert_eq!(reason["kind"], "timeout", "{mode}: {stop}");
+        assert_eq!(reason["idle"], true, "{mode}: {stop}");
+        // And again: still waiting in the call made anew.
+        let stop = tool(&state, "step", json!({ "timeout_ms": 200 })).await;
+        assert_eq!(stop["stop_reason"]["kind"], "timeout", "{mode}: {stop}");
+        let wfd = read_u64_at(&state, "wfd").await;
+        let path = format!("/proc/{pid}/fd/{wfd}");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, b"x"))
+            .unwrap_or_else(|e| panic!("{path}: {e}"));
+        let stop = tool(&state, "step", json!({ "timeout_ms": 5000 })).await;
+        assert_eq!(stop["stop_reason"]["kind"], "step", "{mode}: {stop}");
+        assert_eq!(
+            stop["stop_reason"]["pc"].as_u64(),
+            Some(insn + 2),
+            "{mode}: {stop}"
+        );
+        assert_eq!(rax(&state).await, 1, "{mode}: the call's real result");
+        let exit = cont_to_exit(&state).await;
+        assert_eq!(exit["stop_reason"]["exit_code"], 7, "{mode}: {exit}");
+    }
+}
+
+/// #722: an EINTR the program's own signal causes (a SIGALRM whose handler has no
+/// `SA_RESTART`) is the program's: within the bound the step ends as a plain step with
+/// rax -4, and the program sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_signals_eintr_is_still_a_plain_step() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-step-own-eintr-722", "stepintr", STEP_EINTR_FIXTURE).await;
+    // SIGALRM passes through by default (no stop).
+    let (_pid, insn) = onto_raw_syscall(&state, "alarm").await;
+    let stop = tool(&state, "step", json!({ "timeout_ms": 5000 })).await;
+    assert_eq!(stop["stop_reason"]["kind"], "step", "{stop}");
+    assert_eq!(stop["stop_reason"]["pc"].as_u64(), Some(insn + 2), "{stop}");
+    assert_eq!(rax(&state).await as i64, -4, "EINTR");
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["exit_code"], 4, "{exit}");
 }
