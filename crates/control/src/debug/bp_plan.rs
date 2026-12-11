@@ -124,6 +124,21 @@ fn condition_key(c: &str) -> String {
     out
 }
 
+/// On a claim's `note`: the condition given was matched to the kept spec's, spelled
+/// differently (#891). `out["condition"]` is the stored text already.
+fn note_matched_condition(out: &mut Value, given: Option<&str>, stored: &str) {
+    let given = given.map(str::trim).unwrap_or_default();
+    if given == stored {
+        return;
+    }
+    let note = out["note"].as_str().unwrap_or_default();
+    out["note"] = format!(
+        "{note}; condition `{given}` matched the kept spec's `{stored}`, which `condition` \
+         shows as stored"
+    )
+    .into();
+}
+
 /// Whether two conditions are the same for a spec: both absent (or empty), or equal as
 /// [`condition_key`]s.
 fn same_condition(a: Option<&str>, b: Option<&str>) -> bool {
@@ -493,12 +508,15 @@ impl DebugSession {
         capture: &[String],
         force: bool,
         scoped: bool,
-    ) -> Option<Value> {
-        let spec = spec.filter(|_| !scoped)?;
-        let pid = self.active_pid?;
-        let condition = match condition {
-            Some(c) => Some(crate::eval::normalize_expr(c).ok()?),
-            None => None,
+    ) -> Result<Option<Value>> {
+        let (Some(spec), Some(pid)) = (spec.filter(|_| !scoped), self.active_pid) else {
+            return Ok(None);
+        };
+        let given = condition;
+        // One `set_breakpoint` refuses is refused there, not claimed here.
+        let condition = match given.map(crate::eval::normalize_expr).transpose() {
+            Ok(c) => c,
+            Err(_) => return Ok(None),
         };
         let same = |w: &PlanWhat| {
             matches!(w, PlanWhat::Breakpoint { spec: s, kind: k, len: l, condition: c, log: g, capture: cap, force: f }
@@ -510,7 +528,7 @@ impl DebugSession {
                     && cap.as_slice() == capture
                     && *f == force)
         };
-        let (key, id) = self
+        let Some((key, id)) = self
             .bp_plan
             .unclaimed
             .iter()
@@ -527,10 +545,22 @@ impl DebugSession {
                             .is_some_and(|b| b.plan_id == Some(*plan_id))
                     })
             })
-            .map(|(k, id)| (*k, *id))?;
+            .map(|(k, id)| (*k, *id))
+        else {
+            return Ok(None);
+        };
+        // Spacing is all a claim forgives: a spelling that does not compile (`mod !g` for
+        // `mod!g`) is refused as `set_breakpoint` would, not matched (#891).
+        if let Some(c) = given {
+            self.check_breakpoint_condition(c)?;
+        }
         self.bp_plan.unclaimed.remove(&key);
-        let bp = self.active_slot().ok()?.breakpoints.get(&id)?;
+        let Some(bp) = self.active_slot().ok().and_then(|s| s.breakpoints.get(&id)) else {
+            return Ok(None);
+        };
         let addr = bp.addr;
+        // Echoed as the planted breakpoint and the kept spec store it (#891).
+        let stored = bp.condition.as_ref().map(|c| c.text().to_string());
         let mut out = serde_json::json!({
             "id": id,
             "addr": addr,
@@ -544,8 +574,9 @@ impl DebugSession {
             "replanted_by_launch": true,
             "note": "launch already planted this kept spec: this is that breakpoint, not a second one",
         });
-        if let Some(c) = &condition {
+        if let Some(c) = &stored {
             out["condition"] = c.as_str().into();
+            note_matched_condition(&mut out, given, c);
         }
         if !capture.is_empty() {
             out["capture"] = serde_json::json!(capture);
@@ -553,17 +584,16 @@ impl DebugSession {
         if let Some(label) = self.resolver().ok().and_then(|r| r.label(addr)) {
             out["location"] = label.into();
         }
-        Some(out)
+        Ok(Some(out))
     }
 
     /// `catch_syscall` of exactly a catchpoint the launch set again, not claimed yet:
     /// that catchpoint (#438), as [`Self::claim_replanted_breakpoint`].
-    pub fn claim_replanted_catch(&mut self, args: &CatchSyscallArgs) -> Option<Value> {
-        if args.tid.is_some() {
-            return None;
-        }
-        let pid = self.active_pid?;
-        let (key, id) = self
+    pub fn claim_replanted_catch(&mut self, args: &CatchSyscallArgs) -> Result<Option<Value>> {
+        let (None, Some(pid)) = (args.tid, self.active_pid) else {
+            return Ok(None);
+        };
+        let Some((key, id)) = self
             .bp_plan
             .unclaimed
             .iter()
@@ -583,16 +613,34 @@ impl DebugSession {
                         .is_some_and(|c| c.plan_id == Some(*plan_id))
                 })
             })
-            .map(|(k, id)| (*k, *id))?;
+            .map(|(k, id)| (*k, *id))
+        else {
+            return Ok(None);
+        };
+        // Compiled as `catch_syscall` would first: a spelling it refuses is refused (#891).
+        if let Ok(when) = super::syscall_catch::CatchWhen::parse(args.when.as_deref()) {
+            self.compile_catch_condition(args.condition.as_deref(), when)?;
+        }
         self.bp_plan.unclaimed.remove(&key);
-        let mut out = self.active_slot().ok()?.syscall_catches.get(&id)?.to_json();
+        let Some(mut out) = self
+            .active_slot()
+            .ok()
+            .and_then(|s| s.syscall_catches.get(&id))
+            .map(|c| c.to_json())
+        else {
+            return Ok(None);
+        };
         out["portable"] = true.into();
         out["plan_id"] = plan_ref(key.1).into();
         out["replanted_by_launch"] = true.into();
         out["note"] =
             "launch already set this kept catchpoint: this is that catchpoint, not a second one"
                 .into();
-        Some(out)
+        // `condition` is the stored text, as a claimed breakpoint's (#891).
+        if let Some(stored) = out["condition"].as_str().map(str::to_string) {
+            note_matched_condition(&mut out, args.condition.as_deref(), &stored);
+        }
+        Ok(Some(out))
     }
 
     /// After `set_breakpoint` planted `out["id"]`: keep its spec for the next launches

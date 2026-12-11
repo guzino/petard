@@ -716,20 +716,70 @@ fn x87_text(b: &[u8]) -> String {
     if mantissa == 0 {
         return format!("{sign}0");
     }
-    // value = mantissa * 2^(exp - 16383 - 63)
+    // value = mantissa * 2^(exp - 16383 - 63); a denormal (exponent field 0) has the
+    // exponent of the smallest normal, -16382.
     let unbiased = exp - 16383;
     let exact = mantissa.trailing_zeros() >= 11 && (-1022..=1023).contains(&unbiased);
-    let v = (mantissa as f64) * 2f64.powi(unbiased - 63);
-    let v = if negative { -v } else { v };
-    if exact && v.is_finite() {
-        float_text(v, 18, 0)
+    let m = mantissa as f64 / 2f64.powi(63);
+    let e = if exp == 0 { -16382 } else { unbiased };
+    if exact {
+        let v = scale2(m, e);
+        float_text(if negative { -v } else { v }, 18, 0)
     } else {
         format!(
             "~{} <long double 0x{}>",
-            float_text(v, 17, 0),
+            approx_text(m, e, negative),
             hex_be(&b[..10])
         )
     }
+}
+
+/// `x * 2^e`, rounded once (an `ldexp`): scaled in steps a double holds, so an exponent
+/// past a double's range neither overflows nor flushes the factor to 0 on the way (#875).
+fn scale2(mut x: f64, mut e: i32) -> f64 {
+    while e > 1000 {
+        x *= 2f64.powi(1000);
+        e -= 1000;
+    }
+    while e < -1000 {
+        x *= 2f64.powi(-1000);
+        e += 1000;
+    }
+    x * 2f64.powi(e)
+}
+
+/// `m * 2^e` (`m` in [0, 2), not 0), negated when `negative`, as an approximation of a
+/// wider float: with 17 significant digits when a double holds it as a normal number,
+/// else in decimal from its logarithm with 15, beyond a double's range or below its
+/// normal one (a subnormal double keeps fewer digits) (#875).
+fn approx_text(m: f64, e: i32, negative: bool) -> String {
+    let v = scale2(m, e);
+    if v.is_finite() && v.abs() >= f64::MIN_POSITIVE {
+        return float_text(if negative { -v } else { v }, 17, 0);
+    }
+    // log10(2) split so that `e * LOG10_2_HI` is exact (36 significant bits, |e| < 2^15).
+    const LOG10_2_HI: f64 = 0.3010299956513336;
+    const LOG10_2_LO: f64 = 1.2647602381650425e-11;
+    // `m` into [1, 2) first (exact: powers of 2), so its logarithm is small and keeps
+    // the digits a subnormal's large one would round away.
+    let (mut m, mut e) = (m, e);
+    while m < 1.0 {
+        m *= 2.0;
+        e -= 1;
+    }
+    let whole = f64::from(e) * LOG10_2_HI;
+    let int = whole.floor();
+    let rest = (whole - int) + f64::from(e) * LOG10_2_LO + m.log10();
+    let mut exp10 = int + rest.floor();
+    let mut digits = format!("{:.14}", 10f64.powf(rest - rest.floor()));
+    if digits.starts_with("10") {
+        digits = format!("{:.14}", 1.0);
+        exp10 += 1.0;
+    }
+    let digits = digits.trim_end_matches('0').trim_end_matches('.');
+    let sign = if negative { "-" } else { "" };
+    let esign = if exp10 < 0.0 { '-' } else { '+' };
+    format!("{sign}{digits}e{esign}{:02}", exp10.abs() as i64)
 }
 
 /// An IEEE binary128 (`_Float128`, `__float128`, #852): exact when it fits a `double`, then
@@ -765,9 +815,11 @@ fn binary128_text(b: &[u8], name: &str) -> String {
     let lead = if exp == 0 { 0.0 } else { 1.0 };
     let unbiased = if exp == 0 { -16382 } else { unbiased };
     let m = lead + frac_hi as f64 / 2f64.powi(48) + lo as f64 / 2f64.powi(112);
-    let v = m * 2f64.powi(unbiased.clamp(-1100, 1100));
-    let v = if negative { -v } else { v };
-    format!("~{} <{name} 0x{}>", float_text(v, 17, 0), hex_be(&b[..16]))
+    format!(
+        "~{} <{name} 0x{}>",
+        approx_text(m, unbiased, negative),
+        hex_be(&b[..16])
+    )
 }
 
 fn hex_be(b: &[u8]) -> String {
@@ -1149,6 +1201,14 @@ mod tests {
             x87(0xc000_0000_0000_0000, 0xffff),
             "-nan(0xc000000000000000)"
         );
+        // Beyond a double's range and below its normal one (#875): in decimal.
+        let t = x87(0x8000_0000_0000_0000, 0x7ffe);
+        assert!(
+            t.starts_with("~5.94865747678616e+4931 <long double "),
+            "{t}"
+        );
+        let t = x87(0xc000_0000_0000_0000, 0x3bf9);
+        assert!(t.starts_with("~1.30375421396906e-310 <long double "), "{t}");
         // More precision than a double holds: approximate, and says so with its bytes.
         let t = x87(0x8000_0000_0000_0001, 0x3fff);
         assert!(
@@ -1196,8 +1256,32 @@ mod tests {
             "nan(0x8000000000000000000000000000)"
         );
         assert_eq!(f128(0x7fff_0000_0000_0000, 1), "nan(0x1)");
-        // Beyond a double's range.
-        assert!(f128(0x7ffe_0000_0000_0000, 0).starts_with("~inf <_Float128 "));
+        // Beyond a double's range, and below its normal one (#875): in decimal, not
+        // `~inf` or `~0`. 2^16383 = 5.94865747678615882...e+4931; 2^-16382 =
+        // 3.36210314311209350...e-4932; 1.5 * 2^-1030 = 1.30375421396906331...e-310.
+        assert!(
+            f128(0x7ffe_0000_0000_0000, 0).starts_with("~5.94865747678616e+4931 <_Float128 "),
+            "{}",
+            f128(0x7ffe_0000_0000_0000, 0)
+        );
+        assert!(
+            f128(0x0001_0000_0000_0000, 0).starts_with("~3.36210314311209e-4932 <_Float128 "),
+            "{}",
+            f128(0x0001_0000_0000_0000, 0)
+        );
+        assert!(
+            f128(0xbbf9_8000_0000_0000, 0).starts_with("~-1.30375421396906e-310 <_Float128 "),
+            "{}",
+            f128(0xbbf9_8000_0000_0000, 0)
+        );
+        // A binary128 subnormal, 3 * 2^-16494 = 1.94255253583140753...e-4965 (#875).
+        assert!(
+            f128(0, 3).starts_with("~1.94255253583141e-4965 <_Float128 "),
+            "{}",
+            f128(0, 3)
+        );
+        // Just inside a double's normal range: its 17 digits as before.
+        assert!(f128(0x3c01_0000_0000_0000, 1).starts_with("~2.2250738585072014e-308 "));
         // A 16-byte float of another name is still shown as bytes: only binary128 is.
         assert_eq!(
             base_text(&[0; 16], Enc::Float, "_Decimal128"),
