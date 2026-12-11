@@ -20,10 +20,11 @@
 //!
 //! `agent_id` is the host's record of which agent called (coordinator or worker), never
 //! taken from tool arguments. Text is cleaned of hidden characters and bounded; `error`
-//! is redacted (`text_guard::redact_text`); `focus` passes `op_focus::sanitize_host`.
+//! shows no free text, only the fixed form of `text_guard::error_form` (the host's when
+//! it checks out, else one made here, #887); `focus` passes `op_focus::sanitize_host`.
 
 use crate::events::{now_ms, EventBus, OpEnded, OpStarted};
-use crate::text_guard::{clean_text, redact_text};
+use crate::text_guard::{checked_error_form, clean_text};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -34,6 +35,7 @@ use std::sync::Mutex;
 const MAX_OPEN: usize = 256;
 
 /// The longest `error` an op event shows.
+#[cfg(test)]
 const MAX_ERROR: usize = 200;
 
 /// Started host ops waiting for their end, per event bus.
@@ -155,8 +157,9 @@ pub fn handle(bus: &EventBus, payload: &Value) -> Result<(), &'static str> {
     let error = payload
         .get("error")
         .and_then(Value::as_str)
-        .map(|e| redact_text(e, MAX_ERROR))
-        .filter(|e| !e.is_empty());
+        .filter(|e| !e.is_empty())
+        // Control's own check of the host's form (#887): the host is not trusted alone.
+        .map(|e| checked_error_form(tool.starts_with("mcp__"), e));
     let status = if ok { "done" } else { "error" };
     let started = (phase == Some("ended"))
         .then_some(host_op_id.as_deref())
@@ -258,7 +261,8 @@ mod tests {
         assert_eq!(e["tool"], "exec_build");
         assert_eq!(e["agent_id"], "w-debugger-1");
         assert_eq!(e["status"], "error");
-        assert_eq!(e["error"], "exit 2");
+        // The fixed form of a host-local error (#887).
+        assert_eq!(e["error"], "tool error: exit; exit 2 (6 chars)");
         assert_eq!(e["duration_ms"], 1500);
         // Ended once: a repeated end is a one-shot of its own, not a second end of it.
         post(
@@ -430,9 +434,52 @@ mod tests {
         let e = &ops(&bus)[1];
         let err = e["error"].as_str().unwrap();
         assert!(!err.contains(&fake), "{err}");
-        assert!(err.starts_with("401: bad credentials"), "{err}");
-        assert!(err.contains("token [redacted]"), "{err}");
+        // Control makes its own fixed form of free text (#887).
+        assert!(err.starts_with("external tool error 401 ("), "{err}");
         assert!(err.chars().count() <= MAX_ERROR + 3, "{err}");
         assert!(!err.contains('\n'));
+    }
+
+    /// #887 item 2: the host's error form passes when every part checks out; anything
+    /// else, a forged form too, is made into one here.
+    #[test]
+    fn host_errors_are_checked_forms() {
+        let s = format!("hunter{}pw", 2);
+        for (tool, error, want) in [
+            (
+                "exec_build",
+                "tool error: cc failed; exit 1; at src/a.c:3 (48 chars)".to_string(),
+                "tool error: cc failed; exit 1; at src/a.c:3 (48 chars)".to_string(),
+            ),
+            (
+                "mcp__gh__issue",
+                "external tool error 503: Service Unavailable (23 chars)".into(),
+                "external tool error 503: Service Unavailable (23 chars)".into(),
+            ),
+            (
+                "exec_build",
+                format!("tool error: password {s} (9 chars)"),
+                "tool error: tool error (40 chars)".into(),
+            ),
+            (
+                "exec_build",
+                format!("auth_key {s} in src/a.rs:3:1 (exit 2)"),
+                "tool error; exit 2; at src/a.rs:3:1 (43 chars)".into(),
+            ),
+            (
+                "mcp__gh__issue",
+                // A local form for an external tool: made again, without the place.
+                format!("tool error; at src/{s}.rs:1 (1 chars)"),
+                "external tool error: tool error (43 chars)".into(),
+            ),
+        ] {
+            let bus = EventBus::new();
+            post(
+                &bus,
+                json!({ "tool": tool, "ok": false, "error": error, "agent_id": "a" }),
+            );
+            let e = &ops(&bus)[1];
+            assert_eq!(e["error"], want.as_str(), "{error}");
+        }
     }
 }

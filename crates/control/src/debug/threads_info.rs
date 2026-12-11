@@ -8,14 +8,19 @@ use super::*;
 
 impl DebugSession {
     pub fn list_threads(&mut self) -> Result<serde_json::Value> {
-        self.list_threads_with(true)
+        self.list_threads_with(true, true)
     }
 
     /// `list_threads`; without `run_stats`, each thread's `/proc` run statistics (comm,
     /// stat, status: three file reads per thread) are left out. A stop's
     /// `thread_summary` shows none of them, and at about 2000 threads they were half
-    /// its cost (#676).
-    pub(super) fn list_threads_with(&mut self, run_stats: bool) -> Result<serde_json::Value> {
+    /// its cost (#676). Without `wait_for_lines`, `pc_location` has a line only when the
+    /// module's line table is at hand (a stop's `thread_summary`, #892).
+    pub(super) fn list_threads_with(
+        &mut self,
+        run_stats: bool,
+        wait_for_lines: bool,
+    ) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?;
         let threads = read_task_threads(pid.as_raw())?;
         let process_id = self.ir.process_node_id().unwrap_or_default();
@@ -40,7 +45,13 @@ impl DebugSession {
                     "traced": task.is_some(),
                     "held_stop": task.and_then(|t| t.held.map(|h| format!("{h:?}"))),
                     "pc": pc,
-                    "pc_location": pc.and_then(|pc| resolver.as_ref()?.label(pc)),
+                    "pc_location": pc.and_then(|pc| {
+                        let r = resolver.as_ref()?;
+                        match wait_for_lines {
+                            true => r.label(pc),
+                            false => r.label_now(pc),
+                        }
+                    }),
                     // A thread parked at its syscall-entry stop (#636) is about to make
                     // the call; any other stop inside one interrupted it.
                     "syscall": syscall_entry_of(*tid).or_else(|| regs.as_ref().ok().and_then(|r| {
