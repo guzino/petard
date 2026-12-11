@@ -732,7 +732,7 @@ Each search is kept by the binary's identity (path, inode, size, mtime, ctime, b
  "debug_dirs": ["/workspace/.debug", "/usr/lib/debug"]}
 ```
 
-`debug_source` is `inline` (its own sections), `build-id`, `debuglink` or `none`. `rejected` lists the candidates skipped (`{path, via, reason}`, e.g. `CRC32 0x1234abcd does not match the 0x9f00aa11 .gnu_debuglink records`). `note` says why a module has no DWARF and where its debug file would be read from, so the agent can ask the human to install the debug package or copy the file instead of guessing. Mapped files whose ELF could not be read are listed last with `debug_source: "none"` and the reason. Read-only.
+`debug_source` is `inline` (its own sections), `build-id`, `debuglink` or `none`. `has_types` is true only when the DWARF reads: every unit header, and every unit's abbreviations and root DIE, parse (#873); otherwise `note` says "debug info present but unreadable" with the error. That check decompresses the whole DWARF (about 110 ms for glibc's debug file), so its answer is kept per file and reused while the module file and the DWARF file it read are unchanged (inode, size, mtime, ctime) and the debug file search would find the same files. `rejected` lists the candidates skipped (`{path, via, reason}`, e.g. `CRC32 0x1234abcd does not match the 0x9f00aa11 .gnu_debuglink records`). `note` says why a module has no DWARF and where its debug file would be read from, so the agent can ask the human to install the debug package or copy the file instead of guessing. Mapped files whose ELF could not be read are listed last with `debug_source: "none"` and the reason. Read-only.
 
 ## addr_info
 
