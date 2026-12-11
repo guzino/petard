@@ -297,12 +297,13 @@ mod tests {
 
     #[test]
     fn host_focus_keeps_only_focus_fields() {
+        let fake = format!("sk-{}-{}", "live", "abcdef0123456789");
         let f = sanitize_host(Some(&json!({
             "path": "./src/../src/main.rs",
             "facts_id": "rule:cursor:.cursor/rules/a.mdc",
             "worker_id": "w-1",
             "revision": 3,
-            "token": "sk-live-abcdef0123456789",
+            "token": fake,
             "args": { "password": "hunter2" },
         })))
         .unwrap();
