@@ -18,13 +18,14 @@
 //! short plain prefix (`external_error`). Every summary and focus string is cleaned of hidden
 //! characters (`text_guard`).
 
-use crate::text_guard::{clean_text, is_hidden_char, names_secret, redact_text, token_shaped};
+use crate::text_guard::{
+    clean_text, error_form, is_hidden_char, names_secret, redact_text, token_shaped,
+};
 use serde_json::{json, Map, Value};
 
-/// The longest summary an op shows, an external MCP key in it, and an error.
+/// The longest summary an op shows, and an external MCP key in it.
 const MAX_SUMMARY: usize = 200;
 const MAX_KEY: usize = 32;
-const MAX_ERROR: usize = 200;
 /// Numbers shown for an external MCP tool: short ones only (a count, not an id or pin).
 const MAX_SHOWN_NUMBER: u64 = 9999;
 
@@ -91,84 +92,21 @@ pub(crate) fn external_summary(args: &Value) -> String {
     clean_text(&parts.join(", "), MAX_SUMMARY)
 }
 
-/// The longest plain prefix an external MCP error shows, and its most words: enough for
-/// `connection refused` or `Service Unavailable`, too few to carry a sentence with a
-/// password in it (#887).
-const MAX_EXTERNAL_PREFIX: usize = 40;
-const MAX_EXTERNAL_WORDS: usize = 3;
-
-/// Words that drop an external error's prefix besides those naming a secret: an auth
-/// scheme and short or non-English names for a password, after which a server puts the
-/// credential.
-fn external_prefix_unsafe(word: &str) -> bool {
-    names_secret(word)
-        || matches!(
-            word.to_ascii_lowercase().as_str(),
-            "basic" | "bearer" | "digest" | "pw" | "passwort" | "kennwort" | "contrasena" | "mdp"
-        )
-}
-
 /// An external MCP server's error for an op event: no free text, as its summary has
 /// none. `external tool error (N chars)`, with a leading HTTP-like status code
 /// (`^\d{3}\b`) and a plain prefix: the first words up to the first character outside
 /// `[A-Za-z ]`, at most 3 and 40 characters, none naming a secret or an auth scheme.
-/// When unsure, left out.
+/// When unsure, left out (`text_guard::error_form`).
 pub(crate) fn external_error(error: &str) -> String {
-    let n = error.chars().count();
-    let t = error.trim_start();
-    let code = t.get(..3).filter(|c| {
-        c.bytes().all(|b| b.is_ascii_digit())
-            && t[3..]
-                .chars()
-                .next()
-                .is_none_or(|c| !c.is_alphanumeric() && c != '_')
-    });
-    let rest = match code {
-        Some(_) => t[3..].trim_start_matches([':', ' ', '-']),
-        None => t,
-    };
-    // Bounded: a megabyte of letters costs what a prefix does (#887).
-    let plain: String = rest
-        .chars()
-        .take(4 * MAX_EXTERNAL_PREFIX)
-        .take_while(|c| c.is_ascii_alphabetic() || *c == ' ')
-        .collect();
-    // Whole words only: a word the cut ran into (`apikey2`) is dropped.
-    let next = rest[plain.len()..].chars().next();
-    let mut words: Vec<&str> = plain.split(' ').filter(|w| !w.is_empty()).collect();
-    if !plain.ends_with(' ') && next.is_some_and(|c| c.is_alphanumeric() || c == '_') {
-        words.pop();
-    }
-    words.truncate(MAX_EXTERNAL_WORDS);
-    let mut prefix = String::new();
-    for w in words {
-        if prefix.len() + w.len() + 1 > MAX_EXTERNAL_PREFIX {
-            break;
-        }
-        if !prefix.is_empty() {
-            prefix.push(' ');
-        }
-        prefix.push_str(w);
-    }
-    let safe = !prefix.is_empty() && !prefix.split(' ').any(external_prefix_unsafe);
-    let mut out = String::from("external tool error");
-    if let Some(c) = code {
-        out.push(' ');
-        out.push_str(c);
-    }
-    if safe {
-        out.push_str(": ");
-        out.push_str(&prefix);
-    }
-    out.push_str(&format!(" ({n} chars)"));
-    out
+    error_form(true, error)
 }
 
-/// A host-local error for an op event: the shared text redaction (control runs it again,
-/// and changes nothing), cleaned and capped. Not the argument redaction too: on prose it
-/// takes words that are no value (#887).
-pub(crate) fn redact_error(error: &str) -> String {
-    redact_text(error, MAX_ERROR)
+/// A host-local error for an op event (#887): no free text either, but the same fixed
+/// form with what is allowlisted besides the prefix: codes (`E0308`, `exit 2`,
+/// `SIGSEGV`) and the first workspace-relative `path:line:col`. Control checks the form
+/// and makes its own of anything else. The agent's tool result keeps the whole error.
+pub(crate) fn local_error(error: &str) -> String {
+    error_form(false, error)
 }
 
 /// A summary for an op event: `s` cleaned and capped, then redacted.
@@ -310,7 +248,7 @@ fn ended_body(
         "error": error.map(|e| if crate::mcp_ext::is_external(&op.tool) {
             external_error(e)
         } else {
-            redact_error(e)
+            local_error(e)
         }),
         "duration_ms": duration_ms,
         "agent_id": op.agent_id,
@@ -710,14 +648,19 @@ mod tests {
             format!("external tool error 401 ({} chars)", err.chars().count())
         );
 
-        // A host-local tool's error keeps its redacted text.
+        // A host-local tool's error is the fixed form too, with its codes and place
+        // (#887).
         let op = start("exec_build", &json!({}), Some("err-855-local".into())).await;
-        let err = format!("cc failed: password = {}", "hunter2pw");
+        let err = format!("cc failed: src/a.c:3: password = {} (exit 1)", "hunter2pw");
         op.end(&json!({}), &json!({ "ok": false }), false, Some(&err))
             .await;
         let posted = posted_by("err-855-local");
         assert_eq!(
-            posted[1]["error"], "cc failed: password = [redacted]",
+            posted[1]["error"],
+            format!(
+                "tool error: cc failed; exit 1; at src/a.c:3 ({} chars)",
+                err.chars().count()
+            ),
             "{posted:?}"
         );
     }
@@ -792,44 +735,48 @@ mod tests {
         }
     }
 
-    /// #887: host-local errors keep what is no secret, and control's second pass takes
-    /// no more words.
+    /// #887 item 2: a host-local error is a fixed form of allowlisted parts (codes, a
+    /// workspace-relative place, a short plain prefix), which control keeps as it is.
     #[test]
-    fn host_local_errors_keep_their_detail() {
+    fn host_local_errors_are_a_fixed_form() {
         let s = format!("hunter{}pw", 2);
         for (input, want) in [
             (
                 "src/lexer/token.rs:12:5: error[E0308]: mismatched types".to_string(),
-                "src/lexer/token.rs:12:5: error[E0308]: mismatched types".to_string(),
+                "tool error; E0308; at src/lexer/token.rs:12:5".to_string(),
             ),
             (
                 "thread 'main' panicked at src/key.rs:41:9: unexpected token '}' at line 3".into(),
-                "thread 'main' panicked at src/key.rs:41:9: unexpected token '}' at line 3".into(),
+                "tool error: thread; at src/key.rs:41:9".into(),
             ),
             (
                 "test session_id_roundtrip ... FAILED; 3 tests pass, 0 fail".into(),
-                "test session_id_roundtrip ... FAILED; 3 tests pass, 0 fail".into(),
+                "tool error: test".into(),
             ),
             (
                 format!("auth failed: password {s} for user bob"),
-                "auth failed: password [redacted] for user bob".into(),
+                "tool error".into(),
             ),
+            (
+                format!("invalid api_token {s} for org"),
+                "tool error: invalid".into(),
+            ),
+            (format!("GITHUB_TOKEN {s}"), "tool error".into()),
+            (format!("the key is {s}"), "tool error".into()),
+            (format!("secrets/db-password: {s}"), "tool error".into()),
         ] {
-            let host = redact_error(&input);
+            let host = local_error(&input);
+            let want = format!("{want} ({} chars)", input.chars().count());
             assert_eq!(host, want, "{input}");
-            assert_eq!(crate::text_guard::redact_text(&host, 200), want, "{input}");
+            assert_eq!(crate::text_guard::checked_error_form(false, &host), want);
         }
-        // Cut before it is redacted: a megabyte costs what 800 characters do.
         let big = format!("{} password {s}", "error ".repeat(200_000));
-        let out = redact_error(&big);
-        assert!(
-            out.chars().count() <= MAX_ERROR + 3 && !out.contains(&s),
-            "{out}"
-        );
+        let out = local_error(&big);
+        assert!(out.len() < 80 && !out.contains(&s), "{out}");
     }
 
-    /// The tester's table for host-local errors (#855 re-test): `redact_error`, then
-    /// control's second pass, keeps no value.
+    /// The tester's tables for host-local errors (#855 and #887 re-tests): the host's
+    /// form, then control's check, keeps no value.
     #[test]
     fn host_local_errors_lose_common_secret_shapes() {
         let s = format!("hunter{}pw", 2);
@@ -865,11 +812,23 @@ mod tests {
                 s.clone(),
             ),
             (format!("GET /cb?code=x&access_token={s} failed"), s.clone()),
+            (format!("invalid api_token {s} for org"), s.clone()),
+            (format!("GITHUB_TOKEN {s}"), s.clone()),
+            (format!("refresh_token {s}"), s.clone()),
+            (format!("X-Auth-Token {s}"), s.clone()),
+            (format!("token '{s}' expired"), s.clone()),
+            (format!("bad token \"{s}\""), s.clone()),
+            (format!("using token {s} for auth"), s.clone()),
+            (format!("the key is {s}"), s.clone()),
+            (format!("auth_key {s}"), s.clone()),
+            (format!("secrets/db-password: {s}"), s.clone()),
+            (format!("/etc/secret {s}"), s.clone()),
+            (format!("build failed in src/{long}.rs:3:1"), long.clone()),
         ];
         for (input, secret) in cases {
-            let out = redact_error(&input);
+            let out = local_error(&input);
             assert!(!out.contains(&secret), "{input:?} -> {out:?}");
-            let out = crate::text_guard::redact_text(&out, 200);
+            let out = crate::text_guard::checked_error_form(false, &out);
             assert!(!out.contains(&secret), "{input:?} -> {out:?}");
         }
     }
@@ -1050,5 +1009,27 @@ mod tests {
             ),
             "command=cargo test -p petard-host"
         );
+    }
+
+    /// #887 re-test blocker: terminal summaries with a compound or upper-case weak key.
+    #[test]
+    fn terminal_summaries_hide_weak_word_keys_values() {
+        let s = format!("hunter{}pw", 2);
+        for cmd in [
+            format!("curl -H 'X-Auth-Token {s}' https://x"),
+            format!("gh api -H 'Authorization: token {s}' /user"),
+            format!("export GITHUB_TOKEN {s}"),
+            format!("vault login -method=token token {s}"),
+            format!("mysql -uroot -p{s} db"),
+            format!("psql 'host=db user=bob password={s}'"),
+        ] {
+            let args = json!({ "command": cmd });
+            for out in [
+                summary("terminal", &args),
+                crate::turn::host_local_args_summary("terminal", &args),
+            ] {
+                assert!(!out.contains(&s), "{cmd} -> {out}");
+            }
+        }
     }
 }

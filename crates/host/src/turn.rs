@@ -5717,7 +5717,7 @@ async fn emit_host_op_as(
         "tool": tool,
         "args_summary": crate::host_ops::clean_summary(args_summary),
         "ok": ok,
-        "error": error.map(crate::host_ops::redact_error),
+        "error": error.map(crate::host_ops::local_error),
         "duration_ms": duration_ms,
     });
     if let Some(a) = agent_id {

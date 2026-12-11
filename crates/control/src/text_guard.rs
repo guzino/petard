@@ -57,12 +57,105 @@ const STRONG_SECRET_WORDS: &[&str] = &[
 
 /// Words that name a secret only as the last part of a key (`X-Api-Key`, `db_pass`,
 /// `access_token`; `token` also ends one: `accessToken`), never inside an identifier
-/// (`tokenizer`, `max_tokens`, `session_id_roundtrip`). Alone in prose (`unexpected
-/// token`, `duplicate key value`) they take a value only with a separator after them
-/// (`token: x`, `key = x`).
+/// (`tokenizer`, `max_tokens`, `session_id_roundtrip`). The last part of a compound key
+/// (`api_token`, `X-Auth-Token`, `GITHUB_TOKEN`, `accessToken`) or one in quotes
+/// (`"token"`) is a key like a strong word. A bare word in prose (`unexpected token`,
+/// `duplicate key value`) takes the next word as its value unless that word is prose
+/// too ([`PROSE_WORDS`]), or a separator follows (`token: x`, `key = x`) (#887).
 const WEAK_SECRET_WORDS: &[&str] = &[
-    "token", "pass", "pwd", "key", "auth", "bearer", "session", "otp", "pin",
+    "token",
+    "pass",
+    "pwd",
+    "key",
+    "auth",
+    "bearer",
+    "session",
+    "sessionid",
+    "otp",
+    "pin",
 ];
+
+/// Words that, right after a bare weak secret word, are prose and not its value:
+/// `duplicate key value`, `key not found`, `the pin count is 3`, `token expired`. Any
+/// other word there is taken as the value (`token hunter2`, `the key is hunter2`).
+const PROSE_WORDS: &[&str] = &[
+    "a",
+    "accepted",
+    "already",
+    "an",
+    "and",
+    "are",
+    "as",
+    "at",
+    "be",
+    "been",
+    "but",
+    "by",
+    "can",
+    "cannot",
+    "code",
+    "column",
+    "count",
+    "denied",
+    "does",
+    "error",
+    "errors",
+    "exists",
+    "expected",
+    "expired",
+    "failed",
+    "field",
+    "file",
+    "for",
+    "found",
+    "from",
+    "has",
+    "have",
+    "if",
+    "in",
+    "into",
+    "invalid",
+    "length",
+    "limit",
+    "line",
+    "missing",
+    "must",
+    "name",
+    "no",
+    "none",
+    "not",
+    "null",
+    "of",
+    "on",
+    "or",
+    "passed",
+    "path",
+    "permission",
+    "refused",
+    "rejected",
+    "required",
+    "should",
+    "size",
+    "such",
+    "that",
+    "the",
+    "then",
+    "to",
+    "too",
+    "type",
+    "unknown",
+    "value",
+    "values",
+    "was",
+    "were",
+    "when",
+    "with",
+    "without",
+];
+
+fn is_prose_word(w: &str) -> bool {
+    PROSE_WORDS.contains(&key_form(w).as_str())
+}
 
 /// A character that reads as an ASCII letter or sign, as that one: full-width ASCII
 /// (`\u{FF50}` is `p`) and the Cyrillic and Greek letters that look Latin
@@ -121,6 +214,41 @@ fn is_secret_key(word: &str) -> bool {
     WEAK_SECRET_WORDS.contains(&last) || STRONG_SECRET_WORDS.contains(&last)
 }
 
+/// A key naming a secret whose value is the next word whatever it is: a strong word, or
+/// a weak one ending a compound (`api_token`, `X-Auth-Token`, `GITHUB_TOKEN`,
+/// `accessToken`). A bare weak word (`token`, `Key`, `TOKEN`) is not (#887).
+fn names_secret_firmly(part: &str) -> bool {
+    if names_strong_secret(part) {
+        return true;
+    }
+    if !names_secret(part) {
+        return false;
+    }
+    let t: String = part
+        .chars()
+        .map(fold_confusable)
+        .collect::<String>()
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_string();
+    let joined = t.contains(['-', '_', '.']);
+    let camel = t
+        .chars()
+        .zip(t.chars().skip(1))
+        .any(|(a, b)| a.is_lowercase() && b.is_uppercase());
+    joined || camel
+}
+
+/// A path-like part (`secrets/db-password`, `/etc/secret`, `secret.txt`) with a secret
+/// word in a component or a file's stem: still a key (#887).
+fn path_names_secret(part: &str) -> bool {
+    part.split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .any(|seg| {
+            let stem = seg.rsplit_once('.').map_or(seg, |(s, _)| s);
+            names_secret(seg) || names_secret(stem)
+        })
+}
+
 /// A part of a `a:b` or `a=b` word that is a path or a file name, never a key:
 /// `src/lexer/token.rs` in `src/lexer/token.rs:12:5`, `auth.example.com` in
 /// `auth.example.com:443`. An extension that is itself a secret word (`db.pass`) keeps
@@ -139,9 +267,21 @@ fn is_path_like(part: &str) -> bool {
         && !is_secret_key(ext)
 }
 
-/// A part of a `key=value` word that is a key naming a secret.
+/// A part of a `key=value` word that is a key naming a secret. A path or file name is
+/// one only with a secret word in it (#887).
 fn secret_key_part(part: &str) -> bool {
-    !is_path_like(part) && names_secret(part)
+    if is_path_like(part) {
+        path_names_secret(part)
+    } else {
+        names_secret(part)
+    }
+}
+
+/// A source location's numbers after a path (`token.rs:12:5`): no value.
+fn is_location_tail(parts: &[&str]) -> bool {
+    parts
+        .iter()
+        .all(|p| p.is_empty() || p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// A run that reads as a key or token rather than a word: 20+ characters of base64,
@@ -250,10 +390,17 @@ struct WordState {
     /// The word before named a secret: this one is its value (separators, an auth
     /// scheme and `is` between them pass).
     value_next: bool,
-    /// The word before was a weak secret word alone (`key`, `token`): a separator next
-    /// makes the word after it a value (`key = x`, `"key": "x"`), and so does a
-    /// `k=v` next (`pass word=x`); anything else does not (`duplicate key value`).
+    /// That key was glued to `=` (`PGPASSWORD=`): a one-word value, so a placeholder
+    /// there (`PGPASSWORD=[redacted]`) ends it.
+    eq_slot: bool,
+    /// The word before was a bare weak secret word (`key`, `token`) or a value an earlier
+    /// pass took (`[redacted]`): the next word is the value unless it is prose
+    /// (`duplicate key value`); a separator next makes the word after it the value
+    /// (`key = x`), and so does a `k=v` next (`pass word=x`). `,` `;` `&` `?` end it.
     weak_key: bool,
+    /// The quote that opened a value right after a bare weak word (`token 'x'`): its
+    /// close with no word in between (`token '}' at`) ends the slot.
+    slot_quote: Option<char>,
     /// Inside brackets that opened right after a key (`"secret": {"value": "x"}`): every
     /// word is the value, down to the matching close.
     depth: usize,
@@ -261,8 +408,9 @@ struct WordState {
 
 /// One word of free text, redacted. A `key=value` or `key:value` (also `a=key=value`,
 /// also percent-encoded) whose key names a secret keeps the key; a token-shaped run or
-/// a JWT-shaped one (three dot-joined runs of 8+) is gone.
-fn redact_word(w: &str, st: &mut WordState) -> String {
+/// a JWT-shaped one (three dot-joined runs of 8+) is gone. `quoted`: the word stands in
+/// quotes (`"token"`), where a weak word is a key.
+fn redact_word(w: &str, st: &mut WordState, quoted: bool) -> String {
     if st.depth > 0 {
         return if is_separator(w) {
             w.to_string()
@@ -284,7 +432,10 @@ fn redact_word(w: &str, st: &mut WordState) -> String {
         return format!("{}={REDACTED}", parts[0]);
     }
     if let Some(i) = parts.iter().position(|p| secret_key_part(p)) {
-        if parts[i + 1..].iter().any(|p| !p.is_empty()) {
+        let rest = &parts[i + 1..];
+        // `secret_scanner.rs:10:3` is a place, not a key and its value.
+        let location = is_path_like(parts[i]) && is_location_tail(rest);
+        if !location && rest.iter().any(|p| !p.is_empty()) {
             st.value_next = false;
             return format!("{}={REDACTED}", parts[..=i].join("="));
         }
@@ -295,20 +446,42 @@ fn redact_word(w: &str, st: &mut WordState) -> String {
         }
         // A key right after a key (`"api key","key":"x"`): its value is next.
         st.value_next = is_secret_key(&d);
+        st.eq_slot = false;
         return REDACTED.into();
+    }
+    let glued = parts.len() > 1 && parts.last().is_some_and(|p| p.is_empty());
+    if weak_key {
+        if matches!(key_form(w).as_str(), "is" | "was") {
+            st.weak_key = true;
+            return w.to_string();
+        }
+        if !is_prose_word(w) && (is_auth_scheme_after_key(w) || glued) {
+            // `auth token x`, `pass word= x`: a key, its value next.
+            st.value_next = true;
+            st.eq_slot = glued && d.ends_with('=');
+            return w.to_string();
+        }
+        if !is_prose_word(w) {
+            st.value_next = is_secret_key(&d);
+            return REDACTED.into();
+        }
     }
     let last = parts.iter().rev().find(|p| !p.is_empty());
     if last.is_some_and(|p| secret_key_part(p)) || is_auth_scheme(w) {
         // Glued to a separator (`token:`), a flag (`--token`), a strong word
-        // (`password`) or an auth scheme: the next word is the value. A weak word alone
-        // waits for a separator.
-        let glued = parts.len() > 1 && parts.last().is_some_and(|p| p.is_empty());
-        if glued
-            || w.starts_with('-')
-            || is_auth_scheme(w)
-            || last.is_some_and(|p| names_strong_secret(p))
+        // (`password`), a compound or quoted weak one (`api_token`, `"token"`) or an
+        // auth scheme: the next word is the value. A bare weak word or a path takes it
+        // unless it is prose.
+        let path = last.is_some_and(|p| is_path_like(p));
+        if !path
+            && (glued
+                || w.starts_with('-')
+                || is_auth_scheme(w)
+                || quoted
+                || last.is_some_and(|p| names_secret_firmly(p)))
         {
             st.value_next = true;
+            st.eq_slot = glued && d.ends_with('=');
         } else {
             st.weak_key = true;
         }
@@ -320,15 +493,17 @@ fn redact_word(w: &str, st: &mut WordState) -> String {
     w.to_string()
 }
 
-/// `s` cut to at most `n` characters, back to the last whitespace when cut, so a word
-/// (a token) is never cut in two. `redact_text` and the host's redaction cut what they
-/// are given to a few times what they show (#887).
+/// `s` cut to at most `n` characters, back to the last whitespace or word end (a
+/// bracket, quote or `,&?;<>`) when cut, so a word (a token) is never cut in two, in
+/// prose or minified JSON. `redact_text` and the host's redaction cut what they are
+/// given to a few times what they show (#887).
 pub fn cut_input(s: &str, n: usize) -> &str {
     match s.char_indices().nth(n) {
         None => s,
         Some((end, _)) => {
             let head = &s[..end];
-            head.rfind(char::is_whitespace).map_or(head, |i| &head[..i])
+            head.rfind(|c: char| c.is_whitespace() || WORD_ENDS.contains(c))
+                .map_or(head, |i| &head[..i])
         }
     }
 }
@@ -350,18 +525,24 @@ pub fn redact_text(s: &str, max: usize) -> String {
     let mut out = String::with_capacity(flat.len());
     let mut word = String::new();
     let mut st = WordState::default();
+    // The character before the current word, and before the current one.
+    let mut word_open: Option<char> = None;
+    let mut prev: Option<char> = None;
     for (i, c) in flat.char_indices() {
         if c.is_whitespace() || WORD_ENDS.contains(c) {
+            let had_word = !word.is_empty();
             if word == "redacted" && out.ends_with('[') && c == ']' {
-                // `[redacted]` from an earlier pass: that was the value, so a second
-                // pass changes nothing (#887).
+                // `[redacted]` from an earlier pass: that was the value. A second pass
+                // changes nothing, but the slot stays open past it for a word that is no
+                // prose (`password [redacted] hunter2`), unless the key was `k=` (#887).
                 out.push_str(&word);
-                if st.depth == 0 {
-                    st = WordState::default();
+                if st.depth == 0 && std::mem::take(&mut st.value_next) {
+                    st.weak_key = !std::mem::take(&mut st.eq_slot);
                 }
                 word.clear();
-            } else if !word.is_empty() {
-                out.push_str(&redact_word(&word, &mut st));
+            } else if had_word {
+                let quoted = matches!(c, '"' | '\'' | '`') && word_open == Some(c);
+                out.push_str(&redact_word(&word, &mut st, quoted));
                 word.clear();
             }
             let placeholder = flat[i..].starts_with("[redacted]");
@@ -372,26 +553,295 @@ pub fn redact_text(s: &str, max: usize) -> String {
                     st.value_next = false;
                     st.depth = 1;
                 }
-                // A closing bracket ends what a key before it named (`token '}' at`).
-                // Not `>`: it is the arrow of `otp => x` as often as a bracket.
-                '}' | ']' | ')' => {
-                    if st.depth > 1 {
-                        st.depth -= 1;
-                    } else {
+                // A closing bracket ends a bracketed value. Outside one it ends nothing:
+                // `password ) x` still has its value next.
+                '}' | ']' | ')' if st.depth > 0 => {
+                    st.depth -= 1;
+                    if st.depth == 0 {
                         st = WordState::default();
                     }
                 }
+                '"' | '\'' | '`' if st.depth == 0 => {
+                    let opening = !had_word
+                        && prev.is_none_or(|p| p.is_whitespace() || "=:,;([{<".contains(p));
+                    if opening && st.weak_key {
+                        // `token 'x'`: the quoted word is the value.
+                        st.weak_key = false;
+                        st.value_next = true;
+                        st.slot_quote = Some(c);
+                    } else if !opening && st.slot_quote == Some(c) {
+                        // `token '}' at`: an empty value, nothing taken.
+                        st.slot_quote = None;
+                        st.value_next = false;
+                    } else if !opening {
+                        // `'Bearer [redacted]' https://x`: the quoted value is closed.
+                        st.weak_key = false;
+                    }
+                }
+                ',' | ';' | '&' | '?' => st.weak_key = false,
                 _ => {}
             }
             out.push(c);
+            word_open = Some(c);
         } else {
             word.push(c);
         }
+        prev = Some(c);
     }
     if !word.is_empty() {
-        out.push_str(&redact_word(&word, &mut st));
+        out.push_str(&redact_word(&word, &mut st, false));
     }
     clean_text(&out, max)
+}
+
+/// The longest plain prefix an error form shows, and its most words: enough for
+/// `connection refused` or `Service Unavailable`, too few to carry a sentence with a
+/// password in it (#887).
+const MAX_ERROR_PREFIX: usize = 40;
+const MAX_ERROR_WORDS: usize = 3;
+/// How far into an error its codes and location are looked for.
+const ERROR_SCAN: usize = 1024;
+/// The longest location an error form shows.
+const MAX_LOCATION: usize = 120;
+
+/// Signal names an error form shows.
+const SIGNALS: &[&str] = &[
+    "SIGABRT", "SIGALRM", "SIGBUS", "SIGFPE", "SIGHUP", "SIGILL", "SIGINT", "SIGKILL", "SIGPIPE",
+    "SIGQUIT", "SIGSEGV", "SIGSYS", "SIGTERM", "SIGTRAP", "SIGUSR1", "SIGUSR2", "SIGXCPU",
+    "SIGXFSZ",
+];
+
+/// Words that drop an error form's prefix besides those naming a secret: an auth scheme
+/// and short or non-English names for a password, after which a server puts the
+/// credential.
+pub fn prefix_word_unsafe(word: &str) -> bool {
+    names_secret(word)
+        || matches!(
+            word.to_ascii_lowercase().as_str(),
+            "basic" | "bearer" | "digest" | "pw" | "passwort" | "kennwort" | "contrasena" | "mdp"
+        )
+}
+
+/// The first words of `rest` up to the first character outside `[A-Za-z ]`, whole words
+/// only, at most 3 and 40 characters, none naming a secret or an auth scheme; `None`
+/// when unsure.
+fn plain_prefix(rest: &str) -> Option<String> {
+    // Bounded: a megabyte of letters costs what a prefix does (#887).
+    let plain: String = rest
+        .chars()
+        .take(4 * MAX_ERROR_PREFIX)
+        .take_while(|c| c.is_ascii_alphabetic() || *c == ' ')
+        .collect();
+    // Whole words only: a word the cut ran into (`apikey2`) or a part of a name
+    // (`src` of `src/lib.rs`, `main` of `main.c`) is dropped.
+    let next = rest[plain.len()..].chars().next();
+    let mut words: Vec<&str> = plain.split(' ').filter(|w| !w.is_empty()).collect();
+    if !plain.ends_with(' ')
+        && next.is_some_and(|c| !c.is_whitespace() && !":,;!?)]}'\"".contains(c))
+    {
+        words.pop();
+    }
+    words.truncate(MAX_ERROR_WORDS);
+    let mut prefix = String::new();
+    for w in words {
+        if prefix.len() + w.len() + 1 > MAX_ERROR_PREFIX {
+            break;
+        }
+        if !prefix.is_empty() {
+            prefix.push(' ');
+        }
+        prefix.push_str(w);
+    }
+    (!prefix.is_empty() && !prefix.split(' ').any(prefix_word_unsafe)).then_some(prefix)
+}
+
+/// A leading HTTP-like status code (`^\d{3}\b`) and the text after it.
+fn status_code(error: &str) -> (Option<&str>, &str) {
+    let t = error.trim_start();
+    let code = t.get(..3).filter(|c| {
+        c.bytes().all(|b| b.is_ascii_digit())
+            && t[3..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+    });
+    match code {
+        Some(c) => (Some(c), t[3..].trim_start_matches([':', ' ', '-'])),
+        None => (None, t),
+    }
+}
+
+/// A code an error form shows: `E` and four digits (`E0308`), `exit N` (N up to three
+/// digits) or a signal name.
+fn is_error_code(item: &str) -> bool {
+    let b = item.as_bytes();
+    (b.len() == 5 && b[0] == b'E' && b[1..].iter().all(u8::is_ascii_digit))
+        || item
+            .strip_prefix("exit ")
+            .is_some_and(|n| (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+        || SIGNALS.contains(&item)
+}
+
+/// The codes in an error's first characters: `E0308` (in `error[E0308]`), `exit 2`
+/// (also `exit code 2`, `exit status: 2`), `SIGSEGV`; each once, at most three.
+fn error_codes(error: &str) -> Vec<String> {
+    let head: String = error.chars().take(ERROR_SCAN).collect();
+    let words: Vec<&str> = head
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut codes: Vec<String> = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        let code = if w.eq_ignore_ascii_case("exit") {
+            words[i + 1..]
+                .iter()
+                .take(2)
+                .find(|n| n.bytes().all(|b| b.is_ascii_digit()))
+                .filter(|_| {
+                    words.get(i + 1).is_some_and(|n| {
+                        n.bytes().all(|b| b.is_ascii_digit())
+                            || matches!(n.to_ascii_lowercase().as_str(), "code" | "status")
+                    })
+                })
+                .map(|n| format!("exit {n}"))
+        } else {
+            Some(w.to_string())
+        };
+        if let Some(c) = code.filter(|c| is_error_code(c)) {
+            if !codes.contains(&c) {
+                codes.push(c);
+            }
+        }
+        if codes.len() == 3 {
+            break;
+        }
+    }
+    codes
+}
+
+/// `path:line` or `path:line:col` with a workspace-relative path of plain characters
+/// that redaction leaves as it is.
+fn is_location(loc: &str) -> bool {
+    let mut parts = loc.split(':');
+    let path = parts.next().unwrap_or("");
+    let nums: Vec<&str> = parts.collect();
+    loc.len() <= MAX_LOCATION
+        && (1..=2).contains(&nums.len())
+        && nums
+            .iter()
+            .all(|n| (1..=7).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+        && path.contains(['.', '/'])
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-'))
+        && !path.split(['/', '.']).any(token_shaped)
+        && workspace_relative(path).as_deref() == Some(path)
+        && redact_text(path, MAX_LOCATION) == path
+}
+
+/// The first source location in an error's first characters (`src/lib.rs:12:5`).
+fn error_location(error: &str) -> Option<String> {
+    let head: String = error.chars().take(ERROR_SCAN).collect();
+    head.split(|c: char| c.is_whitespace() || WORD_ENDS.contains(c))
+        .map(|w| w.trim_end_matches(':'))
+        .find(|w| is_location(w))
+        .map(str::to_string)
+}
+
+/// An error for an op event, with no free text (#887): `tool error` (`external tool
+/// error` for an external MCP server's), a leading status code, a plain prefix of at
+/// most 3 words, then for a host-local one the codes (`E0308`, `exit 2`, `SIGSEGV`)
+/// and the first workspace-relative location, and the error's length:
+/// `tool error: cannot build; E0308; at src/lib.rs:12:5 (812 chars)`. The agent's tool
+/// result keeps the whole error; the op event shows only this.
+pub fn error_form(external: bool, error: &str) -> String {
+    let n = error.chars().count();
+    let (code, rest) = status_code(error);
+    let mut out = String::from(if external {
+        "external tool error"
+    } else {
+        "tool error"
+    });
+    if let Some(c) = code {
+        out.push(' ');
+        out.push_str(c);
+    }
+    if let Some(p) = plain_prefix(rest) {
+        out.push_str(": ");
+        out.push_str(&p);
+    }
+    if !external {
+        for c in error_codes(rest) {
+            out.push_str("; ");
+            out.push_str(&c);
+        }
+        if let Some(l) = error_location(rest) {
+            out.push_str("; at ");
+            out.push_str(&l);
+        }
+    }
+    out.push_str(&format!(" ({n} chars)"));
+    out
+}
+
+/// Is `s` an error form as [`error_form`] makes one, every part allowlisted? Control
+/// keeps such a form from the host and makes one of anything else, so it trusts the
+/// host's text no more than an agent's.
+pub fn is_error_form(s: &str) -> bool {
+    let Some((body, len)) = s.rsplit_once(" (") else {
+        return false;
+    };
+    let Some(len) = len.strip_suffix(" chars)") else {
+        return false;
+    };
+    if len.is_empty() || len.len() > 12 || !len.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut items = body.split("; ");
+    let head = items.next().unwrap_or("");
+    let external = head.starts_with("external ");
+    let Some(head) = head
+        .strip_prefix("external tool error")
+        .or_else(|| head.strip_prefix("tool error"))
+    else {
+        return false;
+    };
+    let (code, prefix) = match head.split_once(": ") {
+        Some((c, p)) => (c, Some(p)),
+        None => (head, None),
+    };
+    let code_ok = code.is_empty()
+        || code
+            .strip_prefix(' ')
+            .is_some_and(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_digit()));
+    let prefix_ok = prefix.is_none_or(|p| {
+        let words: Vec<&str> = p.split(' ').collect();
+        p.len() <= MAX_ERROR_PREFIX
+            && (1..=MAX_ERROR_WORDS).contains(&words.len())
+            && words.iter().all(|w| {
+                !w.is_empty()
+                    && w.bytes().all(|b| b.is_ascii_alphabetic())
+                    && !prefix_word_unsafe(w)
+            })
+    });
+    let rest: Vec<&str> = items.collect();
+    let items_ok = (!external || rest.is_empty())
+        && rest.len() <= 4
+        && rest
+            .iter()
+            .all(|i| is_error_code(i) || i.strip_prefix("at ").is_some_and(is_location));
+    code_ok && prefix_ok && items_ok
+}
+
+/// An op event's error as control shows it: the host's [`error_form`] when it is one,
+/// of the right kind, else one made of the text (`external` for an external MCP
+/// tool's: no codes or locations).
+pub fn checked_error_form(external: bool, error: &str) -> String {
+    if is_error_form(error) && error.starts_with("external ") == external {
+        error.to_string()
+    } else {
+        error_form(external, error)
+    }
 }
 
 /// A workspace-relative path, or `None` for one that is absolute, home-relative or
@@ -688,5 +1138,235 @@ mod tests {
         assert!(at_cut.chars().count() > 800);
         let out = redact_text(&at_cut, 200);
         assert!(!out.contains(&gh[..6]), "{out}");
+    }
+
+    /// #887 re-test blocker: compound keys ending in a weak word, upper-case ones and
+    /// weak words beside quotes take their value, as on main; so does a bare weak word
+    /// before a word that is no prose.
+    #[test]
+    fn weak_words_in_keys_and_quotes_take_their_value() {
+        let s = format!("hunter{}pw", 2);
+        for input in [
+            format!("invalid api_token {s} for org"),
+            format!("GITHUB_TOKEN {s}"),
+            format!("refresh_token {s}"),
+            format!("X-Auth-Token {s}"),
+            format!("x-auth-token {s}"),
+            format!("token '{s}' expired"),
+            format!("bad token \"{s}\""),
+            format!("using token {s} for auth"),
+            format!("the key is {s}"),
+            format!("auth_key {s}"),
+            format!("auth_key: {s}"),
+            format!("session_key {s}"),
+            format!("api_token {s}"),
+            format!("accessToken {s}"),
+            format!("sessionid {s}"),
+            format!("TOKEN {s}"),
+            format!("token {s}"),
+            format!("Token {s} expired"),
+            format!("token is {s}"),
+            format!("token was {s}"),
+            format!("pass {s}"),
+            format!("pin {s}"),
+            format!("otp {s}"),
+            format!("key {s}"),
+            format!("session {s}"),
+            format!("api key {s}"),
+            format!("{{'token': '{s}'}}"),
+            format!("curl -H 'X-Auth-Token {s}' https://x"),
+            format!("export GITHUB_TOKEN {s}"),
+        ] {
+            let out = redact_text(&input, 200);
+            assert!(!out.contains(&s), "{input:?} -> {out:?}");
+            let twice = redact_text(&out, 200);
+            assert!(!twice.contains(&s), "{input:?} -> {twice:?}");
+        }
+        // The key stays readable.
+        assert_eq!(
+            redact_text(&format!("invalid api_token {s} for org"), 200),
+            "invalid api_token [redacted] for org"
+        );
+        assert_eq!(
+            redact_text(&format!("token '{s}' expired"), 200),
+            "token '[redacted]' expired"
+        );
+        assert_eq!(
+            redact_text(&format!("the key is {s}"), 200),
+            "the key is [redacted]"
+        );
+    }
+
+    /// #887 re-test: a path with a secret word in it is still a key; a closing bracket
+    /// or a placeholder does not close a value still to come.
+    #[test]
+    fn paths_brackets_and_placeholders_keep_the_value_slot() {
+        let s = format!("hunter{}pw", 2);
+        for input in [
+            format!("secrets/db-password: {s}"),
+            format!("/etc/secret {s}"),
+            format!("secret.txt={s}"),
+            format!("config/app.yaml: password: {s}"),
+            format!("password ) {s}"),
+            format!("password}} {s}"),
+            format!("token}} {s}"),
+            format!("secret ] {s}"),
+            format!("{{\"password\":}} {s}"),
+            format!("password ({s})"),
+            format!("password: [{s}]"),
+            format!("password [redacted] {s}"),
+            format!("Authorization: [redacted] {s}"),
+            format!("password: [redacted], token: {s}"),
+        ] {
+            let out = redact_text(&input, 200);
+            assert!(!out.contains(&s), "{input:?} -> {out:?}");
+        }
+        assert_eq!(
+            redact_text(&format!("secrets/db-password: {s}"), 200),
+            "secrets/db-password: [redacted]"
+        );
+        assert_eq!(
+            redact_text(&format!("secret.txt={s}"), 200),
+            "secret.txt=[redacted]"
+        );
+        // A path with no secret word, or a source location, is no key.
+        for text in [
+            "src/lexer/token.rs:12:5: error[E0308]: mismatched types",
+            "secret_scanner.rs:10:3: warning unused",
+            "credentials.json:3:1: unexpected end of JSON",
+            "cannot open /etc/secret: permission denied",
+            "/run/secrets/db_password: no such file",
+            "cannot open src/app.rs here",
+        ] {
+            assert_eq!(redact_text(text, 200), text);
+        }
+        // A placeholder from an earlier pass, then prose, stays as it was.
+        for text in [
+            "password [redacted] for user bob",
+            "Authorization: Bearer [redacted] then retry",
+            "PGPASSWORD=[redacted] psql -h db",
+            "curl -H 'Authorization: Bearer [redacted]' https://h.example/x",
+        ] {
+            assert_eq!(redact_text(text, 200), text);
+        }
+    }
+
+    /// #887 re-test: no token prefix shows at the cut, in prose or in minified JSON.
+    #[test]
+    fn the_cut_drops_a_partial_word_in_minified_json() {
+        let gh = format!("gh{}_{}", "p", "aBcD1234".repeat(5));
+        assert_eq!(cut_input("{\"a\":\"bcdef\"}", 8), "{\"a\":");
+        assert_eq!(cut_input("a,bcdef", 4), "a");
+        for straddle in [5usize, 12, 18, 19, 25] {
+            let filler = "x".repeat(800 - 10 - straddle);
+            let s = format!("{{\"a\":\"{filler}\"{gh}\"}}");
+            let out = redact_text(&s, 200);
+            assert!(
+                !(6..gh.len()).any(|k| out.contains(&gh[..k])),
+                "{straddle}: {out}"
+            );
+        }
+    }
+
+    /// #887 item 2: an error as op events show it: a fixed form of allowlisted parts.
+    #[test]
+    fn error_form_shows_only_allowlisted_parts() {
+        let s = format!("hunter{}pw", 2);
+        let gh = format!("gh{}_{}", "p", "aBcD1234".repeat(5));
+        let n = |e: &str| e.chars().count();
+        for (input, want) in [
+            (
+                "src/lexer/token.rs:12:5: error[E0308]: mismatched types".to_string(),
+                "tool error; E0308; at src/lexer/token.rs:12:5".to_string(),
+            ),
+            (
+                "thread 'main' panicked at src/key.rs:41:9: unexpected token".into(),
+                "tool error: thread; at src/key.rs:41:9".into(),
+            ),
+            (
+                "error: process didn't exit successfully (exit status: 101)".into(),
+                "tool error: error; exit 101".into(),
+            ),
+            (
+                "killed by signal SIGSEGV (core dumped)".into(),
+                "tool error: killed by signal; SIGSEGV".into(),
+            ),
+            (
+                "make: exit 2 in build/x.c:3".into(),
+                "tool error: make; exit 2; at build/x.c:3".into(),
+            ),
+            (
+                format!("auth failed: password {s} for user bob"),
+                "tool error".into(),
+            ),
+            (
+                format!("cannot read /home/u/x.rs:1:2 with {s}"),
+                "tool error: cannot read".into(),
+            ),
+            (
+                format!("bad file ../x.rs:1:2 {s}"),
+                "tool error: bad file".into(),
+            ),
+            (
+                format!("bad file src/{gh}.rs:1:2"),
+                "tool error: bad file".into(),
+            ),
+            (format!("404: token {gh}"), "tool error 404".into()),
+            ("".into(), "tool error".into()),
+        ] {
+            let out = error_form(false, &input);
+            assert_eq!(out, format!("{want} ({} chars)", n(&input)), "{input:?}");
+            assert!(!out.contains(&s) && !out.contains(&gh), "{out}");
+            assert!(is_error_form(&out), "{out}");
+            assert_eq!(checked_error_form(false, &out), out);
+        }
+        // An external server's: no codes or locations.
+        let e = "500 src/x.rs:1:1 E0001";
+        assert_eq!(
+            error_form(true, e),
+            format!("external tool error 500 ({} chars)", n(e))
+        );
+        // Bounded: a megabyte costs a scan of its start.
+        let big = format!("{} password {s}", "error ".repeat(200_000));
+        let out = error_form(false, &big);
+        assert!(out.len() < 80 && !out.contains(&s), "{out}");
+    }
+
+    /// #887 item 2: control keeps only a form that checks out, and makes its own of
+    /// anything else, so a host's text is trusted no more than an agent's.
+    #[test]
+    fn a_forged_error_form_is_made_again() {
+        let s = format!("hunter{}pw", 2);
+        for forged in [
+            format!("tool error: password {s} (3 chars)"),
+            "tool error: a b c d (3 chars)".to_string(),
+            format!("tool error; at /etc/{s}:1 (3 chars)"),
+            format!("tool error; at ../{s}.rs:1 (3 chars)"),
+            format!("tool error; {s} (3 chars)"),
+            "tool error; E12345 (3 chars)".to_string(),
+            "tool error; exit 1234 (3 chars)".to_string(),
+            "tool error 12x (3 chars)".to_string(),
+            format!("tool error (3 chars) {s}"),
+            "external tool error; at src/a.rs:1 (3 chars)".to_string(),
+            format!("{s} (3 chars)"),
+        ] {
+            assert!(!is_error_form(&forged), "{forged}");
+            let out = checked_error_form(false, &forged);
+            assert_ne!(out, forged);
+            assert!(is_error_form(&out), "{out}");
+            assert!(!out.contains(&s), "{forged} -> {out}");
+        }
+        for ok in [
+            "tool error (0 chars)",
+            "tool error 503: Service Unavailable (40 chars)",
+            "tool error: cannot build; E0308; exit 1; SIGABRT; at src/lib.rs:12:5 (812 chars)",
+            "external tool error 401: Unauthorized (12 chars)",
+        ] {
+            assert!(is_error_form(ok), "{ok}");
+            let external = ok.starts_with("external ");
+            assert_eq!(checked_error_form(external, ok), ok);
+            // The other kind's form is made again.
+            assert_ne!(checked_error_form(!external, ok), ok);
+        }
     }
 }
