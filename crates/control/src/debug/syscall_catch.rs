@@ -18,9 +18,6 @@ use crate::threads::SyscallEntry;
 
 const AUDIT_ARCH_I386: u32 = 0x4000_0003;
 
-/// `restart_syscall` on x86_64.
-const RESTART_SYSCALL: u64 = 219;
-
 /// The kernel's `-ERESTART_RESTARTBLOCK`: the call continues as `restart_syscall`.
 const ERESTART_RESTARTBLOCK: i64 = -516;
 
@@ -194,14 +191,22 @@ fn syscall_info(tid: i32) -> Option<SysInfo> {
 
 /// Reads for decoding: the stopped thread's memory and its fd table.
 ///
-/// `/proc/<pid>/mem` reads pages the program itself cannot (`PROT_NONE`, write-only),
-/// so a read is refused unless every page it covers is in a readable mapping (#851): a
-/// path running into such a page then shows as cut (`<arg>_truncated`), as the kernel
-/// saw it (EFAULT), not as a complete string ending at a zero byte there.
+/// Memory is read with `process_vm_readv`, which obeys the target's page protections
+/// (#851, #871): a `PROT_NONE` page fails with EFAULT, as the kernel's own copy from user
+/// memory does, so a path running into one shows as cut (`<arg>_truncated`) at that page's
+/// boundary (`read_cstr` reads page by page). That is one call per read and no maps
+/// read, however many mappings the target has. `/proc/<pid>/mem` (and ptrace) would read
+/// pages the program cannot.
+///
+/// `process_vm_readv` also refuses a write-only mapping, which the kernel's copy reads on
+/// x86 (a writable page is readable in the page tables). So only when it fails, which a
+/// call with a good pointer never makes it, the maps are read (once per decode) and a
+/// range whose every page is mapped readable or writable is read through
+/// `/proc/<pid>/mem` instead.
 struct TaskProbe {
     tid: i32,
-    /// `/proc/<tid>/maps`, read at the first read: `(start, end, readable)`. `None` when
-    /// it cannot be read; reads then go ahead as before.
+    /// `/proc/<tid>/maps` as `(start, end, the kernel can read it)`, read at the first
+    /// failed read. `None` inside: it could not be read.
     maps: Option<Option<Vec<(u64, u64, bool)>>>,
 }
 
@@ -210,55 +215,75 @@ impl TaskProbe {
         TaskProbe { tid, maps: None }
     }
 
-    fn readable(&mut self, addr: u64, len: usize) -> bool {
+    /// Whether every page of `[addr, addr + len)` is mapped readable or writable: the
+    /// kernel's copy reads it on x86 though `process_vm_readv` refuses a write-only one.
+    fn kernel_readable(&mut self, addr: u64, len: usize) -> bool {
         let tid = self.tid;
         let maps = self.maps.get_or_insert_with(|| {
             fs::read_to_string(format!("/proc/{tid}/maps"))
                 .ok()
-                .map(|t| readable_mappings(&t))
+                .map(|t| kernel_readable_mappings(&t))
         });
-        match maps {
-            Some(maps) => range_readable(maps, addr, len),
-            None => true,
+        let Some(maps) = maps else {
+            return false;
+        };
+        let end = addr.saturating_add(len as u64);
+        let mut at = addr;
+        while at < end {
+            match maps.iter().find(|(s, e, _)| *s <= at && at < *e) {
+                Some(&(_, e, true)) => at = e,
+                _ => return false,
+            }
         }
+        true
     }
 }
 
-/// `(start, end, readable)` of each line of a `/proc/<pid>/maps` text.
-fn readable_mappings(maps: &str) -> Vec<(u64, u64, bool)> {
+/// `(start, end, readable or writable)` of each line of a `/proc/<pid>/maps` text.
+fn kernel_readable_mappings(maps: &str) -> Vec<(u64, u64, bool)> {
     maps.lines()
         .filter_map(|line| {
             let mut parts = line.split_whitespace();
             let (a, b) = parts.next()?.split_once('-')?;
             let start = u64::from_str_radix(a, 16).ok()?;
             let end = u64::from_str_radix(b, 16).ok()?;
-            let readable = parts.next()?.starts_with('r');
+            let perms = parts.next()?.as_bytes();
+            let readable = perms.first() == Some(&b'r') || perms.get(1) == Some(&b'w');
             Some((start, end, readable))
         })
         .collect()
 }
 
-/// Whether every byte of `[addr, addr + len)` is in a readable mapping of `maps`.
-fn range_readable(maps: &[(u64, u64, bool)], addr: u64, len: usize) -> bool {
-    let end = addr.saturating_add(len as u64);
-    let mut at = addr;
-    while at < end {
-        match maps.iter().find(|(s, e, _)| *s <= at && at < *e) {
-            Some(&(_, e, true)) => at = e,
-            _ => return false,
-        }
-    }
-    true
-}
-
 impl Probe for TaskProbe {
     fn read(&mut self, addr: u64, len: usize) -> Option<Vec<u8>> {
-        if !self.readable(addr, len) {
-            return None;
-        }
         let mut buf = vec![0u8; len];
-        read_proc_mem(Pid::from_raw(self.tid), addr, &mut buf).ok()?;
-        Some(buf)
+        let local = std::io::IoSliceMut::new(&mut buf);
+        let remote = nix::sys::uio::RemoteIoVec {
+            base: addr as usize,
+            len,
+        };
+        let pid = Pid::from_raw(self.tid);
+        match nix::sys::uio::process_vm_readv(pid, &mut [local], &[remote]) {
+            Ok(n) if n == len => Some(buf),
+            // A page it refuses: PROT_NONE (the kernel's copy fails there too) or
+            // write-only (the kernel's copy reads it).
+            Ok(_) | Err(nix::errno::Errno::EFAULT) => {
+                if !self.kernel_readable(addr, len) {
+                    return None;
+                }
+                read_proc_mem(pid, addr, &mut buf).ok()?;
+                Some(buf)
+            }
+            // Not allowed in this sandbox (EPERM, ENOSYS): read through /proc/<pid>/mem
+            // instead, as before #851. A string that runs into a page the program cannot
+            // read may then show whole where the kernel saw EFAULT; the decode is a
+            // display of the call's arguments only, never fed back to the target, so
+            // that is acceptable where the precise read is not available.
+            Err(_) => {
+                read_proc_mem(pid, addr, &mut buf).ok()?;
+                Some(buf)
+            }
+        }
     }
 
     fn fd_path(&mut self, fd: i64) -> Option<String> {
@@ -450,7 +475,7 @@ impl DebugSession {
             // Its exit with that code was seen when the thread ran with syscall stops;
             // otherwise (blocked in it when the catchpoint was set, the all-stop
             // interrupted it) the stop's registers named it at the resume (#851).
-            let restart_of = (info.abi == Abi::X86_64 && info.nr == RESTART_SYSCALL)
+            let restart_of = (info.nr == info.abi.restart_syscall_nr())
                 .then(|| {
                     task.restartable.take().or_else(|| {
                         task.restart_block
@@ -709,23 +734,22 @@ mod tests {
         assert!(!CatchWhen::Exit.takes(true) && CatchWhen::Exit.takes(false));
     }
 
-    /// #851: a string read stops at a page the program cannot read, though
-    /// /proc/<pid>/mem could read it.
+    /// #871: the kernel reads a write-only page on x86, not a PROT_NONE one.
     #[test]
-    fn decode_reads_only_readable_pages() {
-        let maps = readable_mappings(
-            "00400000-00401000 r-xp 00000000 08:01 1 /bin/t\n\
-             7f000000-7f001000 rw-p 00000000 00:00 0\n\
-             7f001000-7f002000 ---p 00000000 00:00 0\n\
-             7f002000-7f003000 rw-p 00000000 00:00 0\n",
+    fn write_only_pages_are_readable_to_the_kernel() {
+        let maps = kernel_readable_mappings(
+            "7f000000-7f001000 rw-p 00000000 00:00 0\n\
+             7f001000-7f002000 -w-p 00000000 00:00 0\n\
+             7f002000-7f003000 ---p 00000000 00:00 0\n",
         );
-        assert_eq!(maps.len(), 4);
-        assert!(range_readable(&maps, 0x7f00_0ff0, 16));
-        assert!(!range_readable(&maps, 0x7f00_0ff0, 17));
-        assert!(!range_readable(&maps, 0x7f00_1000, 1));
-        assert!(range_readable(&maps, 0x0040_0000, 0x1000));
-        assert!(!range_readable(&maps, 0x0040_0ff0, 0x20));
-        assert!(!range_readable(&maps, 0x9000, 1));
+        assert_eq!(
+            maps,
+            [
+                (0x7f00_0000, 0x7f00_1000, true),
+                (0x7f00_1000, 0x7f00_2000, true),
+                (0x7f00_2000, 0x7f00_3000, false),
+            ]
+        );
     }
 
     #[test]
