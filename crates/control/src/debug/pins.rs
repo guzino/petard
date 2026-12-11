@@ -165,12 +165,22 @@ fn read_pin_pages(
     }
 }
 
-/// A label as stored: empty is none, and one longer than [`MAX_LABEL_CHARS`] is refused
-/// (#837).
+/// A label as stored. Refused: one longer than [`MAX_LABEL_CHARS`] (#837), an empty or
+/// whitespace-only one, and one with a C0 control character other than tab (#864): it
+/// is shown on every row, where it would only read as escapes or blank.
 fn pin_label(label: Option<&str>) -> Result<Option<String>> {
-    let Some(label) = label.filter(|l| !l.is_empty()) else {
+    let Some(label) = label else {
         return Ok(None);
     };
+    if label.trim().is_empty() {
+        bail!("label is empty or only whitespace: give some text, or leave label out");
+    }
+    if let Some(c) = label.chars().find(|c| (*c as u32) < 0x20 && *c != '\t') {
+        bail!(
+            "label has the control character U+{:04X}: only tab is allowed among them",
+            c as u32
+        );
+    }
     let chars = label.chars().count();
     if chars > MAX_LABEL_CHARS {
         bail!(
@@ -964,7 +974,6 @@ mod tests {
     #[test]
     fn labels_are_capped() {
         assert_eq!(pin_label(None).unwrap(), None);
-        assert_eq!(pin_label(Some("")).unwrap(), None);
         // Characters, not bytes: 128 two-byte characters fit.
         let at_cap = "\u{e9}".repeat(MAX_LABEL_CHARS);
         assert_eq!(
@@ -973,6 +982,37 @@ mod tests {
         );
         let err = pin_label(Some(&"x".repeat(MAX_LABEL_CHARS + 1))).unwrap_err();
         assert!(format!("{err:#}").contains("at most 128"), "{err:#}");
+    }
+
+    /// #864: empty and whitespace-only labels are refused, and so is any C0 control
+    /// character but tab.
+    #[test]
+    fn pin_labels_refuse_blank_text_and_control_characters() {
+        for blank in ["", " ", "\t", " \t  ", "\u{3000}"] {
+            let err = pin_label(Some(blank)).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("empty or only whitespace"),
+                "{blank:?}: {err:#}"
+            );
+        }
+        for (bad, code) in [
+            ("a\nb", "U+000A"),
+            ("\u{1b}[31mred", "U+001B"),
+            ("x\0", "U+0000"),
+            ("\rcr", "U+000D"),
+        ] {
+            let err = pin_label(Some(bad)).unwrap_err();
+            assert!(format!("{err:#}").contains(code), "{bad:?}: {err:#}");
+        }
+        assert_eq!(pin_label(Some("a\tb")).unwrap().as_deref(), Some("a\tb"));
+        assert_eq!(
+            pin_label(Some(" padded ")).unwrap().as_deref(),
+            Some(" padded ")
+        );
+        assert_eq!(
+            pin_label(Some("caf\u{e9}")).unwrap().as_deref(),
+            Some("caf\u{e9}")
+        );
     }
 
     #[test]
