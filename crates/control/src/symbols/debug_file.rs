@@ -262,11 +262,7 @@ fn mismatch(
 
 /// Reads a candidate whole, within the ELF size limit.
 fn read_candidate(path: &str, started: SystemTime) -> Result<(Vec<u8>, fs::Metadata, bool)> {
-    let mut handle = fs::File::open(path)?;
-    let meta = handle.metadata()?;
-    if !meta.is_file() {
-        bail!("not a regular file");
-    }
+    let (mut handle, meta) = super::open_regular(path)?;
     if meta.len() > MAX_ELF_BYTES {
         bail!("over the {MAX_ELF_BYTES}-byte limit for ELF files");
     }

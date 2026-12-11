@@ -784,6 +784,121 @@ async fn separate_debug_file_by_debuglink_and_build_id() {
     }
 }
 
+/// Makes a FIFO at `path`.
+fn mkfifo(path: &Path) {
+    let c = std::ffi::CString::new(path.display().to_string()).unwrap();
+    assert_eq!(
+        unsafe { libc::mkfifo(c.as_ptr(), 0o644) },
+        0,
+        "mkfifo {path:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn debug_file_candidates_that_are_fifos_are_refused_without_blocking() {
+    // #862 review: a FIFO (or a symlink to one) where a debug file is looked for is
+    // refused, not opened: opening a FIFO with no writer blocks, and would wedge the
+    // session for good. A debug file whose CRC matches but whose DWARF is corrupt does
+    // not claim types.
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-separate-fifo");
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixture(&root);
+    let debug_dir = base.join("debug");
+    let _dirs = crate::symbols::debug_file::TestDebugDirs::set(&debug_dir.display().to_string());
+    let objcopy = |args: &[&str]| assert!(try_run(&root, "objcopy", args), "objcopy {args:?}");
+    objcopy(&["--only-keep-debug", "fixture", "fixture.debug"]);
+    objcopy(&[
+        "--strip-debug",
+        "--add-gnu-debuglink=fixture.debug",
+        "fixture",
+        "linked",
+    ]);
+    objcopy(&["--strip-debug", "fixture", "bare"]);
+    let good = std::fs::read(root.join("fixture.debug")).unwrap();
+    let id = build_id_hex(&root.join("bare"));
+    let by_id = debug_dir
+        .join(".build-id")
+        .join(&id[..2])
+        .join(format!("{}.debug", &id[2..]));
+    std::fs::create_dir_all(by_id.parent().unwrap()).unwrap();
+    let fifo = base.join("elsewhere.fifo");
+    mkfifo(&fifo);
+    std::fs::remove_file(root.join("fixture.debug")).unwrap();
+    mkfifo(&root.join("fixture.debug"));
+    mkfifo(&by_id);
+    let fifos = [root.join("fixture.debug"), by_id.clone(), fifo.clone()];
+    // A regression blocks in open(2): fail instead of hanging, freeing the opener.
+    let status = |bin: &'static str| {
+        let (base, root, fifos) = (base.clone(), root.clone(), fifos.clone());
+        async move {
+            let call = main_debug_status(&base, &root, bin);
+            match tokio::time::timeout(std::time::Duration::from_secs(20), call).await {
+                Ok(status) => status,
+                Err(_) => {
+                    for f in &fifos {
+                        let _ = std::fs::OpenOptions::new().read(true).write(true).open(f);
+                    }
+                    panic!("debug_info_status of {bin} blocked on a FIFO");
+                }
+            }
+        }
+    };
+    let refused = |status: &Value, via: &str, path: &Path| {
+        assert_eq!(status["debug_source"], "none", "{status}");
+        let row = status["rejected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["path"] == path.display().to_string())
+            .unwrap_or_else(|| panic!("{path:?} not rejected: {status}"));
+        assert_eq!(row["via"], via, "{status}");
+        assert!(
+            text(&row["reason"]).contains("not a regular file"),
+            "{status}"
+        );
+    };
+
+    // .gnu_debuglink beside the binary, and build-id: each a FIFO.
+    refused(
+        &status("linked").await,
+        "debuglink",
+        &root.join("fixture.debug"),
+    );
+    refused(&status("bare").await, "build-id", &by_id);
+    // A symlink to a FIFO at the build-id path.
+    std::fs::remove_file(&by_id).unwrap();
+    std::os::unix::fs::symlink(&fifo, &by_id).unwrap();
+    refused(&status("bare").await, "build-id", &by_id);
+
+    // A regular file again is read: the session was never wedged.
+    std::fs::remove_file(&by_id).unwrap();
+    std::fs::write(&by_id, &good).unwrap();
+    let ok = status("bare").await;
+    assert_eq!(ok["debug_source"], "build-id", "{ok}");
+    assert_eq!(ok["has_types"], true, "{ok}");
+
+    // Found by build-id but its DWARF is corrupt: present, not claimed as types.
+    let mut bad = good.clone();
+    let at = {
+        use object::{Object, ObjectSection};
+        let elf = object::File::parse(&*good).unwrap();
+        let s = elf.section_by_name(".debug_info").unwrap();
+        s.file_range().unwrap().0 as usize
+    };
+    bad[at..at + 16].fill(0xff);
+    std::fs::remove_file(&by_id).unwrap();
+    std::fs::write(&by_id, &bad).unwrap();
+    let corrupt = status("bare").await;
+    assert_eq!(corrupt["debug_source"], "build-id", "{corrupt}");
+    assert_eq!(corrupt["has_types"], false, "{corrupt}");
+    assert!(
+        text(&corrupt["note"]).contains("debug info present but unreadable"),
+        "{corrupt}"
+    );
+}
+
 /// Frees a small block, so `_int_free` runs once after `main` starts.
 const FREE_FIXTURE: &str = r#"#include <stdlib.h>
 int main(void) {

@@ -448,6 +448,17 @@ impl ElfInfo {
             (Some(p), _) => Some(p.text.clone()),
             _ => None,
         };
+        // A `.debug_info` section only counts once its unit headers parse: a debug file
+        // whose CRC matches can still hold corrupt DWARF.
+        let types_error = match self.has_types {
+            true => readable_debug_info(&self.path).err(),
+            false => None,
+        };
+        let note = match (&types_error, note) {
+            (Some(e), None) => Some(format!("debug info present but unreadable: {e}")),
+            (Some(e), Some(n)) => Some(format!("{n}; debug info present but unreadable: {e}")),
+            (None, n) => n,
+        };
         json!({
             "path": self.path,
             "main": main,
@@ -455,7 +466,7 @@ impl ElfInfo {
             "debug_source": self.debug_source.as_str(),
             "debug_file": self.debug_file,
             "has_lines": has_lines,
-            "has_types": self.has_types,
+            "has_types": self.has_types && types_error.is_none(),
             "rejected": rejected,
             "note": note,
         })
@@ -1227,6 +1238,50 @@ fn with_dwarf<T>(
     with_identified_dwarf(path, |dwarf, _| find(dwarf))
 }
 
+/// Whether the DWARF of `path` (its separate debug file's, when it has one) reads: every
+/// unit header parses, and the first unit's abbreviations and root DIE do.
+fn readable_debug_info(path: &str) -> std::result::Result<(), String> {
+    let read = with_dwarf(path, |dwarf| {
+        let mut units = dwarf.units();
+        let mut first = true;
+        let mut count = 0usize;
+        while let Some(header) = units.next()? {
+            if first {
+                let unit = dwarf.unit(header)?;
+                unit.entries().next_dfs()?;
+                first = false;
+            }
+            count += 1;
+        }
+        Ok(Some(count))
+    });
+    match read {
+        Ok(Some(0)) => Err("no compilation units".into()),
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!("{e:#}")),
+    }
+}
+
+/// Opens `path` for reading only when it is a regular file, symlinks followed: a FIFO,
+/// device or directory is refused before it is opened, and the open itself does not
+/// block (`O_NONBLOCK`), so one swapped in between is refused by its `fstat` instead of
+/// wedging the session on a FIFO with no writer.
+fn open_regular(path: &str) -> std::io::Result<(fs::File, fs::Metadata)> {
+    let not_regular = || std::io::Error::other("not a regular file");
+    if !fs::metadata(path)?.is_file() {
+        return Err(not_regular());
+    }
+    let handle = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = handle.metadata()?;
+    if !meta.is_file() {
+        return Err(not_regular());
+    }
+    Ok((handle, meta))
+}
+
 /// [`with_dwarf`] that also hands `find` the identity of the bytes read, or `None` when
 /// the file changed while it was read.
 fn with_identified_dwarf<T>(
@@ -1234,8 +1289,7 @@ fn with_identified_dwarf<T>(
     find: impl FnOnce(&gimli::Dwarf<Reader<'_>>, Option<&DwarfFileId>) -> Result<Option<T>>,
 ) -> Result<Option<T>> {
     let started = SystemTime::now();
-    let mut handle = fs::File::open(path).with_context(|| format!("read {path}"))?;
-    let meta = handle.metadata().with_context(|| format!("read {path}"))?;
+    let (mut handle, meta) = open_regular(path).with_context(|| format!("read {path}"))?;
     let key = (path.to_string(), (meta.len(), meta.modified().ok()));
     if let Some(e) = DWARF_FAILURES.lock().unwrap().get(&key) {
         bail!("{e}");
@@ -1445,7 +1499,11 @@ impl SymbolCache {
                 return info.clone();
             }
         }
-        let info = fs::read(path)
+        let info = open_regular(path)
+            .and_then(|(mut f, _)| {
+                let mut data = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+                f.read_to_end(&mut data).map(|_| data)
+            })
             .map_err(anyhow::Error::from)
             .and_then(|data| ElfInfo::parse_with_meta(path, &data, Some(&meta)))
             .map(Arc::new)
