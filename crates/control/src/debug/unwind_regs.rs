@@ -116,7 +116,7 @@ fn sigreturn_code_at(read_u64: &dyn Fn(u64) -> Option<u64>, pc: u64) -> bool {
 /// `pc` is an `rt_sigreturn` trampoline: its code, and either an FDE marked as a
 /// signal frame (`S`) or, with no FDE, a symbol starting at `pc` (a hand-written
 /// `SA_RESTORER`). The same bytes after a `call` in CFI-less code are not one.
-fn is_sigreturn_trampoline(
+pub(super) fn is_sigreturn_trampoline(
     resolver: &crate::symbols::Resolver,
     read_u64: &dyn Fn(u64) -> Option<u64>,
     pc: u64,
@@ -151,7 +151,7 @@ const SIGINFO: u64 = 304;
 const SIGCONTEXT_DWARF: [usize; 17] = [8, 9, 10, 11, 12, 13, 14, 15, 5, 4, 6, 3, 1, 0, 2, 7, 16];
 
 /// The frame the signal interrupted, from the `rt_sigframe` at `sp` (the trampoline's).
-fn signal_frame(read_u64: &dyn Fn(u64) -> Option<u64>, sp: u64) -> Option<FrameRegs> {
+pub(super) fn signal_frame(read_u64: &dyn Fn(u64) -> Option<u64>, sp: u64) -> Option<FrameRegs> {
     let mut regs = [None; 17];
     let mc = sp.wrapping_add(UC_MCONTEXT);
     for (i, &n) in SIGCONTEXT_DWARF.iter().enumerate() {

@@ -256,7 +256,10 @@ async fn thread_census_of_261_threads_is_fast() {
 /// - `shared_waiter` waits on a process-shared mutex a forked child holds;
 /// - `fake_waiter` waits (raw futex, no glibc frame) on a word of `g_fake` whose +8 names
 ///   the `holder` thread, but which is no locked mutex;
-/// - `raw_waiter` waits (raw futex) on `g_held`, which `holder` really holds.
+/// - `raw_waiter` waits (raw futex) on `g_held`, which `holder` really holds;
+/// - `array_waiter` waits (raw futex) on the lock word of a `{lock, count, owner, flags}`
+///   array element set to 1 with `holder`'s tid as owner: `__kind`'s offset reads the
+///   next element's lock (0, a valid kind), but `__nusers` reads its flags, 0 (#830).
 const OWNERS_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <linux/futex.h>
 #include <pthread.h>
@@ -267,6 +270,7 @@ const OWNERS_FIXTURE: &str = r#"#define _GNU_SOURCE
 pthread_mutex_t g_x = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t g_held = PTHREAD_MUTEX_INITIALIZER;
 struct { int word; int pad; int owner; int rest[7]; } g_fake;
+struct raw_futex { int lock, count, owner, flags; } g_futexes[2];
 pthread_mutex_t *g_shared;
 volatile int holder_tid;
 
@@ -289,6 +293,14 @@ static void *fake_waiter(void *x) {
     return x;
 }
 
+static void *array_waiter(void *x) {
+    while (!holder_tid) usleep(1000);
+    g_futexes[0].owner = holder_tid;
+    g_futexes[0].lock = 1;
+    syscall(SYS_futex, &g_futexes[0].lock, FUTEX_WAIT_PRIVATE, 1, 0, 0, 0);
+    return x;
+}
+
 static void *raw_waiter(void *x) {
     while (!holder_tid) usleep(1000);
     syscall(SYS_futex, &g_held.__data.__lock, FUTEX_WAIT_PRIVATE, 1, 0, 0, 0);
@@ -301,7 +313,7 @@ static void *shared_waiter(void *x) {
 }
 
 int main(void) {
-    pthread_t q, h, f, r, s;
+    pthread_t q, h, f, r, s, a;
     int ready[2];
     pipe(ready);
     g_shared = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -322,6 +334,7 @@ int main(void) {
     pthread_create(&f, 0, fake_waiter, 0);
     pthread_create(&r, 0, raw_waiter, 0);
     pthread_create(&s, 0, shared_waiter, 0);
+    pthread_create(&a, 0, array_waiter, 0);
     usleep(200000);
     pthread_mutex_lock(&g_x);
     return 0;
@@ -379,6 +392,93 @@ async fn thread_census_owners_are_not_overstated() {
     assert_eq!(raw["primitive"], "mutex", "{census}");
     assert_eq!(raw["owner_tid"].as_i64(), Some(holder), "{census}");
     assert!(raw.get("owner_guess").is_none(), "{census}");
+    // #830: a raw-futex array whose words fit the lock, owner and kind of a mutex, but
+    // not its user count, is no mutex.
+    let array = row_in(&census, "array_waiter");
+    assert_eq!(array["primitive"], "futex", "{census}");
+    assert!(array["owner_tid"].is_null(), "{census}");
+    assert_eq!(array["owner_guess"].as_i64(), Some(holder), "{census}");
+    assert!(text(&array["note"]).contains("__nusers"), "{census}");
     assert_eq!(census["cycles"], json!([]), "{census}");
+    tool(&state, "reset", json!({})).await;
+}
+
+/// `victim` spins in `interrupted_here` until SIGUSR1's handler `on_usr1` runs on it and
+/// blocks in `pthread_mutex_lock` on `g_m`, which `main` holds (#830).
+const SIGNAL_FRAME_FIXTURE: &str = r#"#include <pthread.h>
+#include <signal.h>
+#include <unistd.h>
+
+pthread_mutex_t g_m = PTHREAD_MUTEX_INITIALIZER;
+volatile unsigned long spun;
+
+static void on_usr1(int s) {
+    (void)s;
+    pthread_mutex_lock(&g_m);
+}
+
+__attribute__((noinline)) void interrupted_here(void) {
+    for (;;) spun++;
+}
+
+static void *victim(void *x) {
+    interrupted_here();
+    return x;
+}
+
+int main(void) {
+    pthread_t v;
+    signal(SIGUSR1, on_usr1);
+    pthread_mutex_lock(&g_m);
+    pthread_create(&v, 0, victim, 0);
+    usleep(100000);
+    pthread_kill(v, SIGUSR1);
+    for (;;) pause();
+}
+"#;
+
+// #830: the census unwinds through a signal frame as backtrace does: a thread blocked in
+// a handler shows the handler, glibc's `__restore_rt` and the code the signal
+// interrupted, and its wait still names the mutex and its owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn thread_census_unwinds_through_a_signal_frame() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state(
+        "debug-thread-census-sigframe",
+        "sigframe",
+        SIGNAL_FRAME_FIXTURE,
+    )
+    .await;
+    let launched = tool(&state, "launch", json!({ "binary": "sigframe" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["SIGUSR1"], "stop": false }),
+    )
+    .await;
+    let stop = tool(&state, "continue", json!({ "timeout_ms": 1500 })).await;
+    assert_eq!(stop["stop_reason"]["kind"], "timeout", "{stop}");
+    let census = tool(&state, "thread_census", json!({ "frames": 16 })).await;
+    let row = row_in(&census, "on_usr1");
+    assert_eq!(row["primitive"], "mutex", "{census}");
+    assert_eq!(row["owner_tid"].as_i64(), Some(pid), "{census}");
+    let frames: Vec<&str> = row["frames"]
+        .as_array()
+        .expect("frames")
+        .iter()
+        .map(|f| f.as_str().unwrap_or_default())
+        .collect();
+    let at = |name: &str| frames.iter().position(|f| f.starts_with(name));
+    let (handler, trampoline, interrupted, caller) = (
+        at("on_usr1"),
+        at("__restore_rt"),
+        at("interrupted_here"),
+        at("victim"),
+    );
+    assert!(handler.is_some(), "{frames:?}");
+    assert_eq!(trampoline, handler.map(|h| h + 1), "{frames:?}");
+    assert_eq!(interrupted, trampoline.map(|t| t + 1), "{frames:?}");
+    assert_eq!(caller, interrupted.map(|i| i + 1), "{frames:?}");
     tool(&state, "reset", json!({})).await;
 }

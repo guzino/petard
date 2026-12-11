@@ -31,14 +31,17 @@ const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
 /// two, then robust (16), priority inheritance (32), priority protection (64), process
 /// shared (128) and the elision flags (256, 512).
 const MUTEX_KIND_BITS: u32 = 0x3 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200;
+const MUTEX_KIND_ROBUST: u32 = 0x10;
 const MUTEX_KIND_PI: u32 = 0x20;
 const MUTEX_KIND_PSHARED: u32 = 0x80;
 
-/// `pthread_mutex_t.__data`'s `__lock`, `__owner` and `__kind` offsets: from the
-/// program's DWARF when it describes the type, else glibc x86_64's 0, 8 and 16.
+/// `pthread_mutex_t.__data`'s `__lock`, `__owner`, `__nusers` and `__kind` offsets:
+/// from the program's DWARF when it describes the type, else glibc x86_64's 0, 8, 12
+/// and 16.
 struct MutexLayout {
     lock: u64,
     owner: u64,
+    nusers: u64,
     kind: u64,
     from_dwarf: bool,
 }
@@ -62,17 +65,20 @@ impl MutexLayout {
         match (
             at("__data.__lock"),
             at("__data.__owner"),
+            at("__data.__nusers"),
             at("__data.__kind"),
         ) {
-            (Some(lock), Some(owner), Some(kind)) => MutexLayout {
+            (Some(lock), Some(owner), Some(nusers), Some(kind)) => MutexLayout {
                 lock,
                 owner,
+                nusers,
                 kind,
                 from_dwarf: true,
             },
             _ => MutexLayout {
                 lock: 0,
                 owner: 8,
+                nusers: 12,
                 kind: 16,
                 from_dwarf: false,
             },
@@ -81,17 +87,28 @@ impl MutexLayout {
 }
 
 /// Whether the futex word at `uaddr` reads as the `__lock` of a locked non-PI glibc
-/// mutex: the lock word set, and a `__kind` of known bits without priority inheritance
-/// (a PI mutex waits in `FUTEX_LOCK_PI`). The `__kind` read, when there is one.
+/// mutex: a `__kind` of known bits without priority inheritance (a PI mutex waits in
+/// `FUTEX_LOCK_PI`), at least one user (`__nusers`, which a locked mutex counts), and a
+/// lock word a locked mutex of that kind holds: 1 (locked) or 2 (locked, waiters) for a
+/// plain one, the owner's tid (with the waiters bit) for a robust one (#830). A small
+/// `__kind` (0, 1) alone is common in any array of ints. The `__kind` read, when it is.
 fn locked_mutex_kind(
     read_u32: &dyn Fn(u64) -> Option<u32>,
     uaddr: u64,
     layout: &MutexLayout,
+    owner: Option<u32>,
 ) -> Option<u32> {
     let base = uaddr.checked_sub(layout.lock)?;
     let lock = read_u32(base)?;
     let kind = read_u32(base + layout.kind)?;
-    (lock != 0 && kind & !MUTEX_KIND_BITS == 0 && kind & MUTEX_KIND_PI == 0).then_some(kind)
+    let nusers = read_u32(base + layout.nusers)?;
+    let lock_ok = if kind & MUTEX_KIND_ROBUST != 0 {
+        lock != 0 && Some(lock & FUTEX_TID_MASK) == owner
+    } else {
+        matches!(lock, 1 | 2)
+    };
+    (lock_ok && nusers >= 1 && kind & !MUTEX_KIND_BITS == 0 && kind & MUTEX_KIND_PI == 0)
+        .then_some(kind)
 }
 
 /// What a futex wait is, by glibc's entry points.
@@ -294,6 +311,7 @@ impl DebugSession {
             resolver: &resolver,
             rules: RefCell::new(HashMap::new()),
             locations: HashMap::new(),
+            trampolines: HashMap::new(),
         };
         let mut entries: Vec<Value> = Vec::new();
         let mut edges = BTreeMap::new();
@@ -353,9 +371,6 @@ impl DebugSession {
                 let pi = op.starts_with("FUTEX_LOCK_PI");
                 // A shared futex (no FUTEX_PRIVATE_FLAG): other processes may wait and own.
                 let shared_futex = !op.contains("PRIVATE");
-                let mutex_kind = (!pi)
-                    .then(|| locked_mutex_kind(&read_u32, uaddr, &layout))
-                    .flatten();
                 let owner_word = if pi {
                     read_u32(uaddr).map(|w| w & FUTEX_TID_MASK)
                 } else {
@@ -363,6 +378,9 @@ impl DebugSession {
                         .checked_sub(layout.lock)
                         .and_then(|base| read_u32(base + owner_offset))
                 };
+                let mutex_kind = (!pi)
+                    .then(|| locked_mutex_kind(&read_u32, uaddr, &layout, owner_word))
+                    .flatten();
                 let owner = owner_word.map(|w| w as i32).filter(|w| *w > 0);
                 // Without a glibc frame naming it, a word whose owner field names a target
                 // thread is a mutex only when the memory is one: the lock word set and a
@@ -389,7 +407,7 @@ impl DebugSession {
                          confirmed as a locked pthread_mutex_t ({}): no owner or edge",
                         owner.unwrap_or_default(),
                         if layout.from_dwarf {
-                            "its lock word or __kind does not match"
+                            "its lock word, __nusers or __kind does not match"
                         } else {
                             "the program's DWARF does not describe pthread_mutex_t"
                         }
@@ -523,10 +541,25 @@ struct Walk<'r> {
     resolver: &'r Resolver,
     rules: RefCell<HashMap<u64, Option<FrameRule>>>,
     locations: HashMap<(u64, bool), Option<Location>>,
+    /// Whether the code at an address is an `rt_sigreturn` trampoline (#830): the same
+    /// in every thread, so asked once per address.
+    trampolines: HashMap<u64, bool>,
+}
+
+impl Walk<'_> {
+    fn trampoline(&mut self, pc: u64, read_u64: &dyn Fn(u64) -> Option<u64>) -> bool {
+        let resolver = self.resolver;
+        *self
+            .trampolines
+            .entry(pc)
+            .or_insert_with(|| super::unwind_regs::is_sigreturn_trampoline(resolver, read_u64, pc))
+    }
 }
 
 /// Unwind `tid` as `backtrace` does: `frames` frames, and on (up to `MAX_FRAMES`) until
-/// the first frame outside libc (`at`).
+/// the first frame outside libc (`at`). Through signal frames too (#830): a handler's
+/// return to its `rt_sigreturn` trampoline (glibc's `__restore_rt`) is followed into the
+/// code the signal interrupted, from the kernel's frame, as `backtrace` follows it.
 fn census_stack(tid: i32, walk: &mut Walk<'_>, shadow: &BTreeMap<u64, u8>, frames: usize) -> Stack {
     let mut stack = Stack {
         symbols: Vec::new(),
@@ -540,14 +573,17 @@ fn census_stack(tid: i32, walk: &mut Walk<'_>, shadow: &BTreeMap<u64, u8>, frame
     let read_u64 = |addr: u64| read_u64_unpatched(t, shadow, addr);
     let resolver = walk.resolver;
     let (mut pc, mut sp, mut bp) = (regs.rip, regs.rsp, regs.rbp);
+    // The pc is where execution is (frame 0, code a signal interrupted, a trampoline
+    // nothing called), not a return address: looked up as is.
+    let mut exact = true;
     for depth in 0..MAX_FRAMES {
         if depth >= frames && stack.at.is_some() {
             break;
         }
         let loc = walk
             .locations
-            .entry((pc, depth > 0))
-            .or_insert_with(|| resolver.locate_frame(pc, depth))
+            .entry((pc, !exact))
+            .or_insert_with(|| resolver.locate_frame(pc, if exact { 0 } else { depth }))
             .clone();
         let label = loc
             .as_ref()
@@ -559,6 +595,17 @@ fn census_stack(tid: i32, walk: &mut Walk<'_>, shadow: &BTreeMap<u64, u8>, frame
             .symbols
             .push(loc.as_ref().and_then(|l| l.symbol.clone()));
         stack.labels.push(label);
+        if walk.trampoline(pc, &read_u64) {
+            let Some(f) = super::unwind_regs::signal_frame(&read_u64, sp) else {
+                break;
+            };
+            if f.pc() < 0x1000 {
+                break;
+            }
+            // Its sp may be anywhere (an alternate signal stack).
+            (pc, sp, bp, exact) = (f.pc(), f.sp(), f.bp(), true);
+            continue;
+        }
         let rules = &walk.rules;
         let rule_at = |at: u64| {
             *rules
@@ -574,6 +621,7 @@ fn census_stack(tid: i32, walk: &mut Walk<'_>, shadow: &BTreeMap<u64, u8>, frame
         if ra < 0x1000 || new_sp <= sp {
             break;
         }
+        exact = walk.trampoline(ra, &read_u64);
         (pc, sp, bp) = (ra, new_sp, new_bp);
     }
     stack

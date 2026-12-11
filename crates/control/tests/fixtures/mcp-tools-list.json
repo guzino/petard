@@ -1621,7 +1621,7 @@
             "default": 4,
             "description": "Innermost frames searched for the glibc entry point that names a futex wait. A non-integer or negative value is an error; values above 16 are clamped to 16",
             "maximum": 16,
-            "minimum": 1,
+            "minimum": 0,
             "type": "integer"
           },
           "tids": {
