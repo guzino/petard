@@ -498,6 +498,31 @@ pub fn arm_petard_writes(tgid: i32) {
     ANY_ARMED.store(true, Ordering::Release);
 }
 
+/// The armed process whose address space `pid` uses: `pid` itself, or another process
+/// sharing it (`CLONE_VM`, a vfork child). Its record owns the soft-dirty bits of every
+/// process in that address space, which a clear by anyone else would wipe (#880).
+pub fn armed_in_mm(pid: i32) -> Option<i32> {
+    if !ANY_ARMED.load(Ordering::Acquire) {
+        return None;
+    }
+    let r = recorder().lock().unwrap();
+    if r.armed.contains_key(&pid) {
+        return Some(pid);
+    }
+    r.armed.keys().copied().find(|&g| same_mm(pid, g))
+}
+
+/// Whether Petard wrote `page` of the address space of `pid` since the arm of the armed
+/// process using it ([`armed_in_mm`]); `None` when none is armed there.
+pub fn petard_wrote_page(pid: i32, page: u64) -> Option<bool> {
+    let tgid = armed_in_mm(pid)?;
+    let r = recorder().lock().unwrap();
+    // A full record may have missed the write: taken for one.
+    r.armed
+        .get(&tgid)
+        .map(|pages| pages.contains_key(&(page / PAGE * PAGE)) || pages.len() >= PETARD_PAGES)
+}
+
 /// Stop recording Petard's writes into `tgid`.
 pub fn disarm_petard_writes(tgid: i32) {
     let mut r = recorder().lock().unwrap();
