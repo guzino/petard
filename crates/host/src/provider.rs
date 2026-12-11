@@ -2168,12 +2168,15 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "write_stdin"
             | "read_memory"
             | "write_memory"
+            | "asan_shadow"
+            | "asan_poison"
             | "set_breakpoint"
             | "remove_breakpoint"
             | "breakpoint_limits"
             | "maps"
             | "evaluate"
             | "runtime_info"
+            | "debug_info_status"
             | "backtrace"
             | "lookup_symbol"
             | "addr_info"
@@ -2210,6 +2213,7 @@ pub fn is_parallel_safe_tool(name: &str) -> bool {
             | "read_memory"
             | "breakpoint_limits"
             | "runtime_info"
+            | "debug_info_status"
             | "backtrace"
             | "lookup_symbol"
             | "addr_info"
@@ -3927,6 +3931,7 @@ mod tests {
     fn parallel_safe_reads_only() {
         assert!(is_parallel_safe_tool("workspace_read"));
         assert!(is_parallel_safe_tool("get_regs"));
+        assert!(is_parallel_safe_tool("debug_info_status"));
         assert!(!is_parallel_safe_tool("write_memory"));
         assert!(!is_parallel_safe_tool("workspace_write"));
         assert!(!is_parallel_safe_tool("launch"));

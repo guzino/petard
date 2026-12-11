@@ -33,7 +33,8 @@
 //! - `proc_events`: Fork, vfork, exec and clone events on stops.
 //! - `run_to`: `step_over`, `step_out` with the return value, and `run_to`.
 //! - `sandbox_audit`: Syscalls the container's seccomp profile denied the target (#492).
-//! - `sanitizer`: AddressSanitizer targets stopped at the bad access.
+//! - `sanitizer`: AddressSanitizer targets stopped at the bad access, shadow memory, the
+//!   `asan` memory profile.
 //! - `scan`: `search_memory`, `who_points_to` and `telescope`: patterns, dangling refs, chains.
 //! - `signals`: Siginfo on signal stops, signal policy and `send_signal`.
 //! - `stdin`: `launch {stdin}` from a text, a project file, a pipe (`write_stdin`) and a pty.

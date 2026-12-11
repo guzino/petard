@@ -6,8 +6,10 @@
 //! fill freed memory with 0xa5, turn the tcache off and check the heap; `deterministic`
 //! fixes the locale and time zone and keeps ASLR off. The profile is echoed in the
 //! launch result and kept on the IR process node, so evidence says what it was gathered
-//! under. (`asan` comes with #499; jemalloc and mimalloc profiles would add their own
-//! variables in `MemoryProfile::env`.)
+//! under. `asan` applies the `ASAN_OPTIONS` of #473 and #499 (`detect_leaks=0`,
+//! `abort_on_error=1`, `halt_on_error=1`, the caller's keys winning) and is refused for a
+//! binary without ASan; `launch` sets those itself (`asan_stop_defaults`). jemalloc and
+//! mimalloc profiles would add their own variables in `MemoryProfile::env`.
 
 use super::*;
 
@@ -44,6 +46,8 @@ pub(super) fn malloc_debug_lib() -> Option<String> {
 pub struct MemoryProfile {
     pub strict: bool,
     pub deterministic: bool,
+    /// The AddressSanitizer options of #473 and #499, for an ASan build (#506).
+    pub asan: bool,
 }
 
 impl MemoryProfile {
@@ -60,13 +64,10 @@ impl MemoryProfile {
                 Some("default") => {}
                 Some("strict") => profile.strict = true,
                 Some("deterministic") => profile.deterministic = true,
-                Some("asan") => bail!(
-                    "memory_profile \"asan\" is not available yet: it comes with #499; \
-                     use strict or deterministic"
-                ),
+                Some("asan") => profile.asan = true,
                 _ => bail!(
-                    "memory_profile must be default, strict or deterministic (or an array \
-                     of them), got {name}"
+                    "memory_profile must be default, strict, deterministic or asan (or an \
+                     array of them), got {name}"
                 ),
             }
         }
@@ -81,6 +82,9 @@ impl MemoryProfile {
         }
         if self.deterministic {
             names.push("deterministic");
+        }
+        if self.asan {
+            names.push("asan");
         }
         if names.is_empty() {
             "default".into()
@@ -192,10 +196,13 @@ mod tests {
             p(json!(["deterministic", "strict"])).unwrap().name(),
             "strict+deterministic"
         );
-        let asan = p(json!("asan")).unwrap_err().to_string();
-        assert!(asan.contains("#499"), "{asan}");
+        assert_eq!(p(json!("asan")).unwrap().name(), "asan");
+        assert_eq!(p(json!(["asan", "strict"])).unwrap().name(), "strict+asan");
         let bad = p(json!("fast")).unwrap_err().to_string();
-        assert!(bad.contains("default, strict or deterministic"), "{bad}");
+        assert!(
+            bad.contains("default, strict, deterministic or asan"),
+            "{bad}"
+        );
         assert!(p(json!(7)).is_err());
     }
 
@@ -203,7 +210,7 @@ mod tests {
     fn strict_sets_the_tunables_and_keeps_the_callers() {
         let strict = MemoryProfile {
             strict: true,
-            deterministic: false,
+            ..MemoryProfile::default()
         };
         let none = |_: &str| None;
         let set = strict.env(&env(&[]), none, Some(LIB));
@@ -270,8 +277,8 @@ mod tests {
     #[test]
     fn deterministic_sets_locale_and_zone_unless_the_caller_did() {
         let det = MemoryProfile {
-            strict: false,
             deterministic: true,
+            ..MemoryProfile::default()
         };
         let none = |_: &str| None;
         let set = det.env(&env(&[]), none, Some(LIB));

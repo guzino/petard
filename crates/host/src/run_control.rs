@@ -146,8 +146,12 @@ pub fn classify(tool: &str) -> ToolClass {
         | "heap_bins" => ("observe", false, false),
         // Memory scans (#505): they read the stopped target, never write it.
         "search_memory" | "who_points_to" | "telescope" => ("observe", false, false),
+        // Where each module's debug info comes from (#433): read-only.
+        "debug_info_status" => ("observe", false, false),
         // Pinned ranges (#501): they read the target and keep bytes, they never write it.
         "pin_memory" | "unpin_memory" | "list_pins" | "memory_diff" => ("observe", false, false),
+        // ASan shadow memory (#500): reading it observes; poisoning writes the target.
+        "asan_shadow" => ("observe", false, false),
         // The syscalls the sandbox denied the target (#492): evidence, read only.
         "sandbox_denials" => ("observe", false, false),
         // Written pages (#502): arming clears the kernel's soft-dirty bits, never memory.
@@ -165,9 +169,8 @@ pub fn classify(tool: &str) -> ToolClass {
         // Stops every thread at each syscall from then on (#492): how the target runs
         // changes, its state does not.
         "sandbox_audit" => ("breakpoints", true, false),
-        "write_memory" | "set_regs" | "force_return" | "send_signal" | "write_stdin" => {
-            ("mutate-live", true, true)
-        }
+        "write_memory" | "set_regs" | "force_return" | "send_signal" | "write_stdin"
+        | "asan_poison" => ("mutate-live", true, true),
         "workspace_write" | "workspace_patch" => ("mutate-source", true, true),
         "exec_build" | "exec_test" | "run_binary" | "record_test" | "record_trace" => {
             ("verify", true, false)
@@ -950,6 +953,7 @@ mod tests {
         "catch_syscall",
         "breakpoint_limits",
         "runtime_info",
+        "debug_info_status",
         "evaluate",
         "maps",
         "snapshot_ir",
@@ -966,6 +970,8 @@ mod tests {
         "sandbox_denials",
         "heap_chunk",
         "heap_bins",
+        "asan_shadow",
+        "asan_poison",
         "search_memory",
         "who_points_to",
         "telescope",
@@ -1025,6 +1031,9 @@ mod tests {
                 intrusive: true
             }
         );
+        // #500: reading ASan shadow observes; poisoning writes the target's shadow.
+        assert_eq!(classify("asan_shadow").class, "observe");
+        assert_eq!(classify("asan_poison"), classify("write_memory"));
         // #480: syscall catchpoints are breakpoints, gated like set_breakpoint.
         assert_eq!(classify("catch_syscall"), classify("set_breakpoint"));
         assert_eq!(classify("catch_syscall").class, "breakpoints");
