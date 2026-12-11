@@ -200,15 +200,20 @@ fn delivered_signal(deliveries: &[crate::signals::Delivery], frame: &FrameRegs) 
         .map(|d| d.signo)
 }
 
-/// One step from `cur` (frame `depth`) to its caller, or why the walk ends.
+/// One step from `cur` (frame `depth`) to its caller, or why the walk ends. `compat`:
+/// the thread runs 32-bit code (`unwind::runs_32_bit`), so frames without CFI have
+/// 4-byte stack words (#899).
 pub(super) fn step_regs(
     resolver: &crate::symbols::Resolver,
     read_u64: &dyn Fn(u64) -> Option<u64>,
     depth: usize,
     cur: &FrameRegs,
+    compat: bool,
 ) -> std::result::Result<FrameRegs, &'static str> {
+    use super::unwind::{fallback_word, read_word};
     use crate::symbols::SavedRule;
     let (pc, sp) = (cur.pc(), cur.sp());
+    let word = fallback_word(resolver, cur.lookup(), compat);
     // A signal frame: the trampoline the handler returns to, on the kernel's frame.
     if is_sigreturn_trampoline(resolver, read_u64, pc) {
         return signal_frame(read_u64, sp).ok_or("unreadable_frame");
@@ -223,30 +228,43 @@ pub(super) fn step_regs(
             .ok_or("unreadable_frame")?;
             let cfa = base.wrapping_add_signed(rule.cfa_offset);
             let off = rule.ra_offset.ok_or("outermost_frame")?;
-            let ra = read_u64(cfa.wrapping_add_signed(off)).ok_or("unreadable_frame")?;
+            let read = |at: u64| read_word(read_u64, at, rule.word);
+            let ra = read(cfa.wrapping_add_signed(off)).ok_or("unreadable_frame")?;
+            let recover = |n: usize, saved: SavedRule| match saved {
+                SavedRule::Unchanged => cur.regs[n],
+                SavedRule::At(o) => read(cfa.wrapping_add_signed(o)),
+                SavedRule::CfaPlus(o) => Some(cfa.wrapping_add_signed(o)),
+                SavedRule::InRegister(r) => cur.regs.get(r as usize).copied().flatten(),
+                SavedRule::Unknown(_) => None,
+            };
             for (i, saved) in rule.saved.iter().enumerate() {
                 let n = CALLEE_DWARF[i];
-                next[n] = match *saved {
-                    SavedRule::Unchanged => cur.regs[n],
-                    SavedRule::At(o) => read_u64(cfa.wrapping_add_signed(o)),
-                    SavedRule::CfaPlus(o) => Some(cfa.wrapping_add_signed(o)),
-                    SavedRule::InRegister(r) => cur.regs.get(r as usize).copied().flatten(),
-                    SavedRule::Unknown(_) => None,
-                };
+                next[n] = recover(n, *saved);
+            }
+            // i386 code preserves esi and edi too: rsi and rdi in the 64-bit view.
+            if let Some([esi, edi]) = rule.esi_edi {
+                next[4] = recover(4, esi);
+                next[5] = recover(5, edi);
             }
             next[RSP] = Some(cfa);
+            let far = super::unwind::far_call_eip(resolver, ra, rule.word, compat);
+            let ra = far.unwrap_or(ra);
             next[RIP] = Some(ra);
             // Without a usable rbp rule keep the old behaviour: rbp unchanged.
             if next[6].is_none() {
                 next[6] = rule
                     .rbp_offset
-                    .and_then(|o| read_u64(cfa.wrapping_add_signed(o)))
+                    .and_then(|o| read(cfa.wrapping_add_signed(o)))
                     .or(cur.regs[6]);
             }
             Ok(FrameRegs {
                 exact_pc: is_sigreturn_trampoline(resolver, read_u64, ra),
                 regs: next,
-                how: "cfi",
+                how: if far.is_some() {
+                    super::unwind::FAR_CALL
+                } else {
+                    "cfi"
+                },
                 signal: None,
                 signal_source: None,
                 sigmask: None,
@@ -263,9 +281,9 @@ pub(super) fn step_regs(
             for n in CALLEE_DWARF {
                 next[n] = cur.regs[n];
             }
-            let ra = read_u64(sp).ok_or("unreadable_frame")?;
+            let ra = read_word(read_u64, sp, word).ok_or("unreadable_frame")?;
             next[RIP] = Some(ra);
-            next[RSP] = Some(sp.wrapping_add(8));
+            next[RSP] = Some(sp.wrapping_add(word));
             Ok(FrameRegs {
                 exact_pc: is_sigreturn_trampoline(resolver, read_u64, ra),
                 regs: next,
@@ -279,16 +297,32 @@ pub(super) fn step_regs(
         }
         None if cur.bp() != 0 && cur.bp() > sp.saturating_sub(1) => {
             let bp = cur.bp();
-            match (read_u64(bp.wrapping_add(8)), read_u64(bp)) {
+            match (
+                read_word(read_u64, bp.wrapping_add(word), word),
+                read_word(read_u64, bp, word),
+            ) {
                 (Some(ra), Some(saved)) => {
                     // Where this frame saved rbx or r12-r15, if it did, is unknown.
+                    let far = super::unwind::far_call_eip(resolver, ra, word, compat);
+                    let how = if far.is_some() {
+                        super::unwind::FAR_CALL
+                    } else if super::unwind::frame_pointer_verified(
+                        resolver,
+                        read_u64,
+                        cur.lookup(),
+                    ) {
+                        "frame_pointer"
+                    } else {
+                        super::unwind::FP_UNVERIFIED
+                    };
+                    let ra = far.unwrap_or(ra);
                     next[RIP] = Some(ra);
-                    next[RSP] = Some(bp.wrapping_add(16));
+                    next[RSP] = Some(bp.wrapping_add(2 * word));
                     next[6] = Some(saved);
                     Ok(FrameRegs {
                         exact_pc: is_sigreturn_trampoline(resolver, read_u64, ra),
                         regs: next,
-                        how: "frame_pointer",
+                        how,
                         signal: None,
                         signal_source: None,
                         sigmask: None,
@@ -306,19 +340,24 @@ pub(super) fn step_regs(
 /// Frames 0..=`upto` (fewer when the walk ends), and why it ended (`None`: it reached
 /// `upto`). `blocked` is the thread's signal mask now (`SigBlk`, the innermost
 /// handler's) and `deliveries` the signals Petard delivered to it (`name_signals`).
+/// `executable`: whether a pc is in an executable mapping; the walk ends before a pc
+/// that is not (`pc_not_executable`), instead of showing it and going on (#902). Past a
+/// far call from 32-bit code (`far_call`) frames have 4-byte words.
 pub(super) fn unwind_frames(
     resolver: &crate::symbols::Resolver,
     read_u64: &dyn Fn(u64) -> Option<u64>,
+    executable: &dyn Fn(u64) -> bool,
     regs: &Value,
     upto: usize,
     blocked: u64,
     deliveries: &[crate::signals::Delivery],
 ) -> (Vec<FrameRegs>, Option<&'static str>) {
     let mut frames = vec![FrameRegs::innermost(regs)];
+    let mut compat = super::unwind::runs_32_bit(regs);
     let mut end = None;
     for depth in 0..upto {
         let cur = &frames[depth];
-        let next = match step_regs(resolver, read_u64, depth, cur) {
+        let next = match step_regs(resolver, read_u64, depth, cur, compat) {
             Ok(n) => n,
             Err(why) => {
                 end = Some(why);
@@ -335,6 +374,11 @@ pub(super) fn unwind_frames(
             end = Some("stack_not_advancing");
             break;
         }
+        if !executable(next.pc()) {
+            end = Some("pc_not_executable");
+            break;
+        }
+        compat |= next.how == super::unwind::FAR_CALL;
         frames.push(next);
     }
     name_signals(&mut frames, blocked, deliveries);
@@ -366,7 +410,7 @@ pub(super) fn missing_reg_reason(n: u16, frame: usize, regs: &FrameRegs) -> &'st
         Some("rax" | "rcx" | "rdx" | "rsi" | "rdi" | "r8" | "r9" | "r10" | "r11") => {
             "caller-saved register, not preserved across the call"
         }
-        Some(_) if regs.how == "frame_pointer" => {
+        Some(_) if regs.how == "frame_pointer" || regs.how == super::unwind::FP_UNVERIFIED => {
             "callee-saved register not recovered: a frame below has no CFI (frame-pointer unwind)"
         }
         Some(_) => "callee-saved register not recovered: no CFI rule restores it here",
