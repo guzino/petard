@@ -613,10 +613,14 @@ async fn frame_locals_reads_parameters_and_locals_in_every_frame() {
     );
     let beyond = call_tool("frame_locals", json!({ "frame": 300 }), &state).await;
     assert!(beyond.unwrap_err().to_string().contains("256"), "frame 300");
-    // main's caller is libc's start code, without DWARF: named, with no variables.
+    // main's caller is libc's start code: its variables come from glibc's debug file
+    // (libc6-dbg, #433); without one it is named, with no variables and a note.
     let libc = tool(&state, "frame_locals", json!({ "frame": 3 })).await;
-    assert_eq!(libc["vars"].as_array().unwrap().len(), 0, "{libc}");
-    assert!(text(&libc["note"]).starts_with("no variables"), "{libc}");
+    if libc["vars"].as_array().unwrap().is_empty() {
+        assert!(text(&libc["note"]).starts_with("no variables"), "{libc}");
+    } else {
+        assert_eq!(libc["function"], "__libc_start_call_main", "{libc}");
+    }
 }
 
 const HEX_FIXTURE: &str = r#"__attribute__((noinline)) long park(long cage) {

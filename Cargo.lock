@@ -2856,6 +2856,7 @@ dependencies = [
  "anyhow",
  "clap",
  "cpp_demangle",
+ "crc32fast",
  "flate2",
  "futures-util",
  "gimli",
