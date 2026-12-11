@@ -538,6 +538,9 @@ impl DebugSession {
                 if let Some(reason) = self.step_into_restarted_calls()? {
                     return Ok(reason);
                 }
+                // Nor onto a hardware execute breakpoint (#901).
+                let tids = self.active_slot()?.tasks.tids();
+                self.pass_restarted_hw_sites(&tids);
             }
             // A second thread stopped while the first stop was being reported: report it
             // now without resuming anything.

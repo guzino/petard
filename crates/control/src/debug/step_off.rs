@@ -642,6 +642,15 @@ impl DebugSession {
     /// (`-ERESTARTSYS`, `-ERESTARTNOINTR`, `-ERESTARTNOHAND`, `-ERESTART_RESTARTBLOCK`)
     /// and the system call instruction just before RIP is a planted site.
     fn restart_onto_site(&self, tid: i32, shadow: &BTreeMap<u64, u8>) -> Option<(u64, u64)> {
+        let site = self.restart_site(tid, shadow)?;
+        let id = *self.active_slot().ok()?.software_ids_at(site).first()?;
+        Some((id, site))
+    }
+
+    /// The system call instruction thread `tid` runs again on a resume with no signal:
+    /// its stop interrupted a call the kernel restarts there (`-ERESTART*` in rax, a
+    /// timed-out call's `-EINTR` made `-ERESTARTNOHAND` included, #901).
+    fn restart_site(&self, tid: i32, shadow: &BTreeMap<u64, u8>) -> Option<u64> {
         let slot = self.active_slot().ok()?;
         if !slot.tasks.get(tid)?.holds_nothing_for_resume() {
             return None;
@@ -649,8 +658,58 @@ impl DebugSession {
         let regs = read_user_regs(Pid::from_raw(tid)).ok()?;
         interrupted_syscall_of(tid, &regs, None, shadow)?.restart?;
         let site = regs.rip.checked_sub(SYSCALL_INSN_LEN)?;
-        let id = *slot.software_ids_at(site).first()?;
-        self.syscall_insn_at(site).then_some((id, site))
+        self.syscall_insn_at(site).then_some(site)
+    }
+
+    /// `step_into_restarted_calls` for the one thread a `step` resumes (#901): a call
+    /// the step restarts onto a planted site (a bounded step's or a timeout's) is
+    /// entered from the original byte, so the restart is no hit. The step then goes on
+    /// from the syscall-entry stop through the call.
+    pub(super) fn step_into_restarted_call_of(&mut self, tid: i32) -> Result<Option<StopReason>> {
+        if self.int3_lifted() {
+            return Ok(None);
+        }
+        let shadow = self.breakpoint_shadow();
+        match self.restart_onto_site(tid, &shadow) {
+            Some((bp_id, site)) => self.step_into_restarted_call(tid, bp_id, site),
+            None => Ok(None),
+        }
+    }
+
+    /// Before resuming threads `tids` (#901): each one whose call the kernel restarts
+    /// onto an enabled hardware execute breakpoint gets RF (EFLAGS bit 16), so the
+    /// restarted system call instruction runs without tripping it, as the CPU leaves RF
+    /// after a breakpoint's own trap. The call was counted when it was first reached;
+    /// its restart is the same call. A handler run in its place clears RF (the kernel
+    /// does on signal delivery), so a call that ends with EINTR leaves it unused.
+    pub(super) fn pass_restarted_hw_sites(&self, tids: &[i32]) {
+        let Ok(slot) = self.active_slot() else {
+            return;
+        };
+        if !slot.breakpoints.values().any(|bp| {
+            bp.enabled && bp.hw_slot.is_some() && matches!(bp.kind, BreakpointKind::Hardware)
+        }) {
+            return;
+        }
+        let shadow = self.breakpoint_shadow();
+        for &tid in tids {
+            let Some(site) = self.restart_site(tid, &shadow) else {
+                continue;
+            };
+            if slot.hw_exec_ids_at(site).is_empty() {
+                continue;
+            }
+            let tp = Pid::from_raw(tid);
+            let Ok(mut regs) = read_user_regs(tp) else {
+                continue;
+            };
+            if regs.eflags & EFLAGS_RF == 0 {
+                regs.eflags |= EFLAGS_RF;
+                if let Err(e) = write_user_regs(tp, &regs) {
+                    tracing::warn!(tid, site, "restart onto hardware breakpoint: RF: {e:#}");
+                }
+            }
+        }
     }
 
     /// `step_into_restarted_calls` for thread `tid`, restarting onto breakpoint `bp_id`

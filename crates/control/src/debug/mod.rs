@@ -861,9 +861,6 @@ pub struct DebugSession {
     step_deadline: Option<Instant>,
     /// The thread the running `step` stopped at its bound (`step_deadline`).
     step_timed_out: Option<i32>,
-    /// The timed-out step's `thread_summary`, taken before its call was rewound
-    /// (`rewind_bound_eintr`): after that its registers no longer show the call.
-    step_timeout_summary: Option<serde_json::Value>,
     /// Pinned memory ranges and each target's mappings at its last stop (#501).
     pins: pins::PinStore,
     /// Syscall catchpoint hits the running `continue` logged and resumed past without a
@@ -914,7 +911,6 @@ impl DebugSession {
             blocked_on: None,
             step_deadline: None,
             step_timed_out: None,
-            step_timeout_summary: None,
             pins: pins::PinStore::default(),
             syscall_auto: (0, 0),
             guards: guards::GuardStore::default(),
