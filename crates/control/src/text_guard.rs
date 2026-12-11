@@ -678,11 +678,99 @@ fn is_location(loc: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-'))
         && !path.split(['/', '.']).any(token_shaped)
         // A token split across directories (`aws/AKIAIOSFO/DNN7EXAMPLE.rs`).
-        && !path.replace('/', "").split('.').any(token_shaped)
+        && !split_token_in_path(path)
         // A directory named for a secret (`password/x.rs`): its file names may be values.
-        && !path.rsplit_once('/').is_some_and(|(dirs, _)| dirs.split('/').any(names_secret))
+        && !path.rsplit_once('/').is_some_and(|(dirs, _)| dirs.split('/').any(is_secret_dir))
         && workspace_relative(path).as_deref() == Some(path)
         && redact_text(path, MAX_LOCATION) == path
+}
+
+/// How well-known credentials begin (AWS key ids, GitHub, GitLab, Slack, Stripe, Google,
+/// npm and PyPI tokens), as they are written.
+const TOKEN_PREFIXES: &[&str] = &[
+    "AKIA",
+    "ASIA",
+    "AGPA",
+    "AIDA",
+    "AROA",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxs-",
+    "xapp-",
+    "sk_live_",
+    "rk_live_",
+    "sk-",
+    "AIza",
+    "ya29",
+    "npm_",
+    "pypi-",
+];
+
+/// Whether adjacent parts of `path` (split at `/` and `.`) join into a token cut up by
+/// the separators (#887): a known credential prefix and 12 more characters (with a
+/// numeral, or upper case and numerals only after an upper-case prefix), or a run of
+/// 20+ characters mixing upper case, lower case and 3+ numerals. Ordinary paths
+/// (`kernel/drivers/net/e1000e/netdev.c`, `crates/control/src/debug/v2/mod.rs`) are
+/// words and do neither.
+fn split_token_in_path(path: &str) -> bool {
+    let parts: Vec<&str> = path.split(['/', '.']).filter(|p| !p.is_empty()).collect();
+    (0..parts.len()).any(|i| {
+        let mut join = String::from(parts[i]);
+        parts[i + 1..].iter().any(|p| {
+            join.push_str(p);
+            joined_token(&join)
+        })
+    })
+}
+
+/// [`split_token_in_path`]'s test of one join.
+fn joined_token(s: &str) -> bool {
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return false;
+    }
+    let prefixed = TOKEN_PREFIXES.iter().any(|p| {
+        let Some(rest) = s.strip_prefix(p) else {
+            return false;
+        };
+        let upper = p.chars().all(|c| c.is_ascii_uppercase());
+        rest.len() >= 12
+            && match upper {
+                true => rest
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()),
+                false => rest.chars().any(|c| c.is_ascii_digit()),
+            }
+    });
+    let digits = s.chars().filter(char::is_ascii_digit).count();
+    let mixed = s.len() >= 20
+        && digits >= 3
+        && s.chars().any(|c| c.is_ascii_uppercase())
+        && s.chars().any(|c| c.is_ascii_lowercase());
+    prefixed || mixed
+}
+
+/// A directory named for a secret: a strong secret word alone or plural, `-` and `_`
+/// aside (`password`, `secrets`, `Credentials`, `private_key`), not a name that only
+/// holds one (`password_reset`) or a weak word (`token`, `auth`, `session`) (#887).
+fn is_secret_dir(dir: &str) -> bool {
+    let n: String = key_form(dir)
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_'))
+        .collect();
+    STRONG_SECRET_WORDS
+        .iter()
+        .any(|s| n == *s || n.strip_suffix('s') == Some(s))
 }
 
 /// The first source location in an error's first characters (`src/lib.rs:12:5`).
@@ -1407,7 +1495,7 @@ mod tests {
             "tool error; E0308; E0309; E0310; E0311 (12 chars)".to_string(),
             "tool error (12345678901 chars)".to_string(),
             format!("tool error; at password/{s}.rs:1 (3 chars)"),
-            format!("tool error; at src/token/{s}.rs:1 (3 chars)"),
+            format!("tool error; at src/secrets/{s}.rs:1 (3 chars)"),
             format!("tool error; at aws/{}/{}.rs:1 (3 chars)", akia[0], akia[1]),
         ] {
             assert!(!is_error_form(&forged), "{forged}");
@@ -1422,7 +1510,7 @@ mod tests {
                 "tool error: error at",
             ),
             (
-                format!("error at src/token/{s}.rs:12"),
+                format!("error at src/secrets/{s}.rs:12"),
                 "tool error: error at",
             ),
             (
@@ -1439,5 +1527,54 @@ mod tests {
             assert!(is_error_form(&out), "{out}");
         }
         assert!(is_error_form("tool error (1234567890 chars)"));
+    }
+
+    /// #887 re-test: ordinary source locations are kept, long paths with numerals and
+    /// directories named with a weak word or holding a strong one included; a token cut
+    /// up by `/` or `.`, and a directory that is a strong secret word (singular or
+    /// plural), still drop the place.
+    #[test]
+    fn ordinary_locations_are_kept_and_split_tokens_are_not() {
+        for loc in [
+            "crates/control/src/debug/v2/mod.rs:12",
+            "crates/control/src/session/store.rs:10",
+            "kernel/drivers/net/e1000e/netdev.c:4021",
+            "third_party/boringssl/src/crypto/x509/a.c:10",
+            "src/auth/login.rs:3",
+            "src/token/mod.rs:1",
+            "src/password_reset/mod.rs:1",
+            "src/credentials_cache/mod.rs:2",
+            "drivers/gpu/drm/amd/amdgpu/gfx_v11_0_3.c:1234",
+            "lib/Foo2/BarBaz/Qux.java:5",
+            "sk-learn/sklearn/linear_model.py:7",
+        ] {
+            assert!(is_location(loc), "{loc}");
+            let input = format!("cannot build at {loc}: E0308 mismatched types");
+            let out = error_form(false, &input);
+            assert!(out.contains(&format!("; at {loc} (")), "{out}");
+            assert!(is_error_form(&out), "{out}");
+            assert_eq!(checked_error_form(false, &out), out);
+        }
+        let s = format!("hunter{}pw", 2);
+        let ghp = format!("gh{}_", "p");
+        for loc in [
+            format!("aws/{}/{}.rs:1", "AKIAIOSFO", "DNN7EXAMPLE"),
+            format!("a/{}/{}/{}.rs:1", "AKIA", "IOSFODNN", "7EXAMPLE"),
+            format!("x/{ghp}aBcD/1234eFgH/5678.rs:1"),
+            format!("x/{}.{}/m.rs:1", "Zq3xY7kP", "w2Rt9LmN4"),
+            format!("q/{}/{}/{}.c:1", "Zq3xY7kP", "w2Rt9LmN", "4vB8"),
+            format!("password/{s}.rs:1"),
+            format!("src/secrets/{s}.rs:1"),
+            format!("src/Secret/{s}.rs:1"),
+            format!("src/private_key/{s}.rs:1"),
+            format!("config/credentials/{s}.rs:1"),
+            format!("a/passwds/{s}.rs:1"),
+        ] {
+            assert!(!is_location(&loc), "{loc}");
+            let out = error_form(false, &format!("failed at {loc}"));
+            assert!(!out.contains("; at "), "{out}");
+            let forged = format!("tool error; at {loc} (3 chars)");
+            assert!(!is_error_form(&forged), "{forged}");
+        }
     }
 }
