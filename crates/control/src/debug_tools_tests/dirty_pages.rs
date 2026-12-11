@@ -149,6 +149,252 @@ fn ranges_of(report: &Value) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// #878: with `dirty_pages` armed, a plant pass into a guarded page folds the soft-dirty
+/// bits into the arm's record and clears them. The report after it reads as one made
+/// without the clear: the mappings new since the arm stay new (the clear unflagged them),
+/// and the program's writes before the clear stay written, also after the agent writes
+/// on those pages (their bits were clear when Petard wrote).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dirty_pages_report_survives_a_plant_clear_while_armed() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("dirty-pages-fold", "fresh", NEW_FIXTURE).await;
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": root.join("fresh"), "stop_at_exit": "never" }),
+    )
+    .await;
+    let pid = launched["pid"].as_i64().unwrap();
+    tool(&state, "set_breakpoint", json!({ "addr": "checkpoint" })).await;
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let armed = tool(&state, "dirty_pages", json!({ "arm": true })).await;
+    if armed["supported"] == false {
+        eprintln!("SKIP: soft-dirty unsupported here: {}", armed["reason"]);
+        return;
+    }
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+
+    // A breakpoint in a person's no_agent_write range: the plant pass of the resume to
+    // checkpoint 3 copies its page and clears the bits.
+    let main = tool(&state, "lookup_symbol", json!({ "query": "main" })).await["addr"]
+        .as_u64()
+        .unwrap();
+    super::guards::human_guard(&state, "main", pid, main, 16, "no_agent_write", None).await;
+    tool(&state, "set_breakpoint", json!({ "addr": main })).await;
+    let clears = crate::debug::int3_soft_dirty_clears();
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["regs"]["rdi"].as_i64(), Some(3), "{stop}");
+    assert_eq!(
+        crate::debug::int3_soft_dirty_clears() - clears,
+        1,
+        "the plant pass cleared the bits once"
+    );
+
+    let m1 = ptr_at(&state, json!("g_m1")).await;
+    let m2 = ptr_at(&state, json!("g_m2")).await;
+    let report = tool(&state, "dirty_pages", json!({})).await;
+    for (name, base) in [("m1", m1), ("m2", m2)] {
+        for p in 0..8 {
+            assert!(
+                range_at(&report, base + p * PAGE).is_none(),
+                "{name} page {p} reported written: {report}"
+            );
+        }
+    }
+    let new_rows = report["new_or_grown_since_arm"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let in_new = new_rows.iter().find(|r| {
+        r["ranges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| hex_of(&g["start_hex"]) <= m2 && m2 < hex_of(&g["end_hex"]))
+    });
+    let row = in_new.unwrap_or_else(|| panic!("m2 page 0 not listed as new: {report}"));
+    assert_eq!(row["change"], "new", "{report}");
+    let written = report["total_pages"].as_u64().unwrap();
+    assert!(written < 64, "{written} pages written: {report}");
+    let g_x = tool(&state, "lookup_symbol", json!({ "query": "g_x" })).await["addr"]
+        .as_u64()
+        .unwrap();
+    assert!(range_at(&report, g_x).is_some(), "g_x: {report}");
+    let g_old = tool(&state, "lookup_symbol", json!({ "query": "g_old" })).await["addr"]
+        .as_u64()
+        .unwrap();
+    let mut old = Vec::new();
+    for i in 0..3u64 {
+        let page7 = ptr_at(&state, json!(g_old + 8 * i)).await + 7 * PAGE;
+        let row = range_at(&report, page7).unwrap_or_else(|| panic!("old {i}: {report}"));
+        assert!(row.get("also_petard").is_none(), "{report}");
+        old.push(page7);
+    }
+    // The agent writes on each: the program's write before the clear still counts.
+    for &page7 in &old {
+        tool(
+            &state,
+            "write_memory",
+            json!({ "addr": page7 + 200, "data": "09" }),
+        )
+        .await;
+    }
+    let after = tool(&state, "dirty_pages", json!({})).await;
+    for &page7 in &old {
+        let row = range_at(&after, page7)
+            .unwrap_or_else(|| panic!("0x{page7:x} vanished after Petard's write: {after}"));
+        assert_eq!(row["also_petard"], true, "{after}");
+    }
+    assert!(after.get("petard_only_pages").is_none(), "{after}");
+    let _ = call_tool("reset", json!({}), &state).await;
+}
+
+/// `big` (300 MiB, over the arm's scan cap), `huge` (17 GiB, `MAP_NORESERVE`, over the
+/// pagemap method's 16 GiB cap) and `small` (8 pages between `PROT_NONE` pages, so a
+/// mapping made there never merges with a neighbour), each written once before
+/// checkpoint 1; after it, `big` page 1, `huge` 16 pages before its end and `small` page
+/// 2. At checkpoint 2 the test plants a guarded breakpoint on `f0`, called next. Then
+/// `big` shrinks to 100 MiB, `huge` to its last 64 MiB, and `small` is unmapped and
+/// mapped anew (untouched); checkpoint 3.
+const SHRINK_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <sys/mman.h>
+#define PG 4096UL
+#define MB (1024UL * 1024)
+#define GB (1024UL * MB)
+#define RW (PROT_READ | PROT_WRITE)
+char *g_big, *g_huge, *g_small;
+__attribute__((noinline)) void checkpoint(int n) { __asm__ volatile("" : : "r"(n) : "memory"); }
+__attribute__((noinline, aligned(4096))) int f0(int n) { return n + 1; }
+int main(void) {
+    g_big = mmap(0, 300 * MB, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    g_huge = mmap(0, 17 * GB, RW, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    char *m = mmap(0, 10 * PG, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (g_big == MAP_FAILED || g_huge == MAP_FAILED || m == MAP_FAILED) return 2;
+    mprotect(m, PG, PROT_NONE);
+    mprotect(m + 9 * PG, PG, PROT_NONE);
+    g_small = m + PG;
+    g_big[0] = 9;
+    g_huge[0] = 9;
+    g_small[0] = 9;
+    checkpoint(1);
+    g_big[PG] = 1;
+    g_huge[17 * GB - 16 * PG] = 1;
+    g_small[2 * PG] = 1;
+    checkpoint(2);
+    f0(1);
+    munmap(g_big + 100 * MB, 200 * MB);
+    munmap(g_huge, 17 * GB - 64 * MB);
+    munmap(g_small, 8 * PG);
+    mmap(g_small, 8 * PG, RW, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    checkpoint(3);
+    return 0;
+}
+"#;
+
+/// #878 (from #912's testing): the plant pass's clear wipes the bits of every mapping,
+/// so the fold before it reads every mapping. `big`, over the arm's 256 MiB scan cap,
+/// then shrinks under it: its write since the arm is still reported (before: folded
+/// only with `include_large`, so lost). `huge`'s part past the pagemap method's 16 GiB
+/// cap is cleared unread: what is left of it after a shrink lists its present page as
+/// written (`fold_unread_pages`). The new `small` mapping at the old one's addresses
+/// takes nothing of the old one's fold (before: listed as new or grown). Both methods.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dirty_pages_fold_covers_every_mapping_and_follows_it() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("dirty-pages-shrink", "shrink", SHRINK_FIXTURE).await;
+    for method in ["auto", "pagemap"] {
+        let launched = tool(
+            &state,
+            "launch",
+            json!({ "binary": root.join("shrink"), "stop_at_exit": "never" }),
+        )
+        .await;
+        let pid = launched["pid"].as_i64().unwrap();
+        tool(&state, "set_breakpoint", json!({ "addr": "checkpoint" })).await;
+        let stop = tool(&state, "continue", json!({})).await;
+        assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+        let armed = tool(
+            &state,
+            "dirty_pages",
+            json!({ "arm": true, "method": method }),
+        )
+        .await;
+        if armed["supported"] == false {
+            eprintln!("SKIP: soft-dirty unsupported here: {}", armed["reason"]);
+            return;
+        }
+        let stop = tool(&state, "continue", json!({})).await;
+        assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+        let (big, huge, small) = (
+            ptr_at(&state, json!("g_big")).await,
+            ptr_at(&state, json!("g_huge")).await,
+            ptr_at(&state, json!("g_small")).await,
+        );
+        let f0 = tool(&state, "lookup_symbol", json!({ "query": "f0" })).await["addr"]
+            .as_u64()
+            .unwrap();
+        let key = format!("f0-{method}");
+        super::guards::human_guard(&state, &key, pid, f0, 16, "no_agent_write", None).await;
+        tool(&state, "set_breakpoint", json!({ "addr": f0 })).await;
+        let clears = crate::debug::int3_soft_dirty_clears();
+        let stop = tool(&state, "continue", json!({})).await;
+        assert_eq!(
+            stop["stop_reason"]["kind"], "breakpoint",
+            "{method}: {stop}"
+        );
+        assert_eq!(
+            crate::debug::int3_soft_dirty_clears() - clears,
+            1,
+            "{method}: the plant pass folded and cleared the bits"
+        );
+        let stop = tool(&state, "continue", json!({})).await;
+        let regs = tool(&state, "get_regs", json!({})).await;
+        assert_eq!(regs["regs"]["rdi"].as_i64(), Some(3), "{method}: {stop}");
+
+        let report = tool(&state, "dirty_pages", json!({})).await;
+        let gb = 1u64 << 30;
+        let written = |addr: u64| range_at(&report, addr).is_some();
+        assert!(written(big + PAGE), "{method}: big page 1 lost: {report}");
+        assert!(
+            !written(big),
+            "{method}: big page 0 (before the arm): {report}"
+        );
+        assert!(!written(big + 2 * PAGE), "{method}: big page 2: {report}");
+        let tail = huge + 17 * gb - 16 * PAGE;
+        assert!(written(tail), "{method}: huge's late page lost: {report}");
+        assert!(
+            !written(tail + PAGE),
+            "{method}: huge's next page: {report}"
+        );
+        if armed["method"] == "pagemap" {
+            assert!(
+                report["fold_unread_pages"].as_u64() >= Some(1),
+                "{method}: {report}"
+            );
+        } else {
+            assert!(report.get("fold_unread_pages").is_none(), "{report}");
+        }
+        let listed_new = report["new_or_grown_since_arm"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|r| r["ranges"].as_array().into_iter().flatten())
+            .any(|g| {
+                hex_of(&g["start_hex"]) <= small + 2 * PAGE
+                    && small + 2 * PAGE < hex_of(&g["end_hex"])
+            });
+        assert!(
+            !written(small + 2 * PAGE) && !listed_new,
+            "{method}: the new small mapping took the old one's fold: {report}"
+        );
+        let _ = call_tool("reset", json!({}), &state).await;
+    }
+}
+
 /// The range row holding `addr`.
 fn range_at(report: &Value, addr: u64) -> Option<Value> {
     let parse = |v: &Value| u64::from_str_radix(text(v).trim_start_matches("0x"), 16).unwrap();
@@ -307,7 +553,8 @@ async fn dirty_pages_finds_heap_and_global_writes_of_one_call() {
 
 /// After the arm: one mmap left untouched, one written on page 0 only, two threads run
 /// and joined, `sbrk` growth, and one write to a `.data` global. Before the arm: three
-/// 8-page mappings between guard pages, whose page 7 the program writes after it.
+/// 8-page mappings between guard pages, whose page 7 the program writes after it. Then
+/// checkpoints 2 and 3, with nothing written in between.
 const NEW_FIXTURE: &str = r#"#include <pthread.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -340,6 +587,7 @@ int main(void) {
     for (int i = 0; i < 3; i++) g_old[i][7 * 4096] = 5;
     g_x = 2;
     checkpoint(2);
+    checkpoint(3);
     return 0;
 }
 "#;
