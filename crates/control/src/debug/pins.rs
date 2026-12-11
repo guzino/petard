@@ -166,8 +166,10 @@ fn read_pin_pages(
 }
 
 /// A character a label may not hold (#864): a control character but tab (C0, DEL, C1),
-/// a line or paragraph separator, and the bidi controls, which reorder the text around
-/// them (an override can make a label read backwards).
+/// a line or paragraph separator, the bidi controls, which reorder the text around them
+/// (an override can make a label read backwards), and the Unicode tag characters
+/// (U+E0000..U+E007F), which render as nothing and can carry hidden text after visible
+/// text.
 fn label_refuses(c: char) -> bool {
     (c.is_control() && c != '\t')
         || matches!(
@@ -179,26 +181,60 @@ fn label_refuses(c: char) -> bool {
                 | '\u{200F}'
                 | '\u{202A}'..='\u{202E}'
                 | '\u{2066}'..='\u{2069}'
+                | '\u{E0000}'..='\u{E007F}'
         )
 }
 
-/// A character that renders as nothing (#864): whitespace, and the zero-width and
-/// invisible format characters. A label made only of these shows as blank.
+/// Whether `c` is a format character, General_Category=Cf (Unicode 15.1): invisible,
+/// or shown only as part of the text around it.
+fn is_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+/// A character that renders as nothing (#864): whitespace, every format character
+/// ([`is_format`]), and the blank letters and marks: the combining grapheme joiner,
+/// Hangul fillers, Khmer inherent vowels, Mongolian free variation selectors, variation
+/// selectors, the braille blank. A label made only of these shows as blank.
 fn renders_blank(c: char) -> bool {
     c.is_whitespace()
+        || is_format(c)
         || matches!(
             c,
-            '\u{00AD}'
-                | '\u{034F}'
+            '\u{034F}'
                 | '\u{115F}'
                 | '\u{1160}'
-                | '\u{180E}'
-                | '\u{200B}'..='\u{200D}'
-                | '\u{2060}'..='\u{2064}'
+                | '\u{17B4}'
+                | '\u{17B5}'
+                | '\u{180B}'..='\u{180D}'
+                | '\u{180F}'
+                | '\u{2800}'
                 | '\u{3164}'
                 | '\u{FE00}'..='\u{FE0F}'
-                | '\u{FEFF}'
                 | '\u{FFA0}'
+                | '\u{E0100}'..='\u{E01EF}'
         )
 }
 
@@ -210,17 +246,19 @@ fn pin_label(label: Option<&str>) -> Result<Option<String>> {
     let Some(label) = label else {
         return Ok(None);
     };
+    // Refused characters first: a label of tag characters only is named as such, not
+    // as blank.
+    if let Some(c) = label.chars().find(|&c| label_refuses(c)) {
+        bail!(
+            "label has the control character U+{:04X}: no control, line separator, bidi \
+             control or tag characters (tab is allowed)",
+            c as u32
+        );
+    }
     if label.chars().all(renders_blank) {
         bail!(
             "label is empty or only whitespace or invisible characters: give some text, or \
              leave label out"
-        );
-    }
-    if let Some(c) = label.chars().find(|&c| label_refuses(c)) {
-        bail!(
-            "label has the control character U+{:04X}: no control, line separator or bidi \
-             control characters (tab is allowed)",
-            c as u32
         );
     }
     let chars = label.chars().count();
@@ -1096,6 +1134,61 @@ mod tests {
                 .as_deref(),
             Some("\u{5e9}\u{5dc}\u{5d5}\u{5dd}")
         );
+    }
+
+    /// #864 (from #903's testing): Unicode tag characters are refused wherever they are,
+    /// alone (blank) or after visible text (hidden text); every format character and the
+    /// blank letters and marks count as invisible, so a label of only those is blank.
+    /// Visible text with a zero-width joiner, a variation selector or right-to-left
+    /// letters is kept.
+    #[test]
+    fn pin_labels_refuse_tags_and_format_or_blank_only_text() {
+        let tagged = format!("ok{}", "\u{E0068}\u{E0069}\u{E007F}");
+        for (bad, code) in [
+            ("\u{E0041}", "U+E0041"),
+            (tagged.as_str(), "U+E0068"),
+            ("x\u{E0001}", "U+E0001"),
+            ("\u{E0000}y", "U+E0000"),
+        ] {
+            let err = pin_label(Some(bad)).unwrap_err();
+            assert!(format!("{err:#}").contains(code), "{bad:?}: {err:#}");
+        }
+        for blank in [
+            "\u{FFF9}\u{FFFA}\u{FFFB}",
+            "\u{206A}\u{206F}",
+            "\u{E0100}",
+            "\u{E01EF}",
+            "\u{2800}",
+            "\u{1D173}\u{1D17A}",
+            "\u{17B4}\u{17B5}",
+            "\u{180B}\u{180C}\u{180D}\u{180F}",
+            "\u{1BCA0}\u{1BCA3}",
+            "\u{3164}\u{FFA0}\u{115F}\u{1160}",
+            "\u{13430}",
+            "\u{110CD}",
+            " \u{2800}\u{200B}\u{E0100} ",
+        ] {
+            let err = pin_label(Some(blank)).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("invisible"),
+                "{blank:?}: {err:#}"
+            );
+        }
+        for kept in [
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "\u{2764}\u{FE0F}",
+            "\u{845B}\u{E0100}",
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd} 42",
+            "\u{627}\u{644}\u{639}\u{631}\u{628}\u{64a}\u{629}",
+            "\u{2800}\u{2801}",
+            "a\u{200b}b",
+        ] {
+            assert_eq!(
+                pin_label(Some(kept)).unwrap().as_deref(),
+                Some(kept),
+                "{kept:?}"
+            );
+        }
     }
 
     #[test]
