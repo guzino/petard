@@ -1292,3 +1292,112 @@ async fn poll_with_no_timeout_stays_idle_over_timeouts() {
     }
     tool(&state, "reset", json!({})).await;
 }
+
+/// `raw_nanosleep` sleeps 1 s, then `raw_read` reads one byte of a pipe nobody writes
+/// to but the test (`wfd`), each through its own `syscall` instruction (#722).
+const STEP_BOUND_FIXTURE: &str = r#"#include <time.h>
+#include <unistd.h>
+volatile unsigned long wfd;
+int p[2];
+__asm__(".text\n.globl raw_read\n.type raw_read,@function\nraw_read:\n mov $0, %eax\n"
+        " syscall\n ret\n.globl raw_nanosleep\n.type raw_nanosleep,@function\n"
+        "raw_nanosleep:\n mov $35, %eax\n syscall\n ret\n");
+long raw_read(int fd, void *buf, unsigned long n);
+long raw_nanosleep(const struct timespec *req, struct timespec *rem);
+int main(void) {
+    struct timespec ts = {1, 0};
+    char c = 0;
+    if (pipe(p) != 0) return 1;
+    wfd = (unsigned long)p[1];
+    if (raw_nanosleep(&ts, 0) != 0) return 2;
+    if (raw_read(p[0], &c, 1) != 1 || c != 'x') return 3;
+    return 7;
+}
+"#;
+
+/// The current thread's rax.
+async fn rax(state: &Arc<Mutex<AppState>>) -> u64 {
+    let regs = tool(state, "get_regs", json!({})).await;
+    regs["regs"]["rax"].as_u64().expect("rax")
+}
+
+/// #722 (#707 item 2): a `step` over a `syscall` whose call blocks waited for as long
+/// as the call did, a read nobody feeds forever. It is bounded by `timeout_ms` (the
+/// default for `step_over`): the stepped thread is stopped and the step reported as a
+/// timeout with the call named, `wakes_by_itself` for a sleep and `idle` for the read.
+/// The call restarts on the next step, which ends after it as a plain step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_over_a_blocking_syscall_is_bounded() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-step-bound-722", "stepbound", STEP_BOUND_FIXTURE).await;
+    state.lock().await.continue_default_timeout = std::time::Duration::from_millis(300);
+    let launched = tool(&state, "launch", json!({ "binary": "stepbound" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+
+    // The 1 s sleep: stopped at 200 ms, it finishes on the next step.
+    let sleep = symbol_addr(&state, "raw_nanosleep").await;
+    tool(&state, "set_breakpoint", json!({ "addr": "raw_nanosleep" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let stop = tool(&state, "step", json!({})).await;
+    assert_eq!(
+        stop["stop_reason"]["pc"].as_u64(),
+        Some(sleep + 5),
+        "{stop}"
+    );
+    let (stop, elapsed) = timed(&state, "step", json!({ "timeout_ms": 200 })).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "timeout", "{elapsed} ms: {stop}");
+    assert_eq!(reason["tid"].as_i64(), Some(pid), "{stop}");
+    assert_eq!(reason["timeout_ms"].as_u64(), Some(200), "{stop}");
+    assert!((200..900).contains(&elapsed), "{elapsed} ms: {stop}");
+    assert_eq!(reason["wakes_by_itself"], true, "{stop}");
+    assert!(reason["idle"].is_null(), "{stop}");
+    assert_eq!(
+        reason["thread_summary"][0]["syscall"], "nanosleep",
+        "{stop}"
+    );
+    assert!(text(&reason["note"]).contains("restarts"), "{stop}");
+    assert_eq!(reason["pc"].as_u64(), Some(sleep + 7), "{stop}");
+    let (stop, elapsed) = timed(&state, "step", json!({ "timeout_ms": 5000 })).await;
+    assert_eq!(stop["stop_reason"]["kind"], "step", "{stop}");
+    assert_eq!(
+        stop["stop_reason"]["pc"].as_u64(),
+        Some(sleep + 7),
+        "{stop}"
+    );
+    assert!(elapsed < 2000, "{elapsed} ms: {stop}");
+    assert_eq!(rax(&state).await, 0, "nanosleep returned 0");
+
+    // The read: `step_over` steps the `syscall` (no call to run over) under the default
+    // bound, idle; one byte from the test lets the next step finish it.
+    let read = symbol_addr(&state, "raw_read").await;
+    tool(&state, "set_breakpoint", json!({ "addr": "raw_read" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let stop = tool(&state, "step", json!({})).await;
+    assert_eq!(stop["stop_reason"]["pc"].as_u64(), Some(read + 5), "{stop}");
+    let (stop, elapsed) = timed(&state, "step_over", json!({})).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "timeout", "{stop}");
+    assert_eq!(reason["timeout_ms"].as_u64(), Some(300), "{stop}");
+    assert!((300..3000).contains(&elapsed), "{elapsed} ms: {stop}");
+    assert_eq!(reason["idle"], true, "{stop}");
+    assert_eq!(reason["thread_summary"][0]["syscall"], "read", "{stop}");
+    assert_eq!(stop["operation"]["over"], false, "{stop}");
+    let wfd = read_u64_at(&state, "wfd").await;
+    let path = format!("/proc/{pid}/fd/{wfd}");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, b"x"))
+        .unwrap_or_else(|e| panic!("{path}: {e}"));
+    let stop = tool(&state, "step", json!({ "timeout_ms": 5000 })).await;
+    assert_eq!(stop["stop_reason"]["kind"], "step", "{stop}");
+    assert_eq!(stop["stop_reason"]["pc"].as_u64(), Some(read + 7), "{stop}");
+    assert_eq!(rax(&state).await, 1, "read returned one byte");
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 7, "{exit}");
+}

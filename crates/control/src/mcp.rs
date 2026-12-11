@@ -597,11 +597,12 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "step",
-            "description": "Single-step one instruction. stop_reason kind=step (signal SIGTRAP, siginfo of the step's trap) unless the step met a breakpoint, watchpoint, signal or exit. stop_reason.pc/pc_hex is where the thread landed, with or without a symbol (JIT, stripped code); instruction {addr_hex, bytes, text} is the instruction there, planted breakpoints read as their original bytes (absent when it cannot be read or decoded). signal and fault: as for continue. stop_reason carries events like continue.",
+            "description": "Single-step one instruction. stop_reason kind=step (signal SIGTRAP, siginfo of the step's trap) unless the step met a breakpoint, watchpoint, signal or exit. stop_reason.pc/pc_hex is where the thread landed, with or without a symbol (JIT, stripped code); instruction {addr_hex, bytes, text} is the instruction there, planted breakpoints read as their original bytes (absent when it cannot be read or decoded). signal and fault: as for continue. stop_reason carries events like continue. A step over a system call instruction whose call blocks (a read with no input, a long sleep) is bounded by timeout_ms: the stepped thread is then stopped and kind=timeout returned with thread_summary and idle or wakes_by_itself as for continue; its pc is past the instruction and the call restarts when it next runs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal; a SIGTRAP only when the program sent it (any si_code <= 0: SI_USER, SI_TKILL, SI_QUEUE, SI_TIMER, ...), never a breakpoint's or step's). Absent: signal_policy decides (delivered, or dropped for a pass=false signal). \"deliver\" passes it to the target, a pass=false one too; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid (SIGTRAP and SIGSTOP are refused as replacements, at a SIGSTOP another process sent too). Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." }
+                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal; a SIGTRAP only when the program sent it (any si_code <= 0: SI_USER, SI_TKILL, SI_QUEUE, SI_TIMER, ...), never a breakpoint's or step's). Absent: signal_policy decides (delivered, or dropped for a pass=false signal). \"deliver\" passes it to the target, a pass=false one too; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid (SIGTRAP and SIGSTOP are refused as replacements, at a SIGSTOP another process sent too). Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." },
+                    "timeout_ms": { "type": "integer", "minimum": 10, "maximum": 600000, "default": 30000, "description": "As for continue: a step still waiting in a blocking system call after this many milliseconds stops its thread and returns kind=timeout (default 30000)" }
                 }
             }
         },
@@ -1901,7 +1902,7 @@ pub(crate) async fn call_tool_with_meta(
                 let action = SignalAction::parse(args.get("signal"))?;
                 let applied = app.session.apply_signal_action(action)?;
                 let out = match (name.as_str(), run_to) {
-                    ("step", _) => app.session.step(),
+                    ("step", _) => app.session.step_with(Some(timeout)),
                     ("step_over", _) => app.session.step_over(Some(timeout)),
                     ("step_out", _) => app.session.step_out(frame, Some(timeout)),
                     (_, Some((addr, tid))) => app.session.run_to(addr, tid, Some(timeout)),

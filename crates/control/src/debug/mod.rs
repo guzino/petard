@@ -854,6 +854,11 @@ pub struct DebugSession {
     /// The deadlock the running `continue` found and sent its SIGSTOP for (#468): the
     /// stop that SIGSTOP brings is reported as `blocked_on_stopped_target`.
     blocked_on: Option<blocked::BlockedOn>,
+    /// The bound of the running `step`'s wait for its thread (#722): past it, the thread
+    /// (blocked in a system call) is stopped and the step reported as a timeout.
+    step_deadline: Option<Instant>,
+    /// The thread the running `step` stopped at its bound (`step_deadline`).
+    step_timed_out: Option<i32>,
     /// Pinned memory ranges and each target's mappings at its last stop (#501).
     pins: pins::PinStore,
     /// Syscall catchpoint hits the running `continue` logged and resumed past without a
@@ -889,6 +894,8 @@ impl DebugSession {
             trigger_started: None,
             triggers: Vec::new(),
             blocked_on: None,
+            step_deadline: None,
+            step_timed_out: None,
             pins: pins::PinStore::default(),
             syscall_auto: (0, 0),
             guards: guards::GuardStore::default(),

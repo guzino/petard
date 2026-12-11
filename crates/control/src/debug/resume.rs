@@ -272,7 +272,7 @@ impl DebugSession {
     /// `kind: "timeout"` for a target stopped at `tid`. Threads that did not take their
     /// SIGSTOP in time are listed in `unstopped_tids`; the next `continue` or `stop`
     /// collects them.
-    fn timeout_reason(&mut self, tid: i32) -> StopReason {
+    pub(super) fn timeout_reason(&mut self, tid: i32) -> StopReason {
         let (threads, unstopped) = match self.active_slot_mut() {
             Ok(slot) => {
                 slot.tasks.current = tid;
@@ -351,7 +351,7 @@ impl DebugSession {
     /// `idle` and `wakes_by_itself` of a timeout's `thread_summary`, when every thread was
     /// blocked in a call: `idle` when none of those calls has a timeout (only something
     /// outside the target ends the wait), `wakes_by_itself` when one has (#722).
-    fn idle_of(summary: &Value) -> (Option<bool>, Option<bool>) {
+    pub(super) fn idle_of(summary: &Value) -> (Option<bool>, Option<bool>) {
         let Some(rows) = summary.as_array() else {
             return (None, None);
         };

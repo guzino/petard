@@ -572,7 +572,7 @@ impl Owner {
             for cmd in cmd_rx {
                 let out = match cmd {
                     "cont" => s.cont(None),
-                    "step" => s.step(),
+                    "step" => s.step_with(None),
                     "reset" => s.reset(),
                     _ => unreachable!(),
                 };
