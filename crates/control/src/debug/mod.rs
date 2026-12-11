@@ -347,6 +347,12 @@ pub struct StopReason {
     /// The keys of those guards, in key order, at most 64 (#850).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard_checks_skipped_keys: Option<Vec<String>>,
+    /// Software breakpoints a step-off did not put back since the previous stop: their
+    /// site is in a `no_agent_write` range that is no longer code (the program made it
+    /// writable): `[{id, addr_hex, why}]`. Each is disabled, its original byte in place
+    /// (#850).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakpoint_disabled: Option<Vec<Value>>,
     /// Guards an exec or exit made stale since the previous stop: `[{guard_id, key, rule,
     /// addr_hex, len, reason, effect}]` (#503).
     #[serde(default, skip_serializing_if = "Option::is_none")]

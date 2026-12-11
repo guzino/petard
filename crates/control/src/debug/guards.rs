@@ -15,11 +15,11 @@
 //!   another target that shares its address space (`clone(CLONE_VM)`, told by
 //!   `kcmp(KCMP_VM)`), or through another mapping of the same file pages (a `MAP_SHARED`
 //!   memfd, shm or file mapped twice, told by device, inode and file offset). What
-//!   cannot be told is refused, saying why. A page of a `MAP_PRIVATE` view the process
-//!   wrote since (copy-on-write gave it its own copy) no longer shares the file page, so
-//!   writes through other views of the file are not refused for it (#850). A guard binds
-//!   whoever set it: the agent
-//!   cannot move, drop or retire one (`ir.rs`), only a person can, over HTTP.
+//!   cannot be told is refused, saying why. A guarded `MAP_PRIVATE` view counts as the
+//!   file's even after copy-on-write: the program can drop its copy and read the file
+//!   page again, so writes through other views of the file stay refused (#850). A guard
+//!   binds whoever set it: the agent cannot move, drop or retire one (`ir.rs`), only a
+//!   person can, over HTTP.
 //! - Software breakpoints: an int3 in a guarded range is refused unless it lands in code
 //!   (#845, #850): a mapping that is executable and not writable, inside a sized function
 //!   symbol. In data it would change what the program reads, and RWX memory (a JIT
@@ -61,9 +61,6 @@ const OBSERVED_BYTES: usize = 64;
 pub const GUARDED_CODE: i64 = -32002;
 /// `kcmp` type comparing two processes' address spaces.
 const KCMP_VM: libc::c_long = 1;
-/// Pagemap entry bits: the page is present, and it is a file page (or shared anonymous).
-const PM_PRESENT: u64 = 1 << 63;
-const PM_FILE: u64 = 1 << 61;
 
 /// A write refused by a `no_agent_write` guard. `data` is the structured error:
 /// `{error: "guarded", tool, guard_id, key, rule, author, range, write, via, guards}`.
@@ -98,6 +95,9 @@ pub(super) struct GuardStore {
     notices: HashMap<i32, Vec<Value>>,
     /// Guards whose check could not be evaluated, reported once.
     errored: HashSet<String>,
+    /// Breakpoints a step-off did not re-plant in guarded memory that is no longer
+    /// code, for the next stop's `breakpoint_disabled` (#850).
+    disabled: HashMap<i32, Vec<Value>>,
 }
 
 impl GuardStore {
@@ -181,57 +181,6 @@ fn file_spans(
             (m.dev.clone(), m.inode, m.offset + (s - m.start), e - s)
         })
         .collect()
-}
-
-/// Whether the page at `addr` of a `MAP_PRIVATE` file mapping was copied on write
-/// (#850): present and no longer a file page. Not present, swapped, or unreadable: not
-/// known to be copied, so it still counts as the file's (fail closed).
-fn copied_on_write(pagemap: Option<&std::fs::File>, addr: u64) -> bool {
-    use std::os::unix::fs::FileExt;
-    let Some(f) = pagemap else {
-        return false;
-    };
-    let mut entry = [0u8; 8];
-    if f.read_exact_at(&mut entry, addr / 4096 * 8).is_err() {
-        return false;
-    }
-    let v = u64::from_le_bytes(entry);
-    v & PM_PRESENT != 0 && v & PM_FILE == 0
-}
-
-/// The file pages a guarded `[addr, addr + len)` of `pid` still shares with other views
-/// of the file: [`file_spans`] over every file-backed mapping, less the pages of a
-/// `MAP_PRIVATE` one that were copied on write since (#850).
-fn live_file_spans(
-    pid: i32,
-    maps: &[memory::MemRegion],
-    addr: u64,
-    len: u64,
-) -> Vec<(String, u64, u64, u64)> {
-    let pagemap = std::fs::File::open(format!("/proc/{pid}/pagemap")).ok();
-    let mut out = Vec::new();
-    for m in maps
-        .iter()
-        .filter(|m| m.inode != 0)
-        .filter(|m| overlaps(m.start, m.end - m.start, addr, len))
-    {
-        let private = m.perms.as_bytes().get(3) == Some(&b'p');
-        let end = addr.saturating_add(len).min(m.end);
-        let mut at = addr.max(m.start);
-        let mut kept: Option<(u64, u64)> = None;
-        let span = |(a, b): (u64, u64)| (m.dev.clone(), m.inode, m.offset + (a - m.start), b - a);
-        while at < end {
-            let stop = end.min((at / 4096 + 1) * 4096);
-            if private && copied_on_write(pagemap.as_ref(), at) {
-                out.extend(kept.take().map(span));
-            } else {
-                kept = Some((kept.map_or(at, |k| k.0), stop));
-            }
-            at = stop;
-        }
-        out.extend(kept.map(span));
-    }
-    out
 }
 
 /// `value_in`'s values: `expr` split at top-level commas (not inside parentheses or a
@@ -379,19 +328,31 @@ impl DebugSession {
             let Some(maps) = maps else {
                 continue;
             };
-            let guarded = live_file_spans(gpid, maps, gaddr, glen);
-            let shared = spans.iter().find(|(dev, ino, off, n)| {
-                guarded.iter().any(|(gdev, gino, goff, gn)| {
-                    dev == gdev && ino == gino && overlaps(*off, *n, *goff, *gn)
-                })
-            });
-            if let Some((dev, ino, off, _)) = shared {
-                hits.push((
-                    g,
-                    format!(
-                        "the same file pages (dev {dev}, inode {ino}, offset 0x{off:x}) as the guarded range of pid {gpid}"
+            // A `MAP_PRIVATE` guarded view counts as the file's even where the program
+            // wrote it since (copy-on-write): it can drop its copy (`MADV_DONTNEED`, or
+            // unmap and map again) and read the file page again, so a write through
+            // another view could reach it (#850).
+            let reaches = |guarded: &[(String, u64, u64, u64)]| {
+                spans
+                    .iter()
+                    .find(|(dev, ino, off, n)| {
+                        guarded.iter().any(|(gdev, gino, goff, gn)| {
+                            dev == gdev && ino == gino && overlaps(*off, *n, *goff, *gn)
+                        })
+                    })
+                    .cloned()
+            };
+            if let Some((dev, ino, off, _)) = reaches(&file_spans(maps, gaddr, glen, false)) {
+                let pages = format!(
+                    "the same file pages (dev {dev}, inode {ino}, offset 0x{off:x}) as the guarded range of pid {gpid}"
+                );
+                let via = match reaches(&file_spans(maps, gaddr, glen, true)) {
+                    Some(_) => pages,
+                    None => format!(
+                        "{pages}, which is a private mapping of this file; a write through another view could reach it"
                     ),
-                ));
+                };
+                hits.push((g, via));
             }
         }
         hits
@@ -461,10 +422,49 @@ impl DebugSession {
         self.guarded_error(hits, addr, 1, tool, Some(&why))
     }
 
+    /// Whether a step-off may put int3 back on breakpoint `bp_id` at `addr` of the active
+    /// target (#850): in a `no_agent_write` range it must still land in code, as when it
+    /// was set ([`Self::int3_in_code`]); the program may have made the page writable
+    /// since (`mprotect` to RWX). If not, the breakpoint is disabled, its original byte
+    /// left in place, and the next stop names it in `breakpoint_disabled`.
+    pub(super) fn guard_allows_replant(&mut self, bp_id: u64, addr: u64) -> bool {
+        let Ok(pid) = self.require_pid().map(Pid::as_raw) else {
+            return true;
+        };
+        if self.write_guard_hits(pid, addr, 1).is_empty() {
+            return true;
+        }
+        let Err(not_code) = self.int3_in_code(pid, addr) else {
+            return true;
+        };
+        if let Some(bp) = self
+            .active_slot_mut()
+            .ok()
+            .and_then(|slot| slot.breakpoints.get_mut(&bp_id))
+        {
+            bp.enabled = false;
+        }
+        self.guards.disabled.entry(pid).or_default().push(serde_json::json!({
+            "id": bp_id,
+            "addr_hex": hex(addr),
+            "why": format!(
+                "in memory guarded by no_agent_write, and {not_code}; not re-planted, the \
+                 original byte stays. Use kind: hardware to stop there"
+            ),
+        }));
+        false
+    }
+
     /// When guard `id` (just applied) is a `no_agent_write` range holding Petard int3s
     /// planted in data before it existed (#850): those sites and a warning. The guard does
     /// not lift them; the program reads 0xCC there until they are removed.
     pub fn guard_int3_warning(&mut self, id: &str) -> Option<Value> {
+        // Only a `no_agent_write` guard can warn: looked up by id first, so applying
+        // many value guards does not list every guard per apply (quadratic, #850).
+        let rule = self.ir.nodes.get(id)?.props.get("memory")?.get("rule")?;
+        if rule != "no_agent_write" {
+            return None;
+        }
         let g = self
             .ir
             .active_memory_guards(None)
@@ -625,6 +625,9 @@ impl DebugSession {
         }
         if let Some(stale) = self.guards.notices.remove(&pid) {
             reason.guards_stale = Some(stale);
+        }
+        if let Some(disabled) = self.guards.disabled.remove(&pid) {
+            reason.breakpoint_disabled = Some(disabled);
         }
         if gone || !self.targets.contains_key(&pid) {
             return;
