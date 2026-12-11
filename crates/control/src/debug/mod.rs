@@ -132,6 +132,8 @@ pub use self::hit_log::HitLogQuery;
 use self::hit_log::*;
 use self::hwdebug::*;
 use self::launch::*;
+#[cfg(test)]
+pub(crate) use self::leftover::reaped_status;
 use self::leftover::*;
 pub use self::leftover::{detach_stopped_leftovers, reap_detached_children};
 use self::mem_regs::*;

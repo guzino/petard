@@ -1031,6 +1031,28 @@ pub(super) fn wait_shared_pending(pid: i64, sig: i32) {
     }
 }
 
+/// The raw wait status of `pid`, a launched target the session detached from, once it
+/// has ended: reaped here, or by Petard's reaper of detached targets (#842), whichever
+/// comes first. `None` if it has not ended within `limit`.
+pub(super) async fn detached_exit_status(pid: i32, limit: std::time::Duration) -> Option<i32> {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        let mut status = 0;
+        // SAFETY: `status` is writable.
+        let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG | libc::__WALL) };
+        if r == pid {
+            return Some(status);
+        }
+        if let Some(status) = crate::debug::reaped_status(pid) {
+            return Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// Kill a target the session let go of and reap it: launched, it is this process's
 /// child, and a zombie left behind fails the tests that count zombie children.
 pub(super) fn kill_and_reap(pid: i32) {

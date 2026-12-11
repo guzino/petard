@@ -419,11 +419,45 @@ pub fn reap_detached_children() {
         if state != 'Z' || is_traced_by_us(pid) || queued_to_detach(pid) {
             return true;
         }
-        !matches!(
-            waitpid(Pid::from_raw(pid), Some(WaitPidFlag::WNOHANG)),
-            Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) | Err(Errno::ECHILD)
-        )
+        let mut status = 0;
+        // SAFETY: `status` is writable; `pid` is a zombie child of this process.
+        match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } {
+            0 => true,
+            r if r == pid => {
+                #[cfg(test)]
+                note_reaped(pid, status);
+                false
+            }
+            _ => Errno::last() != Errno::ECHILD,
+        }
     });
+}
+
+/// The raw wait statuses `reap_detached_children` took, newest last, for the tests
+/// that check how a detached target ended.
+#[cfg(test)]
+static REAPED: Mutex<Vec<(i32, i32)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn note_reaped(pid: i32, status: i32) {
+    let mut reaped = REAPED.lock().unwrap_or_else(|e| e.into_inner());
+    reaped.retain(|&(p, _)| p != pid);
+    if reaped.len() >= 64 {
+        reaped.remove(0);
+    }
+    reaped.push((pid, status));
+}
+
+/// The raw wait status of `pid` if `reap_detached_children` reaped it.
+#[cfg(test)]
+pub(crate) fn reaped_status(pid: i32) -> Option<i32> {
+    REAPED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .rev()
+        .find(|&&(p, _)| p == pid)
+        .map(|&(_, s)| s)
 }
 
 /// `pid`'s state letter and parent pid, from `/proc/<pid>/stat`.
