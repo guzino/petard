@@ -128,6 +128,8 @@ pub(crate) use self::file_image::is_mapped_file;
 pub(crate) use self::file_image::{BEFORE_IMAGE_OPEN, FILE_IMAGE_PARSES};
 use self::force_return::*;
 pub use self::force_return::{ForceFloat, ForceReturn};
+#[cfg(test)]
+pub(crate) use self::guards::int3_soft_dirty_clears;
 pub use self::hit_log::HitLogQuery;
 use self::hit_log::*;
 use self::hwdebug::*;
