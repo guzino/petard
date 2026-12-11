@@ -201,6 +201,8 @@ pub struct ElfInfo {
     line_table: std::sync::OnceLock<Arc<LineTable>>,
     /// The separate debug file's bytes and identity until its line table is read.
     pending_lines: Mutex<Option<(Vec<u8>, Option<DwarfFileId>)>>,
+    /// A worker thread was started to read that line table (#892).
+    lines_warming: AtomicBool,
     build_id: Option<Vec<u8>>,
     /// Where the DWARF behind `lines`, the static symbols and the types comes from (#433).
     debug_source: DebugSource,
@@ -299,24 +301,62 @@ impl ElfInfo {
         self.line_table.get_or_init(|| {
             let (data, id) = lock(&self.pending_lines).take().unwrap_or_default();
             let debug_path = self.debug_file.as_deref().unwrap_or_default();
-            let build = || match object::File::parse(&*data) {
-                Ok(file) => {
-                    let missing = format!("its debug file {debug_path} has no .debug_line section");
-                    LineTable::read(&self.path, &file, Some(debug_path), missing)
-                }
-                Err(e) => LineTable {
-                    dwarf_error: Some(DwarfProblem {
-                        missing: false,
-                        text: format!("debug file {debug_path}: parse ELF: {e}"),
-                    }),
-                    ..LineTable::default()
-                },
+            let build = || {
+                #[cfg(test)]
+                drop(lock(&LINE_TABLE_HOLD));
+                self.read_debug_lines(&data, debug_path)
             };
             match id {
                 Some(id) => DEBUG_LINE_TABLES.get_or_build(&id, build),
                 None => Arc::new(build()),
             }
         })
+    }
+
+    /// The line table when it is at hand without reading a separate debug file now
+    /// (#892): read already, the file's own (read at parse), or kept for this debug file
+    /// by [`DEBUG_LINE_TABLES`]. Otherwise `None`, and a worker thread reads it, so a stop
+    /// report does not wait for it: glibc's takes about 225 ms to inflate and parse.
+    fn line_table_now(self: &Arc<Self>) -> Option<&LineTable> {
+        if let Some(table) = self.line_table.get() {
+            return Some(table);
+        }
+        let kept = lock(&self.pending_lines)
+            .as_ref()
+            .and_then(|(_, id)| id.as_ref())
+            .is_some_and(|id| DEBUG_LINE_TABLES.contains(id));
+        if kept {
+            return Some(self.line_table());
+        }
+        if !self.lines_warming.swap(true, Ordering::Relaxed) {
+            let info = Arc::clone(self);
+            let spawned = std::thread::Builder::new()
+                .name("petard-lines".into())
+                .spawn(move || {
+                    info.line_table();
+                });
+            if spawned.is_err() {
+                self.lines_warming.store(false, Ordering::Relaxed);
+            }
+        }
+        None
+    }
+
+    /// The line table of the separate debug file whose bytes are `data`.
+    fn read_debug_lines(&self, data: &[u8], debug_path: &str) -> LineTable {
+        match object::File::parse(data) {
+            Ok(file) => {
+                let missing = format!("its debug file {debug_path} has no .debug_line section");
+                LineTable::read(&self.path, &file, Some(debug_path), missing)
+            }
+            Err(e) => LineTable {
+                dwarf_error: Some(DwarfProblem {
+                    missing: false,
+                    text: format!("debug file {debug_path}: parse ELF: {e}"),
+                }),
+                ..LineTable::default()
+            },
+        }
     }
 
     #[cfg(test)]
@@ -456,6 +496,7 @@ impl ElfInfo {
             sections,
             line_table,
             pending_lines,
+            lines_warming: AtomicBool::new(false),
             build_id,
             debug_source,
             debug_file,
@@ -560,11 +601,7 @@ impl ElfInfo {
 
     /// `(file, line)` for a link-time address from the DWARF line table.
     fn line_at(&self, addr: u64) -> Option<(&str, u32)> {
-        let row = line_row_at(&self.line_table().lines, addr)?;
-        Some((
-            self.line_table().files.get(row.file as usize)?.as_str(),
-            row.line,
-        ))
+        line_in(self.line_table(), addr)
     }
 
     /// Index of the symbol named `name`: demangled, mangled, or a C++ name without
@@ -1325,6 +1362,17 @@ fn dwarf_storage(file: &object::File<'_>) -> String {
         .collect();
     parts.join("; ")
 }
+
+/// `(file, line)` of a link-time address in `table`.
+fn line_in(table: &LineTable, addr: u64) -> Option<(&str, u32)> {
+    let row = line_row_at(&table.lines, addr)?;
+    Some((table.files.get(row.file as usize)?.as_str(), row.line))
+}
+
+/// Holds every separate debug file's line table read at its start while a test keeps
+/// it locked (#892).
+#[cfg(test)]
+pub static LINE_TABLE_HOLD: Mutex<()> = Mutex::new(());
 
 /// Files whose DWARF failed to load, by path and stamp, so a broken file is not
 /// decompressed again on every `frame_locals` or `type_layout` call.
@@ -2452,6 +2500,7 @@ fn extend_to_image_end(modules: &mut [Module]) {
     }
 }
 
+#[derive(Clone)]
 struct Module {
     info: Arc<ElfInfo>,
     bias: Option<u64>,
@@ -2627,6 +2676,39 @@ impl Resolver {
 
     /// Runtime address → symbol, offset and source line.
     pub fn locate(&self, addr: u64) -> Option<Location> {
+        self.locate_with(addr, true)
+    }
+
+    /// The module holding `addr` alone, as a resolver of its own (#892): kept with a
+    /// fault recorded before that module's line table was read, it labels the fault
+    /// later whichever target is active then, and after the fault's own is gone.
+    pub fn for_addr(&self, addr: u64) -> Option<Resolver> {
+        Some(Resolver {
+            modules: vec![self.module_at(addr)?.clone()],
+            main_missing: None,
+            unloadable: Vec::new(),
+            perf_map: None,
+        })
+    }
+
+    /// The line table of the module holding `addr` is read (or `addr` is in no module):
+    /// [`Self::label_now`] has the line [`Self::label`] would have. False while a
+    /// worker thread is still reading a separate debug file's table (#892).
+    pub fn lines_ready(&self, addr: u64) -> bool {
+        self.module_at(addr)
+            .is_none_or(|m| m.info.line_table.get().is_some())
+    }
+
+    /// [`Self::label`] for a stop report (#892): the source line only when the module's
+    /// line table is at hand. A separate debug file's that is not read yet is read on a
+    /// worker thread, for the next stop, `backtrace` or `file:line`, while this label has
+    /// the symbol and offset only.
+    pub fn label_now(&self, addr: u64) -> Option<String> {
+        self.locate_with(addr, false).map(|l| l.label())
+    }
+
+    /// [`Self::locate`]; without `wait_for_lines`, as [`Self::label_now`] reads lines.
+    fn locate_with(&self, addr: u64, wait_for_lines: bool) -> Option<Location> {
         let Some(m) = self.module_at(addr) else {
             let (start, name) = self.perf_map_at(addr)?;
             return Some(Location {
@@ -2644,7 +2726,11 @@ impl Resolver {
             Some((s, off)) => (Some(s.name.clone()), s.mangled.clone(), off),
             None => (None, None, addr - m.start),
         };
-        let (file, line) = match m.info.line_at(rel) {
+        let table = match wait_for_lines {
+            true => Some(m.info.line_table()),
+            false => m.info.line_table_now(),
+        };
+        let (file, line) = match table.and_then(|t| line_in(t, rel)) {
             Some((f, l)) => (Some(f.to_string()), Some(l)),
             None => (None, None),
         };
@@ -13897,6 +13983,11 @@ impl<T> FileCache<T> {
         }
         entries.push((file.clone(), built.clone()));
         built
+    }
+
+    /// Whether something is kept for `file`.
+    fn contains(&self, file: &DwarfFileId) -> bool {
+        lock(&self.entries).iter().any(|(f, _)| f == file)
     }
 
     /// What is kept for `file`, made the most recently used.

@@ -1741,6 +1741,10 @@ pub(crate) async fn call_tool_with_meta(
         // Kept breakpoint specs are per project (#438).
         let project = app.review.active_project_id().map(str::to_string);
         app.session.set_plan_project(project);
+        // Fault evidence recorded without its line gets it (#892); before evidence is
+        // frozen, waiting for the line table.
+        app.session
+            .fill_pending_lines(matches!(name.as_str(), "project" | "snapshot_sandbox"));
 
         let result = match lease_guard {
             Err(e) => Err(e),
@@ -2923,6 +2927,7 @@ pub(crate) async fn call_tool_with_meta(
                 });
             }
         }
+        app.session.fill_pending_lines(false);
         let events = app.events.clone();
         drop(app);
         if let Some(mem_op_event) = pending_memory_op {
