@@ -113,7 +113,9 @@ pub(crate) fn local_error(error: &str) -> String {
 /// next argument (or `=` value) is a password, and one whose next argument is
 /// `user:password`. Only these programs: a spaced `-p` elsewhere is no password
 /// (`cargo test -p petard-host`). `login`: the flags count only in a `login`
-/// subcommand (`docker login -p`, not `docker run -p 80:80`).
+/// subcommand (`docker login -p`, not `docker run -p 80:80`, nor `docker run ... login`).
+/// The mysql programs take `--password=X` only: a spaced `--password X` asks for the
+/// password, and X is the database.
 const CLI_CREDENTIAL_FLAGS: &[(&str, bool, &[&str], &[&str])] = &[
     ("sshpass", false, &["-p"], &[]),
     ("docker", true, &["-p", "--password"], &[]),
@@ -140,6 +142,54 @@ const CLI_CREDENTIAL_FLAGS: &[(&str, bool, &[&str], &[&str])] = &[
     ),
     ("git", false, &[], &[]),
 ];
+
+/// Global options of the login programs (docker, podman, helm, ...) whose value is the
+/// next word: skipped when finding the subcommand.
+const GLOBAL_VALUE_FLAGS: &[&str] = &[
+    "--config",
+    "-c",
+    "--context",
+    "-H",
+    "--host",
+    "-l",
+    "--log-level",
+    "--tlscacert",
+    "--tlscert",
+    "--tlskey",
+    "--url",
+    "--connection",
+    "--root",
+    "--runroot",
+    "--storage-driver",
+    "--kube-context",
+    "--kubeconfig",
+    "-n",
+    "--namespace",
+    "--registry-config",
+    "--repository-config",
+    "--repository-cache",
+];
+
+/// Whether the words after a login program name its `login` subcommand: the first
+/// word that is no option (nor an option's value) is `login`, or `registry` then
+/// `login` (`helm registry login`).
+fn login_subcommand(args: &[String]) -> bool {
+    let mut it = args.iter();
+    let mut subs = Vec::new();
+    while let Some(w) = it.next() {
+        if w.starts_with('-') {
+            if GLOBAL_VALUE_FLAGS.contains(&w.as_str()) {
+                it.next();
+            }
+            continue;
+        }
+        subs.push(w.as_str());
+        if subs.len() == 2 || w != "registry" {
+            break;
+        }
+    }
+    matches!(subs.as_slice(), ["login", ..] | ["registry", "login"])
+}
 
 /// `user:password` with the password gone; a bare user (`curl -u bob` asks) stays.
 fn redact_user_pass(s: &str) -> String {
@@ -189,13 +239,19 @@ pub(crate) fn redact_cli_credentials(cmd: &str) -> String {
         };
         let args = p + 1..b;
         let has = |w: &str| words[args.clone()].iter().any(|x| x == w);
-        let (is_login, pw_stdin) = (has("login"), has("--password-stdin"));
+        let is_login = login_subcommand(&words[args.clone()]);
+        let pw_stdin = has("--password-stdin");
+        // `mysql --password X` prompts: X is the database (#887).
+        let spaced = !matches!(
+            prog.as_str(),
+            "mysql" | "mariadb" | "mysqldump" | "mysqladmin"
+        );
         if !login || is_login {
             let mut i = p + 1;
             while i < b {
                 let w = words[i].clone();
                 for f in flags {
-                    if w == *f && i + 1 < b {
+                    if w == *f && spaced && i + 1 < b {
                         words[i + 1] = "[redacted]".into();
                         i += 1;
                     } else if w.strip_prefix(f).is_some_and(|r| r.starts_with('=')) {
@@ -1153,7 +1209,9 @@ mod tests {
             format!("curl -u{up} https://x"),
             format!("wget --password {s} https://x/f"),
             format!("wget --http-password={s} https://x/f"),
-            format!("mysql -u root --password {s} db"),
+            format!("mysql -u root --password={s} db"),
+            format!("docker --config /c login -u bob -p {s} r.example"),
+            format!("helm registry login r.example -u bob -p {s}"),
             format!("echo {s} | docker login -u bob --password-stdin r.example"),
             format!("printf 'protocol=https\\nhost=h\\nusername=bob\\npassword={s}' | git credential approve"),
             format!("sudo sshpass -p {s} scp a h:b"),
@@ -1172,6 +1230,14 @@ mod tests {
             ("docker run -p 8080:80 nginx", "docker run -p 8080:80 nginx"),
             ("curl -u bob https://x", "curl -u bob https://x"),
             ("echo hi | grep h", "echo hi | grep h"),
+            (
+                "docker run -p 8080:80 img login",
+                "docker run -p 8080:80 img login",
+            ),
+            (
+                "mysql -u root --password mydb",
+                "mysql -u root --password mydb",
+            ),
         ] {
             assert_eq!(redact_cli_credentials(cmd), want);
         }
