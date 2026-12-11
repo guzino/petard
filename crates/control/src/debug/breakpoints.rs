@@ -109,6 +109,18 @@ pub fn symbolic_spec(addr: &Value) -> Option<String> {
 }
 
 impl DebugSession {
+    /// `condition` of `set_breakpoint`, normalized and compiled as it plants it: an error
+    /// for a spelling it refuses, so a claim never takes it for a planted one (#891).
+    pub(super) fn check_breakpoint_condition(&mut self, condition: &str) -> Result<()> {
+        let cond =
+            crate::eval::normalize_expr(condition).map_err(|e| anyhow!("condition: {e:#}"))?;
+        let tid = self.current_tid()?;
+        let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
+        let mut lookup = self.symbol_lookup();
+        compile_condition(&cond, &regs, &mut lookup)?;
+        Ok(())
+    }
+
     /// Like [`Self::set_breakpoint_kind`], with the watch length and the resolved
     /// `symbol+off (file:line)` of `addr` in the result. A software breakpoint inside an
     /// instruction is refused unless `force`; a hardware one there only warns.

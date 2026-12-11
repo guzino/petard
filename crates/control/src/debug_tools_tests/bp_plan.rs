@@ -592,3 +592,208 @@ async fn remove_breakpoint_refuses_id_and_plan_id_together() {
     assert_eq!(dropped["removed"], json!([set["id"]]), "{dropped}");
     tool(&state, "reset", json!({})).await;
 }
+
+/// #891, 1: a claim answers with the condition as the planted breakpoint and its kept
+/// spec store it, not as the caller spelled it, and says the spelling was matched; the
+/// same for a catchpoint. A claim spelled as stored adds no such note.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_echoes_the_stored_condition() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("bp-plan-891-echo", "plan", PLAN_FIXTURE).await;
+    let launch = json!({ "binary": root.join("plan") });
+    tool(&state, "launch", launch.clone()).await;
+    let bp = json!({ "addr": "work", "condition": "rdi==1", "action": "log" });
+    let set = tool(&state, "set_breakpoint", bp.clone()).await;
+    assert_eq!(set["condition"], "rdi==1", "{set}");
+    let catch = json!({ "names": ["write"], "condition": "arg0==1", "action": "log" });
+    tool(&state, "catch_syscall", catch.clone()).await;
+    tool(&state, "reset", json!({})).await;
+
+    // Spelled differently: matched, answered with the stored text.
+    tool(&state, "launch", launch.clone()).await;
+    let again = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "work", "condition": "  rdi  ==  1 ", "action": "log" }),
+    )
+    .await;
+    assert_eq!(again["replanted_by_launch"], true, "{again}");
+    assert_eq!(again["condition"], "rdi==1", "stored text: {again}");
+    assert!(
+        text(&again["note"]).contains("condition `rdi  ==  1` matched the kept spec's `rdi==1`"),
+        "{again}"
+    );
+    let caught = tool(
+        &state,
+        "catch_syscall",
+        json!({ "names": ["write"], "condition": " arg0 == 1 ", "action": "log" }),
+    )
+    .await;
+    assert_eq!(caught["replanted_by_launch"], true, "{caught}");
+    assert_eq!(caught["condition"], "arg0==1", "stored text: {caught}");
+    assert!(
+        text(&caught["note"]).contains("condition `arg0 == 1` matched the kept spec's `arg0==1`"),
+        "{caught}"
+    );
+    // What list_breakpoints shows is what the claims answered.
+    let listed = tool(&state, "list_breakpoints", json!({})).await;
+    assert_eq!(
+        listed["breakpoints"][0]["condition"], again["condition"],
+        "{listed}"
+    );
+    assert_eq!(
+        listed["syscall_catches"][0]["condition"], caught["condition"],
+        "{listed}"
+    );
+    tool(&state, "reset", json!({})).await;
+
+    // Spelled as stored: no extra note.
+    tool(&state, "launch", launch.clone()).await;
+    let same = tool(&state, "set_breakpoint", bp).await;
+    assert_eq!(same["replanted_by_launch"], true, "{same}");
+    assert_eq!(same["condition"], "rdi==1", "{same}");
+    assert!(!text(&same["note"]).contains("matched"), "{same}");
+    let same = tool(&state, "catch_syscall", catch).await;
+    assert_eq!(same["replanted_by_launch"], true, "{same}");
+    assert!(!text(&same["note"]).contains("matched"), "{same}");
+    tool(&state, "reset", json!({})).await;
+}
+
+/// #891, 2: a spelling that does not compile, though spaced as a valid kept one
+/// (`plan !g_flag` for `plan!g_flag`), is refused as on a first set, not claimed: the
+/// planted breakpoint or catchpoint stays unclaimed, and the valid spelling still
+/// claims it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invalid_condition_never_claims_a_kept_spec() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("bp-plan-891-invalid", "plan", PLAN_FIXTURE).await;
+    let launch = json!({ "binary": root.join("plan") });
+    let valid = "plan!g_flag == 0";
+    let invalid = [
+        "plan !g_flag == 0",
+        "plan! g_flag == 0",
+        "plan ! g_flag == 0",
+    ];
+    tool(&state, "launch", launch.clone()).await;
+    // Refused on a first set: nothing kept to match.
+    for bad in invalid {
+        call_tool(
+            "set_breakpoint",
+            json!({ "addr": "work", "condition": bad, "action": "log" }),
+            &state,
+        )
+        .await
+        .expect_err(bad);
+        call_tool(
+            "catch_syscall",
+            json!({ "names": ["write"], "condition": bad, "action": "log" }),
+            &state,
+        )
+        .await
+        .expect_err(bad);
+    }
+    tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "work", "condition": valid, "action": "log" }),
+    )
+    .await;
+    tool(
+        &state,
+        "catch_syscall",
+        json!({ "names": ["write"], "condition": valid, "action": "log" }),
+    )
+    .await;
+    tool(&state, "reset", json!({})).await;
+
+    let second = tool(&state, "launch", launch.clone()).await;
+    assert_eq!(launch_rows(&second).len(), 2, "{second}");
+    for bad in invalid {
+        let err = call_tool(
+            "set_breakpoint",
+            json!({ "addr": "work", "condition": bad, "action": "log" }),
+            &state,
+        )
+        .await
+        .expect_err(&format!("{bad} claimed the kept `{valid}`"));
+        assert!(format!("{err:#}").contains("condition"), "{bad}: {err:#}");
+        let err = call_tool(
+            "catch_syscall",
+            json!({ "names": ["write"], "condition": bad, "action": "log" }),
+            &state,
+        )
+        .await
+        .expect_err(&format!("{bad} claimed the kept catchpoint `{valid}`"));
+        assert!(format!("{err:#}").contains("condition"), "{bad}: {err:#}");
+    }
+    let listed = tool(&state, "list_breakpoints", json!({})).await;
+    assert_eq!(
+        listed["breakpoints"].as_array().map(Vec::len),
+        Some(1),
+        "only the launch's: {listed}"
+    );
+    assert_eq!(
+        listed["syscall_catches"].as_array().map(Vec::len),
+        Some(1),
+        "only the launch's: {listed}"
+    );
+    // Still unclaimed: the valid spelling claims both.
+    let bp = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "work", "condition": valid, "action": "log" }),
+    )
+    .await;
+    assert_eq!(bp["replanted_by_launch"], true, "{bp}");
+    let catch = tool(
+        &state,
+        "catch_syscall",
+        json!({ "names": ["write"], "condition": valid, "action": "log" }),
+    )
+    .await;
+    assert_eq!(catch["replanted_by_launch"], true, "{catch}");
+    tool(&state, "reset", json!({})).await;
+}
+
+/// #891, 3: an `id` that is no runtime id is invalid, not missing; a missing or null
+/// one is still "required".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_breakpoint_says_invalid_id() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("bp-plan-891-id", "plan", PLAN_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": root.join("plan") })).await;
+    let set = tool(&state, "set_breakpoint", json!({ "addr": "work" })).await;
+    for bad in [
+        json!(-1),
+        json!(1.5),
+        json!(true),
+        json!([1]),
+        json!({ "id": 1 }),
+    ] {
+        let err = call_tool("remove_breakpoint", json!({ "id": bad }), &state)
+            .await
+            .expect_err("invalid");
+        assert!(
+            format!("{err:#}").contains(&format!("invalid id {bad}")),
+            "{bad}: {err:#}"
+        );
+    }
+    for missing in [json!({}), json!({ "id": null })] {
+        let err = call_tool("remove_breakpoint", missing.clone(), &state)
+            .await
+            .expect_err("missing");
+        assert!(
+            format!("{err:#}").contains("required"),
+            "{missing}: {err:#}"
+        );
+    }
+    let listed = tool(&state, "list_breakpoints", json!({})).await;
+    assert_eq!(
+        listed["breakpoints"].as_array().map(Vec::len),
+        Some(1),
+        "nothing removed: {listed}"
+    );
+    let removed = tool(&state, "remove_breakpoint", json!({ "id": set["id"] })).await;
+    assert_eq!(removed["ok"], true, "{removed}");
+    tool(&state, "reset", json!({})).await;
+}

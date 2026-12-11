@@ -365,6 +365,68 @@ async fn first_type_index_build_leaves_other_tools_unblocked() {
     cont_to_exit(&state).await;
 }
 
+/// A `print_value` the debugger lease refuses starts no index build first (#875): the
+/// warm step outside the session lock checks the lease as the call does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn print_value_refused_by_the_lease_builds_no_index() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("debug-print-value-lease", "pvlease", PV_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "pvlease" })).await;
+    let line = PV_FIXTURE
+        .lines()
+        .position(|l| l.contains("/* STOP */"))
+        .unwrap()
+        + 1;
+    stop_at(&state, json!(format!("pvlease.c:{line}")), false).await;
+    // Settled, so a warm step would build and keep the index.
+    let built_at = std::fs::metadata(root.join("pvlease"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    while built_at.elapsed().unwrap_or_default() < std::time::Duration::from_millis(2100) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let built = || {
+        crate::symbols::TEST_INDEX_BUILT_ON
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p.ends_with("/pvlease"))
+            .count()
+    };
+    assert_eq!(built(), 0, "index built before the lookup");
+    {
+        let app = state.lock().await;
+        app.debugger_lease
+            .lock()
+            .unwrap()
+            .acquire("debugger-1", None)
+            .unwrap();
+    }
+    let denied = call_tool(
+        "print_value",
+        json!({
+            "addr": "&g_obj",
+            "type": "struct obj",
+            "_meta": { "agent_id": "researcher-1" },
+        }),
+        &state,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{denied:#}").contains("debugger_lease_denied"),
+        "{denied:#}"
+    );
+    assert_eq!(built(), 0, "a refused print_value built the index");
+    {
+        let app = state.lock().await;
+        let mut lease = app.debugger_lease.lock().unwrap();
+        lease.release(Some("debugger-1"), true).unwrap();
+    }
+    let _ = call_tool("reset", json!({}), &state).await;
+}
+
 const ABI_TAG_FIXTURE: &str = r#"#include <map>
 #include <string>
 std::string g_str = "hello";
