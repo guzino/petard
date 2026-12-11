@@ -148,3 +148,31 @@ impl DebugSession {
         Ok(out)
     }
 }
+
+impl DebugSession {
+    /// The modules whose type index a `print_value` or `type_layout` call at `addr` reads
+    /// first: the one holding a numeric `addr`, then the main one. Empty without a
+    /// target. Reads no target memory.
+    pub fn type_index_paths(&mut self, addr: Option<&Value>) -> Vec<String> {
+        let Ok(resolver) = self.resolver() else {
+            return Vec::new();
+        };
+        let numeric = addr.and_then(|v| {
+            v.as_u64().or_else(|| {
+                let s = v.as_str()?.trim();
+                let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
+                u64::from_str_radix(hex, 16).ok()
+            })
+        });
+        let mut paths = Vec::new();
+        if let Some((path, _, _)) = numeric.and_then(|a| resolver.module_of(a)) {
+            paths.push(path);
+        }
+        if let Ok(main) = resolver.main_module_path() {
+            if !paths.contains(&main) {
+                paths.push(main);
+            }
+        }
+        paths
+    }
+}
