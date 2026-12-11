@@ -72,8 +72,9 @@ impl DebugSession {
         let main = resolver.main_module_path().map_err(|e| anyhow!(e))?;
         // The type is looked up in the module holding the address first, then the main one.
         let mut modules = Vec::new();
-        if let Some((path, _, _)) = resolver.module_of(addr) {
-            modules.push(path);
+        let held = resolver.module_of(addr);
+        if let Some((path, _, _)) = &held {
+            modules.push(path.clone());
         }
         if !modules.contains(&main) {
             modules.push(main);
@@ -84,9 +85,14 @@ impl DebugSession {
         for m in &modules {
             let found = match a.ty {
                 Some(t) => dwarf_types::graph_for_name(m, t, depth).map(Some),
-                None => match addr_arg.as_str() {
-                    Some(name) => dwarf_types::graph_for_variable(m, name.trim(), depth),
-                    None => Ok(None),
+                // Without a type, the variable's own DIE gives it: the one whose storage
+                // is the address the name resolved to, in the module holding it (#876),
+                // never another unit's variable of the same name.
+                None => match (addr_arg.as_str(), &held) {
+                    (Some(name), Some((path, rel, _))) if path == m => {
+                        dwarf_types::graph_for_variable_at(m, name.trim(), Some(*rel), depth)
+                    }
+                    _ => Ok(None),
                 },
             };
             match found {
@@ -101,7 +107,8 @@ impl DebugSession {
         let Some((module, g)) = graph else {
             if a.ty.is_none() {
                 bail!(
-                    "type required: no global variable named {} has DWARF type info (give type, e.g. \"struct obj\")",
+                    "type required: no global variable in the DWARF is at 0x{addr:x}, where {} \
+                     resolved (give type, e.g. \"struct obj\")",
                     addr_arg
                 );
             }

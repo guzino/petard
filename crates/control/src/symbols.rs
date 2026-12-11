@@ -555,10 +555,34 @@ impl ElfInfo {
                 .filter(|&i| file.is_none_or(|f| self.defined_in(i, f)))
                 .collect()
         };
-        if let Some(ids) = self.by_name.get(name) {
-            let ids = in_file(ids);
-            if ids.is_empty() {
-                return Ok(None);
+        // None of that name in `file`: symbols whose short name it is may be (#876).
+        let named = self
+            .by_name
+            .get(name)
+            .map(|ids| in_file(ids))
+            .filter(|ids| !ids.is_empty());
+        if let Some(ids) = named {
+            // The name is also the short name of symbols elsewhere (`g_dup` for another
+            // unit's `g_dup[abi:cxx11]`, #876): a bare name may mean either, so it is
+            // ambiguous unless it is one's mangled name.
+            let at = |i: usize| self.syms[i].addr;
+            let elsewhere: Vec<usize> = self
+                .by_short
+                .get(name)
+                .map(|short| in_file(short))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|&i| !ids.iter().any(|&j| at(j) == at(i)))
+                .collect();
+            let mangled = ids
+                .iter()
+                .any(|&i| self.syms[i].mangled.as_deref() == Some(name));
+            if !elsewhere.is_empty() && !mangled {
+                let all: Vec<usize> = ids.iter().copied().chain(elsewhere).collect();
+                let mut addrs: Vec<u64> = all.iter().map(|&i| at(i)).collect();
+                addrs.sort_unstable();
+                addrs.dedup();
+                bail!("{}", self.ambiguity(name, &all, &addrs, bias));
             }
             return self.pick(name, &ids, bias).map(Some);
         }
@@ -584,8 +608,14 @@ impl ElfInfo {
     /// Whether symbol `i` starts at a line of source file `file` (matched by path suffix).
     /// Every line-table sequence starting at its address counts: identical code folding
     /// (`-Wl,--icf=all`) keeps one copy, and each folded unit's sequence points at it.
+    /// Data has no line rows: a data symbol is defined in `file` when the DWARF variable at
+    /// its address belongs to the compilation unit of that source file (#876).
     fn defined_in(&self, i: usize, file: &str) -> bool {
         let addr = self.syms[i].addr;
+        if !self.syms[i].func {
+            return dwarf_types::variable_unit_at(&self.path, addr)
+                .is_some_and(|unit| path_matches(&unit, file));
+        }
         let in_file = |row: &LineRow| {
             !row.end_sequence
                 && row.line != 0
@@ -693,10 +723,20 @@ impl ElfInfo {
         if mangled_differs {
             ways.push("the mangled name".to_string());
         }
-        if let Some((file, _)) = addrs.iter().find_map(|&a| self.line_at(a)) {
+        let unit_of = |a: u64| {
+            let data = ids
+                .iter()
+                .any(|&i| self.syms[i].addr == a && !self.syms[i].func);
+            match data {
+                // Data has no line rows: its DWARF variable's unit names the file (#876).
+                true => dwarf_types::variable_unit_at(&self.path, a),
+                false => self.line_at(a).map(|(file, _)| file.to_string()),
+            }
+        };
+        if let Some(file) = addrs.iter().find_map(|&a| unit_of(a)) {
             ways.push(format!(
                 "a file-qualified name like {}:{name}",
-                basename(file)
+                basename(&file)
             ));
         }
         ways.push("a file:line".to_string());

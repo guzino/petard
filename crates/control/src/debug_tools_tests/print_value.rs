@@ -407,3 +407,139 @@ async fn print_value_finds_abi_tagged_globals() {
 
     cont_to_exit(&state).await;
 }
+
+/// A program built by `cc` from `files` (`(name, source)`, the first holding `main`) as
+/// `bin`, in a fresh project `p1`.
+async fn multi_tu_state(
+    name: &str,
+    cc: &str,
+    bin: &str,
+    files: &[(&str, &str)],
+) -> Arc<Mutex<AppState>> {
+    let base = scratch(name);
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    for (file, src) in files {
+        std::fs::write(root.join(file), src).unwrap();
+    }
+    let status = std::process::Command::new(cc)
+        .args(["-O0", "-g", "-o", bin])
+        .args(files.iter().map(|(file, _)| *file))
+        .current_dir(&root)
+        .status()
+        .unwrap_or_else(|e| panic!("{cc} available (run in the Docker test container): {e}"));
+    assert!(status.success(), "{bin} fixture build failed");
+    registered_state(&base, &root).await
+}
+
+/// The error of a call that must fail.
+async fn refused_text(state: &Arc<Mutex<AppState>>, name: &str, args: Value) -> String {
+    let e = call_tool(name, args.clone(), state)
+        .await
+        .expect_err(&format!("{name} {args} must be refused"));
+    format!("{e:#}")
+}
+
+const DUP_TU1: &str = r#"#include <string>
+std::string g_dup = "tagged";
+int use_tu2();
+int main() { return (int)g_dup.size() + use_tu2() == 48 ? 0 : 1; }
+"#;
+
+const DUP_TU2: &str = r#"static int g_dup = 42;
+int use_tu2() { return g_dup; }
+"#;
+
+/// A bare name two units define, one as `std::string g_dup` (`g_dup[abi:cxx11]`) and
+/// one as `static int g_dup`: refused with both, never the address of one shown with
+/// the other's type (#876). The tagged name and a file-qualified name pick one, each
+/// with its own type.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn print_value_never_mixes_two_units_same_named_globals() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let state = multi_tu_state(
+        "debug-print-value-dup-cpp",
+        "g++",
+        "dupcpp",
+        &[("tu1.cpp", DUP_TU1), ("tu2.cpp", DUP_TU2)],
+    )
+    .await;
+    tool(&state, "launch", json!({ "binary": "dupcpp" })).await;
+    stop_at(&state, json!("main"), false).await;
+
+    for args in [json!({ "addr": "g_dup" }), json!({ "addr": "&g_dup" })] {
+        let e = refused_text(&state, "print_value", args).await;
+        assert!(
+            e.contains("g_dup is at 2 addresses")
+                && e.contains("_Z5g_dupB5cxx11")
+                && e.contains("_ZL5g_dup")
+                && e.contains("a file-qualified name like tu"),
+            "{e}"
+        );
+    }
+    let e = refused_text(&state, "evaluate", json!({ "expr": "*(u32)&g_dup" })).await;
+    assert!(e.contains("g_dup is at 2 addresses"), "{e}");
+
+    let tagged = tool(&state, "print_value", json!({ "addr": "g_dup[abi:cxx11]" })).await;
+    has(text(&tagged["text"]), "_M_string_length = 6");
+    has(text(&tagged["text"]), r#""tagged""#);
+    let by_file = tool(&state, "print_value", json!({ "addr": "tu1.cpp:g_dup" })).await;
+    assert_eq!(by_file["addr"], tagged["addr"], "{by_file}");
+    has(text(&by_file["text"]), r#""tagged""#);
+    let int = tool(&state, "print_value", json!({ "addr": "tu2.cpp:g_dup" })).await;
+    assert_eq!(int["type"], "int", "{int}");
+    assert_eq!(int["text"], "42", "{int}");
+    let mangled = tool(&state, "print_value", json!({ "addr": "_ZL5g_dup" })).await;
+    assert_eq!(mangled["text"], "42", "{mangled}");
+    assert_ne!(int["addr"], tagged["addr"]);
+
+    cont_to_exit(&state).await;
+}
+
+const DUP_A: &str = r#"static int g_dup = 42;
+double get_b(void);
+int main(void) { return g_dup + (int)get_b() == 44 ? 0 : 1; }
+"#;
+
+const DUP_B: &str = r#"static double g_dup = 2.5;
+double get_b(void) { return g_dup; }
+"#;
+
+/// Two C units' `static` globals of one name and different types: the bare name is
+/// refused, and `a.c:g_dup` / `b.c:g_dup` (the unit of the variable's DWARF, as data has
+/// no line rows) each read with their own type (#876).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn print_value_picks_a_c_static_by_its_file() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let state = multi_tu_state(
+        "debug-print-value-dup-c",
+        "gcc",
+        "dupc",
+        &[("a.c", DUP_A), ("b.c", DUP_B)],
+    )
+    .await;
+    tool(&state, "launch", json!({ "binary": "dupc" })).await;
+    stop_at(&state, json!("main"), false).await;
+
+    let e = refused_text(&state, "print_value", json!({ "addr": "g_dup" })).await;
+    assert!(
+        e.contains("g_dup is at 2 addresses") && e.contains("a file-qualified name like"),
+        "{e}"
+    );
+    let a = tool(&state, "print_value", json!({ "addr": "a.c:g_dup" })).await;
+    assert_eq!(
+        (&a["type"], &a["text"]),
+        (&json!("int"), &json!("42")),
+        "{a}"
+    );
+    let b = tool(&state, "print_value", json!({ "addr": "&b.c:g_dup" })).await;
+    assert_eq!(
+        (&b["type"], &b["text"]),
+        (&json!("double"), &json!("2.5")),
+        "{b}"
+    );
+    let looked = tool(&state, "lookup_symbol", json!({ "query": "b.c:g_dup" })).await;
+    assert_eq!(looked["addr"], b["addr"], "{looked}");
+
+    cont_to_exit(&state).await;
+}
