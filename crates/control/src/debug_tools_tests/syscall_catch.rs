@@ -10,13 +10,19 @@ use super::*;
 /// instruction for getpid, three opens of a missing file and two of /proc/self/stat.
 /// `threads`: a worker makes three getppid calls while main makes 2000. `exec`: execs
 /// itself as `child`, which makes one getppid call. `sleep`: a raw 400 ms nanosleep.
-/// `spin`: 100000 getppid calls.
+/// `spin`: 100000 getppid calls. `efault`: an openat of a path that runs into a
+/// PROT_NONE page (#851), which fails with EFAULT. `wonly`: an openat of a missing path in
+/// a write-only page. `sleep32`: `sleep` as an i386 call (`int 0x80`). `openloop N M`:
+/// M single-page mappings, then N openat calls of a missing file (`openloop N M bad`: of
+/// the bad pointer 1, which fails with EFAULT).
 const CATCH_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <stdlib.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -81,6 +87,51 @@ int main(int argc, char **argv) {
         printf("slept %ld\n", r);
         return 0;
     }
+    if (!strcmp(mode, "efault")) {
+        char *m = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) return 4;
+        memset(m + 4096 - 40, 'a', 40);
+        mprotect(m + 4096, 4096, PROT_NONE);
+        long r = syscall(SYS_openat, AT_FDCWD, m + 4096 - 40, O_RDONLY);
+        printf("openat %ld\n", r);
+        return 0;
+    }
+    if (!strcmp(mode, "wonly")) {
+        char *m = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) return 4;
+        strcpy(m, "wonly-missing.txt");
+        mprotect(m, 4096, PROT_WRITE);
+        long r = syscall(SYS_openat, AT_FDCWD, m, O_RDONLY);
+        printf("openat %ld\n", r);
+        return 0;
+    }
+    if (!strcmp(mode, "sleep32")) {
+        int *ts = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT,
+                       -1, 0);
+        if (ts == MAP_FAILED) return 4;
+        ts[0] = 0;
+        ts[1] = 400 * 1000 * 1000;
+        long r;
+        __asm__ volatile("int $0x80" : "=a"(r) : "0"(162L), "b"(ts), "c"(0L) : "memory");
+        printf("slept %ld\n", r);
+        return 0;
+    }
+    if (!strcmp(mode, "openloop")) {
+        int n = argc > 2 ? atoi(argv[2]) : 0;
+        int maps = argc > 3 ? atoi(argv[3]) : 0;
+        /* One mapping per page: neighbours alternate protections, so none merge. */
+        char *m = maps ? mmap(0, 4096L * maps, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : 0;
+        if (m == MAP_FAILED) return 4;
+        for (int i = 1; i < maps; i += 2) mprotect(m + 4096L * i, 4096, PROT_READ);
+        const char *path = argc > 4 && !strcmp(argv[4], "bad") ? (const char *)1 : "missing.txt";
+        for (int i = 0; i < n; i++) {
+            int fd = open(path, O_RDONLY);
+            if (fd >= 0) close(fd);
+        }
+        printf("looped %d\n", n);
+        return 0;
+    }
     if (!strcmp(mode, "spin")) {
         for (int i = 0; i < 100000; i++) syscall(SYS_getppid);
         return 0;
@@ -91,11 +142,16 @@ int main(int argc, char **argv) {
 
 /// Launch `catch_fx <mode>` and run it to `main`, past the dynamic loader's calls.
 async fn at_main(state: &Arc<Mutex<AppState>>, mode: &str) {
+    at_main_with(state, json!([mode])).await;
+}
+
+/// `at_main` with the whole argument list.
+async fn at_main_with(state: &Arc<Mutex<AppState>>, args: Value) {
     tool(
         state,
         "launch",
         // Each run sets its own catchpoints: none kept from the run before (#438).
-        json!({ "binary": "catch_fx", "args": [mode], "breakpoints": "none" }),
+        json!({ "binary": "catch_fx", "args": args, "breakpoints": "none" }),
     )
     .await;
     let bp = tool(state, "set_breakpoint", json!({ "addr": "main" })).await;
@@ -490,4 +546,196 @@ async fn catch_syscall_pairs_a_call_across_an_interrupt_and_its_restart() {
     assert_eq!(stops[done]["restart_of"]["name"], "nanosleep", "{stops:?}");
     let out = tool(&state, "read_output", json!({})).await;
     assert!(text(&out["stdout"]["text"]).contains("slept 0"), "{out}");
+}
+
+/// #851 item 1: calls that never return have no exit stop. `when: "exit"` with one of
+/// them is refused; `"both"` says only their entry is reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_syscall_refuses_the_exit_of_calls_that_never_return() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-851-noexit", "catch_fx", CATCH_FIXTURE).await;
+    at_main(&state, "spin").await;
+    for when in [None, Some("exit")] {
+        let mut args = json!({ "names": ["write", "exit_group"] });
+        if let Some(w) = when {
+            args["when"] = json!(w);
+        }
+        let err = call_tool("catch_syscall", args, &state)
+            .await
+            .expect_err("exit of exit_group refused");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("exit_group never returns"), "{msg}");
+        assert!(msg.contains("when: \"entry\""), "{msg}");
+    }
+    let both = tool(
+        &state,
+        "catch_syscall",
+        json!({ "names": ["rt_sigreturn", "exit_group"], "when": "both" }),
+    )
+    .await;
+    let note = text(&both["note"]);
+    assert!(
+        note.contains("rt_sigreturn, exit_group never return: only their entry is reported"),
+        "{both}"
+    );
+    let entry = tool(
+        &state,
+        "catch_syscall",
+        json!({ "names": ["exit_group"], "when": "entry" }),
+    )
+    .await;
+    assert!(!text(&entry["note"]).contains("never return"), "{entry}");
+}
+
+/// #851 item 2: a catchpoint set while the thread is blocked in nanosleep (a timed-out
+/// `continue` interrupted it, with no syscall stops yet) still matches the rest of that
+/// sleep, which the kernel continues as restart_syscall: `restart_of` names nanosleep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_syscall_set_during_a_sleep_matches_its_restart() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-851-restart", "catch_fx", CATCH_FIXTURE).await;
+    sleep_restart_matches(&state, "sleep").await;
+}
+
+/// #871: the same for an i386 nanosleep (`int 0x80`), which the kernel continues as the
+/// i386 restart_syscall (0).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_syscall_set_during_an_i386_sleep_matches_its_restart() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-871-restart32", "catch_fx", CATCH_FIXTURE).await;
+    sleep_restart_matches(&state, "sleep32").await;
+}
+
+async fn sleep_restart_matches(state: &Arc<Mutex<AppState>>, mode: &str) {
+    let state = state.clone();
+    at_main(&state, mode).await;
+    let stop = tool(&state, "continue", json!({ "timeout_ms": 100 })).await;
+    assert!(
+        matches!(
+            text(&stop["stop_reason"]["kind"]),
+            "timeout" | "interrupted"
+        ),
+        "{stop}"
+    );
+    let catch = tool(&state, "catch_syscall", json!({ "names": ["nanosleep"] })).await;
+    assert!(text(&catch["note"]).contains("restart_of"), "{catch}");
+    let stop = cont(&state).await;
+    let r = &stop["stop_reason"];
+    assert_eq!(r["kind"], "syscall", "{stop}");
+    assert_eq!(r["breakpoint_id"], catch["id"], "{stop}");
+    assert_eq!(r["syscall"]["name"], "restart_syscall", "{stop}");
+    assert_eq!(r["syscall"]["when"], "exit", "{stop}");
+    assert_eq!(r["syscall"]["restart_of"]["name"], "nanosleep", "{stop}");
+    assert_eq!(r["syscall"]["ret"], 0, "{stop}");
+    let end = run_to_exit(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert!(text(&out["stdout"]["text"]).contains("slept 0"), "{out}");
+}
+
+/// #851 item 3: a path that runs into a PROT_NONE page is decoded up to the end of the
+/// readable page and marked cut, as the kernel saw it (EFAULT), though /proc/pid/mem
+/// reads zeros there that would end the string.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_syscall_cuts_a_path_at_a_page_the_program_cannot_read() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-851-efault", "catch_fx", CATCH_FIXTURE).await;
+    at_main(&state, "efault").await;
+    tool(&state, "catch_syscall", json!({ "names": ["openat"] })).await;
+    let stop = cont(&state).await;
+    let sc = &stop["stop_reason"]["syscall"];
+    assert_eq!(sc["name"], "openat", "{stop}");
+    assert_eq!(sc["errno_name"], "EFAULT", "{stop}");
+    assert_eq!(sc["decoded"]["pathname"], "a".repeat(40), "{stop}");
+    assert_eq!(sc["decoded"]["pathname_truncated"], true, "{stop}");
+    let end = run_to_exit(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+}
+
+/// #871: a path in a write-only page, which the kernel reads on x86, is decoded whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_syscall_decodes_a_path_in_a_write_only_page() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-871-wonly", "catch_fx", CATCH_FIXTURE).await;
+    at_main(&state, "wonly").await;
+    tool(&state, "catch_syscall", json!({ "names": ["openat"] })).await;
+    let stop = cont(&state).await;
+    let sc = &stop["stop_reason"]["syscall"];
+    assert_eq!(sc["name"], "openat", "{stop}");
+    assert_eq!(sc["errno_name"], "ENOENT", "{stop}");
+    assert_eq!(sc["decoded"]["pathname"], "wonly-missing.txt", "{stop}");
+    assert!(sc["decoded"].get("pathname_truncated").is_none(), "{stop}");
+    let end = run_to_exit(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+}
+
+/// The time `continue` takes to run `openloop CALLS maps` (with the bad pointer when
+/// `bad`) to its exit with a logging catchpoint on openat, every call decoded.
+async fn logged_openat_loop(
+    state: &Arc<Mutex<AppState>>,
+    maps: u32,
+    bad: bool,
+) -> std::time::Duration {
+    const CALLS: u32 = 2000;
+    let path = if bad { "bad" } else { "good" };
+    at_main_with(
+        state,
+        json!(["openloop", CALLS.to_string(), maps.to_string(), path]),
+    )
+    .await;
+    tool(
+        state,
+        "catch_syscall",
+        json!({ "names": ["openat"], "action": "log" }),
+    )
+    .await;
+    let started = std::time::Instant::now();
+    let end = run_to_exit(state).await;
+    let took = started.elapsed();
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    // Every call was decoded: its path is in the digest.
+    let summary = tool(state, "hit_summary", json!({ "recent": true })).await;
+    let call = |c: &&Value| match bad {
+        true => text(&c["call"]).ends_with("-> EFAULT"),
+        false => c["call"] == "openat \"missing.txt\" -> ENOENT",
+    };
+    let decoded = summary["syscalls"]
+        .as_array()
+        .and_then(|calls| calls.iter().find(call))
+        .and_then(|c| c["hits"].as_u64());
+    assert_eq!(decoded, Some(u64::from(CALLS)), "{summary}");
+    tool(state, "reset", json!({})).await;
+    took
+}
+
+/// #871 perf guard: decoding a call costs the same however many mappings the target
+/// has. 2000 logged openat calls with 4000 mappings stay within a generous bound of the
+/// same loop with none (it was 72x with a maps read per decode).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_syscall_decode_cost_does_not_grow_with_the_mappings() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-871-perf", "catch_fx", CATCH_FIXTURE).await;
+    let few = logged_openat_loop(&state, 0, false).await;
+    let many = logged_openat_loop(&state, 4000, false).await;
+    eprintln!("871 perf: no mappings {few:?}, 4000 mappings {many:?}");
+    assert!(
+        many < few * 4 + std::time::Duration::from_secs(2),
+        "decoding grows with the mappings: {few:?} without, {many:?} with 4000"
+    );
+}
+
+/// #871 perf guard for a bad pointer: process_vm_readv fails with EFAULT on every such
+/// call, and settling it must not read the maps either. 2000 logged `openat((char *)1)`
+/// with 4000 mappings stay within the same bound of the loop with none (it was 50x).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_syscall_bad_pointer_cost_does_not_grow_with_the_mappings() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-871-efault", "catch_fx", CATCH_FIXTURE).await;
+    let few = logged_openat_loop(&state, 0, true).await;
+    let many = logged_openat_loop(&state, 4000, true).await;
+    eprintln!("871 bad-pointer perf: no mappings {few:?}, 4000 mappings {many:?}");
+    assert!(
+        many < few * 4 + std::time::Duration::from_secs(2),
+        "a bad pointer's decode grows with the mappings: {few:?} without, {many:?} with 4000"
+    );
 }

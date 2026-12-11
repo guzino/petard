@@ -67,6 +67,8 @@ pub struct EventBus {
     /// Latest single-debugger lease snapshot (`holder_agent_id`, `lease_epoch`, ...).
     debugger_lease: std::sync::Arc<Mutex<Option<Value>>>,
     next_id: std::sync::Arc<AtomicU64>,
+    /// Host ops started and not yet ended (#855, `crate::host_op`).
+    pub(crate) host_ops: crate::host_op::OpenHostOps,
 }
 
 type ArcRecent = std::sync::Arc<Mutex<VecDeque<Value>>>;
@@ -87,6 +89,7 @@ impl EventBus {
             project_job: std::sync::Arc::new(Mutex::new(None)),
             debugger_lease: std::sync::Arc::new(Mutex::new(None)),
             next_id: std::sync::Arc::new(AtomicU64::new(1)),
+            host_ops: Default::default(),
         }
     }
 
@@ -177,6 +180,11 @@ impl EventBus {
     }
 
     pub fn emit_started(&self, started: OpStarted) {
+        self.emit_started_with_focus(started, None);
+    }
+
+    /// `op_started` with a `focus` object (#855: where the op acts), skipped when empty.
+    pub fn emit_started_with_focus(&self, started: OpStarted, focus: Option<Value>) {
         let mut v = json!({
             "type": "op_started",
             "op_id": started.op_id,
@@ -191,10 +199,16 @@ impl EventBus {
                 obj.insert("agent_id".into(), json!(agent_id));
             }
         }
+        crate::op_focus::attach(&mut v, focus);
         self.push_and_broadcast(v);
     }
 
     pub fn emit_ended(&self, ended: OpEnded) {
+        self.emit_ended_with_focus(ended, None);
+    }
+
+    /// `op_ended` with a `focus` object (#855: what the result adds), skipped when empty.
+    pub fn emit_ended_with_focus(&self, ended: OpEnded, focus: Option<Value>) {
         let mut v = json!({
             "type": "op_ended",
             "op_id": ended.op_id,
@@ -213,6 +227,7 @@ impl EventBus {
                 obj.insert("agent_id".into(), json!(agent_id));
             }
         }
+        crate::op_focus::attach(&mut v, focus);
         self.push_and_broadcast(v);
         // Any tool that sets a press chip also gets a timeline tick (launch/reset/attach/…).
         if let Some(press) = ended.press {

@@ -132,6 +132,7 @@ impl HostRoutes {
                     | "/events/project_state"
                     | "/events/project_job"
                     | "/events/facts_changed"
+                    | "/events/host_op"
             )
     }
 
@@ -175,6 +176,11 @@ impl HostRoutes {
             "/events/project_state" => project_state(&body, bus),
             "/events/project_job" => project_job(&body, bus),
             "/events/facts_changed" => facts_changed(&body, bus),
+            // Op events for tools the host runs itself (#855).
+            "/events/host_op" => match crate::host_op::handle(bus, &body) {
+                Ok(()) => HostReply::json(200, json!({ "ok": true })),
+                Err(why) => HostReply::json(409, json!({ "ok": false, "error": why })),
+            },
             _ => HostReply::json(404, json!({ "error": "not_found" })),
         }
     }
@@ -901,6 +907,8 @@ mod tests {
         let mut rx = bus.subscribe();
         assert!(HostRoutes::is_host_route("POST", "/events/facts_changed"));
         assert!(!HostRoutes::is_host_route("GET", "/events/facts_changed"));
+        // #855: host op posts are host-only too.
+        assert!(HostRoutes::is_host_route("POST", "/events/host_op"));
 
         let unauth = r
             .handle(

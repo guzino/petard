@@ -85,7 +85,7 @@ The desktop app and agents should prefer **surface** proxies (`/api/host/*`, `/a
 | GET/POST | `/api/project` | `/project` | Create / get project |
 | GET/POST | `/api/chat` | `/chat` | Chat history / send |
 | GET | `/events/recent` | — | Live op event bus snapshot (Debugger Console seed when WS is down) |
-| POST | `/events/host_op` | — | Host-local tool op (`workspace_*`, `exec_build`, `run_binary`); `{tool, args_summary, ok, error?, duration_ms?}` |
+| POST | `/events/host_op` | — | Host-only (token guard): op the host runs itself (`workspace_*`, `exec_build`, `facts_read`, external MCP tools, orchestration); phased `{phase: "started"\|"ended", host_op_id, tool, args_summary, agent_id, focus?, ok?, error?, duration_ms?}` or the one-shot `{tool, args_summary, ok, error?, duration_ms?, agent_id?}`; `409` for a start whose id is already open. See [Op events](#op-events-op_started-op_ended) |
 | POST | `/events/agent_state` | — | Host-only (token guard): relay the host run state and optional `run_gate` audit record to `/ws` |
 | POST | `/api/debug/interrupt` | — | Host-only (token guard): SIGSTOP a target running under `continue`, without the session lock |
 | POST | `/api/debug/reset` | — | Host-only (token guard): interrupt, then kill and reap every target |
@@ -653,6 +653,33 @@ There is no export route. An approved revision leaves Petard only through the ho
 | `projection_updated` | `{ "type": "projection_updated", "revision": 3, "status": "proposed", "etag": "…", "stats": { … } }` |
 | `review_decided` | `{ "type": "review_decided", "revision": 3, "decision": "approve|reject", "note": "…" }` |
 | `constraint_changed` | `{ "type": "constraint_changed", "count": 2, "hash": "…" }` |
+
+### Op events (`op_started`, `op_ended`)
+
+Every tool call shows as `op_started` when it begins and `op_ended` (same `op_id`) when it ends, on `/ws` and in the recent ring. Fields: `op_id`, `tool`, `args_summary`, `target_pid`, `t0_unix_ms` / `t1_unix_ms`, and on the end `status`, `duration_ms`, `stop_reason`, `error`, `links`. Since #855 they also carry:
+
+- **`agent_id`**: the agent that called, the coordinator's session id or a worker's id (for example `w-debugger-1`). Control MCP calls take it from `_meta.agent_id`; host ops from the host's own record of which agent called, never from tool arguments. Absent for a human action (a build started from the app) and for an external MCP client without `_meta`.
+- **`focus`** (optional, omitted when empty): where the op acts, so a follower needs no `args_summary` parsing. Only addresses, ids, lengths and workspace-relative paths, never data, values or expressions.
+
+| `focus` field | On | From |
+|---------------|----|------|
+| `addr`, `addr_hex`, `len` | `op_started` and `op_ended` of `read_memory`, `write_memory`, `telescope` (`len` = `words` × 8), `who_points_to`, `pin_memory`, `heap_chunk`, `addr_info` | The arguments when they are a number or a `0x`/decimal string; the end adds the address a symbol or expression resolved to |
+| `pc`, `pc_hex`, `tid` | `op_ended` of a call that stopped the target | `stop_reason.pc`, `stop_reason.tid` |
+| `breakpoint_id` | `op_ended` of `set_breakpoint`, and of a stop at a breakpoint; both events of `remove_breakpoint` by `id` | The result's `id`, `stop_reason.breakpoint_id`, the `id` argument |
+| `plan_id` | `set_breakpoint`, `catch_syscall` and `remove_breakpoint` with a kept spec (#438) | The result's or the arguments' `plan_id`, only in the form `plan:N` |
+| `fault_addr`, `fault_addr_hex` | `op_ended` of a fault stop | `stop_reason.fault.addr` (else `siginfo.addr`) |
+| `ir_node_id` | `op_ended` of an op that made or updated a node: the breakpoint's node, the thread node of `select_thread`, a result's `node_id` | The IR graph |
+| `pin_id` | `unpin_memory`, `memory_diff` | The arguments |
+| `revision` | `op_ended` of `project` | `review.revision` |
+| `path` | Host ops of `workspace_*` | The `path` argument, workspace-relative (`./a/../b` becomes `b`); an absolute or home-relative path, one leaving the project, one with a hidden character or one the redaction would change gives none |
+| `facts_id` | Host ops of `facts_read` | The `id` argument, when it is at most 128 characters of `[A-Za-z0-9._:/+@-]` and not token-shaped |
+| `worker_id` | Host ops of `spawn_agent` (the new worker), `wait_agents` (the first waited on), `cancel_agent`, `handoff_debugger_lease` (the agent handed to) | The result or the arguments, when they are at most 128 characters of `[A-Za-z0-9._:-]` |
+
+**Host ops** (`POST /events/host_op`, host to control) are a host route: with `PETARD_HOST_TOKEN` set they need `X-Petard-Host-Token` (`401` otherwise), so the debugged program or anything else on the loopback cannot post ops as an agent. The host posts each with a 2 s timeout, so a stuck control never stalls a tool. The host posts `phase: "started"` with a random 128-bit `host_op_id` (`host-<32 hex>`), `tool`, `args_summary`, `agent_id` and `focus` before the tool runs, so a long build shows while it runs. Control emits `op_started` at once, and refuses (`409 {"error": "duplicate_host_op_id"}`) a start whose id is already open. The `phase: "ended"` post (`agent_id`, `ok`, `error`, `duration_ms`, `focus`) emits `op_ended` with the started op's `op_id`, `tool` and `agent_id`. It pairs only with the open op of the same `host_op_id` and the same `agent_id`. Control keeps at most 256 started host ops waiting for their end. When a start pushes the oldest out, control emits its `op_ended` with `status: "evicted"`. An end that pairs with no open op, and the one-shot form (no `phase`, posted after the tool finished, as human-started builds do), emit both events back to back. Control cleans `tool`, `args_summary` and `agent_id` of control and bidi characters and bounds them (128, 512 and 128 characters), and redacts `error` and caps it at 200 characters. A host `focus` keeps only the fields above (`path`, `facts_id`, `worker_id`, `ir_node_id`, `revision`, `addr`, `len`, `pid`, `tid`), each checked as described.
+
+External MCP tools (`mcp__<server>__<tool>`) post host ops too. Their `args_summary` is an allowlist, not a redaction: the argument **names** only (`query, limit=50, dry_run=true`), never a string value. A value shows only when it is a boolean, or a number of at most 4 digits under a key that names no secret. A key longer than 32 characters, one with characters outside `[A-Za-z0-9._-]`, or a token-shaped one is left out, and the whole is capped at 200 characters. They carry no `focus`, not even an id from the server's result. Their `error` (often the server's own message) has no free text either: it is a fixed form, `external tool error (142 chars)`, with a leading HTTP-like status code when the message starts with one (`external tool error 401 (142 chars)`) and at most a plain prefix: the whole words up to the first character outside `[A-Za-z ]`, at most 40 characters, none naming a secret (`external tool error: connection refused (57 chars)`).
+
+Host-local errors, and host-local summaries that carry commands, filters or URLs (`terminal`, `sweep`, `exec_test`, `web_fetch`, `github_read`), are redacted on the host and again on control. URLs lose userinfo, query and fragment. The rest is cut into words at whitespace, brackets, quotes and `,&?;`, so JSON, Python dicts and query strings are covered. A word whose key names a secret keeps the key and loses the value (`password=X`, `filter=password=X`, `access_token%3DX` after percent-decoding). A word naming a secret loses the value after it, past separators (`password = X`, `"password" : "X"`, `otp => X`) and `is` (`password is X`). The credential after `Bearer` or `Basic` goes whatever its length, and so do token- and JWT-shaped runs. Secret words include `token`, `secret`, `password`, `passphrase`, `pass`, `pwd`, `key`, `auth`, `credential(s)`, `cookie`, `session`, `otp` and `pin`, as a key's last part (`DB_PASS`) or, for the longer ones, inside it (`PGPASSWORD`, `CLIENT_SECRET`), matched with full-width and Cyrillic or Greek look-alike letters folded to ASCII. Errors are capped at 200 characters.
 
 ### As built in control (Wave 1)
 
