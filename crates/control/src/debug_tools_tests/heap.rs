@@ -529,3 +529,199 @@ async fn heap_chunk_on_a_large_heap_keeps_memory_bounded() {
     );
     tool(&state, "stop", json!({})).await;
 }
+
+/// #846: `truth()` as in the #836 fixture, one chunk (`before`) and the break
+/// (`old_brk`), then by mode:
+/// - `blocked`: a read-only page mapped right at the break, so brk cannot grow and glibc
+///   mmaps a stretch for the main arena, moving top there.
+/// - `sbrk`: the program's own `sbrk(0x3000)` (`foreign`), filled with 'Z'.
+///
+/// Then 0x1000-byte chunks until one lands past the old break (`after`, the first of
+/// the new run, followed by top) and a small one (`after2`, which may be carved from the
+/// old top glibc freed).
+const HEAP_846_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+unsigned long arena_truth;
+void *before, *after, *after2, *old_brk, *foreign, *blocker;
+
+__attribute__((noinline)) void checkpoint(void) { __asm__ volatile(""); }
+
+static void truth(void) {
+    void *p = malloc(0x4f8);
+    void *g = malloc(0x18);
+    free(p);
+    arena_truth = *(unsigned long *)p - 96;
+    p = malloc(0x4f8);
+    (void)g;
+}
+
+int main(int argc, char **argv) {
+    const char *m = argc > 1 ? argv[1] : "";
+    truth();
+    before = malloc(0x100);
+    old_brk = sbrk(0);
+    if (!strcmp(m, "blocked")) {
+        uintptr_t pg = ((uintptr_t)old_brk + 0xfff) & ~(uintptr_t)0xfff;
+        blocker = mmap((void *)pg, 0x1000, PROT_READ,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (blocker == MAP_FAILED) _exit(3);
+    } else if (!strcmp(m, "sbrk")) {
+        foreign = sbrk(0x3000);
+        memset(foreign, 'Z', 0x3000);
+    }
+    for (;;) {
+        void *p = malloc(0x1000);
+        if ((uintptr_t)p > (uintptr_t)old_brk) {
+            after = p;
+            break;
+        }
+    }
+    after2 = malloc(0x100);
+    checkpoint();
+    _exit(0);
+}
+"#;
+
+/// Launch the #846 fixture in `mode` and stop at `checkpoint`: its pid.
+async fn at_846(state: &Arc<Mutex<AppState>>, mode: &str) -> i64 {
+    let launched = tool(
+        state,
+        "launch",
+        json!({ "binary": "heap846", "args": [mode] }),
+    )
+    .await;
+    tool(state, "set_breakpoint", json!({ "addr": "checkpoint" })).await;
+    let stop = cont(state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{mode}: {stop}");
+    launched["pid"].as_i64().unwrap()
+}
+
+/// #846: `main_arena` from libc's symbols and from the scan, each on its own, against
+/// the fixture's `truth`. The scan must find it; the symbol, when libc's symbols are
+/// loaded, must agree. Returns the symbol's answer.
+async fn arena_sources_agree(state: &Arc<Mutex<AppState>>, truth: u64) -> Option<u64> {
+    let (symbol, scan) = state
+        .lock()
+        .await
+        .session
+        .heap_main_arena_sources()
+        .expect("main_arena sources");
+    assert_eq!(scan.map(hex), Some(hex(truth)), "main_arena by scan");
+    if let Some(s) = symbol {
+        assert_eq!(hex(s), hex(truth), "main_arena by symbol");
+    }
+    symbol
+}
+
+fn word(pid: i64, addr: u64) -> u64 {
+    u64::from_le_bytes(
+        raw_target_bytes(pid, addr, 8)
+            .expect("target word")
+            .try_into()
+            .unwrap(),
+    )
+}
+
+// #846: brk cannot grow (a mapping right past [heap]), so the main arena goes on in a
+// stretch glibc mmaps: main_arena is still found, by symbol and by scan, and the chunks
+// and top there are the main arena's, not "not_heap". The old top in [heap] ends with
+// two fenceposts, reported as such.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heap_main_arena_found_when_brk_cannot_grow() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-heap-846-blocked", "heap846", HEAP_846_FIXTURE).await;
+    let pid = at_846(&state, "blocked").await;
+    let truth = ptr_at(&state, pid, "arena_truth", 0).await;
+    let bins = tool(&state, "heap_bins", json!({})).await;
+    assert_eq!(bins["main_arena"], hex(truth), "{bins}");
+    assert!(bins["note"].is_null(), "{bins}");
+    arena_sources_agree(&state, truth).await;
+    let after = ptr_at(&state, pid, "after", 0).await;
+    let after2 = ptr_at(&state, pid, "after2", 0).await;
+    for p in [after, after2] {
+        let c = chunk(&state, p).await;
+        assert_eq!(c["state"], "in_use", "{c}");
+        assert_eq!(c["chunk"], hex(p - 16), "{c}");
+        assert_eq!(c["heap"]["main"], true, "{c}");
+        assert_eq!(c["heap"]["arena"], hex(truth), "{c}");
+    }
+    let top = chunk(&state, after + 0x1800).await;
+    assert_eq!(top["state"], "top", "{top}");
+    assert_eq!(top["heap"]["main"], true, "{top}");
+    let before = chunk(&state, ptr_at(&state, pid, "before", 0).await).await;
+    assert_eq!(before["state"], "in_use", "{before}");
+    let old_brk = ptr_at(&state, pid, "old_brk", 0).await;
+    assert_eq!(word(pid, old_brk - 8), 0x11, "the second fencepost");
+    let fp = chunk(&state, old_brk - 0x10).await;
+    assert_eq!(fp["state"], "fencepost", "{fp}");
+    assert_eq!(fp["chunk"], hex(old_brk - 0x10), "{fp}");
+    tool(&state, "stop", json!({})).await;
+}
+
+// #846: the program's own sbrk between mallocs: glibc cuts the old top with two
+// fenceposts and starts the next run past the foreign memory. Chunks past it are
+// in_use, not corrupt; the foreign memory is a gap and the fenceposts are fenceposts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heap_chunk_walks_past_a_foreign_sbrk() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-heap-846-sbrk", "heap846", HEAP_846_FIXTURE).await;
+    let pid = at_846(&state, "sbrk").await;
+    let truth = ptr_at(&state, pid, "arena_truth", 0).await;
+    let foreign = ptr_at(&state, pid, "foreign", 0).await;
+    let old_brk = ptr_at(&state, pid, "old_brk", 0).await;
+    assert_eq!(foreign, old_brk);
+    let after = ptr_at(&state, pid, "after", 0).await;
+    let after2 = ptr_at(&state, pid, "after2", 0).await;
+    for p in [after, after2] {
+        let c = chunk(&state, p).await;
+        assert_eq!(c["state"], "in_use", "{c}");
+        assert_eq!(c["chunk"], hex(p - 16), "{c}");
+    }
+    assert_eq!(chunk(&state, after + 0x1800).await["state"], "top");
+    let gap = chunk(&state, foreign + 0x100).await;
+    assert_eq!(gap["state"], "gap", "{gap}");
+    assert_eq!(gap["gap_start"], hex(foreign), "{gap}");
+    assert_eq!(gap["gap_end"], hex(after - 16), "{gap}");
+    let fp = chunk(&state, old_brk - 0x20).await;
+    assert_eq!(fp["state"], "fencepost", "{fp}");
+    let before = chunk(&state, ptr_at(&state, pid, "before", 0).await).await;
+    assert_eq!(before["state"], "in_use", "{before}");
+    let bins = tool(&state, "heap_bins", json!({})).await;
+    assert_eq!(bins["main_arena"], hex(truth), "{bins}");
+    arena_sources_agree(&state, truth).await;
+    tool(&state, "stop", json!({})).await;
+}
+
+// #846: the libc-symbol path for main_arena. With glibc's debug file (libc6-dbg, in
+// the sandbox image) main_arena is taken from its symbol, and the scan agrees with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heap_main_arena_symbol_and_scan_agree() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-heap-846-symbol", "heap846", HEAP_846_FIXTURE).await;
+    let pid = at_846(&state, "plain").await;
+    let truth = ptr_at(&state, pid, "arena_truth", 0).await;
+    let symbol = arena_sources_agree(&state, truth).await;
+    let status = tool(&state, "debug_info_status", json!({})).await;
+    let libc = status["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| text(&m["path"]).contains("/libc.so"))
+        .unwrap_or_else(|| panic!("libc is mapped: {status}"))
+        .clone();
+    if libc["debug_source"] != "build-id" {
+        eprintln!("no libc6-dbg in this image: only the scan checked ({libc})");
+        tool(&state, "stop", json!({})).await;
+        return;
+    }
+    assert_eq!(symbol.map(hex), Some(hex(truth)), "{libc}");
+    let bins = tool(&state, "heap_bins", json!({})).await;
+    assert_eq!(bins["main_arena_from"], "symbol", "{bins}");
+    assert_eq!(bins["main_arena"], hex(truth), "{bins}");
+    tool(&state, "stop", json!({})).await;
+}

@@ -174,6 +174,10 @@ pub struct ElfInfo {
     /// tail past the file-backed bytes (`.bss`, Go's `.noptrbss`) still counts as ours.
     image_end: u64,
     syms: Vec<Sym>,
+    /// File-local data of the debug file's `.symtab` (glibc's `main_arena`), apart from
+    /// `syms` so it never makes a bare name ambiguous: only `Resolver::debug_local_data`
+    /// reads it (#846).
+    debug_data: Vec<Sym>,
     /// Demangled and mangled names.
     by_name: HashMap<String, Vec<usize>>,
     /// C++ names without parameters; overloads share a key.
@@ -364,9 +368,18 @@ impl ElfInfo {
         // A stripped library keeps only `.dynsym`; its debug file's `.symtab` names the
         // static functions (`_int_free`). Only functions: its file-local data (ld.so's own
         // `environ`) would make names the program and libc define ambiguous.
+        let mut debug_data = Vec::new();
         if let Some(debug) = &debug_elf {
             let functions = debug.symbols().filter(|s| s.kind() == SymbolKind::Text);
             add_symbols(functions.map(|s| (false, s)), &mut syms, &mut tls);
+            let local_data = debug
+                .symbols()
+                .filter(|s| s.kind() == SymbolKind::Data && s.is_local());
+            add_symbols(
+                local_data.map(|s| (false, s)),
+                &mut debug_data,
+                &mut HashSet::new(),
+            );
         }
         syms.extend(plt_stubs(&file));
         // The raw name last, so the `.symtab` and `.dynsym` entries of one symbol are
@@ -446,6 +459,7 @@ impl ElfInfo {
             segments,
             image_end,
             syms,
+            debug_data,
             by_name,
             by_short,
             tls,
@@ -2608,6 +2622,22 @@ pub struct Resolver {
 }
 
 impl Resolver {
+    /// The run-time address of `name`, a file-local data symbol of the loaded module
+    /// whose file name is `module`, from that module's debug file (#846: glibc's
+    /// `main_arena`, which only libc6-dbg's `.symtab` names). Never part of name lookup.
+    pub fn debug_local_data(&self, module: &str, name: &str) -> Option<u64> {
+        self.modules
+            .iter()
+            .filter(|m| basename(&m.info.path) == module)
+            .find_map(|m| {
+                m.info
+                    .debug_data
+                    .iter()
+                    .find(|s| s.name == name)
+                    .map(|s| s.addr.wrapping_add(m.bias()))
+            })
+    }
+
     fn module_at(&self, addr: u64) -> Option<&Module> {
         self.modules
             .iter()

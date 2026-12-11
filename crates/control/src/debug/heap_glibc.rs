@@ -23,9 +23,16 @@
 //!   heap whose every non-empty entry is a chunk of that bin's size. Of several, the
 //!   first chunk of a heap wins (where glibc allocates it), then the one nearest the
 //!   thread's `thread_arena` word (both are libc's TLS).
+//!   When brk cannot grow, glibc mmaps a stretch for the main arena and moves `top`
+//!   there: a `top` that runs to the end of an anonymous mapping is accepted too, and
+//!   that stretch is one more heap of the main arena (#846).
 //! - Chunks are found by walking a heap from its first chunk by size, every size checked
 //!   (alignment, minimum, inside the heap): the first bad header ends the walk as
 //!   `corrupt`, with the last good chunk before it (an overflow's usual source).
+//!   Fenceposts (the 0x10 markers glibc writes where a run of chunks ends: a foreign
+//!   sbrk, a brk that could not grow) are stepped over, and the walk resumes at the
+//!   next run: the first offset after them whose chunks lead to `top` or to another
+//!   fencepost. What lies between is a `gap`, never `corrupt` (#846).
 //! - Free lists are walked with a bound and a visited set: a list that comes back to a
 //!   chunk (a double free) is reported as a cycle, a link out of the heap as corrupt.
 
@@ -41,6 +48,10 @@ const PREV_INUSE: u64 = 1;
 const IS_MMAPPED: u64 = 2;
 const NON_MAIN_ARENA: u64 = 4;
 const SIZE_BITS: u64 = 7;
+/// A chunk header (`prev_size` and `size`): the step of a fencepost.
+const CHUNK_HDR: u64 = 0x10;
+/// Bytes past a fencepost searched for the arena's next run of chunks.
+const RESYNC_SCAN: u64 = 64 << 20;
 /// `struct malloc_state` on x86_64, 2.34..2.41.
 const ARENA_SIZE: u64 = 0x898;
 const OFF_FASTBINS: u64 = 16;
@@ -489,6 +500,79 @@ pub(super) enum Walk {
     },
     /// Before the first chunk (`heap_info` / `malloc_state` of a non-main heap).
     Header,
+    /// On a fencepost (`at`, the marker holding `addr`); `prev` is the last chunk
+    /// before the fenceposts.
+    Fencepost { at: u64, prev: Option<u64> },
+    /// Past fenceposts ending at `start` and before the arena's next run of chunks
+    /// (`next`; None when no run follows in this heap): memory malloc never handed out.
+    Gap { start: u64, next: Option<u64> },
+}
+
+/// A fencepost's size field. Where a run of chunks ends, the main arena writes two
+/// headers of 0x10 with `PREV_INUSE`, a non-main heap one of those and then a 0-size
+/// header (`PREV_INUSE` alone). Freeing the old top before them clears the first one's
+/// `PREV_INUSE`. No chunk has any of these sizes.
+fn is_fencepost(size_field: u64) -> bool {
+    size_field & !PREV_INUSE == CHUNK_HDR || size_field == PREV_INUSE
+}
+
+/// Why the header `sf` at `c` is no chunk of `region`, or None when it is one.
+fn bad_chunk(c: u64, sf: u64, region: &HeapRegion) -> Option<&'static str> {
+    let size = sf & !SIZE_BITS;
+    if size < MINSIZE {
+        Some("size below the 0x20 minimum")
+    } else if !size.is_multiple_of(16) {
+        Some("size not a multiple of 16")
+    } else if c.checked_add(size).is_none_or(|e| e > region.end) {
+        Some("size runs past the end of the heap")
+    } else if sf & IS_MMAPPED != 0 {
+        Some("IS_MMAPPED set on a chunk inside a heap")
+    } else {
+        None
+    }
+}
+
+/// `from` starts a run of the arena's chunks: its header has `PREV_INUSE` (a run's
+/// first chunk always does) and chunks lead from it by size to `top` or to a fencepost.
+fn starts_run(mem: &Mem, region: &HeapRegion, top: Option<u64>, from: u64) -> bool {
+    if mem
+        .u64(from + 8)
+        .is_none_or(|sf| sf & PREV_INUSE == 0 || is_fencepost(sf))
+    {
+        return false;
+    }
+    let mut c = from;
+    for _ in 0..MAX_WALK {
+        if top == Some(c) {
+            return true;
+        }
+        let Some(sf) = mem.u64(c + 8) else {
+            return false;
+        };
+        if is_fencepost(sf) {
+            return true;
+        }
+        if bad_chunk(c, sf, region).is_some() {
+            return false;
+        }
+        c += sf & !SIZE_BITS;
+    }
+    false
+}
+
+/// The arena's next run of chunks after fenceposts ending at `from`: the first 16-byte
+/// offset, up to `RESYNC_SCAN` bytes on, that `starts_run`. What lies between belongs
+/// to someone else (a foreign sbrk) or to no one.
+fn next_run(mem: &Mem, region: &HeapRegion, top: Option<u64>, from: u64) -> Option<u64> {
+    let end = region.end.min(from.saturating_add(RESYNC_SCAN));
+    let mut c = from;
+    while c + CHUNK_HDR <= end {
+        if starts_run(mem, region, top, c) {
+            return Some(c);
+        }
+        c += 16;
+    }
+    None
 }
 
 /// Walk `region` by chunk size to the chunk holding `addr`.
@@ -509,18 +593,25 @@ pub(super) fn walk_to(mem: &Mem, region: &HeapRegion, top: Option<u64>, addr: u6
         };
         let size = sf & !SIZE_BITS;
         let is_top = top == Some(c);
-        let bad = if size < MINSIZE {
-            Some("size below the 0x20 minimum")
-        } else if !size.is_multiple_of(16) {
-            Some("size not a multiple of 16")
-        } else if c.checked_add(size).is_none_or(|e| e > region.end) {
-            Some("size runs past the end of the heap")
-        } else if sf & IS_MMAPPED != 0 {
-            Some("IS_MMAPPED set on a chunk inside a heap")
-        } else {
-            None
-        };
-        if let Some(why) = bad {
+        if !is_top && is_fencepost(sf) {
+            // The run ends here: its fenceposts, then up to the next run, not malloc's.
+            let mut end = c;
+            while end + CHUNK_HDR <= region.end && mem.u64(end + 8).is_some_and(is_fencepost) {
+                if addr < end + CHUNK_HDR {
+                    return Walk::Fencepost { at: end, prev };
+                }
+                end += CHUNK_HDR;
+            }
+            match next_run(mem, region, top, end) {
+                Some(n) if addr >= n => {
+                    c = n;
+                    prev = None;
+                    continue;
+                }
+                next => return Walk::Gap { start: end, next },
+            }
+        }
+        if let Some(why) = bad_chunk(c, sf, region) {
             return Walk::Corrupt {
                 at: c,
                 size_field: sf,
@@ -561,14 +652,20 @@ pub(super) enum ArenaScan {
 }
 
 /// `main_arena` in libc's writable data `data`, for the main heap `heap` (the `[heap]`
-/// mapping): every 8-byte offset that passes `is_main_arena`. One is the arena; two or
-/// more are refused, never chosen between.
-pub(super) fn scan_main_arena(mem: &Mem, data: &[(u64, u64)], heap: (u64, u64)) -> ArenaScan {
+/// mapping) and the anonymous writable mappings `anon` (where the arena continues when
+/// brk cannot grow): every 8-byte offset that passes `is_main_arena`. One is the arena;
+/// two or more are refused, never chosen between.
+pub(super) fn scan_main_arena(
+    mem: &Mem,
+    data: &[(u64, u64)],
+    heap: (u64, u64),
+    anon: &[(u64, u64)],
+) -> ArenaScan {
     let mut found = Vec::new();
     for &(start, end) in data {
         let mut a = start;
         while a + ARENA_SIZE <= end {
-            if is_main_arena(mem, a, heap) {
+            if is_main_arena(mem, a, heap, anon) {
                 found.push(a);
             }
             a += 8;
@@ -582,31 +679,47 @@ pub(super) fn scan_main_arena(mem: &Mem, data: &[(u64, u64)], heap: (u64, u64)) 
 }
 
 /// `a` is the main arena of the heap `heap`:
-/// - `top` is an aligned chunk of `[heap]` with `PREV_INUSE` set (always so for top),
-///   and its size runs exactly to brk: the end of `[heap]`, which the kernel rounds up
-///   to a page. A `malloc_state` read at the wrong offset takes a fastbin or bin
-///   pointer for `top`, and a free chunk never ends there.
+/// - `top` is an aligned chunk with `PREV_INUSE` set (always so for top). In `[heap]`,
+///   its size runs exactly to brk: the end of `[heap]`, which the kernel rounds up to a
+///   page. A `malloc_state` read at the wrong offset takes a fastbin or bin pointer for
+///   `top`, and a free chunk never ends there.
 /// - `system_mem` (the bytes sbrk gave the arena) is no more than `[heap]` and at
 ///   least half of the heap up to brk (a foreign sbrk or a trim can make them differ).
+/// - When brk could not grow, glibc mmapped a stretch for the arena (#846): `top` is
+///   then in one of the anonymous mappings `anon` and runs to a page boundary inside
+///   it (the stretch's end), and `system_mem` covers `top` and fits `[heap]` plus that
+///   mapping.
 /// - `next` comes back to `a` within `MAX_ARENAS` arenas (itself for one arena), each
 ///   with a readable `top`.
 /// - every fastbin is null or aligned, and every bin is empty (fd and bk both itself)
 ///   or links two aligned chunks. How many bins are in use is not a criterion: a
 ///   fragmented heap can fill most of them.
-fn is_main_arena(mem: &Mem, a: u64, heap: (u64, u64)) -> bool {
+fn is_main_arena(mem: &Mem, a: u64, heap: (u64, u64), anon: &[(u64, u64)]) -> bool {
     let check = || -> Option<bool> {
         let top = mem.u64(a + OFF_TOP)?;
-        if top < heap.0 || top >= heap.1 || !top.is_multiple_of(16) {
+        if !top.is_multiple_of(16) {
             return Some(false);
         }
         let top_sf = mem.u64(top + 8)?;
-        let brk = top.checked_add(top_sf & !SIZE_BITS)?;
-        if top_sf & (PREV_INUSE | IS_MMAPPED) != PREV_INUSE || brk > heap.1 || heap.1 - brk >= PAGE
-        {
+        if top_sf & (PREV_INUSE | IS_MMAPPED) != PREV_INUSE {
             return Some(false);
         }
+        let end = top.checked_add(top_sf & !SIZE_BITS)?;
         let sys = mem.u64(a + OFF_SYSTEM_MEM)?;
-        if sys > heap.1 - heap.0 || sys < (brk - heap.0) / 2 {
+        let fits = if top >= heap.0 && top < heap.1 {
+            end <= heap.1
+                && heap.1 - end < PAGE
+                && sys <= heap.1 - heap.0
+                && sys >= (end - heap.0) / 2
+        } else if let Some(&(lo, hi)) = anon.iter().find(|m| m.0 <= top && top < m.1) {
+            end <= hi
+                && end.is_multiple_of(PAGE)
+                && sys >= end - top
+                && sys <= (heap.1 - heap.0) + (hi - lo)
+        } else {
+            false
+        };
+        if !fits {
             return Some(false);
         }
         let mut n = mem.u64(a + OFF_NEXT)?;
@@ -810,9 +923,50 @@ fn libc_version(pid: i32, path: &str) -> Result<(u32, u32)> {
     Ok(v)
 }
 
+/// The stretch of the main arena holding `top` when brk could not grow and glibc
+/// mmapped it instead (`sysmalloc`'s fallback): in the anonymous mapping holding `top`,
+/// from the lowest page whose chunks lead to `top` (the mapping may have merged with
+/// others below it) to `top`'s end; `top` alone when no page does. A stretch mmapped
+/// before this one (a second fallback) is not found.
+fn main_stretch(mem: &Mem, anon: &[(u64, u64)], top: u64) -> Option<(u64, u64)> {
+    let &(lo, hi) = anon.iter().find(|m| m.0 <= top && top < m.1)?;
+    let end = top.checked_add(mem.u64(top + 8)? & !SIZE_BITS)?.min(hi);
+    let mut p = lo;
+    for _ in 0..MMAP_SCAN_PAGES {
+        if p >= top {
+            break;
+        }
+        let region = HeapRegion {
+            start: p,
+            end,
+            first: p,
+            arena: None,
+            main: true,
+        };
+        if starts_run(mem, &region, Some(top), p) {
+            return Some((p, end));
+        }
+        p += PAGE;
+    }
+    Some((top, end))
+}
+
+/// What the heap tools take from the target's mappings.
+struct HeapMaps {
+    /// libc's path, as mapped.
+    libc: String,
+    version: (u32, u32),
+    /// `[heap]`.
+    heap: (u64, u64),
+    /// libc's writable data and the anonymous mapping right after it (.bss).
+    data: Vec<(u64, u64)>,
+    /// Anonymous writable mappings: where the main arena continues when brk cannot grow.
+    anon: Vec<(u64, u64)>,
+}
+
 impl DebugSession {
-    /// The decoded heap context of the active, stopped target.
-    fn heap_context<'m>(&mut self, mem: &'m Mem<'m>) -> Result<Heap<'m>> {
+    /// The mappings the heap tools read, with libc's version checked.
+    fn heap_maps(&mut self) -> Result<HeapMaps> {
         let maps = self.maps().map_err(|e| self.escalate_gone(e))?;
         let libc = maps
             .iter()
@@ -837,7 +991,6 @@ impl DebugSession {
                  from the main thread so far)"
             )
         })?;
-        let heap_range = (heap.start, heap.end);
         // libc's writable data and the anonymous mapping right after it (.bss).
         let mut data = Vec::new();
         for (i, m) in maps.iter().enumerate() {
@@ -851,15 +1004,62 @@ impl DebugSession {
                 }
             }
         }
-        let mut candidates = Vec::new();
-        let (main_arena, from) = match self
-            .resolver()
+        let anon = maps
+            .iter()
+            .filter(|m| m.path.is_empty() && m.perms.starts_with("rw"))
+            .map(|m| (m.start, m.end))
+            .collect();
+        Ok(HeapMaps {
+            libc,
+            version,
+            heap: (heap.start, heap.end),
+            data,
+            anon,
+        })
+    }
+
+    /// `main_arena` from libc's symbols, when they are loaded and it reads as memory: a
+    /// file-local symbol, so only libc's debug file (libc6-dbg) names it (#846).
+    fn main_arena_symbol(&mut self, mem: &Mem, libc: &str) -> Option<u64> {
+        let module = libc.rsplit('/').next().unwrap_or(libc);
+        self.resolver()
             .ok()
-            .and_then(|r| r.resolve_str("main_arena").ok())
+            .and_then(|r| {
+                r.debug_local_data(module, "main_arena")
+                    .or_else(|| r.resolve_str("main_arena").ok())
+            })
             .filter(|&a| symbol_arena_readable(mem, a))
-        {
+    }
+
+    /// #846: `main_arena` of the active target from libc's symbols and from the scan,
+    /// each on its own, so a test can hold the two to each other.
+    #[cfg(test)]
+    pub fn heap_main_arena_sources(&mut self) -> Result<(Option<u64>, Option<u64>)> {
+        let via = self.mem_pid()?;
+        let read = move |a: u64, buf: &mut [u8]| read_proc_mem(via, a, buf).is_ok();
+        let mem = Mem::new(&read);
+        let maps = self.heap_maps()?;
+        let symbol = self.main_arena_symbol(&mem, &maps.libc);
+        let scan = match scan_main_arena(&mem, &maps.data, maps.heap, &maps.anon) {
+            ArenaScan::Found(a) => Some(a),
+            _ => None,
+        };
+        Ok((symbol, scan))
+    }
+
+    /// The decoded heap context of the active, stopped target.
+    fn heap_context<'m>(&mut self, mem: &'m Mem<'m>) -> Result<Heap<'m>> {
+        let HeapMaps {
+            libc,
+            version,
+            heap,
+            data,
+            anon,
+        } = self.heap_maps()?;
+        let mut candidates = Vec::new();
+        let (main_arena, from) = match self.main_arena_symbol(mem, &libc) {
             Some(a) => (Some(a), "symbol"),
-            None => match scan_main_arena(mem, &data, heap_range) {
+            None => match scan_main_arena(mem, &data, heap, &anon) {
                 ArenaScan::Found(a) => (Some(a), "scan"),
                 ArenaScan::Ambiguous(all) => {
                     candidates = all;
@@ -883,12 +1083,28 @@ impl DebugSession {
             }
         }
         let mut regions = vec![HeapRegion {
-            start: heap.start,
-            end: heap.end,
-            first: heap.start,
+            start: heap.0,
+            end: heap.1,
+            first: heap.0,
             arena: main_arena,
             main: true,
         }];
+        // brk could not grow: the main arena went on in a stretch it mmapped (#846).
+        if let Some(m) = main_arena {
+            if let Some((start, end)) = mem
+                .u64(m + OFF_TOP)
+                .filter(|&t| !regions[0].contains(t))
+                .and_then(|t| main_stretch(mem, &anon, t))
+            {
+                regions.push(HeapRegion {
+                    start,
+                    end,
+                    first: start,
+                    arena: Some(m),
+                    main: true,
+                });
+            }
+        }
         for &a in arenas.iter().skip(1) {
             let base = a & !(HEAP_MAX_SIZE - 1);
             // Its heaps: the one holding the arena, and those before it (`prev`).
@@ -942,10 +1158,10 @@ impl DebugSession {
                 // The main thread's tcache is the first chunk of [heap].
                 if tc.is_none()
                     && tid == pid
-                    && mem.u64(heap.start + 8).map(|s| s & !SIZE_BITS) == Some(TCACHE_CHUNK)
-                    && tcache_entries_valid(mem, heap.start + 16, &in_heap).is_some()
+                    && mem.u64(heap.0 + 8).map(|s| s & !SIZE_BITS) == Some(TCACHE_CHUNK)
+                    && tcache_entries_valid(mem, heap.0 + 16, &in_heap).is_some()
                 {
-                    tc = Some(heap.start + 16);
+                    tc = Some(heap.0 + 16);
                 }
                 threads.push((tid, tc, arena));
             }
@@ -1010,9 +1226,12 @@ impl DebugSession {
                 return Ok(out);
             }
             out["state"] = "not_heap".into();
-            out["note"] =
+            out["note"] = if heap.main_arena.is_none() {
+                "the address is in no heap of a known arena and no mmapped chunk (main_arena was not found, so of the main arena only [heap] is known): see addr_info"
+            } else {
                 "the address is in no heap of a known arena and no mmapped chunk: see addr_info"
-                    .into();
+            }
+            .into();
             return Ok(out);
         };
         out["heap"] = json!({
@@ -1026,6 +1245,24 @@ impl DebugSession {
             Walk::Header => {
                 out["state"] = "heap_metadata".into();
                 out["note"] = "before the heap's first chunk: its heap_info and, in the arena's first heap, the malloc_state".into();
+            }
+            Walk::Fencepost { at, prev } => {
+                out["state"] = "fencepost".into();
+                out["chunk"] = hex(at).into();
+                out["size_field"] = mem.u64(at + 8).map(hex).into();
+                out["previous_chunk"] = prev.map(hex).into();
+                out["note"] = "a fencepost: the 0x10 marker glibc writes where a run of the arena's chunks ends (its old top was cut there because the heap could not grow in place: the program's own sbrk, a brk that could not grow, a thread arena's new heap); not a chunk, not corruption".into();
+            }
+            Walk::Gap { start, next } => {
+                out["state"] = "gap".into();
+                out["gap_start"] = hex(start).into();
+                out["gap_end"] = next.map(hex).into();
+                out["note"] = if next.is_some() {
+                    "between the fenceposts ending one run of the arena's chunks and its next run (gap_end): memory malloc never handed out, most likely the program's own sbrk"
+                } else {
+                    "past the fenceposts ending the arena's last run of chunks in this heap: memory malloc never handed out"
+                }
+                .into();
             }
             Walk::Corrupt {
                 at,
@@ -1181,7 +1418,7 @@ impl DebugSession {
         if heap.main_arena_from == "ambiguous" {
             out["note"] = "main_arena is ambiguous (no libc symbols, and more than one malloc_state in libc's data passed every check: main_arena_candidates): none is guessed, only the tcaches are listed".into();
         } else if heap.main_arena.is_none() {
-            out["note"] = "main_arena was not found (no libc symbols and no malloc_state in libc's data matched): only the tcaches are listed".into();
+            out["note"] = "main_arena was not found: no malloc_state in libc's data has a top chunk running to brk (the end of [heap]) or to the end of a stretch malloc mmapped, a closed arena list and consistent bins, and libc's symbols (libc6-dbg) are not loaded to name it: only the tcaches are listed".into();
         }
         Ok(out)
     }
@@ -1345,7 +1582,7 @@ mod tests {
         let mem = Mem::new(&r);
         let data = [(0x7000_0000, 0x7000_4000)];
         assert_eq!(
-            scan_main_arena(&mem, &data, (H, H + 0x10000)),
+            scan_main_arena(&mem, &data, (H, H + 0x10000), &[]),
             ArenaScan::Found(a)
         );
         // Most bins in use is no reason to refuse it.
@@ -1359,7 +1596,7 @@ mod tests {
         let r2 = m2.reader();
         let mem2 = Mem::new(&r2);
         assert_eq!(
-            scan_main_arena(&mem2, &data, (H, H + 0x10000)),
+            scan_main_arena(&mem2, &data, (H, H + 0x10000), &[]),
             ArenaScan::Found(a)
         );
         // Two that pass every check: neither is taken.
@@ -1369,9 +1606,90 @@ mod tests {
         let r3 = m3.reader();
         let mem3 = Mem::new(&r3);
         assert_eq!(
-            scan_main_arena(&mem3, &data, (H, H + 0x10000)),
+            scan_main_arena(&mem3, &data, (H, H + 0x10000), &[]),
             ArenaScan::Ambiguous(vec![a, a + 0x1000])
         );
+    }
+
+    // #846: when brk could not grow, glibc mmaps a stretch for the main arena and moves
+    // top there: the arena is still found, and the stretch starts at its first chunk
+    // even when its mapping merged with others below.
+    #[test]
+    fn main_arena_with_top_in_an_mmapped_stretch() {
+        let mut m = Fake(BTreeMap::new());
+        let a = 0x7000_1060;
+        let l = 0x7f00_0000;
+        arena_at(&mut m, a);
+        m.put(l + 8, 0x1001);
+        m.put(l + 0x1000 + 8, 0x2001);
+        m.put(a + OFF_TOP, l + 0x3000);
+        m.put(l + 0x3000 + 8, 0xf_d001);
+        m.put(a + OFF_SYSTEM_MEM, 0x11_0000);
+        let data = [(0x7000_0000, 0x7000_4000)];
+        let anon = [(l - 0x4000, l + 0x10_0000)];
+        {
+            let r = m.reader();
+            let mem = Mem::new(&r);
+            assert_eq!(
+                scan_main_arena(&mem, &data, (H, H + 0x10000), &anon),
+                ArenaScan::Found(a)
+            );
+            assert_eq!(
+                main_stretch(&mem, &anon, l + 0x3000),
+                Some((l, l + 0x10_0000))
+            );
+        }
+        // A top that runs to no page boundary is no stretch's.
+        m.put(l + 0x3000 + 8, 0xf_c801);
+        let r = m.reader();
+        let mem = Mem::new(&r);
+        assert_eq!(
+            scan_main_arena(&mem, &data, (H, H + 0x10000), &anon),
+            ArenaScan::NotFound
+        );
+    }
+
+    // #846: the program's own sbrk between mallocs: glibc cuts the old top with two
+    // fenceposts and starts a new run past the foreign memory. A thread arena's old heap
+    // ends with a fencepost and a 0-size header. Neither is corrupt.
+    #[test]
+    fn walk_steps_over_fenceposts_and_foreign_memory() {
+        let mut m = Fake(BTreeMap::new());
+        m.put(H + 8, 0x291);
+        m.put(H + 0x290 + 8, 0x101); // the old top, freed
+        m.put(H + 0x390 + 8, 0x10); // PREV_INUSE cleared: the old top is free
+        m.put(H + 0x3a0 + 8, 0x11);
+        for w in (H + 0x3b0..H + 0x600).step_by(8) {
+            m.put(w, 0x5a5a_5a5a_5a5a_5a5a); // someone else's sbrk
+        }
+        m.put(H + 0x600 + 8, 0x41);
+        m.put(H + 0x640 + 8, 0x9c1); // top
+        let top = Some(H + 0x640);
+        match walk(&m, top, H + 0x610) {
+            Walk::Found { chunk, prev, .. } => assert_eq!((chunk, prev), (H + 0x600, None)),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            walk(&m, top, H + 0x700),
+            Walk::Found { top: true, .. }
+        ));
+        match walk(&m, top, H + 0x3a8) {
+            Walk::Fencepost { at, prev } => assert_eq!((at, prev), (H + 0x3a0, Some(H + 0x290))),
+            other => panic!("{other:?}"),
+        }
+        match walk(&m, top, H + 0x400) {
+            Walk::Gap { start, next } => assert_eq!((start, next), (H + 0x3b0, Some(H + 0x600))),
+            other => panic!("{other:?}"),
+        }
+        let mut t = Fake(BTreeMap::new());
+        t.put(H + 8, 0x291);
+        t.put(H + 0x290 + 8, 0xd51);
+        t.put(H + 0xfe0 + 8, 0x11);
+        t.put(H + 0xff0 + 8, 0x1);
+        assert!(
+            matches!(walk(&t, None, H + 0x300), Walk::Found { chunk, .. } if chunk == H + 0x290)
+        );
+        assert!(matches!(walk(&t, None, H + 0xff8), Walk::Fencepost { at, .. } if at == H + 0xff0));
     }
 
     // #836: the cache holds CACHE_PAGES pages however many are read.
