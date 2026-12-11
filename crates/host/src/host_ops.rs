@@ -189,7 +189,8 @@ pub(crate) fn redact_cli_credentials(cmd: &str) -> String {
         };
         let args = p + 1..b;
         let has = |w: &str| words[args.clone()].iter().any(|x| x == w);
-        if !login || has("login") {
+        let (is_login, pw_stdin) = (has("login"), has("--password-stdin"));
+        if !login || is_login {
             let mut i = p + 1;
             while i < b {
                 let w = words[i].clone();
@@ -218,8 +219,8 @@ pub(crate) fn redact_cli_credentials(cmd: &str) -> String {
             }
         }
         // Read from stdin: what the pipe before feeds it.
-        let stdin = has("--password-stdin")
-            || (prog == "git" && words.get(p + 1).is_some_and(|w| w == "credential"));
+        let stdin =
+            pw_stdin || (prog == "git" && words.get(p + 1).is_some_and(|w| w == "credential"));
         if stdin && k > 0 && words.get(a - 1).is_some_and(|s| s == "|") {
             let (pa, pb) = segs[k - 1];
             if let Some(e) = (pa..pb).find(|&i| matches!(words[i].as_str(), "echo" | "printf")) {
