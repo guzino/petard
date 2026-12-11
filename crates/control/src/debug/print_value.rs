@@ -104,6 +104,32 @@ impl DebugSession {
                 Err(e) => why.push(format!("{e:#}")),
             }
         }
+        // A copy-relocated global (`stdout`, `environ` in a PIE, #881): the program's
+        // DWARF only declares it, so no variable is at the program's copy. Its type is the
+        // one library defining it gives its own copy, as gdb does; the address stays the
+        // program's copy, the one the code reads.
+        let mut copy_note = None;
+        if let (None, None, Some(name), Some((path, _, _))) =
+            (&graph, a.ty, addr_arg.as_str(), &held)
+        {
+            let name = name.trim();
+            let plain = !name.contains('!') && !name.contains(['.', '[']) && !name.is_empty();
+            let copies = match plain {
+                true => resolver.data_copies_besides(path, name),
+                false => Vec::new(),
+            };
+            if let [(lib, rel)] = &copies[..] {
+                if let Ok(Some(g)) =
+                    dwarf_types::graph_for_variable_at(lib, name, Some(*rel), depth)
+                {
+                    copy_note = Some(format!(
+                        "the type is {lib}'s definition of {name}; the program's copy \
+                         (a copy relocation), at 0x{addr:x}, is what is read"
+                    ));
+                    graph = Some((lib.clone(), g));
+                }
+            }
+        }
         let Some((module, g)) = graph else {
             if a.ty.is_none() {
                 bail!(
@@ -145,6 +171,9 @@ impl DebugSession {
             "bytes_read": r.bytes_read,
             "module": module,
         });
+        if let Some(note) = copy_note {
+            out["type_from"] = Value::from(note);
+        }
         if r.unreadable {
             out["note"] = Value::from(format!("0x{addr:x} is not readable in the target"));
         }

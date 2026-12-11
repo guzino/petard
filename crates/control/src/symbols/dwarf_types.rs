@@ -912,6 +912,32 @@ pub fn variable_unit_at(path: &str, addr: u64) -> Option<String> {
     .flatten()
 }
 
+/// Whether a compilation unit of `path` was compiled from source file `file` (its
+/// `DW_AT_name`, matched by path suffix): a file holding only data has no line rows to
+/// name it (#881).
+pub fn has_unit_named(path: &str, file: &str) -> bool {
+    if regular_file(path).is_err() {
+        return false;
+    }
+    with_dwarf(path, |dwarf| {
+        let mut headers = dwarf.units();
+        while let Some(h) = headers.next()? {
+            let Ok(unit) = dwarf.unit(h) else {
+                continue;
+            };
+            let named = unit
+                .name
+                .as_ref()
+                .is_some_and(|n| super::path_matches(&n.to_string_lossy(), file));
+            if named {
+                return Ok(Some(()));
+            }
+        }
+        Ok(None)
+    })
+    .is_ok_and(|found| found.is_some())
+}
+
 /// The link-time address of a variable DIE's storage: a location of one `DW_OP_addr`
 /// (or `DW_OP_addrx`).
 fn static_address<'a>(

@@ -2949,9 +2949,15 @@ impl Resolver {
                  only once it is mapped: set the condition then)"
             );
         }
+        // `file.c:name`, as the resolver's errors suggest it (#881).
+        let scope = match module {
+            Some(module) => module.to_string(),
+            None => "the loaded modules".to_string(),
+        };
+        let (source_file, name) = self.split_source_file(name, &modules, &scope)?;
         let mut found: Vec<(&Module, &Sym)> = Vec::new();
         for &m in &modules {
-            if let Some(i) = m.info.find_by_name(name, None, m.bias())? {
+            if let Some(i) = m.info.find_by_name(name, source_file, m.bias())? {
                 found.push((m, &m.info.syms[i]));
             }
         }
@@ -3010,7 +3016,8 @@ impl Resolver {
     }
 
     /// `file:name` → `(Some(file), name)` when `file` is a source file in the line tables
-    /// of `modules` (`scope` names them in the error). A file name may hold `:` itself
+    /// of `modules`, or names one of their compilation units (`scope` names them in the
+    /// error). A file name may hold `:` itself
     /// (`./we:ird.cpp:weird`), so every split is tried and the longest known file wins.
     fn split_source_file<'a>(
         &self,
@@ -3022,9 +3029,18 @@ impl Resolver {
         if splits.is_empty() {
             return Ok((None, s));
         }
+        // A file of data only has no line rows: its compilation unit names it (#881).
+        // Line tables first, as they are already read; the DWARF only when none knows it.
         let known = splits
             .iter()
-            .find(|(file, _)| modules.iter().any(|m| m.info.has_source_file(file)));
+            .find(|(file, _)| modules.iter().any(|m| m.info.has_source_file(file)))
+            .or_else(|| {
+                splits.iter().find(|(file, _)| {
+                    modules
+                        .iter()
+                        .any(|m| dwarf_types::has_unit_named(&m.info.path, file))
+                })
+            });
         if let Some(&(file, name)) = known {
             return Ok((Some(file), name));
         }
@@ -3284,6 +3300,22 @@ impl Resolver {
     pub fn module_of(&self, addr: u64) -> Option<(String, u64, u64)> {
         let m = self.module_at(addr)?;
         Some((m.info.path.clone(), addr.wrapping_sub(m.bias()), m.bias()))
+    }
+
+    /// The other modules defining data symbol `name` than the one at `path`: each one's
+    /// path and its own copy's module-relative address. For a copy-relocated global
+    /// (`stdout` in a PIE), the library that defines it, whose DWARF has the variable
+    /// (#881).
+    pub fn data_copies_besides(&self, path: &str, name: &str) -> Vec<(String, u64)> {
+        self.modules
+            .iter()
+            .filter(|m| m.info.path != path)
+            .filter_map(|m| {
+                let i = m.info.find_by_name(name, None, m.bias()).ok()??;
+                let s = &m.info.syms[i];
+                (!s.func).then(|| (m.info.path.clone(), s.addr))
+            })
+            .collect()
     }
 
     /// Path of the main program's ELF file, or why it has none: never another module
