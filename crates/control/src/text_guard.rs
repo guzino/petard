@@ -798,13 +798,15 @@ fn split_token_in_path(path: &str) -> bool {
     })
 }
 
-/// Two-letter words and abbreviations a path or identifier is made of (`io`, `To` in
+/// Two-letter words, abbreviations and file extensions a path or identifier is made of (`io`, `To` in
 /// `DAGToDAG`, `Ws2_32`).
 const SHORT_WORDS: &[&str] = &[
     "an", "as", "at", "be", "by", "cc", "cl", "db", "de", "do", "el", "em", "ex", "fs", "fx", "gc",
     "gl", "go", "hi", "hw", "id", "if", "in", "io", "ip", "ir", "is", "it", "js", "ll", "lo", "me",
     "mm", "my", "no", "of", "ok", "on", "op", "or", "os", "pb", "pi", "px", "py", "qt", "re", "rs",
     "rt", "rx", "so", "sw", "to", "ts", "tx", "ui", "un", "up", "vk", "vm", "we", "ws",
+    // File extensions.
+    "cs", "hh", "hs", "kt", "ld", "md", "mk", "ml", "pl", "pm", "rb", "sh", "sv", "vb", "vh",
 ];
 
 /// Abbreviations of three or four letters without a vowel that paths use (`src`,
@@ -812,9 +814,9 @@ const SHORT_WORDS: &[&str] = &[
 const ABBREVIATIONS: &[&str] = &[
     "cbc", "ccm", "crc", "ctr", "gcm", "gpg", "hsm", "pgp", "pkcs", "ssh", "tpm", "xts", "bpf",
     "bsd", "cfg", "cmd", "cmp", "cpp", "crt", "css", "ctl", "cxx", "dll", "dns", "drm", "dts",
-    "fmt", "gfx", "grpc", "hpp", "html", "http", "hxx", "jpg", "kvm", "lld", "lst", "mgr", "msg",
-    "npm", "pkg", "png", "pnpm", "ptr", "pwd", "rpc", "rpm", "scss", "sdk", "sql", "src", "ssl",
-    "std", "str", "svg", "tcp", "tls", "txt", "xml", "yml", "zsh",
+    "fmt", "gfx", "grpc", "hpp", "html", "http", "hxx", "jpg", "kvm", "lld", "llvm", "lst", "mgr",
+    "msg", "npm", "pkg", "png", "pnpm", "ptr", "pwd", "rpc", "rpm", "scss", "sdk", "sql", "src",
+    "ssl", "std", "str", "svg", "tcp", "tls", "txt", "xml", "yml", "zsh",
 ];
 
 /// Letter pairs common in the words of identifiers and English text (#887): those in
@@ -862,6 +864,8 @@ fn identifier_like(part: &str) -> bool {
     let cased = part.chars().any(|c| c.is_ascii_uppercase());
     // Letters in words of 3+ letters and acronyms of 3+ capitals.
     let mut word_letters = 0;
+    // Acronyms count only beside words (`DAGToDAG`, `SHA256Digest`): `GPJ` alone is not.
+    let mut acronym_letters = 0;
     for word in part.split(['-', '_']) {
         let c: Vec<char> = word.chars().collect();
         let mut i = 0;
@@ -890,11 +894,11 @@ fn identifier_like(part: &str) -> bool {
                     || i > start + 1
                     || (next_lower && i == start + 1 && c[i].is_ascii_uppercase())
                 {
-                    if i - start > 5 {
+                    if i - start > if cased { 4 } else { 5 } {
                         return false;
                     }
                     if i - start >= 3 {
-                        word_letters += i - start;
+                        acronym_letters += i - start;
                     }
                     continue;
                 }
@@ -911,7 +915,8 @@ fn identifier_like(part: &str) -> bool {
                 // version or width before numerals (`v3`, `x64`); in lower case also a
                 // suffix after them (`e1000e`).
                 1 if ch.is_ascii_lowercase() => {
-                    let before_digit = c.get(i).is_some_and(char::is_ascii_digit);
+                    let before_digit = c.get(i).is_some_and(char::is_ascii_digit)
+                        && (!cased || matches!(ch, 'v' | 'x'));
                     let suffix =
                         !cased && i == c.len() && start > 0 && c[start - 1].is_ascii_digit();
                     if c.len() > 1 && !before_digit && !suffix {
@@ -919,22 +924,26 @@ fn identifier_like(part: &str) -> bool {
                     }
                 }
                 1 => {}
+                // In camel case a two-letter word is capitalized (`To`, `Id`).
                 2 => {
-                    if !SHORT_WORDS.contains(&seg.as_str()) {
+                    if !SHORT_WORDS.contains(&seg.as_str())
+                        || (cased && word.len() > 2 && !ch.is_ascii_uppercase())
+                    {
                         return false;
                     }
                 }
                 _ => {
                     let vowel = |c: char| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y');
-                    // A vowel, and at most three consonants in a row (`ntr` in
-                    // `controller`); `kdqcbpv` is no word.
+                    // A vowel, and at most five consonants in a row (`ngssl` in
+                    // `boringssl`); `kdqcbpvx` is no word.
+
                     let consonants = seg.split(vowel).map(str::len).max().unwrap_or(0);
                     let pairs_common = seg
                         .as_bytes()
                         .windows(2)
                         .all(|p| COMMON_BIGRAMS.split(' ').any(|b| b.as_bytes() == p));
                     if !ABBREVIATIONS.contains(&seg.as_str())
-                        && (!seg.contains(vowel) || consonants > 3 || !pairs_common)
+                        && (!seg.contains(vowel) || consonants > 5 || !pairs_common)
                     {
                         return false;
                     }
@@ -947,7 +956,10 @@ fn identifier_like(part: &str) -> bool {
     let letters = part.chars().filter(char::is_ascii_alphabetic).count();
     // Camel case is mostly words (`X86ISelLowering`, `SHA256Digest`); a random token
     // in both cases is mostly odd capitals and pairs.
-    let camel = !cased || word_letters * 5 >= letters * 3;
+    if has_word {
+        word_letters += acronym_letters;
+    }
+    let camel = !cased || letters < 4 || word_letters * 5 >= letters * 3;
     (has_word || part.len() < 8) && camel
 }
 
