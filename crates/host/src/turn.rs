@@ -2454,6 +2454,13 @@ async fn model_turn_inner(
                         extra,
                     )
                     .await;
+                    // Orchestration posts host ops too, with the worker as focus (#855).
+                    let orch_op = crate::host_ops::start(
+                        &name,
+                        &args,
+                        crate::host_ops::coordinator_id(state).await,
+                    )
+                    .await;
                     if spawn_starts[call_idx].is_some() && !prestarted.contains_key(&call_idx) {
                         let mut j = call_idx;
                         while let Some(Some(start_args)) = spawn_starts.get(j) {
@@ -2502,6 +2509,11 @@ async fn model_turn_inner(
                         }
                     };
                     let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                    let orch_err = result
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    orch_op.end(&args, &result, ok, orch_err.as_deref()).await;
                     lane.after_tool(&name, ok);
                     let dur = t0_orch.elapsed().as_millis() as u64;
                     record_tool_step_update(
@@ -2533,21 +2545,20 @@ async fn model_turn_inner(
                 } else {
                     &inspect
                 };
-                let (call_id, name, result, board_ok, board_err, args_summary, skipped) =
-                    execute_one_tool(
-                        control,
-                        state,
-                        cancel,
-                        Some(&mut client),
-                        call_id,
-                        name,
-                        args,
-                        extra,
-                        inspect_ref,
-                        assistant_msg_id,
-                        stats.model_rounds,
-                    )
-                    .await?;
+                let (call_id, name, result, board_ok, _, _, skipped) = execute_one_tool(
+                    control,
+                    state,
+                    cancel,
+                    Some(&mut client),
+                    call_id,
+                    name,
+                    args,
+                    extra,
+                    inspect_ref,
+                    assistant_msg_id,
+                    stats.model_rounds,
+                )
+                .await?;
                 if skipped {
                     stats.skipped_redundant_inspects =
                         stats.skipped_redundant_inspects.saturating_add(1);
@@ -2626,16 +2637,7 @@ async fn model_turn_inner(
                     .or_else(|| result.get("duration_ms"))
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
-                if provider::is_host_local_tool(&name) && !skipped {
-                    emit_host_op(
-                        &name,
-                        &args_summary,
-                        board_ok,
-                        board_err.as_deref(),
-                        duration_ms,
-                    )
-                    .await;
-                }
+                // Its host op is posted by `execute_one_tool` (#855).
                 {
                     let mut st = state.lock().await;
                     st.push_board_op(&name, board_ok, duration_ms);
@@ -2939,21 +2941,20 @@ async fn model_turn_inner(
                         }
                     }
                     let args_for_note = args.clone();
-                    let (call_id, name, result, board_ok, board_err, args_summary, skipped) =
-                        execute_one_tool(
-                            control,
-                            state,
-                            cancel,
-                            Some(&mut client),
-                            call_id,
-                            name,
-                            args,
-                            extra,
-                            &inspect,
-                            assistant_msg_id,
-                            stats.model_rounds,
-                        )
-                        .await?;
+                    let (call_id, name, result, board_ok, _, _, skipped) = execute_one_tool(
+                        control,
+                        state,
+                        cancel,
+                        Some(&mut client),
+                        call_id,
+                        name,
+                        args,
+                        extra,
+                        &inspect,
+                        assistant_msg_id,
+                        stats.model_rounds,
+                    )
+                    .await?;
                     if skipped {
                         stats.skipped_redundant_inspects =
                             stats.skipped_redundant_inspects.saturating_add(1);
@@ -2996,9 +2997,7 @@ async fn model_turn_inner(
                         record_exec_test_outcome(&mut client, &args_for_note, &result).await;
                     }
                     update_debugger_from_tool(state, &name, &args_for_note, &result).await;
-                    if provider::is_host_local_tool(&name) && !skipped {
-                        emit_host_op(&name, &args_summary, board_ok, board_err.as_deref(), 0).await;
-                    }
+                    // Its host op is posted by `execute_one_tool` (#855).
                     {
                         let mut st = state.lock().await;
                         st.push_board_op(&name, board_ok, 0);
@@ -3519,10 +3518,16 @@ pub(crate) async fn run_host_local_tool_for_worker(
     name: &str,
     args: &Value,
 ) -> Value {
-    match run_host_local_tool(state, name, args, None, Some(agent_id)).await {
+    // The worker's id is the registry's record of who called (#855).
+    let op = crate::host_ops::start(name, args, Some(agent_id.to_string())).await;
+    let out = match run_host_local_tool(state, name, args, None, Some(agent_id)).await {
         Ok(v) => v,
         Err(e) => json!({ "ok": false, "error": format!("{e:#}") }),
-    }
+    };
+    let ok = out.get("ok").and_then(Value::as_bool) != Some(false);
+    let err = out.get("error").and_then(Value::as_str).map(str::to_string);
+    op.end(args, &out, ok, err.as_deref()).await;
+    out
 }
 
 /// Told to the coordinator after the host waited for its background workers at the end of
@@ -4329,7 +4334,10 @@ async fn record_completed_build(
             ""
         }
     );
-    emit_host_op("exec_build", &summary, ok, None, build_ms).await;
+    // A speculative build ran before the turn asked for it: the one-shot form, for the
+    // coordinator whose turn joined it.
+    let agent = crate::host_ops::coordinator_id(state).await;
+    emit_host_op_as("exec_build", &summary, ok, None, build_ms, agent).await;
     {
         let mut st = state.lock().await;
         st.push_board_op("exec_build", ok, build_ms);
@@ -4381,7 +4389,7 @@ async fn host_local_exec_one(
         last_launch_binary: None,
         inspect_done: true,
     };
-    let (call_id, name, result, board_ok, board_err, args_summary, _skipped) = execute_one_tool(
+    let (call_id, name, result, board_ok, _, _, _skipped) = execute_one_tool(
         control,
         state,
         cancel,
@@ -4420,16 +4428,7 @@ async fn host_local_exec_one(
     }
     update_debugger_from_tool(state, &name, &args, &result).await;
     let duration_ms = result.get("build_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-    if provider::is_host_local_tool(&name) {
-        emit_host_op(
-            &name,
-            &args_summary,
-            board_ok,
-            board_err.as_deref(),
-            duration_ms,
-        )
-        .await;
-    }
+    // Its host op is posted by `execute_one_tool` (#855).
     {
         let mut st = state.lock().await;
         st.push_board_op(&name, board_ok, duration_ms);
@@ -4836,6 +4835,15 @@ fn resolution_closing(res: &Value) -> Option<String> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// What `execute_one_tool` returns: call id, tool, result, ok, error, args summary, skipped.
+type ToolOutcome = (String, String, Value, bool, Option<String>, String, bool);
+
+/// Run one tool call and post its host op (#855). A host-local or external MCP tool the
+/// call ran posts `phase: "started"` before it runs and `"ended"` after
+/// (`crate::host_ops`); a host-local call answered without running (detached, the todo
+/// list, `ask_user`, a skip at the gate) posts the one-shot form, as before. Both carry
+/// the coordinator's agent id.
+#[allow(clippy::too_many_arguments)]
 async fn execute_one_tool(
     control: &str,
     state: &Arc<Mutex<HostState>>,
@@ -4848,7 +4856,75 @@ async fn execute_one_tool(
     inspect: &InspectFreshness,
     assistant_msg_id: Option<u64>,
     round: u32,
-) -> Result<(String, String, Value, bool, Option<String>, String, bool)> {
+) -> Result<ToolOutcome> {
+    let mut phased = false;
+    let out = execute_one_tool_inner(
+        control,
+        state,
+        cancel,
+        client,
+        call_id,
+        name,
+        args,
+        extra_content,
+        inspect,
+        assistant_msg_id,
+        round,
+        &mut phased,
+    )
+    .await?;
+    let (_, name, result, ok, err, summary, skipped) = &out;
+    if !phased && !skipped && provider::is_host_local_tool(name) {
+        let duration_ms = result
+            .get("build_ms")
+            .or_else(|| result.get("duration_ms"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let agent = crate::host_ops::coordinator_id(state).await;
+        emit_host_op_as(name, summary, *ok, err.as_deref(), duration_ms, agent).await;
+    }
+    Ok(out)
+}
+
+/// `execute_one_tool` for a coordinator call with no model message, for tests.
+#[cfg(test)]
+pub(crate) async fn execute_one_tool_for_test(
+    state: &Arc<Mutex<HostState>>,
+    cancel: &AtomicBool,
+    name: &str,
+    args: Value,
+) -> Result<ToolOutcome> {
+    execute_one_tool(
+        "127.0.0.1:1",
+        state,
+        cancel,
+        None,
+        "call-test".into(),
+        name.into(),
+        args,
+        None,
+        &InspectFreshness::default(),
+        None,
+        0,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_one_tool_inner(
+    control: &str,
+    state: &Arc<Mutex<HostState>>,
+    cancel: &AtomicBool,
+    client: Option<&mut McpClient>,
+    call_id: String,
+    name: String,
+    args: Value,
+    extra_content: Option<Value>,
+    inspect: &InspectFreshness,
+    assistant_msg_id: Option<u64>,
+    round: u32,
+    phased: &mut bool,
+) -> Result<ToolOutcome> {
     if cancel.load(Ordering::SeqCst) {
         return Err(anyhow!("cancelled"));
     }
@@ -5103,6 +5179,14 @@ async fn execute_one_tool(
     begin_call(state, &name).await;
 
     let t0 = std::time::Instant::now();
+    let host_op = if provider::is_host_local_tool(&name) || crate::mcp_ext::is_external(&name) {
+        *phased = true;
+        let agent = crate::host_ops::coordinator_id(state).await;
+        Some(crate::host_ops::start(&name, &args, agent).await)
+    } else {
+        None
+    };
+    let args_for_op = host_op.as_ref().map(|_| args.clone());
     let (result, board_ok, board_err, args_summary) = if provider::is_host_local_tool(&name) {
         let summary = host_local_args_summary(&name, &args);
         let op_id = Some(call_id.as_str()).filter(|s| !s.is_empty());
@@ -5147,12 +5231,9 @@ async fn execute_one_tool(
             }
         }
     } else if crate::mcp_ext::is_external(&name) {
-        // A project's own MCP server (#165); its output is the server's, not Petard's.
-        let summary = args
-            .as_object()
-            .map(|o| o.keys().take(4).cloned().collect::<Vec<_>>().join(","))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "-".into());
+        // A project's own MCP server (#165); its output is the server's, not Petard's. Its
+        // arguments are redacted before they become a summary (#855).
+        let summary = crate::host_ops::external_summary(&args);
         match cancellable(cancel, async {
             Ok::<Value, anyhow::Error>(crate::mcp_ext::call(state, &name, args).await)
         })
@@ -5200,6 +5281,9 @@ async fn execute_one_tool(
         }
     };
     let duration_ms = t0.elapsed().as_millis() as u64;
+    if let (Some(op), Some(a)) = (host_op, args_for_op.as_ref()) {
+        op.end(a, &result, board_ok, board_err.as_deref()).await;
+    }
     if assistant_msg_id.is_some() {
         let op_id = result
             .get("op_id")
@@ -5232,7 +5316,7 @@ async fn execute_one_tool(
     ))
 }
 
-fn host_local_args_summary(name: &str, args: &Value) -> String {
+pub(crate) fn host_local_args_summary(name: &str, args: &Value) -> String {
     match name {
         "workspace_read" => {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
@@ -5283,13 +5367,14 @@ fn host_local_args_summary(name: &str, args: &Value) -> String {
             let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("-");
             format!("id={id}")
         }
+        // URLs lose userinfo, query and fragment; commands their secret-looking words.
         "web_fetch" => {
             let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("-");
-            format!("url={url}")
+            crate::host_ops::clean_summary(&format!("url={url}"))
         }
         "github_read" => {
             if let Some(u) = args.get("url").and_then(|v| v.as_str()) {
-                format!("url={u}")
+                crate::host_ops::clean_summary(&format!("url={u}"))
             } else {
                 let owner = args.get("owner").and_then(|v| v.as_str()).unwrap_or("-");
                 let repo = args.get("repo").and_then(|v| v.as_str()).unwrap_or("-");
@@ -5310,8 +5395,12 @@ fn host_local_args_summary(name: &str, args: &Value) -> String {
         }
         "terminal" | "sweep" => {
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("-");
-            let shown: String = cmd.chars().take(80).collect();
-            format!("command={shown}")
+            let words: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
+            let red = crate::facts::index::redact_args(&words).join(" ");
+            crate::host_ops::clean_summary(&format!(
+                "command={}",
+                crate::text_guard::clean_text(&red, 80)
+            ))
         }
         _ => {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
@@ -5601,21 +5690,60 @@ async fn emit_host_op(
     error: Option<&str>,
     duration_ms: u64,
 ) {
-    let surface = crate::review_client::surface_url_from_env();
-    let url = format!("{}/events/host_op", surface.trim_end_matches('/'));
-    let body = json!({
+    emit_host_op_as(tool, args_summary, ok, error, duration_ms, None).await;
+}
+
+/// The one-shot `/events/host_op` (after the tool finished), with the calling agent's id
+/// when an agent called.
+async fn emit_host_op_as(
+    tool: &str,
+    args_summary: &str,
+    ok: bool,
+    error: Option<&str>,
+    duration_ms: u64,
+    agent_id: Option<String>,
+) {
+    let mut body = json!({
         "tool": tool,
-        "args_summary": args_summary,
+        "args_summary": crate::host_ops::clean_summary(args_summary),
         "ok": ok,
-        "error": error,
+        "error": error.map(crate::host_ops::redact_error),
         "duration_ms": duration_ms,
     });
-    if let Err(e) = post_json_loopback(&url, &body).await {
+    if let Some(a) = agent_id {
+        body["agent_id"] = json!(a);
+    }
+    post_host_op(&body).await;
+}
+
+/// POST one body to control's `/events/host_op`, a host route, with the host token (a
+/// failure is logged, never fatal).
+pub(crate) async fn post_host_op(body: &Value) {
+    let surface = crate::review_client::surface_url_from_env();
+    let url = format!("{}/events/host_op", surface.trim_end_matches('/'));
+    let token = crate::review_client::host_token_from_env();
+    if let Err(e) = post_json_loopback(&url, body, token.as_deref(), HOST_OP_TIMEOUT).await {
+        let tool = body.get("tool").and_then(Value::as_str).unwrap_or("-");
         tracing::warn!(%tool, "failed to emit host_op to board: {e:#}");
     }
 }
 
-async fn post_json_loopback(url: &str, body: &Value) -> Result<()> {
+/// How long a host op post may take: a stuck control must not stall the tool.
+const HOST_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// POST `body` to `url` with `token` as the host token, giving up after `limit`.
+pub(crate) async fn post_json_loopback(
+    url: &str,
+    body: &Value,
+    token: Option<&str>,
+    limit: std::time::Duration,
+) -> Result<()> {
+    tokio::time::timeout(limit, post_json_loopback_inner(url, body, token))
+        .await
+        .map_err(|_| anyhow!("timed out after {} ms", limit.as_millis()))?
+}
+
+async fn post_json_loopback_inner(url: &str, body: &Value, token: Option<&str>) -> Result<()> {
     let payload = serde_json::to_vec(body)?;
     let rest = url
         .strip_prefix("http://")
@@ -5627,8 +5755,11 @@ async fn post_json_loopback(url: &str, body: &Value) -> Result<()> {
     let mut stream = TcpStream::connect(&addr)
         .await
         .map_err(|e| anyhow!("connect {addr}: {e}"))?;
+    let auth = token
+        .map(|t| format!("{}: {t}\r\n", crate::review_client::HOST_TOKEN_HEADER))
+        .unwrap_or_default();
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
     );
     stream.write_all(req.as_bytes()).await?;

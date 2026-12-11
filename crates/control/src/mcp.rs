@@ -1680,15 +1680,18 @@ pub(crate) async fn call_tool_with_meta(
         let t0 = now_ms();
         let target_pid = app.session.active_pid();
         let caller_agent_id = meta.agent_id.clone();
-        app.events.emit_started(OpStarted {
-            op_id: op_id.clone(),
-            tool: name.clone(),
-            args_summary: summarize_args(&name, &args),
-            target_pid,
-            press: press_on_start(&name),
-            agent_id: caller_agent_id.clone(),
-            t0_unix_ms: t0,
-        });
+        app.events.emit_started_with_focus(
+            OpStarted {
+                op_id: op_id.clone(),
+                tool: name.clone(),
+                args_summary: summarize_args(&name, &args),
+                target_pid,
+                press: press_on_start(&name),
+                agent_id: caller_agent_id.clone(),
+                t0_unix_ms: t0,
+            },
+            crate::op_focus::on_start(&name, &args),
+        );
 
         let lease_guard: Result<Option<DebuggerOpGuard>> = if is_debugger_tool(&name) {
             take_lease(&app.debugger_lease, &name, caller_agent_id.as_deref()).map(Some)
@@ -2817,19 +2820,23 @@ pub(crate) async fn call_tool_with_meta(
                 let stop_reason = value.get("stop_reason").cloned();
                 let links = crate::events::EventBus::links_for_tool(&name, value);
                 let status = crate::events::EventBus::status_from_result(&name, value);
-                app.events.emit_ended(OpEnded {
-                    op_id,
-                    tool: name.clone(),
-                    status,
-                    duration_ms,
-                    press: press_on_end(&name, true),
-                    stop_reason,
-                    error: None,
-                    target_pid: app.session.active_pid(),
-                    links,
-                    agent_id: caller_agent_id.clone(),
-                    t1_unix_ms: t1,
-                });
+                let focus = crate::op_focus::on_end(&name, &args, value, &app.session.ir);
+                app.events.emit_ended_with_focus(
+                    OpEnded {
+                        op_id,
+                        tool: name.clone(),
+                        status,
+                        duration_ms,
+                        press: press_on_end(&name, true),
+                        stop_reason,
+                        error: None,
+                        target_pid: app.session.active_pid(),
+                        links,
+                        agent_id: caller_agent_id.clone(),
+                        t1_unix_ms: t1,
+                    },
+                    focus,
+                );
                 let exited = value
                     .get("stop_reason")
                     .and_then(|s| s.get("kind"))

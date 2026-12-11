@@ -15,6 +15,7 @@ mod fast_lane;
 mod github;
 mod github_auth;
 mod github_pr;
+mod host_ops;
 #[cfg(test)]
 mod human_routes_tests;
 // Shared with petard-control and petard-ui so all three build the same signed string (#778).
@@ -36,6 +37,10 @@ mod sandbox_env;
 mod sweep;
 mod terminal;
 mod terminal_session;
+// Shared with petard-control (`#[path]`): op event text redaction (#855).
+#[path = "../../control/src/text_guard.rs"]
+#[allow(dead_code)]
+mod text_guard;
 mod todos;
 mod toolchain;
 mod turn;
