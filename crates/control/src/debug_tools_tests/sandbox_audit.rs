@@ -14,7 +14,8 @@ use super::*;
 /// `abi`: calls made with `int 0x80` (i386) and as x32, then `after(rc, 0)` with the
 /// i386 `unshare`'s result: getppid, brk and uname (allowed), unshare(CLONE_NEWUSER)
 /// (denied), number 222 (no i386 call: refused with EPERM, no name), x32 getpid
-/// (allowed).
+/// (allowed), and personality(0xffffffff) (allowed) with garbage in rbx's upper half,
+/// which an i386 call ignores (#866).
 /// `step`: the denied unshare as `syscall` at `step_syscall_insn` and as `int 0x80` at
 /// `step_int80_insn`, for single steps over them, then at `step_syscall_insn` again;
 /// then `after(0, 0)`.
@@ -86,6 +87,7 @@ int main(int argc, char **argv) {
         if ((unsigned long)uts < 0x100000000ul) i386_call(122, (long)uts);
         long rc = i386_call(310, CLONE_NEWUSER);
         i386_call(222, 0);
+        i386_call(136, (long)0xdeadbeefffffffffull);
         x64_call(0x40000000 | 39, 0);
         after((int)rc, 0);
         return 0;
@@ -680,4 +682,112 @@ async fn sandbox_audit_turned_on_at_a_stop() {
     assert_eq!(denials["by_syscall"][0]["name"], "unshare", "{denials}");
     let end = cont_to_exit(&state).await;
     assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+}
+
+/// A 32-bit program without libc (the image has no 32-bit multilib, so it is built
+/// `-m32 -nostdlib -static`): every call goes through the vDSO's `__kernel_vsyscall`
+/// (found by `AT_SYSINFO`), which enters the kernel with `sysenter` on Intel and with
+/// `syscall` on AMD. It makes unshare(CLONE_NEWUSER) (denied), getpid and
+/// personality(0xffffffff) (allowed), then stops itself with `int3`, with eax 10 when
+/// the unshare got EPERM, plus what the vDSO used (1 sysenter, 2 syscall, 3 int 0x80).
+/// The stop and its registers need the 64-bit register view of a 32-bit process (#866).
+const AUDIT_M32_FIXTURE: &str = r#"typedef unsigned int u32;
+typedef unsigned char u8;
+
+static u32 vsyscall;
+
+static int call1(int nr, int a) {
+    int r;
+    __asm__ volatile("call *%[vs]" : "=a"(r) : "a"(nr), "b"(a), [vs] "m"(vsyscall) : "memory");
+    return r;
+}
+
+__asm__(".globl _start\n_start:\n\tmov %esp, %eax\n\tand $-16, %esp\n\tsub $12, %esp\n"
+        "\tpush %eax\n\tcall c_start\n\thlt\n");
+
+__attribute__((used)) void c_start(u32 *sp) {
+    u32 argc = sp[0];
+    u32 *p = sp + 1 + argc + 1;
+    while (*p) p++;
+    for (p++; p[0]; p += 2)
+        if (p[0] == 32) vsyscall = p[1];
+    int how = 0;
+    for (u32 i = 0; vsyscall && i < 48 && !how; i++) {
+        u8 *c = (u8 *)vsyscall + i;
+        if (c[0] == 0x0f && c[1] == 0x34) how = 1;
+        else if (c[0] == 0x0f && c[1] == 0x05) how = 2;
+        else if (c[0] == 0xcd && c[1] == 0x80) how = 3;
+    }
+    int rc = vsyscall ? call1(310, 0x10000000) : 1;
+    call1(20, 0);
+    call1(136, (int)0xffffffff);
+    __asm__ volatile("int3" : : "a"((rc == -1 ? 10 : 0) + how) : "memory");
+    call1(1, 0);
+    for (;;) {}
+}
+"#;
+
+/// #866, 3: a 32-bit process's calls are audited in the i386 ABI, whichever instruction
+/// its vDSO enters the kernel with (`sysenter` on Intel).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sandbox_denials_of_a_32_bit_process() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-866-audit-m32");
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("audit32.c"), AUDIT_M32_FIXTURE).unwrap();
+    let status = std::process::Command::new("gcc")
+        .args([
+            "-m32",
+            "-static",
+            "-nostdlib",
+            "-ffreestanding",
+            "-fno-pic",
+            "-fno-stack-protector",
+            "-O0",
+            "-g",
+            "-o",
+            "audit32",
+            "audit32.c",
+        ])
+        .current_dir(&root)
+        .status()
+        .expect("gcc available (run in the Docker test container)");
+    assert!(status.success(), "audit32 fixture build failed");
+    let state = registered_state(&base, &root).await;
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "audit32", "breakpoints": "none", "audit_sandbox": true }),
+    )
+    .await;
+    assert_eq!(launched["sandbox_audit"]["enabled"], true, "{launched}");
+    if launched["sandbox_audit"]["seccomp_filters"]
+        .as_u64()
+        .unwrap_or(0)
+        == 0
+    {
+        eprintln!("not under the container's seccomp profile: skipped");
+        return;
+    }
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["signal"], "SIGTRAP", "the int3: {stop}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    let code = regs["regs"]["rax"].as_u64().unwrap_or(0) as usize;
+    let entered = ["?", "sysenter", "syscall", "int 0x80"][code % 10];
+    eprintln!("the vDSO entered the kernel with {entered}");
+    assert_ne!(entered, "?", "no AT_SYSINFO vDSO entry: {regs}");
+    assert_eq!(code / 10, 1, "the unshare was refused with EPERM: {regs}");
+
+    let denials = tool(&state, "sandbox_denials", json!({})).await;
+    assert_eq!(denials["total"], 1, "{denials}");
+    let rec = &denials["records"][0];
+    assert_eq!(rec["name"], "unshare", "{rec}");
+    assert_eq!(rec["abi"], "i386", "{rec}");
+    assert_eq!(rec["nr"], 310, "{rec}");
+    assert_eq!(rec["args"][0], "0x10000000", "{rec}");
+    assert_eq!(rec["errno_name"], "EPERM", "{rec}");
+    assert_eq!(denials["unconfirmed"], 0, "{denials}");
+    assert_eq!(denials["unresolved"], 0, "{denials}");
+    tool(&state, "reset", json!({})).await;
 }
