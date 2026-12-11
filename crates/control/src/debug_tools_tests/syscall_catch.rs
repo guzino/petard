@@ -10,13 +10,15 @@ use super::*;
 /// instruction for getpid, three opens of a missing file and two of /proc/self/stat.
 /// `threads`: a worker makes three getppid calls while main makes 2000. `exec`: execs
 /// itself as `child`, which makes one getppid call. `sleep`: a raw 400 ms nanosleep.
-/// `spin`: 100000 getppid calls.
+/// `spin`: 100000 getppid calls. `efault`: an openat of a path that runs into a
+/// PROT_NONE page (#851), which fails with EFAULT.
 const CATCH_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -79,6 +81,15 @@ int main(int argc, char **argv) {
         struct timespec ts = {0, 400 * 1000 * 1000};
         long r = syscall(SYS_nanosleep, &ts, 0);
         printf("slept %ld\n", r);
+        return 0;
+    }
+    if (!strcmp(mode, "efault")) {
+        char *m = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) return 4;
+        memset(m + 4096 - 40, 'a', 40);
+        mprotect(m + 4096, 4096, PROT_NONE);
+        long r = syscall(SYS_openat, AT_FDCWD, m + 4096 - 40, O_RDONLY);
+        printf("openat %ld\n", r);
         return 0;
     }
     if (!strcmp(mode, "spin")) {
@@ -489,4 +500,94 @@ async fn catch_syscall_pairs_a_call_across_an_interrupt_and_its_restart() {
     assert_eq!(stops[done]["restart_of"]["name"], "nanosleep", "{stops:?}");
     let out = tool(&state, "read_output", json!({})).await;
     assert!(text(&out["stdout"]["text"]).contains("slept 0"), "{out}");
+}
+
+/// #851 item 1: calls that never return have no exit stop. `when: "exit"` with one of
+/// them is refused; `"both"` says only their entry is reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_syscall_refuses_the_exit_of_calls_that_never_return() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-851-noexit", "catch_fx", CATCH_FIXTURE).await;
+    at_main(&state, "spin").await;
+    for when in [None, Some("exit")] {
+        let mut args = json!({ "names": ["write", "exit_group"] });
+        if let Some(w) = when {
+            args["when"] = json!(w);
+        }
+        let err = call_tool("catch_syscall", args, &state)
+            .await
+            .expect_err("exit of exit_group refused");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("exit_group never returns"), "{msg}");
+        assert!(msg.contains("when: \"entry\""), "{msg}");
+    }
+    let both = tool(
+        &state,
+        "catch_syscall",
+        json!({ "names": ["rt_sigreturn", "exit_group"], "when": "both" }),
+    )
+    .await;
+    let note = text(&both["note"]);
+    assert!(
+        note.contains("rt_sigreturn, exit_group never return: only their entry is reported"),
+        "{both}"
+    );
+    let entry = tool(
+        &state,
+        "catch_syscall",
+        json!({ "names": ["exit_group"], "when": "entry" }),
+    )
+    .await;
+    assert!(!text(&entry["note"]).contains("never return"), "{entry}");
+}
+
+/// #851 item 2: a catchpoint set while the thread is blocked in nanosleep (a timed-out
+/// `continue` interrupted it, with no syscall stops yet) still matches the rest of that
+/// sleep, which the kernel continues as restart_syscall: `restart_of` names nanosleep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_syscall_set_during_a_sleep_matches_its_restart() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-851-restart", "catch_fx", CATCH_FIXTURE).await;
+    at_main(&state, "sleep").await;
+    let stop = tool(&state, "continue", json!({ "timeout_ms": 100 })).await;
+    assert!(
+        matches!(
+            text(&stop["stop_reason"]["kind"]),
+            "timeout" | "interrupted"
+        ),
+        "{stop}"
+    );
+    let catch = tool(&state, "catch_syscall", json!({ "names": ["nanosleep"] })).await;
+    assert!(text(&catch["note"]).contains("restart_of"), "{catch}");
+    let stop = cont(&state).await;
+    let r = &stop["stop_reason"];
+    assert_eq!(r["kind"], "syscall", "{stop}");
+    assert_eq!(r["breakpoint_id"], catch["id"], "{stop}");
+    assert_eq!(r["syscall"]["name"], "restart_syscall", "{stop}");
+    assert_eq!(r["syscall"]["when"], "exit", "{stop}");
+    assert_eq!(r["syscall"]["restart_of"]["name"], "nanosleep", "{stop}");
+    assert_eq!(r["syscall"]["ret"], 0, "{stop}");
+    let end = run_to_exit(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert!(text(&out["stdout"]["text"]).contains("slept 0"), "{out}");
+}
+
+/// #851 item 3: a path that runs into a PROT_NONE page is decoded up to the end of the
+/// readable page and marked cut, as the kernel saw it (EFAULT), though /proc/pid/mem
+/// reads zeros there that would end the string.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_syscall_cuts_a_path_at_a_page_the_program_cannot_read() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-851-efault", "catch_fx", CATCH_FIXTURE).await;
+    at_main(&state, "efault").await;
+    tool(&state, "catch_syscall", json!({ "names": ["openat"] })).await;
+    let stop = cont(&state).await;
+    let sc = &stop["stop_reason"]["syscall"];
+    assert_eq!(sc["name"], "openat", "{stop}");
+    assert_eq!(sc["errno_name"], "EFAULT", "{stop}");
+    assert_eq!(sc["decoded"]["pathname"], "a".repeat(40), "{stop}");
+    assert_eq!(sc["decoded"]["pathname_truncated"], true, "{stop}");
+    let end = run_to_exit(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
 }

@@ -24,6 +24,11 @@ const RESTART_SYSCALL: u64 = 219;
 /// The kernel's `-ERESTART_RESTARTBLOCK`: the call continues as `restart_syscall`.
 const ERESTART_RESTARTBLOCK: i64 = -516;
 
+/// Calls that never return to the caller, so they have no exit stop (#851):
+/// `rt_sigreturn` (after it `orig_rax` is -1 and the thread is back in the interrupted
+/// code), `exit` and `exit_group`.
+const NO_EXIT: [&str; 3] = ["rt_sigreturn", "exit", "exit_group"];
+
 /// Which stops of a call a catchpoint takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CatchWhen {
@@ -188,17 +193,76 @@ fn syscall_info(tid: i32) -> Option<SysInfo> {
 }
 
 /// Reads for decoding: the stopped thread's memory and its fd table.
-struct TaskProbe(i32);
+///
+/// `/proc/<pid>/mem` reads pages the program itself cannot (`PROT_NONE`, write-only),
+/// so a read is refused unless every page it covers is in a readable mapping (#851): a
+/// path running into such a page then shows as cut (`<arg>_truncated`), as the kernel
+/// saw it (EFAULT), not as a complete string ending at a zero byte there.
+struct TaskProbe {
+    tid: i32,
+    /// `/proc/<tid>/maps`, read at the first read: `(start, end, readable)`. `None` when
+    /// it cannot be read; reads then go ahead as before.
+    maps: Option<Option<Vec<(u64, u64, bool)>>>,
+}
+
+impl TaskProbe {
+    fn new(tid: i32) -> Self {
+        TaskProbe { tid, maps: None }
+    }
+
+    fn readable(&mut self, addr: u64, len: usize) -> bool {
+        let tid = self.tid;
+        let maps = self.maps.get_or_insert_with(|| {
+            fs::read_to_string(format!("/proc/{tid}/maps"))
+                .ok()
+                .map(|t| readable_mappings(&t))
+        });
+        match maps {
+            Some(maps) => range_readable(maps, addr, len),
+            None => true,
+        }
+    }
+}
+
+/// `(start, end, readable)` of each line of a `/proc/<pid>/maps` text.
+fn readable_mappings(maps: &str) -> Vec<(u64, u64, bool)> {
+    maps.lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let (a, b) = parts.next()?.split_once('-')?;
+            let start = u64::from_str_radix(a, 16).ok()?;
+            let end = u64::from_str_radix(b, 16).ok()?;
+            let readable = parts.next()?.starts_with('r');
+            Some((start, end, readable))
+        })
+        .collect()
+}
+
+/// Whether every byte of `[addr, addr + len)` is in a readable mapping of `maps`.
+fn range_readable(maps: &[(u64, u64, bool)], addr: u64, len: usize) -> bool {
+    let end = addr.saturating_add(len as u64);
+    let mut at = addr;
+    while at < end {
+        match maps.iter().find(|(s, e, _)| *s <= at && at < *e) {
+            Some(&(_, e, true)) => at = e,
+            _ => return false,
+        }
+    }
+    true
+}
 
 impl Probe for TaskProbe {
     fn read(&mut self, addr: u64, len: usize) -> Option<Vec<u8>> {
+        if !self.readable(addr, len) {
+            return None;
+        }
         let mut buf = vec![0u8; len];
-        read_proc_mem(Pid::from_raw(self.0), addr, &mut buf).ok()?;
+        read_proc_mem(Pid::from_raw(self.tid), addr, &mut buf).ok()?;
         Some(buf)
     }
 
     fn fd_path(&mut self, fd: i64) -> Option<String> {
-        fs::read_link(format!("/proc/{}/fd/{fd}", self.0))
+        fs::read_link(format!("/proc/{}/fd/{fd}", self.tid))
             .ok()
             .map(|p| p.to_string_lossy().into_owned())
     }
@@ -235,6 +299,19 @@ impl DebugSession {
             }
         }
         let when = CatchWhen::parse(a.when.as_deref())?;
+        let no_exit: Vec<&str> = NO_EXIT
+            .iter()
+            .copied()
+            .filter(|n| names.contains(*n))
+            .collect();
+        if when == CatchWhen::Exit && !no_exit.is_empty() {
+            bail!(
+                "{} never return{}, so there is no exit stop to catch: use when: \"entry\" \
+                 (or \"both\" with calls that return)",
+                no_exit.join(", "),
+                if no_exit.len() == 1 { "s" } else { "" }
+            );
+        }
         let log = match a.action.as_deref().map(str::trim) {
             None | Some("stop") => false,
             Some("log") => true,
@@ -285,11 +362,23 @@ impl DebugSession {
         };
         let mut out = catch.to_json();
         slot.syscall_catches.insert(id, catch);
-        out["note"] = Value::from(
+        let mut note = String::from(
             "every thread the catchpoint covers now runs with syscall stops (PTRACE_SYSCALL) \
              until it is removed: each of its system calls costs two extra stops. A thread \
-             already inside a call shows that call's exit with entry_seen: false.",
+             blocked in a call was interrupted by the stop: a call the kernel restarts from \
+             the start (read) is entered again and seen whole; one it continues as \
+             restart_syscall (nanosleep, clock_nanosleep, poll with a timeout) is seen as \
+             restart_syscall with restart_of naming it, and a catchpoint on that name \
+             matches it. An exit whose entry was not seen has entry_seen: false.",
         );
+        if when == CatchWhen::Both && !no_exit.is_empty() {
+            note.push_str(&format!(
+                " {} never return: only {} entry is reported.",
+                no_exit.join(", "),
+                if no_exit.len() == 1 { "its" } else { "their" }
+            ));
+        }
+        out["note"] = Value::from(note);
         Ok(out)
     }
 
@@ -358,8 +447,18 @@ impl DebugSession {
         let mut entry_seen = true;
         let call = if info.entry {
             // A call interrupted with -ERESTART_RESTARTBLOCK goes on as restart_syscall.
+            // Its exit with that code was seen when the thread ran with syscall stops;
+            // otherwise (blocked in it when the catchpoint was set, the all-stop
+            // interrupted it) the stop's registers named it at the resume (#851).
             let restart_of = (info.abi == Abi::X86_64 && info.nr == RESTART_SYSCALL)
-                .then(|| task.restartable.take())
+                .then(|| {
+                    task.restartable.take().or_else(|| {
+                        task.restart_block
+                            .as_ref()
+                            .filter(|c| c.abi == info.abi)
+                            .map(|c| c.nr)
+                    })
+                })
                 .flatten();
             let call = SyscallEntry {
                 abi: info.abi,
@@ -433,7 +532,7 @@ impl DebugSession {
         let decoded = match (&call.decoded, name) {
             (Some(d), _) => Some(d.clone()),
             (None, Some(n)) if call.abi == Abi::X86_64 => {
-                syscall_decode::decode_args(n, &call.args, &mut TaskProbe(tid))
+                syscall_decode::decode_args(n, &call.args, &mut TaskProbe::new(tid))
             }
             _ => None,
         };
@@ -523,7 +622,7 @@ impl DebugSession {
                     name.unwrap_or(""),
                     &call.args,
                     r,
-                    &mut TaskProbe(tid),
+                    &mut TaskProbe::new(tid),
                 );
                 if !more.is_empty() {
                     let d = decoded.get_or_insert_with(|| Value::Object(Default::default()));
@@ -608,6 +707,25 @@ mod tests {
         assert!(CatchWhen::Both.takes(true) && CatchWhen::Both.takes(false));
         assert!(CatchWhen::Entry.takes(true) && !CatchWhen::Entry.takes(false));
         assert!(!CatchWhen::Exit.takes(true) && CatchWhen::Exit.takes(false));
+    }
+
+    /// #851: a string read stops at a page the program cannot read, though
+    /// /proc/<pid>/mem could read it.
+    #[test]
+    fn decode_reads_only_readable_pages() {
+        let maps = readable_mappings(
+            "00400000-00401000 r-xp 00000000 08:01 1 /bin/t\n\
+             7f000000-7f001000 rw-p 00000000 00:00 0\n\
+             7f001000-7f002000 ---p 00000000 00:00 0\n\
+             7f002000-7f003000 rw-p 00000000 00:00 0\n",
+        );
+        assert_eq!(maps.len(), 4);
+        assert!(range_readable(&maps, 0x7f00_0ff0, 16));
+        assert!(!range_readable(&maps, 0x7f00_0ff0, 17));
+        assert!(!range_readable(&maps, 0x7f00_1000, 1));
+        assert!(range_readable(&maps, 0x0040_0000, 0x1000));
+        assert!(!range_readable(&maps, 0x0040_0ff0, 0x20));
+        assert!(!range_readable(&maps, 0x9000, 1));
     }
 
     #[test]
