@@ -312,7 +312,7 @@ impl DebugSession {
     /// `[{tid, state, pc_location, syscall?}]` of every thread of the active target:
     /// `syscall` names the call a thread was blocked in when its stop interrupted it.
     pub(super) fn thread_summary(&mut self) -> Option<Value> {
-        let listed = self.list_threads_with(false).ok()?;
+        let listed = self.list_threads_with(false, false).ok()?;
         let summary = listed["threads"]
             .as_array()?
             .iter()

@@ -754,7 +754,7 @@ pub fn tool_schemas() -> Value {
                     "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)" },
                     "len": { "type": "integer", "minimum": 1, "description": "Bytes to pin; default sizeof(type)" },
                     "type": { "type": "string", "description": "Struct/union/typedef of the object at addr: gives len and names changed fields" },
-                    "label": { "type": "string", "maxLength": 128, "description": "Shown on every row of this pin; at most 128 characters, not empty or only whitespace, no control characters other than tab" }
+                    "label": { "type": "string", "maxLength": 128, "description": "Shown on every row of this pin; at most 128 characters, not empty or only whitespace or invisible characters, no control characters other than tab (C0, DEL, C1), line separators or bidi controls" }
                 },
                 "required": ["addr"]
             }
@@ -1082,7 +1082,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "debug_info_status",
-            "description": "Where each mapped ELF's debug info comes from (#433), main binary first: modules [{path, main, build_id (hex or null), debug_source (inline: its own .debug_* sections; build-id: <dir>/.build-id/xx/rest.debug with the same build-id; debuglink: the file its .gnu_debuglink names, in its directory, <dir>/.debug/ or <debug dir><dir>/, with a matching CRC32; none), debug_file, has_lines, has_types, rejected [{path, via, reason}] (candidates skipped: wrong build-id, CRC32 mismatch, no .debug_info), note}] and debug_dirs (PETARD_DEBUG_DIRS, default /workspace/.debug:/usr/lib/debug). A separate debug file gives backtrace, lookup_symbol and file:line their lines and static function names (a stripped library's .symtab), and frame_locals, type_layout and print_value their types. note says why a module has none and where to put its debug file (e.g. /workspace/.debug/.build-id/ab/cdef.debug), so ask the human for it rather than guess. Read-only.",
+            "description": "Where each mapped ELF's debug info comes from (#433), main binary first: modules [{path, main, build_id (hex or null), debug_source (inline: its own .debug_* sections; build-id: <dir>/.build-id/xx/rest.debug with the same build-id; debuglink: the file its .gnu_debuglink names, in its directory, <dir>/.debug/ or <debug dir><dir>/, with a matching CRC32; none), debug_file, has_lines, has_types, dwz_alt (the dwz shared file its .gnu_debugaltlink names, not loaded, so types moved there are missed; or null), rejected [{path, via, reason}] (candidates skipped: wrong build-id, CRC32 mismatch, no .debug_info), note}] and debug_dirs (PETARD_DEBUG_DIRS, default /workspace/.debug:/usr/lib/debug). A separate debug file gives backtrace, lookup_symbol and file:line their lines and static function names (a stripped library's .symtab), and frame_locals, type_layout and print_value their types. note says why a module has none and where to put its debug file (e.g. /workspace/.debug/.build-id/ab/cdef.debug), so ask the human for it rather than guess. Read-only.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -1222,7 +1222,7 @@ pub fn tool_schemas() -> Value {
                 "type": "object",
                 "properties": {
                     "tids": { "type": "array", "items": { "type": "integer" }, "description": "Only report these threads (cycles and owners are still computed over every thread)" },
-                    "frames": { "type": "integer", "minimum": 1, "maximum": 16, "default": 4, "description": "Innermost frames searched for the glibc entry point that names a futex wait. A non-integer or negative value is an error; values above 16 are clamped to 16" }
+                    "frames": { "type": "integer", "minimum": 0, "maximum": 16, "default": 4, "description": "Innermost frames searched for the glibc entry point that names a futex wait. A non-integer or negative value is an error; values above 16 are clamped to 16" }
                 }
             }
         },
@@ -1742,6 +1742,10 @@ pub(crate) async fn call_tool_with_meta(
         // Kept breakpoint specs are per project (#438).
         let project = app.review.active_project_id().map(str::to_string);
         app.session.set_plan_project(project);
+        // Fault evidence recorded without its line gets it (#892); before evidence is
+        // frozen, waiting for the line table.
+        app.session
+            .fill_pending_lines(matches!(name.as_str(), "project" | "snapshot_sandbox"));
 
         let result = match lease_guard {
             Err(e) => Err(e),
@@ -2924,6 +2928,7 @@ pub(crate) async fn call_tool_with_meta(
                 });
             }
         }
+        app.session.fill_pending_lines(false);
         let events = app.events.clone();
         drop(app);
         if let Some(mem_op_event) = pending_memory_op {
