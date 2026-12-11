@@ -567,10 +567,7 @@ fn credential_edits(cmd: &str, depth: usize) -> Vec<Edit> {
     let toks = shell_tokens(cmd);
     let mut edits = Vec::new();
     // Any `SSHPASS=x` word, wherever it stands.
-    for t in toks
-        .iter()
-        .filter(|t| !t.sep && !t.text.contains(char::is_whitespace))
-    {
+    for t in toks.iter().filter(|t| !t.sep) {
         if let Some((k, v)) = t.text.split_once('=') {
             if !v.is_empty() && SECRET_ENV.contains(&k) {
                 edits.push((t.s, t.e, format!("{k}=[redacted]")));
