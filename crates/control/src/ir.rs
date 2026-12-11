@@ -1681,6 +1681,28 @@ impl IrGraph {
         out
     }
 
+    /// Active `no_agent_write` guards as `(id, target_id, addr, len)`, read straight
+    /// from the node props: no row is built, so a plant pass can list them cheaply
+    /// (#880).
+    pub fn write_guard_ranges(&self) -> Vec<(&str, &str, u64, u64)> {
+        self.constraint_nodes()
+            .into_iter()
+            .filter(|n| n.props.get("active").and_then(|v| v.as_bool()) != Some(false))
+            .filter_map(|n| {
+                let m = n.props.get("memory")?;
+                if m.get("rule")?.as_str()? != "no_agent_write" {
+                    return None;
+                }
+                Some((
+                    n.id.as_str(),
+                    m.get("target_id")?.as_str()?,
+                    m.get("addr")?.as_u64()?,
+                    m.get("len")?.as_u64()?,
+                ))
+            })
+            .collect()
+    }
+
     /// The [`Self::active_memory_guards`] row of guard node `id` alone, if it is an
     /// active memory guard: no scan of the other guards (#878).
     pub fn active_memory_guard(&self, id: &str) -> Option<Value> {

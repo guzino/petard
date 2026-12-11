@@ -590,7 +590,7 @@ impl DebugSession {
         );
         // In guarded memory only while it lands in code (#878): else it stays, disabled,
         // and the next stop lists it in `breakpoint_disabled`.
-        if software && (!self.any_write_guard() || self.guard_allows_replant(id, addr)) {
+        if software && self.guard_allows_replant(id, addr) {
             write_proc_mem(t, addr, &[0xCCu8]).map_err(|e| format!("{e:#}"))?;
         }
         Ok(addr)
@@ -694,12 +694,13 @@ impl DebugSession {
             .map(|bp| (bp.id, bp.addr))
             .collect();
         // In guarded memory only while it is still code (#878).
-        let guarded = self.any_write_guard();
+        let gate = self.int3_gate(self.leader_or(tid));
         for (id, addr) in sites {
-            let planted = if guarded && !is_internal_bp(id) {
-                self.plant_guarded_int3(t, id, addr).map(|_| ())
-            } else {
+            let planted = if is_internal_bp(id) {
                 write_proc_mem(t, addr, &[0xCCu8])
+            } else {
+                self.plant_guarded_int3(t, gate.as_ref(), id, addr)
+                    .map(|_| ())
             };
             if let Err(e) = planted {
                 tracing::warn!(addr, "re-plant after vfork: {e:#}");

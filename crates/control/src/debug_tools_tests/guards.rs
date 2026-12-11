@@ -973,7 +973,9 @@ async fn memory_guards_check_every_human_guard_and_name_the_skipped() {
 /// (`make_rwx`) inside a run, after Petard planted its int3s there while it was code.
 /// Default mode: both are called right after, then checkpoint 2. `vfork`: a vfork after
 /// `make_rwx`, then checkpoint 2. `runto`: checkpoint 2 after `make_rwx`, then
-/// `guarded_fn`, then checkpoint 3.
+/// `guarded_fn`, then checkpoint 3. `clobber`: after `make_rwx` the program writes 0xCC
+/// over `guarded_fn2`'s first byte itself, checkpoint 2, reads it back into `g_byte`,
+/// checkpoint 3. `loop`: 200 calls of `hot`, then checkpoint 2.
 const REPLANT_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <stdint.h>
 #include <string.h>
@@ -981,6 +983,8 @@ const REPLANT_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <sys/wait.h>
 #include <unistd.h>
 volatile unsigned g_x;
+volatile unsigned char g_byte;
+__attribute__((noinline)) void hot(int i) { g_x += i; }
 __attribute__((noinline)) void checkpoint(int n) { __asm__ volatile("" : : "r"(n) : "memory"); }
 __attribute__((noinline, aligned(4096))) int guarded_fn(int a) { g_x += a; return (int)g_x; }
 __attribute__((noinline)) int guarded_fn2(int a) { g_x += 2 * a; return (int)g_x; }
@@ -996,6 +1000,19 @@ int main(int argc, char **argv) {
         pid_t c = vfork();
         if (c == 0) _exit(0);
         waitpid(c, 0, 0);
+        checkpoint(2);
+        return 0;
+    }
+    if (!strcmp(mode, "clobber")) {
+        make_rwx();
+        ((volatile unsigned char *)guarded_fn2)[0] = 0xCC;
+        checkpoint(2);
+        g_byte = ((volatile unsigned char *)guarded_fn2)[0];
+        checkpoint(3);
+        return 0;
+    }
+    if (!strcmp(mode, "loop")) {
+        for (int i = 0; i < 200; i++) hot(i);
         checkpoint(2);
         return 0;
     }
@@ -1106,9 +1123,10 @@ async fn memory_guards_force_return_does_not_replant_in_code_made_writable() {
 }
 
 // #878 item 2: `step` plants every other breakpoint first; one in guarded code the
-// program made writable is disabled instead, and its int3, planted while the page was
-// code, is taken out. The first step is the step-off of the hit (#867 disables that
-// one); the second plants the others.
+// program made writable is disabled instead and nothing is written there: the site is
+// left as the program has it (#880), here still the int3 Petard planted while the page
+// was code. The first step is the step-off of the hit (#867 disables that one); the
+// second is the plant pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_guards_step_does_not_plant_other_int3s_in_code_made_writable() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
@@ -1124,14 +1142,18 @@ async fn memory_guards_step_does_not_plant_other_int3s_in_code_made_writable() {
         disabled.extend(disabled_ids(&step["stop_reason"]));
         steps.push(step);
     }
-    assert_ne!(
+    assert_eq!(
         raw_target_bytes(pid, f2, 1).unwrap()[0],
         0xCC,
-        "int3 left in writable guarded code: {steps:?}"
+        "site left as it was: {steps:?}"
     );
     assert!(disabled.contains(&bp2["id"].as_u64().unwrap()), "{steps:?}");
-    let next = stop_at(&state, 2).await;
-    assert_ne!(next["breakpoint_id"], bp2["id"], "{next}");
+    let list = tool(&state, "list_breakpoints", json!({})).await;
+    let row = list["breakpoints"]
+        .as_array()
+        .and_then(|a| a.iter().find(|b| b["id"] == bp2["id"]).cloned())
+        .unwrap_or_else(|| panic!("{list}"));
+    assert_eq!(row["enabled"], false, "{list}");
     let _ = call_tool("reset", json!({}), &state).await;
 }
 
@@ -1168,4 +1190,80 @@ async fn memory_guards_refuse_run_to_into_writable_guarded_code() {
     assert_ne!(raw_target_bytes(pid, f, 1).unwrap()[0], 0xCC);
     stop_at(&state, 3).await;
     let _ = call_tool("reset", json!({}), &state).await;
+}
+
+// #880: in guarded memory the program's bytes win. Petard planted int3 on `guarded_fn2`
+// while its page was code; the program then made the page RWX and wrote 0xCC there
+// itself. The plant pass before the next resume refuses the site and writes nothing:
+// the program reads back the 0xCC it wrote (restoring the old original byte would have
+// undone its write), and the breakpoint is listed as left as the program has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_guards_leave_a_site_the_program_wrote_as_it_is() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, pid, _, f2) = replant_at_1("debug-guards-880-clobber", "clobber").await;
+    let bp2 = tool(&state, "set_breakpoint", json!({ "addr": "guarded_fn2" })).await;
+    stop_at(&state, 2).await;
+    let third = stop_at(&state, 3).await;
+    let rows = third["breakpoint_disabled"]
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| panic!("{third}"));
+    let row = rows
+        .iter()
+        .find(|r| r["id"] == bp2["id"])
+        .unwrap_or_else(|| panic!("{third}"));
+    assert!(
+        text(&row["why"]).contains("page became writable; site left as the program has it"),
+        "{third}"
+    );
+    let g_byte = tool(&state, "read_memory", json!({ "addr": "g_byte", "len": 1 })).await;
+    assert_eq!(
+        g_byte["data_hex"], "cc",
+        "the program reads its own write: {g_byte}"
+    );
+    assert_eq!(raw_target_bytes(pid, f2, 1).unwrap()[0], 0xCC);
+    // Removing it writes nothing back either: Petard dropped its record of the byte.
+    tool(&state, "remove_breakpoint", json!({ "id": bp2["id"] })).await;
+    assert_eq!(raw_target_bytes(pid, f2, 1).unwrap()[0], 0xCC);
+    let _ = call_tool("reset", json!({}), &state).await;
+}
+
+// #880: a plant pass reads the write guards once, not once per breakpoint, and only
+// breakpoints inside a guarded range take the full check. 1000 guards elsewhere cost the
+// 200 auto-resumed hits of a conditional breakpoint little over none (before: seconds).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_guards_many_write_guards_keep_breakpoint_hits_cheap() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let mut took = Vec::new();
+    for n in [0u64, 1000] {
+        let (state, pid, _, _) = replant_at_1(&format!("debug-guards-880-perf-{n}"), "loop").await;
+        let g = addr_of(&state, "g_x").await;
+        for i in 0..n {
+            human_guard(
+                &state,
+                &format!("w{i:04}"),
+                pid,
+                g + 64 + (i % 8) * 8,
+                4,
+                "no_agent_write",
+                None,
+            )
+            .await;
+        }
+        tool(
+            &state,
+            "set_breakpoint",
+            json!({ "addr": "hot", "condition": "0" }),
+        )
+        .await;
+        let t = std::time::Instant::now();
+        stop_at(&state, 2).await;
+        took.push(t.elapsed());
+        let _ = call_tool("reset", json!({}), &state).await;
+    }
+    let (none, many) = (took[0], took[1]);
+    assert!(
+        many < none * 3 + std::time::Duration::from_millis(1500),
+        "200 hits: {none:?} with no write guard, {many:?} with 1000"
+    );
 }

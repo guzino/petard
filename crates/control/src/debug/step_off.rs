@@ -87,7 +87,12 @@ impl DebugSession {
     /// `no_agent_write` range goes back only while it still lands in code (#878,
     /// [`Self::plant_guarded_int3`]).
     pub(super) fn apply_all_breakpoints(&mut self) -> Result<()> {
-        let guarded = self.any_write_guard();
+        // Right after a step-off, its gate is still current: no target code ran since.
+        let pid = self.require_pid()?.as_raw();
+        let gate = match self.guards.take_fresh_gate(pid) {
+            Some(gate) => gate,
+            None => self.int3_gate(pid),
+        };
         let slot = self.active_slot()?;
         let via = slot.mem_task();
         let sites: Vec<(u64, u64)> = if slot.int3_lifted() {
@@ -100,10 +105,10 @@ impl DebugSession {
                 .collect()
         };
         for (id, addr) in sites {
-            if guarded && !is_internal_bp(id) {
-                self.plant_guarded_int3(via, id, addr)?;
-            } else {
+            if is_internal_bp(id) {
                 write_proc_mem(via, addr, &[0xCCu8])?;
+            } else {
+                self.plant_guarded_int3(via, gate.as_ref(), id, addr)?;
             }
         }
         let slot = self.active_slot()?;
@@ -132,7 +137,7 @@ impl DebugSession {
         } else {
             rip
         };
-        let guarded = self.any_write_guard();
+        let gate = self.int3_gate(self.require_pid()?.as_raw());
         let slot = self.active_slot()?;
         let via = slot.mem_task();
         let lifted = slot.int3_lifted();
@@ -146,10 +151,10 @@ impl DebugSession {
             if addr == rip {
                 write_proc_mem(via, addr, &[original])?;
             } else if lifted {
-            } else if guarded && !is_internal_bp(id) {
-                self.plant_guarded_int3(via, id, addr)?;
-            } else {
+            } else if is_internal_bp(id) {
                 write_proc_mem(via, addr, &[0xCCu8])?;
+            } else {
+                self.plant_guarded_int3(via, gate.as_ref(), id, addr)?;
             }
         }
         Ok(())
@@ -1079,7 +1084,8 @@ impl DebugSession {
         // memory only while it is still code (#878).
         let (lifted, via) = (slot.int3_lifted(), slot.mem_task());
         if rearm && !lifted {
-            self.plant_guarded_int3(via, bp_id, addr)
+            let gate = self.int3_gate(pid.as_raw());
+            self.plant_guarded_int3(via, gate.as_ref(), bp_id, addr)
                 .map_err(|e| self.escalate_gone(e))?;
         }
         self.sync_ir_breakpoints();

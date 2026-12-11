@@ -98,9 +98,26 @@ pub(super) struct GuardStore {
     /// Breakpoints a step-off did not re-plant in guarded memory that is no longer
     /// code, for the next stop's `breakpoint_disabled` (#850).
     disabled: HashMap<i32, Vec<Value>>,
+    /// The [`Int3Gate`] a step-off's re-plant check just built, by pid: the plant pass
+    /// that follows it in the same resume, with no target code run in between, reuses
+    /// it instead of reading the maps again (#880). Cleared before each step-off.
+    fresh_gate: Option<(i32, Option<Int3Gate>)>,
 }
 
 impl GuardStore {
+    /// Forget the gate of an earlier step-off: target code may have run since.
+    pub(super) fn clear_fresh_gate(&mut self) {
+        self.fresh_gate = None;
+    }
+
+    /// The gate a step-off built for `pid` since [`Self::clear_fresh_gate`], if any.
+    pub(super) fn take_fresh_gate(&mut self, pid: i32) -> Option<Option<Int3Gate>> {
+        self.fresh_gate
+            .take()
+            .filter(|(p, _)| *p == pid)
+            .map(|(_, g)| g)
+    }
+
     /// Why guard `g` (an `active_memory_guards` row) is stale, if it is: only for the
     /// target it named when it went stale.
     fn stale_why(&self, g: &Value) -> Option<&'static str> {
@@ -116,6 +133,40 @@ impl GuardStore {
     pub(super) fn applied(&mut self, id: &str) {
         self.stale.remove(id);
         self.errored.remove(id);
+    }
+
+    /// Whether guard `id` of `target_id` went stale because its process exited.
+    fn exited(&self, id: &str, target_id: &str) -> bool {
+        self.stale
+            .get(id)
+            .is_some_and(|s| s.why == "exited" && s.target_id == target_id)
+    }
+}
+
+/// The write guards an int3 plant pass in target `pid` must respect, read once per pass
+/// (#880): which sites need the full [`DebugSession::write_guard_hits`] check. A site
+/// outside every one of the target's own guarded ranges and outside its shared
+/// file-backed mappings cannot reach a guard, unless another target has guards (shared
+/// address spaces): then every site is checked in full.
+#[derive(Clone)]
+pub(super) struct Int3Gate {
+    /// The target's own guarded ranges, `(addr, len)`.
+    own: Vec<(u64, u64)>,
+    /// A guard of another target exists, or the target's maps could not be read.
+    check_all: bool,
+    /// The target's `MAP_SHARED` file-backed mappings `[start, end)`: a write there can
+    /// reach another view of the same file pages.
+    shared_files: Vec<(u64, u64)>,
+}
+
+impl Int3Gate {
+    fn needs_check(&self, addr: u64) -> bool {
+        self.check_all
+            || self.own.iter().any(|&(a, n)| overlaps(addr, 1, a, n))
+            || self
+                .shared_files
+                .iter()
+                .any(|&(s, e)| s <= addr && addr < e)
     }
 }
 
@@ -431,10 +482,12 @@ impl DebugSession {
         let Ok(pid) = self.require_pid().map(Pid::as_raw) else {
             return true;
         };
-        if self.write_guard_hits(pid, addr, 1).is_empty() {
+        let gate = self.int3_gate(pid);
+        self.guards.fresh_gate = Some((pid, gate.clone()));
+        let Some(gate) = gate else {
             return true;
-        }
-        let Err(not_code) = self.int3_in_code(pid, addr) else {
+        };
+        let Some(not_code) = self.int3_refusal(&gate, pid, addr) else {
             return true;
         };
         if let Some(bp) = self
@@ -459,38 +512,114 @@ impl DebugSession {
         false
     }
 
-    /// Whether any `no_agent_write` guard is active, for any target: without one, the
-    /// int3 checks of [`Self::guard_allows_replant`] are skipped (one scan per plant pass,
-    /// not one per breakpoint).
-    pub(super) fn any_write_guard(&self) -> bool {
-        self.ir
-            .active_memory_guards(None)
-            .iter()
-            .any(|g| g["rule"] == "no_agent_write")
+    /// The [`Int3Gate`] of target `pid` for one plant pass: `None` when no
+    /// `no_agent_write` guard is active anywhere, so nothing needs checking. One cheap
+    /// scan of the guards and, with guards of this target, one read of its maps.
+    pub(super) fn int3_gate(&self, pid: i32) -> Option<Int3Gate> {
+        let target = memory::target_id(pid);
+        let mut own = Vec::new();
+        let mut check_all = false;
+        let mut any = false;
+        for (id, t, addr, len) in self.ir.write_guard_ranges() {
+            if self.guards.exited(id, t) {
+                continue;
+            }
+            any = true;
+            if t == target {
+                own.push((addr, len));
+            } else {
+                check_all = true;
+            }
+        }
+        if !any {
+            return None;
+        }
+        let mut shared_files = Vec::new();
+        if !check_all {
+            match memory::read_regions(pid) {
+                Ok(maps) => shared_files.extend(
+                    maps.iter()
+                        .filter(|m| m.inode != 0 && m.perms.as_bytes().get(3) == Some(&b's'))
+                        .map(|m| (m.start, m.end)),
+                ),
+                Err(_) => check_all = true,
+            }
+        }
+        Some(Int3Gate {
+            own,
+            check_all,
+            shared_files,
+        })
+    }
+
+    /// Why an int3 at `addr` of the active target `pid` may not go back (#850, #880):
+    /// it is in a `no_agent_write` range and no longer lands in code
+    /// ([`Self::int3_in_code`]). `None` when it may.
+    fn int3_refusal(&mut self, gate: &Int3Gate, pid: i32, addr: u64) -> Option<&'static str> {
+        if !gate.needs_check(addr) || self.write_guard_hits(pid, addr, 1).is_empty() {
+            return None;
+        }
+        self.int3_in_code(pid, addr).err()
     }
 
     /// The one path that puts int3 back on user breakpoint `bp_id` at `addr` of the
     /// active target outside a step-off (#878): `force_return`, a step-off's fault, the
-    /// plant passes before `continue` and `step`, the end of a vfork. In a
-    /// `no_agent_write` range it must still land in code
-    /// ([`Self::guard_allows_replant`]); if not, the breakpoint is disabled and listed in
-    /// the next stop's `breakpoint_disabled`, and an int3 planted there while it was
-    /// code is taken out again (its original byte, only while the site still holds
-    /// 0xCC). Returns whether int3 was written.
-    pub(super) fn plant_guarded_int3(&mut self, via: Pid, bp_id: u64, addr: u64) -> Result<bool> {
-        if !self.guard_allows_replant(bp_id, addr) {
-            let original = self
-                .active_slot()
-                .ok()
-                .and_then(|s| s.breakpoints.get(&bp_id))
-                .and_then(|bp| bp.original);
-            if let Some(original) = original {
-                restore_int3(via, addr, original)?;
-            }
-            return Ok(false);
+    /// plant passes before `continue` and `step`, the end of a vfork. `gate` is the
+    /// pass's [`Int3Gate`] (`None`: no write guard anywhere). In a `no_agent_write` range
+    /// it must still land in code ([`Self::int3_in_code`]); if not, nothing is written,
+    /// the breakpoint is disabled with its record of the original byte dropped (the
+    /// program's bytes win, #880), and the next stop lists it in `breakpoint_disabled`.
+    /// Returns whether int3 was written.
+    pub(super) fn plant_guarded_int3(
+        &mut self,
+        via: Pid,
+        gate: Option<&Int3Gate>,
+        bp_id: u64,
+        addr: u64,
+    ) -> Result<bool> {
+        let refusal = match (gate, self.require_pid().map(Pid::as_raw)) {
+            (Some(gate), Ok(pid)) => self.int3_refusal(gate, pid, addr),
+            _ => None,
+        };
+        let Some(not_code) = refusal else {
+            write_proc_mem(via, addr, &[0xCCu8])?;
+            return Ok(true);
+        };
+        // The program's bytes win in guarded memory (#880): the page became writable, so
+        // what is at the site now may be the program's own write (even a 0xCC of its own).
+        // Nothing is written there, and the record of the original byte is dropped, so no
+        // later removal writes it back either.
+        if let Some(bp) = self
+            .active_slot_mut()
+            .ok()
+            .and_then(|slot| slot.breakpoints.get_mut(&bp_id))
+        {
+            bp.enabled = false;
+            bp.original = None;
         }
-        write_proc_mem(via, addr, &[0xCCu8])?;
-        Ok(true)
+        let lead = if not_code.contains("writable") {
+            "page became writable; site left as the program has it"
+        } else {
+            "site left as the program has it"
+        };
+        if let Ok(pid) = self.require_pid().map(Pid::as_raw) {
+            self.guards
+                .disabled
+                .entry(pid)
+                .or_default()
+                .push(serde_json::json!({
+                    "id": bp_id,
+                    "addr_hex": hex(addr),
+                    "why": format!(
+                        "{lead}: in memory guarded by no_agent_write, and {not_code}. Petard \
+                         writes nothing there and dropped its record of the original byte, so \
+                         an int3 still there (Petard's, planted while it was code, or the \
+                         program's) stays; executed, it traps as the program's own. Use kind: \
+                         hardware to stop there"
+                    ),
+                }));
+        }
+        Ok(false)
     }
 
     /// When guard `id` (just applied) is a `no_agent_write` range holding Petard int3s
