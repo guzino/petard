@@ -47,6 +47,63 @@ impl DebugSession {
         }
     }
 
+    /// The line of each fault recorded without one while its debug file's line table
+    /// was being read (#892), into the fault event and its IR process node. Without
+    /// `wait`, only tables read by now; with it (before evidence is frozen: `project`,
+    /// `snapshot_sandbox`), the rest are read here.
+    pub fn fill_pending_lines(&mut self, wait: bool) {
+        if self.pending_lines.is_empty() {
+            return;
+        }
+        let Ok(resolver) = self.resolver() else {
+            return;
+        };
+        let mut filled = Vec::new();
+        for p in std::mem::take(&mut self.pending_lines) {
+            if !wait && !resolver.lines_ready(p.pc) {
+                self.pending_lines.push(p);
+                continue;
+            }
+            let label = resolver.label(p.pc);
+            if label == p.location {
+                continue;
+            }
+            let Some(slot) = self.targets.get_mut(&p.pid) else {
+                continue;
+            };
+            let old = serde_json::json!(p.location);
+            for event in slot.faults.iter_mut().filter(|e| {
+                e["pc"] == serde_json::json!(p.pc)
+                    && e["tid"] == serde_json::json!(p.tid)
+                    && e["location"] == old
+            }) {
+                event["location"] = serde_json::json!(label);
+            }
+            if !filled.contains(&p.pid) {
+                filled.push(p.pid);
+            }
+        }
+        for pid in filled {
+            let state = self
+                .ir
+                .nodes
+                .values()
+                .find(|n| {
+                    n.kind == crate::ir::NodeKind::Process
+                        && n.props.get("pid") == Some(&serde_json::json!(pid))
+                })
+                .and_then(|n| {
+                    n.props
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
+            if let Some(state) = state {
+                self.ir_set_process(pid, &state, "fault_lines");
+            }
+        }
+    }
+
     pub(super) fn sync_ir_process(&mut self, state: &str) -> String {
         let Some(raw) = self.active_pid else {
             return String::new();

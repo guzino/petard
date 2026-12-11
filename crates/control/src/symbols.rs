@@ -2678,6 +2678,14 @@ impl Resolver {
         self.locate_with(addr, true)
     }
 
+    /// The line table of the module holding `addr` is read (or `addr` is in no module):
+    /// [`Self::label_now`] has the line [`Self::label`] would have. False while a
+    /// worker thread is still reading a separate debug file's table (#892).
+    pub fn lines_ready(&self, addr: u64) -> bool {
+        self.module_at(addr)
+            .is_none_or(|m| m.info.line_table.get().is_some())
+    }
+
     /// [`Self::label`] for a stop report (#892): the source line only when the module's
     /// line table is at hand. A separate debug file's that is not read yet is read on a
     /// worker thread, for the next stop, `backtrace` or `file:line`, while this label has

@@ -1205,3 +1205,77 @@ async fn a_stop_report_does_not_wait_for_a_debug_files_line_table() {
     assert!(text(&bt["frames"][0]).contains("sig.c:"), "{bt}");
     tool(state, "stop", json!({})).await;
 }
+
+/// The `faults` events on the IR process nodes (#504).
+async fn ir_faults(state: &Arc<Mutex<AppState>>) -> Vec<Value> {
+    let app = state.lock().await;
+    app.session
+        .ir
+        .nodes
+        .values()
+        .filter_map(|n| n.props.get("faults").and_then(Value::as_array))
+        .flatten()
+        .cloned()
+        .collect()
+}
+
+/// #892: a fault stopped while its debug file's line table is still being read keeps
+/// its line as evidence: the stop reply has the symbol only, and the IR fault record
+/// gets the line once the table is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// The hold is meant to stay held across the awaits: it is what keeps the read going.
+#[allow(clippy::await_holding_lock)]
+async fn a_fault_record_gets_its_line_once_the_line_table_is_read() {
+    use std::time::Duration;
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-892-fault-lines");
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("segv.c"),
+        "int main(void) {\n    volatile int *p = 0;\n    *p = 1;\n    return 0;\n}\n",
+    )
+    .unwrap();
+    assert!(try_run(
+        &root,
+        "gcc",
+        &["-g", "-O0", "-o", "full", "segv.c"]
+    ));
+    let objcopy = |args: &[&str]| assert!(try_run(&root, "objcopy", args), "objcopy {args:?}");
+    objcopy(&["--only-keep-debug", "full", "segv.debug"]);
+    objcopy(&[
+        "--strip-debug",
+        "--add-gnu-debuglink=segv.debug",
+        "full",
+        "linked",
+    ]);
+    let state = &fresh_state(&base, "linked");
+    let cwd = root.display().to_string();
+
+    let hold = crate::symbols::LINE_TABLE_HOLD.lock().unwrap();
+    let stopped = tokio::time::timeout(Duration::from_secs(10), async {
+        tool(state, "launch", json!({ "binary": "linked", "cwd": cwd })).await;
+        cont(state).await
+    })
+    .await;
+    drop(hold);
+    let stop = stopped.expect("the stop report waited for the debug file's line table");
+    assert_eq!(stop["stop_reason"]["signal"], "SIGSEGV", "{stop}");
+    let location = text(&stop["stop_reason"]["location"]).to_string();
+    assert!(location.starts_with("main+"), "{stop}");
+    assert!(!location.contains("segv.c"), "no line yet: {stop}");
+    let faults = ir_faults(state).await;
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert_eq!(faults[0]["location"], json!(location), "{faults:?}");
+
+    // The next call after the table is read fills the line in.
+    let bt = tool(state, "backtrace", json!({})).await;
+    assert!(text(&bt["frames"][0]).contains("segv.c:3"), "{bt}");
+    let faults = ir_faults(state).await;
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert!(
+        text(&faults[0]["location"]).contains("segv.c:3"),
+        "the IR fault record has its line: {faults:?}"
+    );
+    tool(state, "stop", json!({})).await;
+}

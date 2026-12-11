@@ -1912,7 +1912,23 @@ mod tests {
         assert_eq!(header_value(req, "etag"), None);
     }
 
+    /// How long `http` waits for a reply: a route that blocks on the session fails the
+    /// test here instead of hanging CI to its job timeout.
+    const HTTP_QUICK: Duration = Duration::from_secs(10);
+
     async fn http(
+        addr: &str,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: &[u8],
+    ) -> (u16, Value) {
+        tokio::time::timeout(HTTP_QUICK, http_unbounded(addr, method, path, token, body))
+            .await
+            .unwrap_or_else(|_| panic!("{method} {path}: no reply within {HTTP_QUICK:?}"))
+    }
+
+    async fn http_unbounded(
         addr: &str,
         method: &str,
         path: &str,

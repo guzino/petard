@@ -863,6 +863,18 @@ pub struct DebugSession {
     guards: guards::GuardStore,
     /// Breakpoint specs kept across launches, per project and binary (#438).
     bp_plan: bp_plan::BreakpointPlan,
+    /// Faults recorded while their pc's line table was still being read (#892): the
+    /// IR record gets its line once the table is there (`fill_pending_lines`).
+    pending_lines: Vec<PendingLine>,
+}
+
+/// A fault event whose `location` was recorded without its line (#892).
+#[derive(Debug, Clone)]
+pub(super) struct PendingLine {
+    pid: i32,
+    tid: i32,
+    pc: u64,
+    location: Option<String>,
 }
 
 impl DebugSession {
@@ -893,6 +905,7 @@ impl DebugSession {
             syscall_auto: (0, 0),
             guards: guards::GuardStore::default(),
             bp_plan: bp_plan::BreakpointPlan::default(),
+            pending_lines: Vec::new(),
         }
     }
 

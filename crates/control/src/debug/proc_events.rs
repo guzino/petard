@@ -137,11 +137,12 @@ impl DebugSession {
                     .iter_mut()
                     .chain(reason.watches.iter_mut().flatten());
                 for w in details {
+                    // Reply-only fields: no wait for a debug file's line table (#892).
                     if let Some(pc) = w["pc_after"].as_u64() {
-                        w["pc_after_location"] = serde_json::json!(resolver.label(pc));
+                        w["pc_after_location"] = serde_json::json!(resolver.label_now(pc));
                         // The trap fires after the access: pc_after - 1 is inside the
                         // instruction that made it, so its line is the writer's line.
-                        w["writer_location"] = serde_json::json!(resolver.label(pc - 1));
+                        w["writer_location"] = serde_json::json!(resolver.label_now(pc - 1));
                     }
                     // Heap and stack addresses have no symbol: fall back to the region
                     // summary.
@@ -165,6 +166,15 @@ impl DebugSession {
                     event["location"] = serde_json::json!(reason.location);
                     if let Ok(slot) = self.active_slot_mut() {
                         push_process_event(&mut slot.faults, event);
+                    }
+                    // Evidence keeps its line (#892): filled in once the table is read.
+                    if let Some(pc) = reason.pc.filter(|&pc| !resolver.lines_ready(pc)) {
+                        self.pending_lines.push(PendingLine {
+                            pid,
+                            tid: stopped.as_raw(),
+                            pc,
+                            location: reason.location.clone(),
+                        });
                     }
                     self.sync_ir_process("stopped");
                 }
