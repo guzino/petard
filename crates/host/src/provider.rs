@@ -2168,6 +2168,8 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "write_stdin"
             | "read_memory"
             | "write_memory"
+            | "asan_shadow"
+            | "asan_poison"
             | "set_breakpoint"
             | "remove_breakpoint"
             | "breakpoint_limits"
