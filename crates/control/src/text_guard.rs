@@ -147,6 +147,9 @@ fn redact_url(u: &str) -> String {
     format!("{}://{host}{path}", &u[..i])
 }
 
+/// Characters that end a URL besides whitespace (not `?` and `&`: its query goes whole).
+const URL_ENDS: &str = "{}[]()'\"`,;<>";
+
 /// `s` with each URL (`scheme://...` up to whitespace or a quote or bracket) as
 /// `redact_url` leaves it.
 fn redact_urls(s: &str) -> String {
@@ -160,7 +163,7 @@ fn redact_urls(s: &str) -> String {
             .last()
             .map_or(i, |(j, _)| j);
         let end = rest[i + 3..]
-            .find(|c: char| c.is_whitespace() || WORD_ENDS.contains(c))
+            .find(|c: char| c.is_whitespace() || URL_ENDS.contains(c))
             .map_or(rest.len(), |j| i + 3 + j);
         out.push_str(&rest[..start]);
         out.push_str(&redact_url(&rest[start..end]));
@@ -219,7 +222,9 @@ fn redact_word(w: &str, value_next: &mut bool) -> String {
         }
     }
     if *value_next {
-        if is_auth_scheme(w) || matches!(key_form(w).as_str(), "is" | "was") {
+        // `redacted`: a value an earlier pass took (the host's, on an auth scheme too),
+        // so the credential may still follow.
+        if is_auth_scheme(w) || matches!(key_form(w).as_str(), "is" | "was" | "redacted") {
             return w.to_string();
         }
         // A key right after a key (`"api key","key":"x"`): its value is next.
@@ -231,8 +236,7 @@ fn redact_word(w: &str, value_next: &mut bool) -> String {
         *value_next = true;
         return w.to_string();
     }
-    if d.split(['=', ':']).any(token_shaped) || d.split('.').filter(|p| p.len() >= 8).count() >= 3
-    {
+    if d.split(['=', ':']).any(token_shaped) || d.split('.').filter(|p| p.len() >= 8).count() >= 3 {
         return REDACTED.into();
     }
     w.to_string()
@@ -255,7 +259,12 @@ pub fn redact_text(s: &str, max: usize) -> String {
     let mut value_next = false;
     for c in flat.chars() {
         if c.is_whitespace() || WORD_ENDS.contains(c) {
-            if !word.is_empty() {
+            if word == "redacted" && (out.ends_with("=[") || out.ends_with(":[")) {
+                // `KEY=[redacted]` from an earlier pass: that was the value.
+                out.push_str(&word);
+                value_next = false;
+                word.clear();
+            } else if !word.is_empty() {
                 out.push_str(&redact_word(&word, &mut value_next));
                 word.clear();
             }
@@ -346,7 +355,10 @@ mod tests {
             "Authorization: Bearer [redacted]"
         );
         assert_eq!(
-            redact_text(&format!("{{\"password\": \"{}\", \"user\": \"bob\"}}", "x1"), 200),
+            redact_text(
+                &format!("{{\"password\": \"{}\", \"user\": \"bob\"}}", "x1"),
+                200
+            ),
             "{\"password\": \"[redacted]\", \"user\": \"bob\"}"
         );
         assert_eq!(
@@ -354,7 +366,10 @@ mod tests {
             "{\"ok\": false, \"count\": 3, \"path\": \"src/a.rs\"}"
         );
         assert_eq!(
-            redact_text("GET https://h.example/a/b?q=1&r=2 failed: 404 (not found)", 200),
+            redact_text(
+                "GET https://h.example/a/b?q=1&r=2 failed: 404 (not found)",
+                200
+            ),
             "GET https://h.example/a/b failed: 404 (not found)"
         );
         let long = redact_text(&format!("a\nb\u{1b}[31m{}", "x ".repeat(500)), 50);
@@ -379,8 +394,14 @@ mod tests {
             (format!("access_token%3D{s}"), s.clone()),
             (format!("access_token%3d{s}"), s.clone()),
             (format!("GET /cb?code=x&access_token={s} failed"), s.clone()),
-            (format!("Authorization: Basic {short_basic}"), short_basic.clone()),
-            (format!("Authorization: Bearer {short_bearer}"), short_bearer.clone()),
+            (
+                format!("Authorization: Basic {short_basic}"),
+                short_basic.clone(),
+            ),
+            (
+                format!("Authorization: Bearer {short_bearer}"),
+                short_bearer.clone(),
+            ),
             (format!("bearer {short_bearer}"), short_bearer.clone()),
             (format!("t\u{043e}ken={s}"), s.clone()),
             (
@@ -427,10 +448,29 @@ mod tests {
             redact_text(&format!("env={{'API_KEY': '{s}', 'HOME': '/root'}}"), 200),
             "env={'API_KEY': '[redacted]', 'HOME': '/root'}"
         );
-        assert_eq!(redact_text(&format!("password = {s}"), 200), "password = [redacted]");
+        assert_eq!(
+            redact_text(&format!("password = {s}"), 200),
+            "password = [redacted]"
+        );
         assert_eq!(
             redact_text(&format!("q=1&access_token={s}&r=2"), 200),
             "q=1&access_token=[redacted]&r=2"
+        );
+        // A value an earlier pass took is kept as it is, and what follows still goes.
+        assert_eq!(
+            redact_text(&format!("Authorization: [redacted] {s}"), 200),
+            "Authorization: [redacted] [redacted]"
+        );
+        assert_eq!(
+            redact_text("PGPASSWORD=[redacted] psql -h db", 200),
+            "PGPASSWORD=[redacted] psql -h db"
+        );
+        assert_eq!(
+            redact_text(
+                &format!("url=https://api.example/v1?api_key={s}&q=1 x"),
+                200
+            ),
+            "url=https://api.example/v1 x"
         );
     }
 }

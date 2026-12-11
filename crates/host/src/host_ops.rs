@@ -710,16 +710,28 @@ mod tests {
         let long = format!("gh{}_{}", "p", "aBcD1234".repeat(5));
         let n = |e: &str| e.chars().count();
         let cases: Vec<(String, String)> = vec![
-            (format!("401: bad credentials for token {long}"), "external tool error 401".into()),
+            (
+                format!("401: bad credentials for token {long}"),
+                "external tool error 401".into(),
+            ),
             (
                 format!("{{\"error\":{{\"message\":\"invalid api key\",\"key\":\"{s}\"}}}}"),
                 "external tool error".into(),
             ),
-            (format!("connection refused by db at {s}.internal"), "external tool error: connection refused by db at".into()),
+            (
+                format!("connection refused by db at {s}.internal"),
+                "external tool error: connection refused by db at".into(),
+            ),
             (format!("my password is {s}"), "external tool error".into()),
-            (format!("hunter two {s}"), "external tool error: hunter two".into()),
+            (
+                format!("hunter two {s}"),
+                "external tool error: hunter two".into(),
+            ),
             (format!("{s} is wrong"), "external tool error".into()),
-            ("503 Service Unavailable".into(), "external tool error 503: Service Unavailable".into()),
+            (
+                "503 Service Unavailable".into(),
+                "external tool error 503: Service Unavailable".into(),
+            ),
             ("4040 things".into(), "external tool error".into()),
             (format!("500x {s}"), "external tool error".into()),
             ("timeout".into(), "external tool error: timeout".into()),
@@ -727,7 +739,10 @@ mod tests {
                 "the quick brown fox jumps over the lazy dog again and again".into(),
                 "external tool error: the quick brown fox jumps over the lazy".into(),
             ),
-            (format!("invalid apikey{s}"), "external tool error: invalid".into()),
+            (
+                format!("invalid apikey{s}"),
+                "external tool error: invalid".into(),
+            ),
             ("".into(), "external tool error".into()),
         ];
         for (input, head) in cases {
@@ -746,12 +761,21 @@ mod tests {
         let short_basic = ["dXNlcjpw", "YXNz"].concat();
         let short_bearer = format!("abc{}def456", 123);
         let cases: Vec<(String, String)> = vec![
-            (format!("401: bad credentials for token {long}"), long.clone()),
+            (
+                format!("401: bad credentials for token {long}"),
+                long.clone(),
+            ),
             (format!("password = {s}"), s.clone()),
             (format!("\"password\" : \"{s}\""), s.clone()),
             (format!("access_token%3D{s}"), s.clone()),
-            (format!("Authorization: Basic {short_basic}"), short_basic.clone()),
-            (format!("Authorization: Bearer {short_bearer}"), short_bearer.clone()),
+            (
+                format!("Authorization: Basic {short_basic}"),
+                short_basic.clone(),
+            ),
+            (
+                format!("Authorization: Bearer {short_bearer}"),
+                short_bearer.clone(),
+            ),
             (format!("DB_PASSPHRASE={s}"), s.clone()),
             (format!("my password is {s}"), s.clone()),
             (format!("{}{long}", "y".repeat(190)), long.clone()),
@@ -901,6 +925,11 @@ mod tests {
             &json!({ "kind": "test", "filter": format!("password={}", "hunter2pw") }),
         );
         assert_eq!(s, "kind=test, filter=password=[redacted]");
+        let s = summary(
+            "sweep",
+            &json!({ "command": format!("PGPASSWORD={} psql -h db", "hunter2pw") }),
+        );
+        assert_eq!(s, "command=PGPASSWORD=[redacted] psql -h db");
         assert_eq!(
             crate::turn::host_local_args_summary(
                 "web_fetch",
