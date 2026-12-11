@@ -476,7 +476,10 @@ async fn dirty_pages_fold_skips_reservations_that_hold_no_page() {
         tool(&state, "set_breakpoint", json!({ "addr": f0 })).await;
         let clears = crate::debug::int3_soft_dirty_clears();
         let stop = tool(&state, "continue", json!({})).await;
-        assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{method}: {stop}");
+        assert_eq!(
+            stop["stop_reason"]["kind"], "breakpoint",
+            "{method}: {stop}"
+        );
         assert_eq!(
             crate::debug::int3_soft_dirty_clears() - clears,
             1,
@@ -489,12 +492,11 @@ async fn dirty_pages_fold_skips_reservations_that_hold_no_page() {
         let gb = 1u64 << 30;
         // Read with PAGEMAP_SCAN where the kernel has it: the pagemap method's report
         // stops at 16 GiB, short of `res`'s page at 18 GiB.
-        let report = match call_tool("dirty_pages", json!({ "method": "pagemap_scan" }), &state)
-            .await
-        {
-            Ok(r) => r,
-            Err(_) => tool(&state, "dirty_pages", json!({})).await,
-        };
+        let report =
+            match call_tool("dirty_pages", json!({ "method": "pagemap_scan" }), &state).await {
+                Ok(r) => r,
+                Err(_) => tool(&state, "dirty_pages", json!({})).await,
+            };
         let written = |addr: u64| range_at(&report, addr).is_some();
         assert!(written(w + PAGE), "{method}: w page 1 lost: {report}");
         assert!(!written(w), "{method}: w page 0 (before the arm): {report}");

@@ -1198,7 +1198,10 @@ mod tests {
         assert_eq!(v.held_kib, Some(0), "{v:?}");
         assert!(v.holds_no_pages(), "{v:?}");
         unsafe {
-            assert_eq!(libc::mprotect(p, len as usize, libc::PROT_READ | libc::PROT_WRITE), 0);
+            assert_eq!(
+                libc::mprotect(p, len as usize, libc::PROT_READ | libc::PROT_WRITE),
+                0
+            );
             std::ptr::write_volatile((p as *mut u8).add(3 * PAGE as usize), 1);
             assert_eq!(libc::mprotect(p, len as usize, libc::PROT_NONE), 0);
         }
