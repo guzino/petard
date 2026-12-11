@@ -1845,3 +1845,140 @@ async fn a_passed_signal_during_a_restart_is_still_a_signal_stop() {
     let exit = cont_to_exit(&state).await;
     assert_eq!(exit["stop_reason"]["exit_code"], 4, "{exit}");
 }
+
+/// A `ppoll` with a 2 s timeout made through a raw `syscall` (`restart_sys_insn`), so a
+/// breakpoint sits on the call's own instruction. Mode `ign`: SIGUSR1 is ignored. Exit
+/// 100 when the call timed out, 150 when it ended with EINTR, +1 per SIGUSR1 handler run.
+const RESTART_SIGNAL_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <signal.h>
+#include <string.h>
+#include <time.h>
+__asm__(".text\n.globl restart_sys\n.type restart_sys,@function\nrestart_sys:\n"
+        " mov %rdi, %rax\n mov %rsi, %rdi\n mov %rdx, %rsi\n mov %rcx, %rdx\n"
+        " mov %r8, %r10\n xor %r8d, %r8d\n xor %r9d, %r9d\n"
+        ".globl restart_sys_insn\n.type restart_sys_insn,@function\n"
+        "restart_sys_insn:\n syscall\n ret\n");
+long restart_sys(long nr, long a, long b, long c, long d);
+volatile int h1;
+static void on1(int s) { (void)s; h1++; }
+int main(int argc, char **argv) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on1;
+    sigaction(SIGUSR1, &sa, 0);
+    if (argc > 1 && !strcmp(argv[1], "ign")) signal(SIGUSR1, SIG_IGN);
+    struct timespec ts = {2, 0};
+    long r = restart_sys(271, 0, 0, (long)&ts, 0);
+    return 100 + h1 + (r == -4 ? 50 : r == 0 ? 0 : 100);
+}
+"#;
+
+/// #901 (B4, B5): signals sent from outside while a thread is held after a timed-out
+/// `first` (`step` or `continue`) over a restarted `ppoll`, with a breakpoint (`kind`)
+/// on its `syscall`, then `then`. Every signal stop a native run shows (`want`) is
+/// reported, a SIGSTOP included, the restart is no second hit, and the call runs out
+/// its timeout (exit 100). `cont_after`: SIGCONT is sent once `then` returned.
+async fn outside_signals_while_held(
+    sigs: &[libc::c_int],
+    mode: &str,
+    want: &[&str],
+    cont_after: bool,
+) {
+    for kind in ["software", "hardware"] {
+        for (first, then) in [("step", "step"), ("continue", "step"), ("step", "continue")] {
+            let ctx = format!("{sigs:?}/{mode}/{kind}/{first}->{then}");
+            let (state, _root) =
+                pthread_state("debug-held-sig-901", "restartsig", RESTART_SIGNAL_FIXTURE).await;
+            let launched = tool(
+                &state,
+                "launch",
+                json!({ "binary": "restartsig", "args": [mode] }),
+            )
+            .await;
+            let pid = launched["pid"].as_i64().unwrap() as i32;
+            let bp = tool(
+                &state,
+                "set_breakpoint",
+                json!({ "addr": "restart_sys_insn", "kind": kind }),
+            )
+            .await;
+            let id = bp["id"].as_u64().unwrap();
+            let stop = cont(&state).await;
+            assert_eq!(
+                stop["stop_reason"]["breakpoint_id"], bp["id"],
+                "{ctx}: {stop}"
+            );
+            let stop = tool(&state, first, json!({ "timeout_ms": 300 })).await;
+            assert_eq!(stop["stop_reason"]["kind"], "timeout", "{ctx}: {stop}");
+            for &sig in sigs {
+                unsafe {
+                    libc::kill(pid, sig);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let mut stops = vec![tool(&state, then, json!({ "timeout_ms": 5000 })).await];
+            if cont_after {
+                unsafe {
+                    libc::kill(pid, libc::SIGCONT);
+                }
+            }
+            for _ in 0..6 {
+                let kind = stops.last().unwrap()["stop_reason"]["kind"].clone();
+                if kind == "exiting" || kind == "exited" {
+                    break;
+                }
+                stops.push(tool(&state, "continue", json!({ "timeout_ms": 5000 })).await);
+            }
+            let reasons: Vec<String> = stops
+                .iter()
+                .map(|s| {
+                    let r = &s["stop_reason"];
+                    match r["kind"].as_str() {
+                        Some("signal") => r["signal"].as_str().unwrap_or("?").to_string(),
+                        Some(k) => k.to_string(),
+                        None => format!("{s}"),
+                    }
+                })
+                .collect();
+            // A step that ran the call to its end is a step stop: not a signal.
+            let signals: Vec<&str> = reasons
+                .iter()
+                .map(String::as_str)
+                .filter(|r| r.starts_with("SIG"))
+                .collect();
+            assert_eq!(signals, want, "{ctx}: {reasons:?}");
+            assert!(
+                !reasons.iter().any(|r| r == "breakpoint"),
+                "{ctx}: no second hit: {reasons:?}"
+            );
+            assert_eq!(
+                state.lock().await.session.hit_count(id),
+                Some(1),
+                "{ctx}: {reasons:?}"
+            );
+            let last = stops.last().unwrap();
+            assert_eq!(last["stop_reason"]["kind"], "exiting", "{ctx}: {reasons:?}");
+            assert_eq!(last["stop_reason"]["exit_code"], 100, "{ctx}: {reasons:?}");
+            tool(&state, "reset", json!({})).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_outside_sigstop_while_held_over_a_restart_is_reported() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    outside_signals_while_held(&[libc::SIGSTOP], "", &["SIGSTOP", "SIGCONT"], true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_and_cont_while_held_over_a_restart_are_no_second_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    outside_signals_while_held(&[libc::SIGSTOP, libc::SIGCONT], "", &["SIGCONT"], false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ignored_signal_while_held_over_a_restart_is_no_second_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    outside_signals_while_held(&[libc::SIGUSR1], "ign", &["SIGUSR1"], false).await;
+}

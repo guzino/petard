@@ -562,11 +562,13 @@ impl DebugSession {
     /// program loops back to the instruction) traps as before.
     ///
     /// A signal pending for the thread is taken before the restart, as it would be on the
-    /// resume. One the resume would not deliver (a SIGSTOP of Petard's, `pass: false`,
-    /// or one the program ignores) is dropped and the step retried. Any other one ends
-    /// the step: held to be reported (`stop: true`, a SIGSTOP someone else sent, a
-    /// SIGTRAP) or delivered by the resume (pass-through), with its siginfo, from its own
-    /// delivery stop; int3 goes back, and the next resume restarts nothing the kernel
+    /// resume. One the resume would not deliver (`pass: false`, or one the program
+    /// ignores) is dropped and the step retried. Any other one ends the step: held to be
+    /// reported (`stop: true`, any SIGSTOP, a SIGTRAP) or delivered by the resume
+    /// (pass-through), with its siginfo, from its own delivery stop. Petard's own
+    /// SIGSTOPs never get here: the step's wait takes them (`sigstop_pending`, the
+    /// gate's stale one), so any SIGSTOP left is a job-control stop to report, whoever
+    /// its siginfo names (#901); int3 goes back, and the next resume restarts nothing the kernel
     /// would not. A signal that comes after the kernel moved RIP back finds the thread on
     /// the site with the instruction not run: the state of a breakpoint hit, finished by
     /// the step-off (`step_past_pending_rearm`).
@@ -686,6 +688,11 @@ impl DebugSession {
         if !slot.tasks.get(tid)?.holds_nothing_for_resume() {
             return None;
         }
+        self.restart_site_unchecked(tid, shadow)
+    }
+
+    /// `restart_site` without the check that `tid` holds nothing for its resume.
+    fn restart_site_unchecked(&self, tid: i32, shadow: &BTreeMap<u64, u8>) -> Option<u64> {
         let regs = read_user_regs(Pid::from_raw(tid)).ok()?;
         interrupted_syscall_of(tid, &regs, None, shadow)?.restart?;
         let site = regs.rip.checked_sub(SYSCALL_INSN_LEN)?;
@@ -713,6 +720,10 @@ impl DebugSession {
     /// after a breakpoint's own trap. The call was counted when it was first reached;
     /// its restart is the same call. A handler run in its place clears RF (the kernel
     /// does on signal delivery), so a call that ends with EINTR leaves it unused.
+    ///
+    /// A thread with a signal to deliver gets it too: a signal the program ignores, or
+    /// whose default is to continue or be ignored (a SIGCONT after a SIGSTOP), restarts
+    /// the call onto the site just the same, and a handler clears RF before it runs.
     pub(super) fn pass_restarted_hw_sites(&self, tids: &[i32]) {
         let Ok(slot) = self.active_slot() else {
             return;
@@ -724,7 +735,14 @@ impl DebugSession {
         }
         let shadow = self.breakpoint_shadow();
         for &tid in tids {
-            let Some(site) = self.restart_site(tid, &shadow) else {
+            if !slot
+                .tasks
+                .get(tid)
+                .is_some_and(|t| t.holds_nothing_for_resume_but_a_delivery())
+            {
+                continue;
+            }
+            let Some(site) = self.restart_site_unchecked(tid, &shadow) else {
                 continue;
             };
             if slot.hw_exec_ids_at(site).is_empty() {
@@ -766,7 +784,6 @@ impl DebugSession {
         let via = self.active_slot()?.mem_task();
         write_proc_mem(via, site, &[original]).map_err(|e| self.escalate_gone(e))?;
         let policy = self.active_slot()?.signal_policy.clone();
-        let petard_pid = self.active_slot()?.tasks.petard_pid;
         let tp = Pid::from_raw(tid);
         let rip_of = || read_user_regs(tp).ok().map(|r| r.rip);
         let siginfo_of = || ptrace::getsiginfo(tp).ok().map(SigInfo::from);
@@ -783,13 +800,11 @@ impl DebugSession {
             if stepped != tid || !unrun(rip_of()) || passes == max_passes {
                 break end;
             }
-            let own_stop =
-                sig == Signal::SIGSTOP && !threads::is_foreign_sigstop(siginfo_of(), petard_pid);
             let quiet = sig != Signal::SIGTRAP
                 && sig != Signal::SIGSTOP
                 && !policy.stops(sig)
                 && (!policy.passes(sig) || ignored_by_program(tid, sig));
-            if !own_stop && !quiet {
+            if !quiet {
                 break end;
             }
             passes += 1;
@@ -809,11 +824,12 @@ impl DebugSession {
             StepEnd::Stopped(stepped, status @ WaitStatus::Stopped(_, sig)) if stepped == tid => {
                 let rip = rip_of();
                 let si = siginfo_of();
-                let own_stop =
-                    sig == Signal::SIGSTOP && !threads::is_foreign_sigstop(si, petard_pid);
-                let dropped = sig != Signal::SIGTRAP && !policy.stops(sig) && !policy.passes(sig);
+                let dropped = sig != Signal::SIGTRAP
+                    && sig != Signal::SIGSTOP
+                    && !policy.stops(sig)
+                    && !policy.passes(sig);
                 if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
-                    if own_stop || dropped {
+                    if dropped {
                         // Absorbed, or dropped as a resume drops it.
                     } else if sig == Signal::SIGTRAP
                         || sig == Signal::SIGSTOP
