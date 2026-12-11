@@ -226,6 +226,7 @@ impl DebugSession {
                 captures: None,
                 capture_exprs: None,
                 origin: None,
+                plan_id: None,
                 threads: None,
                 temp: Some(temp),
             },

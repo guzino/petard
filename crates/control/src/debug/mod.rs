@@ -71,6 +71,8 @@ mod asan_shadow;
 mod attach;
 mod attach_stop;
 mod blocked;
+/// Breakpoint specs kept across launches (#438).
+mod bp_plan;
 mod breakpoints;
 mod census;
 mod dirty;
@@ -118,6 +120,7 @@ use self::attach::*;
 #[cfg(test)]
 pub(crate) use self::attach_stop::ATTACH_STOP_LIMIT_FOR;
 use self::attach_stop::*;
+pub use self::bp_plan::launch_breakpoints_arg;
 pub use self::breakpoints::symbolic_spec;
 use self::breakpoints::*;
 pub(crate) use self::file_image::is_mapped_file;
@@ -848,6 +851,8 @@ pub struct DebugSession {
     syscall_auto: (u64, u64),
     /// Memory guards' session state: stale ones, pending notices (#503).
     guards: guards::GuardStore,
+    /// Breakpoint specs kept across launches, per project and binary (#438).
+    bp_plan: bp_plan::BreakpointPlan,
 }
 
 impl DebugSession {
@@ -877,6 +882,7 @@ impl DebugSession {
             pins: pins::PinStore::default(),
             syscall_auto: (0, 0),
             guards: guards::GuardStore::default(),
+            bp_plan: bp_plan::BreakpointPlan::default(),
         }
     }
 
@@ -1039,6 +1045,7 @@ impl DebugSession {
         self.gate.forget(pid);
         self.symbols.forget_process(pid);
         self.proc_events.remove(&pid);
+        self.plan_forget_pid(pid);
         self.targets.remove(&pid);
         if self.active_pid == Some(pid) {
             self.active_pid = self.targets.keys().next().copied();

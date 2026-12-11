@@ -520,8 +520,14 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
     let obj = args.as_object();
     match tool {
         "launch" => format!(
-            "binary={}",
-            args.get("binary").and_then(|v| v.as_str()).unwrap_or("?")
+            "binary={}{}",
+            args.get("binary").and_then(|v| v.as_str()).unwrap_or("?"),
+            // Kept breakpoint specs not planted (#438).
+            if args.get("breakpoints").and_then(|v| v.as_str()) == Some("none") {
+                " breakpoints=none"
+            } else {
+                ""
+            }
         ),
         "attach" | "select_target" => format!(
             "pid={}",

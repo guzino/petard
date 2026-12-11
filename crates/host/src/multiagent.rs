@@ -547,6 +547,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "catch_syscall"
             | "remove_breakpoint"
             | "breakpoint_limits"
+            | "list_breakpoints"
             | "read_memory"
             | "write_memory"
             | "asan_shadow"

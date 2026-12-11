@@ -148,7 +148,8 @@ async fn at_main_with(state: &Arc<Mutex<AppState>>, args: Value) {
     tool(
         state,
         "launch",
-        json!({ "binary": "catch_fx", "args": args }),
+        // Each run sets its own catchpoints: none kept from the run before (#438).
+        json!({ "binary": "catch_fx", "args": args, "breakpoints": "none" }),
     )
     .await;
     let bp = tool(state, "set_breakpoint", json!({ "addr": "main" })).await;
