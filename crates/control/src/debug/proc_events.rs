@@ -168,12 +168,17 @@ impl DebugSession {
                         push_process_event(&mut slot.faults, event);
                     }
                     // Evidence keeps its line (#892): filled in once the table is read.
-                    if let Some(pc) = reason.pc.filter(|&pc| !resolver.lines_ready(pc)) {
+                    let pending = reason
+                        .pc
+                        .filter(|&pc| !resolver.lines_ready(pc))
+                        .and_then(|pc| Some((pc, resolver.for_addr(pc)?)));
+                    if let Some((pc, module)) = pending {
                         self.pending_lines.push(PendingLine {
                             pid,
                             tid: stopped.as_raw(),
                             pc,
                             location: reason.location.clone(),
+                            module,
                         });
                     }
                     self.sync_ir_process("stopped");

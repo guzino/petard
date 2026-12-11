@@ -863,9 +863,13 @@ pub(super) fn graph_in(
 /// [`graph_for_name`] or [`graph_for_variable`] lookup that follows finds it built (#852:
 /// `print_value` and `type_layout` build it here, off the tracer thread and outside the
 /// session lock, instead of holding every other tool call for the seconds a large
-/// binary takes). Errors are left for that lookup to report.
+/// binary takes). Errors are left for that lookup to report. Not for a file changed too
+/// recently for its index to be kept (#875): reading its DWARF here would only be done
+/// again by the lookup.
 pub fn warm_type_index(path: &str) {
-    if regular_file(path).is_ok() {
+    let settled_now = std::fs::metadata(path)
+        .is_ok_and(|meta| super::settled(&meta, std::time::SystemTime::now()));
+    if settled_now && regular_file(path).is_ok() {
         let _ = with_dwarf(path, |dwarf| Ok(OpenDwarf::type_names(dwarf).map(|_| ())));
     }
 }

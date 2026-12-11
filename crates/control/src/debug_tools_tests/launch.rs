@@ -1279,3 +1279,136 @@ async fn a_fault_record_gets_its_line_once_the_line_table_is_read() {
     );
     tool(state, "stop", json!({})).await;
 }
+
+/// A program that writes through NULL, built with its DWARF in a separate debug file
+/// (`.gnu_debuglink`), in `name`'s scratch: its state, and its directory for `cwd`.
+fn segv_with_debug_file(name: &str) -> (Arc<Mutex<AppState>>, String) {
+    let base = scratch(name);
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("segv.c"),
+        "int main(void) {\n    volatile int *p = 0;\n    *p = 1;\n    return 0;\n}\n",
+    )
+    .unwrap();
+    assert!(try_run(
+        &root,
+        "gcc",
+        &["-g", "-O0", "-o", "full", "segv.c"]
+    ));
+    let objcopy = |args: &[&str]| assert!(try_run(&root, "objcopy", args), "objcopy {args:?}");
+    objcopy(&["--only-keep-debug", "full", "segv.debug"]);
+    objcopy(&[
+        "--strip-debug",
+        "--add-gnu-debuglink=segv.debug",
+        "full",
+        "linked",
+    ]);
+    (fresh_state(&base, "linked"), root.display().to_string())
+}
+
+/// Holds every separate debug file's line table unread (`LINE_TABLE_HOLD`) on a thread
+/// of its own: from when this returns until `hold_ms` after the returned sender is
+/// sent to (or dropped). The calls in between run while it is held, without the test
+/// holding a lock across them.
+fn hold_lines(hold_ms: u64) -> std::sync::mpsc::Sender<()> {
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let hold = crate::symbols::LINE_TABLE_HOLD.lock();
+        let _ = held_tx.send(());
+        let _ = go_rx.recv();
+        std::thread::sleep(std::time::Duration::from_millis(hold_ms));
+        drop(hold);
+    });
+    held_rx.recv().expect("the line tables are held");
+    go_tx
+}
+
+/// Launch the `segv_with_debug_file` program and continue to its fault, its line table
+/// held unread (`hold_lines`): the pid and the fault stop, its location without a line.
+async fn fault_with_lines_held(state: &Arc<Mutex<AppState>>, launch: Value) -> (i64, Value) {
+    use std::time::Duration;
+    let stopped = tokio::time::timeout(Duration::from_secs(10), async {
+        let launched = tool(state, "launch", launch).await;
+        (launched["pid"].as_i64().unwrap(), cont(state).await)
+    })
+    .await;
+    let (pid, stop) = stopped.expect("the stop report waited for the debug file's line table");
+    assert_eq!(stop["stop_reason"]["signal"], "SIGSEGV", "{stop}");
+    let location = text(&stop["stop_reason"]["location"]).to_string();
+    assert!(location.starts_with("main+"), "{stop}");
+    assert!(!location.contains("segv.c"), "no line yet: {stop}");
+    (pid, stop)
+}
+
+/// #892 (#895 testing): a fault that kills the process still gets its line in the IR:
+/// the target's pending lines are read, waiting, before its slot goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_that_kills_the_process_gets_its_line() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, cwd) = segv_with_debug_file("debug-892-fault-exit");
+    let state = &state;
+    let launch = json!({ "binary": "linked", "cwd": cwd, "stop_at_exit": "never" });
+    let release = hold_lines(500);
+    let (_, stop) = fault_with_lines_held(state, launch).await;
+    let location = text(&stop["stop_reason"]["location"]).to_string();
+    // The table is still unread when the process dies; its line is read then.
+    release.send(()).unwrap();
+    let died = cont(state).await;
+    assert_eq!(died["stop_reason"]["kind"], "signaled", "{died}");
+    let faults = ir_faults(state).await;
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    let filled = text(&faults[0]["location"]);
+    assert!(
+        filled.starts_with(&format!("{location} (")) && filled.ends_with("segv.c:3)"),
+        "the IR fault record has its line: {faults:?}"
+    );
+}
+
+/// #892 (#895 testing): a pending fault line is read with its own target's module,
+/// never the active one's: with another target active, the fault's location is kept,
+/// and gets its line, not null.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_line_is_filled_from_its_own_target() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, cwd) = segv_with_debug_file("debug-892-fault-other");
+    let state = &state;
+    let launch = json!({ "binary": "linked", "cwd": cwd });
+    let release = hold_lines(1000);
+    let (a_pid, a) = fault_with_lines_held(state, launch).await;
+    let location = text(&a["stop_reason"]["location"]).to_string();
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    // Attached while A's table is still unread: the fill at the end of the call runs
+    // with the second target active.
+    release.send(()).unwrap();
+    let attached = call_tool("attach", json!({ "pid": child.id() }), state).await;
+    let checked = async {
+        attached.expect("attach the second target");
+        let faults = ir_faults(state).await;
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert!(
+            text(&faults[0]["location"]).starts_with(&location),
+            "kept, never replaced: {faults:?}"
+        );
+        // The line table is read (backtrace waits for it), then filled at the end of
+        // a call while the other target is active.
+        tool(state, "select_target", json!({ "pid": a_pid })).await;
+        let bt = tool(state, "backtrace", json!({})).await;
+        assert!(text(&bt["frames"][0]).contains("segv.c:3"), "{bt}");
+        tool(state, "select_target", json!({ "pid": child.id() })).await;
+        let faults = ir_faults(state).await;
+        let filled = text(&faults[0]["location"]);
+        assert!(
+            filled.starts_with(&format!("{location} (")) && filled.ends_with("segv.c:3)"),
+            "the IR fault record has its line: {faults:?}"
+        );
+    };
+    checked.await;
+    let _ = call_tool("reset", json!({}), state).await;
+    let _ = child.kill();
+    let _ = child.wait();
+}

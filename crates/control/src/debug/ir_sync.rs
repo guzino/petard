@@ -38,6 +38,8 @@ impl DebugSession {
         self.dirty.forget(pid.as_raw(), state);
         self.module_sigs.remove(&pid.as_raw());
         self.plan_forget_pid(pid.as_raw());
+        // Its faults' lines, before its slot goes: waiting is fine, it is gone (#892).
+        self.fill_lines_where(true, |p| p.pid == pid.as_raw());
         self.targets.remove(&pid.as_raw());
         if self.active_pid == Some(pid.as_raw()) {
             self.active_pid = self.targets.keys().next().copied();
@@ -52,55 +54,55 @@ impl DebugSession {
     /// `wait`, only tables read by now; with it (before evidence is frozen: `project`,
     /// `snapshot_sandbox`), the rest are read here.
     pub fn fill_pending_lines(&mut self, wait: bool) {
+        self.fill_lines_where(wait, |_| true);
+    }
+
+    /// [`Self::fill_pending_lines`] for the entries `pick` takes. Each is labelled with
+    /// the module it was recorded in, never the active target's, and its `location` is
+    /// only extended: the same text with ` (file:line)` added. The event on the target's
+    /// slot (when it still has one) and the one on its IR process node both change.
+    pub(super) fn fill_lines_where(&mut self, wait: bool, pick: impl Fn(&PendingLine) -> bool) {
         if self.pending_lines.is_empty() {
             return;
         }
-        let Ok(resolver) = self.resolver() else {
-            return;
-        };
-        let mut filled = Vec::new();
         for p in std::mem::take(&mut self.pending_lines) {
-            if !wait && !resolver.lines_ready(p.pc) {
+            if !pick(&p) || (!wait && !p.module.lines_ready(p.pc)) {
                 self.pending_lines.push(p);
                 continue;
             }
-            let label = resolver.label(p.pc);
-            if label == p.location {
-                continue;
-            }
-            let Some(slot) = self.targets.get_mut(&p.pid) else {
+            let (Some(old), Some(label)) = (p.location.as_deref(), p.module.label(p.pc)) else {
                 continue;
             };
-            let old = serde_json::json!(p.location);
-            for event in slot.faults.iter_mut().filter(|e| {
-                e["pc"] == serde_json::json!(p.pc)
-                    && e["tid"] == serde_json::json!(p.tid)
-                    && e["location"] == old
-            }) {
-                event["location"] = serde_json::json!(label);
+            let extends = label
+                .strip_prefix(old)
+                .is_some_and(|rest| rest.starts_with(" (") && rest.ends_with(')'));
+            if !extends {
+                continue;
             }
-            if !filled.contains(&p.pid) {
-                filled.push(p.pid);
+            let (pc, tid, old) = (
+                serde_json::json!(p.pc),
+                serde_json::json!(p.tid),
+                serde_json::json!(old),
+            );
+            let fill = |events: &mut Value| {
+                let mut changed = false;
+                for e in events.as_array_mut().into_iter().flatten() {
+                    if e["pc"] == pc && e["tid"] == tid && e["location"] == old {
+                        e["location"] = serde_json::json!(label);
+                        changed = true;
+                    }
+                }
+                changed
+            };
+            if let Some(slot) = self.targets.get_mut(&p.pid) {
+                let mut events = Value::Array(std::mem::take(&mut slot.faults));
+                fill(&mut events);
+                if let Value::Array(events) = events {
+                    slot.faults = events;
+                }
             }
-        }
-        for pid in filled {
-            let state = self
-                .ir
-                .nodes
-                .values()
-                .find(|n| {
-                    n.kind == crate::ir::NodeKind::Process
-                        && n.props.get("pid") == Some(&serde_json::json!(pid))
-                })
-                .and_then(|n| {
-                    n.props
-                        .get("state")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                });
-            if let Some(state) = state {
-                self.ir_set_process(pid, &state, "fault_lines");
-            }
+            self.ir
+                .update_process_prop(p.pid, "faults", "fault_lines", fill);
         }
     }
 

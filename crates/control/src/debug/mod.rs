@@ -868,13 +868,14 @@ pub struct DebugSession {
     pending_lines: Vec<PendingLine>,
 }
 
-/// A fault event whose `location` was recorded without its line (#892).
-#[derive(Debug, Clone)]
+/// A fault event whose `location` was recorded without its line (#892), with the
+/// module of its pc to label it once that module's line table is read.
 pub(super) struct PendingLine {
     pid: i32,
     tid: i32,
     pc: u64,
     location: Option<String>,
+    module: Resolver,
 }
 
 impl DebugSession {
@@ -1069,6 +1070,8 @@ impl DebugSession {
         self.symbols.forget_process(pid);
         self.proc_events.remove(&pid);
         self.plan_forget_pid(pid);
+        // Its faults' lines, before its slot goes: waiting is fine, it is gone (#892).
+        self.fill_lines_where(true, |p| p.pid == pid);
         self.targets.remove(&pid);
         if self.active_pid == Some(pid) {
             self.active_pid = self.targets.keys().next().copied();

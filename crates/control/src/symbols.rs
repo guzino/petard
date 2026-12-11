@@ -2500,6 +2500,7 @@ fn extend_to_image_end(modules: &mut [Module]) {
     }
 }
 
+#[derive(Clone)]
 struct Module {
     info: Arc<ElfInfo>,
     bias: Option<u64>,
@@ -2676,6 +2677,18 @@ impl Resolver {
     /// Runtime address → symbol, offset and source line.
     pub fn locate(&self, addr: u64) -> Option<Location> {
         self.locate_with(addr, true)
+    }
+
+    /// The module holding `addr` alone, as a resolver of its own (#892): kept with a
+    /// fault recorded before that module's line table was read, it labels the fault
+    /// later whichever target is active then, and after the fault's own is gone.
+    pub fn for_addr(&self, addr: u64) -> Option<Resolver> {
+        Some(Resolver {
+            modules: vec![self.module_at(addr)?.clone()],
+            main_missing: None,
+            unloadable: Vec::new(),
+            perf_map: None,
+        })
     }
 
     /// The line table of the module holding `addr` is read (or `addr` is in no module):
@@ -5198,6 +5211,45 @@ int main(int argc, char **) {
 
     fn indexes_of(path: &str) -> Vec<(DwarfFileId, Arc<DefinitionIndex>)> {
         DEFINITION_INDEXES.of_path(path)
+    }
+
+    // #875: concurrent callers for one file wait for one build and share it; another file
+    // builds alongside, and a build that panics lets the next caller build.
+    #[test]
+    fn file_cache_builds_each_file_once_for_concurrent_callers() {
+        let cache: FileCache<u32> = FileCache::with_capacity(4);
+        let id = |path: &str| DwarfFileId {
+            path: path.to_string(),
+            dev: 1,
+            ino: 2,
+            len: 3,
+            mtime: (4, 0),
+            ctime: (5, 0),
+            build_id: None,
+        };
+        let (a, b) = (id("/a"), id("/b"));
+        let builds = AtomicUsize::new(0);
+        let build = || {
+            builds.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            7
+        };
+        std::thread::scope(|s| {
+            let calls: Vec<_> = (0..3)
+                .map(|_| s.spawn(|| *cache.get_or_build(&a, build)))
+                .chain([s.spawn(|| *cache.get_or_build(&b, build))])
+                .collect();
+            for c in calls {
+                assert_eq!(c.join().unwrap(), 7);
+            }
+        });
+        assert_eq!(builds.load(Ordering::SeqCst), 2, "one build per file");
+        let c = id("/c");
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cache.get_or_build(&c, || panic!("build failed"))
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(*cache.get_or_build(&c, || 9), 9);
     }
 
     /// What `step` returns, from a run during which no index left the cache to make room:
@@ -13841,6 +13893,25 @@ struct FileCache<T> {
     /// Entries dropped to make room, so a test can tell a rebuild after one from a miss.
     evictions: AtomicUsize,
     capacity: usize,
+    /// Files being built now, with the building thread: a concurrent caller for the same
+    /// file waits for that build instead of making its own (#875).
+    building: Mutex<Vec<(DwarfFileId, std::thread::ThreadId)>>,
+    built: std::sync::Condvar,
+}
+
+/// Takes `file` out of [`FileCache::building`] when its build ends, also by a panic, and
+/// wakes the callers waiting for it.
+struct BuildingGuard<'a> {
+    building: &'a Mutex<Vec<(DwarfFileId, std::thread::ThreadId)>>,
+    built: &'a std::sync::Condvar,
+    file: &'a DwarfFileId,
+}
+
+impl Drop for BuildingGuard<'_> {
+    fn drop(&mut self) {
+        lock(self.building).retain(|(f, _)| f != self.file);
+        self.built.notify_all();
+    }
 }
 
 impl<T> FileCache<T> {
@@ -13853,6 +13924,8 @@ impl<T> FileCache<T> {
             entries: Mutex::new(Vec::new()),
             evictions: AtomicUsize::new(0),
             capacity,
+            building: Mutex::new(Vec::new()),
+            built: std::sync::Condvar::new(),
         }
     }
 
@@ -13863,24 +13936,44 @@ impl<T> FileCache<T> {
 
     /// [`Self::get_or_build`] that also builds again when what is kept for `file` is no
     /// longer `current`: it depends on more than the file's own bytes (#433).
+    ///
+    /// One build per file at a time (#875): a caller that finds `file` being built by
+    /// another thread waits for it and takes what it built (if still `current`), so
+    /// concurrent calls do not each build the same index.
     fn get_checked_or_build(
         &self,
         file: &DwarfFileId,
-        current: impl FnOnce(&T) -> bool,
+        current: impl Fn(&T) -> bool,
         build: impl FnOnce() -> T,
     ) -> Arc<T> {
-        let kept = {
-            let mut entries = lock(&self.entries);
-            entries.iter().position(|(f, _)| f == file).map(|i| {
-                let entry = entries.remove(i);
-                let kept = entry.1.clone();
-                entries.push(entry);
-                kept
-            })
+        let me = std::thread::current().id();
+        let _guard = loop {
+            if let Some(kept) = self.kept(file).filter(|k| current(k)) {
+                return kept;
+            }
+            let mut building = lock(&self.building);
+            match building.iter().find(|(f, _)| f == file) {
+                // A build of this file further up this thread's own stack: build here
+                // too rather than wait for itself.
+                Some((_, by)) if *by == me => break None,
+                Some(_) => {
+                    // Woken when that build ends; then look again.
+                    drop(
+                        self.built
+                            .wait(building)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    );
+                }
+                None => {
+                    building.push((file.clone(), me));
+                    break Some(BuildingGuard {
+                        building: &self.building,
+                        built: &self.built,
+                        file,
+                    });
+                }
+            }
         };
-        if let Some(kept) = kept.filter(|k| current(k)) {
-            return kept;
-        }
         let built = Arc::new(build());
         let mut entries = lock(&self.entries);
         entries.retain(|(f, _)| f.path != file.path);
@@ -13895,6 +13988,17 @@ impl<T> FileCache<T> {
     /// Whether something is kept for `file`.
     fn contains(&self, file: &DwarfFileId) -> bool {
         lock(&self.entries).iter().any(|(f, _)| f == file)
+    }
+
+    /// What is kept for `file`, made the most recently used.
+    fn kept(&self, file: &DwarfFileId) -> Option<Arc<T>> {
+        let mut entries = lock(&self.entries);
+        entries.iter().position(|(f, _)| f == file).map(|i| {
+            let entry = entries.remove(i);
+            let kept = entry.1.clone();
+            entries.push(entry);
+            kept
+        })
     }
 
     #[cfg(test)]
