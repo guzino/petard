@@ -256,7 +256,7 @@ impl DebugSession {
     /// `thread_census {tids?, frames?}`.
     pub fn thread_census(&mut self, tids: Option<&[i32]>, frames: usize) -> Result<Value> {
         let frames = frames.clamp(1, MAX_FRAMES);
-        let listed = self.list_threads_with(false)?;
+        let listed = self.list_threads_with(false, true)?;
         let rows = listed["threads"].as_array().cloned().unwrap_or_default();
         let all: BTreeSet<i32> = rows
             .iter()
