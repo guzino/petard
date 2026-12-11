@@ -899,43 +899,61 @@ pub fn graph_for_variable_at(
 
 /// The name of the compilation unit defining the variable at link-time address `addr`
 /// (`DW_AT_name` of its unit, as the compiler was given the source file), for a
-/// file-qualified data symbol (`b.c:g_dup`, #876).
-pub fn variable_unit_at(path: &str, addr: u64) -> Option<String> {
+/// file-qualified data symbol (`b.c:g_dup`, #876), and that name joined to the unit's
+/// `DW_AT_comp_dir` (#881).
+pub fn variable_unit_at(path: &str, addr: u64) -> Option<(String, String)> {
     regular_file(path).ok()?;
     with_dwarf(path, |dwarf| {
         variable_at(dwarf, "", Some(addr), &mut |unit, _| {
             let name = unit.name.as_ref()?.to_string_lossy().into_owned();
-            Some(name)
+            let dir = unit.comp_dir.as_ref().map(|d| d.to_string_lossy());
+            let joined = join_unit_path(dir.as_deref(), &name);
+            Some((name, joined))
         })
     })
     .ok()
     .flatten()
 }
 
-/// Whether a compilation unit of `path` was compiled from source file `file` (its
-/// `DW_AT_name`, matched by path suffix): a file holding only data has no line rows to
-/// name it (#881).
-pub fn has_unit_named(path: &str, file: &str) -> bool {
+/// The source path of each compilation unit of `path`: its `DW_AT_name`, joined to its
+/// `DW_AT_comp_dir` when relative, so an absolute path names a unit compiled by a
+/// relative one (#881). Empty without readable DWARF.
+pub fn unit_paths(path: &str) -> Vec<String> {
     if regular_file(path).is_err() {
-        return false;
+        return Vec::new();
     }
     with_dwarf(path, |dwarf| {
+        let mut out = Vec::new();
         let mut headers = dwarf.units();
         while let Some(h) = headers.next()? {
             let Ok(unit) = dwarf.unit(h) else {
                 continue;
             };
-            let named = unit
-                .name
-                .as_ref()
-                .is_some_and(|n| super::path_matches(&n.to_string_lossy(), file));
-            if named {
-                return Ok(Some(()));
-            }
+            let Some(name) = unit.name.as_ref() else {
+                continue;
+            };
+            let name = name.to_string_lossy();
+            let dir = unit.comp_dir.as_ref().map(|d| d.to_string_lossy());
+            out.push(join_unit_path(dir.as_deref(), &name));
         }
-        Ok(None)
+        Ok(Some(out))
     })
-    .is_ok_and(|found| found.is_some())
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
+/// `name` under `dir` when `name` is relative, without `./` steps.
+fn join_unit_path(dir: Option<&str>, name: &str) -> String {
+    let joined = match dir {
+        Some(dir) if !name.starts_with('/') => format!("{}/{name}", dir.trim_end_matches('/')),
+        _ => name.to_string(),
+    };
+    let mut out = joined.replace("/./", "/");
+    while out.contains("/./") {
+        out = out.replace("/./", "/");
+    }
+    out.strip_prefix("./").map(str::to_string).unwrap_or(out)
 }
 
 /// The link-time address of a variable DIE's storage: a location of one `DW_OP_addr`

@@ -712,3 +712,119 @@ async fn a_data_only_file_qualifies_its_globals() {
 
     cont_to_exit(&state).await;
 }
+
+const BORROW_MAIN: &str = r#"#include <stdio.h>
+extern int vgrow[2];
+extern int dupvar;
+extern int g_table[4];
+int shadow_use(void);
+int stopper(void) { return 0; }
+int main(void) {
+    fprintf(stdout, "x\n");
+    stopper();
+    return (vgrow[1] + dupvar + g_table[1] + shadow_use()) & 1;
+}
+"#;
+
+/// The program, its libraries and a data-only unit for the copy-relocation checks
+/// (#881): `vgrow` is copy-relocated from a libv.so that grew from `int[2]` to `int[8]`
+/// after the link; `dupvar` is copy-relocated and defined by liba.so and libb.so;
+/// `daylight` and `timezone` (libc names) are the program's own, from a unit built
+/// without `-g`; `sub/data.c` holds only data and is named relatively in its unit.
+async fn borrow_state(name: &str) -> (Arc<Mutex<AppState>>, std::path::PathBuf) {
+    let base = scratch(name);
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    for (file, src) in [
+        ("main.c", BORROW_MAIN),
+        ("liba.c", "int dupvar = 1;\n"),
+        ("libb.c", "int dupvar = 2;\n"),
+        ("libv1.c", "int vgrow[2] = {1, 2};\n"),
+        ("libv2.c", "int vgrow[8] = {1, 2, 3, 4, 5, 6, 7, 8};\n"),
+        (
+            "shadow.c",
+            "char daylight[3] = {7, 8, 9};\nchar timezone[2] = {1, 2};\n\
+             int shadow_use(void) { return daylight[0] + timezone[0]; }\n",
+        ),
+        ("sub/data.c", "int g_table[4] = {1, 2, 3, 4};\n"),
+    ] {
+        std::fs::write(root.join(file), src).unwrap();
+    }
+    let build = "set -e; \
+        gcc -g -O0 -shared -fPIC -o liba.so liba.c; \
+        gcc -g -O0 -shared -fPIC -o libb.so libb.c; \
+        gcc -g -O0 -shared -fPIC -Wl,-soname,libv.so -o libv.so libv1.c; \
+        gcc -O0 -c shadow.c -o shadow.o; \
+        gcc -g -O0 -Wl,--no-as-needed -o borrow main.c sub/data.c shadow.o -L. -la -lb -lv -Wl,-rpath,'$ORIGIN'; \
+        gcc -g -O0 -shared -fPIC -Wl,-soname,libv.so -o libv.so libv2.c; \
+        readelf -r borrow | grep -q 'R_X86_64_COPY.*vgrow'; \
+        readelf -r borrow | grep -q 'R_X86_64_COPY.*dupvar'";
+    let status = std::process::Command::new("sh")
+        .args(["-c", build])
+        .current_dir(&root)
+        .status()
+        .expect("gcc available (run in the Docker test container)");
+    assert!(status.success(), "borrow fixture build failed");
+    (registered_state(&base, &root).await, root)
+}
+
+/// #881 (fix round): print_value borrows a library's type only for the target of an
+/// R_X86_64_COPY relocation, and only when the type is as large as both copies; two
+/// defining libraries are listed with `lib.so!name`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn print_value_borrows_a_type_only_for_a_matching_copy_relocation() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = borrow_state("debug-print-value-copy-checks").await;
+    tool(&state, "launch", json!({ "binary": "borrow" })).await;
+    stop_at(&state, json!("stopper"), false).await;
+
+    // The program's own globals, without DWARF: no library's type, whatever it names.
+    for name in ["daylight", "timezone"] {
+        let e = refused_text(&state, "print_value", json!({ "addr": name })).await;
+        assert!(e.contains("type required"), "{e}");
+        assert!(e.contains("not the target of an R_X86_64_COPY"), "{e}");
+    }
+    // A real copy whose library changed size: refused, not read 24 bytes past it.
+    let e = refused_text(&state, "print_value", json!({ "addr": "vgrow" })).await;
+    assert!(e.contains("R_X86_64_COPY") && e.contains("32 bytes"), "{e}");
+    assert!(e.contains("program's copy 8"), "{e}");
+    let typed = tool(
+        &state,
+        "print_value",
+        json!({ "addr": "vgrow", "type": "int[2]" }),
+    )
+    .await;
+    assert_eq!(typed["text"], "{1, 2}", "{typed}");
+    // Two definers: both named, with the module!name form.
+    let e = refused_text(&state, "print_value", json!({ "addr": "dupvar" })).await;
+    assert!(
+        e.contains("liba.so!dupvar") && e.contains("libb.so!dupvar"),
+        "{e}"
+    );
+
+    // An absolute path names a unit compiled by its relative name.
+    let abs = root.join("sub/data.c").display().to_string();
+    let by_abs = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": format!("{abs}:g_table") }),
+    )
+    .await;
+    let bare = tool(&state, "lookup_symbol", json!({ "query": "g_table" })).await;
+    assert_eq!(by_abs["addr"], bare["addr"], "{by_abs}");
+    let v = tool(
+        &state,
+        "print_value",
+        json!({ "addr": format!("{abs}:g_table") }),
+    )
+    .await;
+    assert_eq!(v["text"], "{1, 2, 3, 4}", "{v}");
+    let e = tool(
+        &state,
+        "evaluate",
+        json!({ "expr": format!("*(u32)&`{abs}:g_table`") }),
+    )
+    .await;
+    assert_eq!(e["value"], 1, "{e}");
+    tool(&state, "stop", json!({})).await;
+}

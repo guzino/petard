@@ -183,6 +183,12 @@ pub struct ElfInfo {
     /// The slot at `r_offset` (plus the load bias) holds the address the dynamic linker
     /// bound the name to for this module, which `Resolver::eval_symbol` reads.
     data_relocs: HashMap<String, Vec<(u64, i64)>>,
+    /// `R_X86_64_COPY` relocations by the raw name of their symbol: the link-time
+    /// addresses of the copies this module (a program) holds of a library's variables.
+    copy_relocs: HashMap<String, Vec<u64>>,
+    /// Each compilation unit's source path (`DW_AT_name`, joined to `DW_AT_comp_dir` when
+    /// relative), read at the first `file:` qualifier no line table knows (#881).
+    unit_paths: std::sync::OnceLock<Vec<String>>,
     /// `DT_SYMBOLIC` or `DF_SYMBOLIC`: the module looks names up in itself first.
     symbolic: bool,
     /// Thread-local (`STT_TLS`) symbols, raw and demangled names: their value is an
@@ -207,6 +213,19 @@ pub struct ElfInfo {
     little_endian: bool,
     eh_frame: Option<(Vec<u8>, u64)>,
     text_addr: u64,
+}
+
+/// [`Resolver::copy_relocation_at`]: a program's copy of a library's variable.
+#[derive(Debug, Clone)]
+pub struct CopySource {
+    /// The symbol's raw name.
+    pub name: String,
+    /// The program copy's `st_size`.
+    pub copy_size: u64,
+    /// The defining library's path, its variable's module-relative address and `st_size`.
+    pub lib: String,
+    pub lib_rel: u64,
+    pub lib_size: u64,
 }
 
 /// Why a module has no line table.
@@ -421,6 +440,7 @@ impl ElfInfo {
             .section_by_name(".text")
             .map(|s| s.address())
             .unwrap_or(0);
+        let (data_relocs, copy_relocs) = data_relocations(&file);
         Ok(Self {
             path: path.to_string(),
             segments,
@@ -429,7 +449,9 @@ impl ElfInfo {
             by_name,
             by_short,
             tls,
-            data_relocs: data_relocations(&file),
+            data_relocs,
+            copy_relocs,
+            unit_paths: std::sync::OnceLock::new(),
             symbolic: binds_symbolically(&file),
             sections,
             line_table,
@@ -614,7 +636,7 @@ impl ElfInfo {
         let addr = self.syms[i].addr;
         if !self.syms[i].func {
             return dwarf_types::variable_unit_at(&self.path, addr)
-                .is_some_and(|unit| path_matches(&unit, file));
+                .is_some_and(|(_, joined)| path_matches(&joined, file));
         }
         let in_file = |row: &LineRow| {
             !row.end_sequence
@@ -637,6 +659,16 @@ impl ElfInfo {
     fn has_source_file(&self, file: &str) -> bool {
         self.line_table()
             .files
+            .iter()
+            .any(|path| path_matches(path, file))
+    }
+
+    /// Whether a compilation unit of this module was compiled from `file` (#881): a file
+    /// of data only has no line rows. The unit paths are read once per module, as a miss
+    /// walks every unit.
+    fn has_unit_named(&self, file: &str) -> bool {
+        self.unit_paths
+            .get_or_init(|| dwarf_types::unit_paths(&self.path))
             .iter()
             .any(|path| path_matches(path, file))
     }
@@ -729,7 +761,7 @@ impl ElfInfo {
                 .any(|&i| self.syms[i].addr == a && !self.syms[i].func);
             match data {
                 // Data has no line rows: its DWARF variable's unit names the file (#876).
-                true => dwarf_types::variable_unit_at(&self.path, a),
+                true => dwarf_types::variable_unit_at(&self.path, a).map(|(name, _)| name),
                 false => self.line_at(a).map(|(file, _)| file.to_string()),
             }
         };
@@ -786,19 +818,22 @@ impl ElfInfo {
     }
 }
 
-/// `ElfInfo::data_relocs` of an x86-64 ELF.
-fn data_relocations(file: &object::File<'_>) -> HashMap<String, Vec<(u64, i64)>> {
+/// `ElfInfo::data_relocs` and `ElfInfo::copy_relocs` of an x86-64 ELF.
+type DataRelocs = (HashMap<String, Vec<(u64, i64)>>, HashMap<String, Vec<u64>>);
+
+fn data_relocations(file: &object::File<'_>) -> DataRelocs {
     use object::{ObjectSymbolTable, RelocationFlags, RelocationTarget};
     const R_X86_64_64: u32 = 1;
     const R_X86_64_COPY: u32 = 5;
     const R_X86_64_GLOB_DAT: u32 = 6;
     let mut out: HashMap<String, Vec<(u64, i64)>> = HashMap::new();
+    let mut copies: HashMap<String, Vec<u64>> = HashMap::new();
     if file.architecture() != object::Architecture::X86_64 {
-        return out;
+        return (out, copies);
     }
     let (Some(relocs), Some(dynsym)) = (file.dynamic_relocations(), file.dynamic_symbol_table())
     else {
-        return out;
+        return (out, copies);
     };
     for (offset, reloc) in relocs {
         let RelocationFlags::Elf { r_type } = reloc.flags() else {
@@ -817,9 +852,12 @@ fn data_relocations(file: &object::File<'_>) -> HashMap<String, Vec<(u64, i64)>>
         else {
             continue;
         };
+        if r_type.0 == R_X86_64_COPY {
+            copies.entry(name.clone()).or_default().push(offset);
+        }
         out.entry(name).or_default().push((offset, reloc.addend()));
     }
-    out
+    (out, copies)
 }
 
 /// Whether the `.dynamic` section of a 64-bit little-endian ELF sets `DT_SYMBOLIC` or
@@ -3103,11 +3141,9 @@ impl Resolver {
             .iter()
             .find(|(file, _)| modules.iter().any(|m| m.info.has_source_file(file)))
             .or_else(|| {
-                splits.iter().find(|(file, _)| {
-                    modules
-                        .iter()
-                        .any(|m| dwarf_types::has_unit_named(&m.info.path, file))
-                })
+                splits
+                    .iter()
+                    .find(|(file, _)| modules.iter().any(|m| m.info.has_unit_named(file)))
             });
         if let Some(&(file, name)) = known {
             return Ok((Some(file), name));
@@ -3370,20 +3406,74 @@ impl Resolver {
         Some((m.info.path.clone(), addr.wrapping_sub(m.bias()), m.bias()))
     }
 
-    /// The other modules defining data symbol `name` than the one at `path`: each one's
-    /// path and its own copy's module-relative address. For a copy-relocated global
-    /// (`stdout` in a PIE), the library that defines it, whose DWARF has the variable
-    /// (#881).
-    pub fn data_copies_besides(&self, path: &str, name: &str) -> Vec<(String, u64)> {
-        self.modules
+    /// The library variable whose copy is the data symbol starting at `addr` (#881): a
+    /// copy-relocated global (`stdout` in a PIE) is only declared in the program's DWARF,
+    /// and its type is the defining library's. `None` when no data symbol starts at
+    /// `addr`; `Err` (why, for the error) when the one there is not the target of an
+    /// `R_X86_64_COPY` relocation, or not exactly one other module defines it.
+    pub fn copy_relocation_at(&self, addr: u64) -> Option<std::result::Result<CopySource, String>> {
+        let m = self.module_at(addr)?;
+        let rel = addr.wrapping_sub(m.bias());
+        let here: Vec<&Sym> = m
+            .info
+            .syms
             .iter()
-            .filter(|m| m.info.path != path)
-            .filter_map(|m| {
-                let i = m.info.find_by_name(name, None, m.bias()).ok()??;
-                let s = &m.info.syms[i];
-                (!s.func).then(|| (m.info.path.clone(), s.addr))
+            .filter(|s| s.addr == rel && !s.func && s.size > 0)
+            .collect();
+        let first = here.first()?;
+        let module = basename(&m.info.path);
+        let Some(copy) = here.iter().find(|s| {
+            m.info
+                .copy_relocs
+                .get(s.raw())
+                .is_some_and(|at| at.contains(&rel))
+        }) else {
+            return Some(Err(format!(
+                "{} is defined in {module} without a DWARF variable, and is not the target \
+                 of an R_X86_64_COPY relocation there, so no library's type applies",
+                first.name
+            )));
+        };
+        let name = copy.raw();
+        let definers: Vec<(&Module, &Sym)> = self
+            .modules
+            .iter()
+            .filter(|o| !std::ptr::eq(*o, m))
+            .flat_map(|o| {
+                o.info
+                    .by_name
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .map(move |&i| (o, &o.info.syms[i]))
             })
-            .collect()
+            .filter(|(_, s)| !s.func && s.exported)
+            .collect();
+        match &definers[..] {
+            [(lib, s)] => Some(Ok(CopySource {
+                name: name.to_string(),
+                copy_size: copy.size,
+                lib: lib.info.path.clone(),
+                lib_rel: s.addr,
+                lib_size: s.size,
+            })),
+            [] => Some(Err(format!(
+                "{name} in {module} is the target of an R_X86_64_COPY relocation, but no \
+                 other loaded module exports it"
+            ))),
+            many => {
+                let rows: Vec<String> = many
+                    .iter()
+                    .map(|(lib, _)| format!("{}!{name}", basename(&lib.info.path)))
+                    .collect();
+                Some(Err(format!(
+                    "{name} in {module} is the target of an R_X86_64_COPY relocation, and \
+                     {} libraries define it: {}; print one with lib.so!name",
+                    many.len(),
+                    rows.join(", ")
+                )))
+            }
+        }
     }
 
     /// Path of the main program's ELF file, or why it has none: never another module
