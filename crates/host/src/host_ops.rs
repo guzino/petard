@@ -1822,6 +1822,187 @@ mod tests {
         );
     }
 
+    /// #887 follow-up: credentials in quoted values with spaces, short flags run
+    /// together, after separators without spaces, behind wrappers and in `sh -c`, and
+    /// of the programs added to the table; `perl -pe` keeps its flags.
+    #[test]
+    fn terminal_summaries_hide_cli_credentials_in_shell_forms() {
+        let s = format!("hunter{}pw", 2);
+        let spaced = format!("my {s}");
+        let up = |sep: char| format!("bob{sep}{s}");
+        let cases = [
+            format!("sshpass -p \"{spaced}\" ssh h"),
+            format!("sshpass -p '{spaced}' ssh h"),
+            format!("sshpass -p $'{s}' ssh h"),
+            format!("sshpass -p {s}\\ x ssh h"),
+            format!("sshpass -p\n{s} ssh h"),
+            format!("SSHPASS={s} sshpass -e ssh h"),
+            format!("SSHPASS=\"{spaced}\" sshpass -e ssh h"),
+            format!("curl -u \"bob:{spaced}\" https://x"),
+            format!("curl -su {} https://x", up(':')),
+            format!("curl -ku {} https://x", up(':')),
+            format!("curl -E cert.pem:{s} https://x"),
+            format!("curl --pass {s} https://x"),
+            format!("echo {s}|docker login --password-stdin r"),
+            format!("docker login --password-stdin r <<< {s}"),
+            format!("cd x&&sshpass -p {s} ssh h"),
+            format!("cd x;sshpass -p {s} ssh h"),
+            format!("a & sshpass -p {s} ssh h"),
+            format!("sudo -u root sshpass -p {s} ssh h"),
+            format!("sudo -E sshpass -p {s} ssh h"),
+            format!("sudo -- sshpass -p {s} ssh h"),
+            format!("env -i sshpass -p {s} ssh h"),
+            format!("nohup sshpass -p {s} ssh h"),
+            format!("timeout 5 sshpass -p {s} ssh h"),
+            format!("xargs sshpass -p {s} ssh"),
+            format!("command sshpass -p {s} ssh h"),
+            format!("exec sshpass -p {s} ssh h"),
+            format!("time sshpass -p {s} ssh h"),
+            format!("watch sshpass -p {s} ssh h"),
+            format!("watch \"sshpass -p {s} ssh h\""),
+            format!("bash -c \"sshpass -p {s} ssh h\""),
+            format!("sh -c 'sshpass -p {s} ssh h'"),
+            format!("bash -lc 'cd x && sshpass -p {s} ssh h'"),
+            format!("(sshpass -p {s} ssh h)"),
+            format!("x=$(sshpass -p {s} ssh h)"),
+            format!("redis-cli -a {s} ping"),
+            format!("mongosh -u u -p {s} h"),
+            format!("mongo -u u -p {s} h"),
+            format!("htpasswd -b f u {s}"),
+            format!("htpasswd -nb u {s}"),
+            format!("smbclient -U {} //h/s", up('%')),
+            format!("ldapsearch -w {s} -x"),
+            format!("sqlcmd -S h -U sa -P {s}"),
+            format!("zip -P {s} a.zip f"),
+            format!("zip -rP {s} a.zip f"),
+            format!("unzip -P {s} a.zip"),
+            format!("7z x -p{s} a.7z"),
+            format!("lftp -u {} h", up(',')),
+            format!("vault login {s}"),
+            format!("vault login -method=token {s}"),
+        ];
+        for cmd in cases {
+            let args = json!({ "command": cmd });
+            for out in [
+                summary("terminal", &args),
+                crate::turn::host_local_args_summary("terminal", &args),
+                redact_cli_credentials(&cmd),
+            ] {
+                assert!(!out.contains(&s), "{cmd:?} -> {out}");
+            }
+        }
+        // What is no credential stays as it was.
+        for cmd in [
+            "perl -pe s/a/b/ f",
+            "cp -pr a b",
+            "curl -sSL https://x",
+            "curl -uk https://x",
+            "zip -r a.zip d",
+            "unzip a.zip",
+            "vault login -method=oidc",
+            "vault status",
+            "smbclient -U u //h/s",
+            "lftp -u u h",
+            "bash -lc 'make -j8'",
+            "sudo -u root ls -la",
+            "timeout 5 cargo test -p petard-host",
+            "cd x&&docker run -p 8080:80 nginx",
+            "ssh -p 22 h 2>&1 | tee log",
+        ] {
+            assert_eq!(redact_cli_credentials(cmd), cmd);
+            let out = crate::turn::host_local_args_summary("terminal", &json!({ "command": cmd }));
+            assert!(!out.contains("redacted"), "{cmd} -> {out}");
+        }
+        // The text redaction still takes `htpasswd` for a key (not this table's doing).
+        assert_eq!(redact_cli_credentials("htpasswd -c f u"), "htpasswd -c f u");
+    }
+
+    /// #887 follow-up, by seeded random shapes: a credential form of the table, its value
+    /// quoted one of four ways (spaces inside some), behind a random wrapper, after a
+    /// random command and separator, maybe inside `sh -c`, `( )` or `$( )`: never shown.
+    #[test]
+    fn random_shell_shapes_never_show_cli_credentials() {
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut pick = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        let forms: [(&str, &str); 14] = [
+            ("sshpass -p {V} ssh h", ""),
+            ("docker login -u bob -p {V} r", ""),
+            ("helm registry login r -p {V}", ""),
+            ("curl -su {V} https://x", "bob:"),
+            ("curl --user={V} https://x", "bob:"),
+            ("mysql -u root -p{V} db", ""),
+            ("redis-cli -a {V} ping", ""),
+            ("htpasswd -cb f u {V}", ""),
+            ("smbclient -U {V} //h/s", "u%"),
+            ("zip -rP {V} a.zip f", ""),
+            ("lftp -u {V} h", "u,"),
+            ("vault login {V}", ""),
+            ("SSHPASS={V} sshpass -e ssh h", ""),
+            ("echo {V} | docker login --password-stdin r", ""),
+        ];
+        let wraps = [
+            "",
+            "sudo -u root ",
+            "sudo -E ",
+            "env -i ",
+            "env A=b ",
+            "nohup ",
+            "timeout -s KILL 5 ",
+            "xargs -n1 ",
+            "command ",
+            "time ",
+            "watch -n 2 ",
+        ];
+        let before = [
+            "", "cd x && ", "cd x&&", "cd x;", "true || ", "a & ", "cd x\n",
+        ];
+        let mut tried = 0;
+        for _ in 0..4000 {
+            let s: String = (0..12)
+                .map(|i| {
+                    if i == 0 {
+                        'Q'
+                    } else {
+                        (b'a' + pick(26) as u8) as char
+                    }
+                })
+                .collect();
+            let (form, pre) = forms[pick(forms.len())];
+            let raw = if pick(3) == 0 {
+                format!("{pre}a {s}")
+            } else {
+                format!("{pre}{s}")
+            };
+            let v = match pick(4) {
+                0 if !raw.contains(' ') => raw.clone(),
+                1 => format!("'{raw}'"),
+                2 => format!("$'{raw}'"),
+                _ => format!("\"{raw}\""),
+            };
+            let cmd = format!(
+                "{}{}{}",
+                before[pick(before.len())],
+                wraps[pick(wraps.len())],
+                form.replace("{V}", &v)
+            );
+            let cmd = match pick(5) {
+                0 if !cmd.contains('\'') => format!("sh -c '{cmd}'"),
+                1 => format!("({cmd})"),
+                2 => format!("x=$({cmd})"),
+                _ => cmd,
+            };
+            tried += 1;
+            let out = crate::turn::host_local_args_summary("terminal", &json!({ "command": cmd }));
+            assert!(!out.contains(&s), "{cmd:?} -> {out}");
+        }
+        assert_eq!(tried, 4000);
+    }
+
     /// #887 re-test blocker: terminal summaries with a compound or upper-case weak key.
     #[test]
     fn terminal_summaries_hide_weak_word_keys_values() {
