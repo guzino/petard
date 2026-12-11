@@ -2288,7 +2288,7 @@ pub(crate) async fn call_tool_with_meta(
                     &capture,
                     force,
                     scoped,
-                ) {
+                )? {
                     return Ok(out);
                 }
                 let mut out = app.session.set_breakpoint(
@@ -2521,11 +2521,18 @@ pub(crate) async fn call_tool_with_meta(
                     })?;
                     return app.session.forget_breakpoint_spec(plan);
                 }
-                let id = args.get("id").and_then(|v| v.as_u64()).ok_or_else(|| {
-                    anyhow::anyhow!(
+                // A given id that is no runtime id (-1, 1.5, true) is invalid, not missing (#891).
+                let id = match args.get("id").filter(|v| !v.is_null()) {
+                    None => anyhow::bail!(
                         "id (a breakpoint's runtime id) or plan_id (a kept spec, \"plan:N\") required"
-                    )
-                })?;
+                    ),
+                    Some(v) => v.as_u64().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "invalid id {v}: a breakpoint's runtime id is a non-negative integer \
+                             (list_breakpoints), a kept spec's is \"plan:N\""
+                        )
+                    })?,
+                };
                 app.session.remove_breakpoint(id)
             }
             "catch_syscall" => {
@@ -2565,7 +2572,7 @@ pub(crate) async fn call_tool_with_meta(
                     condition: text("condition"),
                     action: text("action"),
                 };
-                if let Some(out) = app.session.claim_replanted_catch(&catch) {
+                if let Some(out) = app.session.claim_replanted_catch(&catch)? {
                     return Ok(out);
                 }
                 let mut out = app.session.catch_syscall(catch.clone())?;

@@ -35,7 +35,7 @@ pub(super) enum CatchWhen {
 }
 
 impl CatchWhen {
-    fn parse(s: Option<&str>) -> Result<CatchWhen> {
+    pub(super) fn parse(s: Option<&str>) -> Result<CatchWhen> {
         Ok(match s.map(str::trim) {
             None | Some("exit") => CatchWhen::Exit,
             Some("entry") => CatchWhen::Entry,
@@ -312,6 +312,34 @@ impl Probe for TaskProbe {
 type Firing = (u64, Option<Arc<crate::eval::CompiledExpr>>, bool);
 
 impl DebugSession {
+    /// A catchpoint's `condition`, normalized and compiled as `catch_syscall` sets it:
+    /// `None` when absent or blank, an error for one it refuses (also before a claim, #891).
+    pub(super) fn compile_catch_condition(
+        &mut self,
+        condition: Option<&str>,
+        when: CatchWhen,
+    ) -> Result<Option<(String, Arc<crate::eval::CompiledExpr>)>> {
+        let Some(cond) = condition
+            .map(|c| crate::eval::normalize_expr(c).map_err(|e| anyhow!("condition: {e:#}")))
+            .transpose()?
+            .filter(|c| !c.is_empty())
+        else {
+            return Ok(None);
+        };
+        let mentions_result = cond
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|w| w == "ret" || w == "errno");
+        if when == CatchWhen::Entry && mentions_result {
+            bail!("ret and errno exist only at the exit stop: use when: \"exit\" or \"both\"");
+        }
+        let tid = self.current_tid()?;
+        let mut regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
+        add_call_vars(&mut regs, 0, &[0; 6], None);
+        let mut lookup = self.symbol_lookup();
+        let compiled = Arc::new(compile_condition(&cond, &regs, &mut lookup)?);
+        Ok(Some((cond, compiled)))
+    }
+
     /// `catch_syscall`: a catchpoint in the breakpoint id space. `remove_breakpoint`
     /// removes it, `hit_summary` and `hit_log` show its logged hits.
     pub fn catch_syscall(&mut self, a: CatchSyscallArgs) -> Result<Value> {
@@ -362,30 +390,11 @@ impl DebugSession {
                 bail!("thread {tid} is not a thread of the target (list_threads)");
             }
         }
-        let condition = a
-            .condition
-            .as_deref()
-            .map(|c| crate::eval::normalize_expr(c).map_err(|e| anyhow!("condition: {e:#}")))
-            .transpose()?
-            .filter(|c| !c.is_empty());
-        let compiled = match &condition {
-            Some(cond) => {
-                let mentions_result = cond
-                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                    .any(|w| w == "ret" || w == "errno");
-                if when == CatchWhen::Entry && mentions_result {
-                    bail!(
-                        "ret and errno exist only at the exit stop: use when: \"exit\" or \"both\""
-                    );
-                }
-                let tid = self.current_tid()?;
-                let mut regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
-                add_call_vars(&mut regs, 0, &[0; 6], None);
-                let mut lookup = self.symbol_lookup();
-                Some(Arc::new(compile_condition(cond, &regs, &mut lookup)?))
-            }
-            None => None,
-        };
+        let (condition, compiled) =
+            match self.compile_catch_condition(a.condition.as_deref(), when)? {
+                Some((text, compiled)) => (Some(text), Some(compiled)),
+                None => (None, None),
+            };
         let slot = self.active_slot_mut()?;
         let id = slot.next_bp_id;
         slot.next_bp_id += 1;
