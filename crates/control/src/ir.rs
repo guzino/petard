@@ -1696,57 +1696,93 @@ impl IrGraph {
     pub fn active_memory_guards(&self, target_filter: Option<&str>) -> Vec<Value> {
         let mut out = Vec::new();
         for n in self.constraint_nodes() {
-            if n.props.get("active").and_then(|v| v.as_bool()) == Some(false) {
-                continue;
-            }
-            let Some(mem_val) = n.props.get("memory") else {
-                continue;
-            };
-            let Ok(mem) = serde_json::from_value::<MemoryConstraintSpec>(mem_val.clone()) else {
+            let Some((row, target)) = Self::memory_guard_row(n) else {
                 continue;
             };
             if let Some(tf) = target_filter.filter(|s| !s.is_empty()) {
-                if mem.target_id != tf {
+                if target != tf {
                     continue;
                 }
-            }
-            let key = n
-                .props
-                .get("key")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let kind = if n.kind == NodeKind::IntentNote {
-                "intent"
-            } else {
-                "contract"
-            };
-            let note = n
-                .props
-                .get("text")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let mut row = json!({
-                "id": n.id,
-                "key": key,
-                "kind": kind,
-                "note": note,
-                "author": n.provenance.author,
-                "active": true,
-                "target_id": mem.target_id,
-                "addr": mem.addr,
-                "addr_hex": format!("0x{:x}", mem.addr),
-                "len": mem.len,
-                "rule": mem.rule,
-            });
-            if let Some(expr) = mem.expr {
-                row["expr"] = json!(expr);
-            }
-            if let Some(region) = mem.region {
-                row["region"] = json!(region);
             }
             out.push(row);
         }
         out
+    }
+
+    /// Active `no_agent_write` guards as `(id, target_id, addr, len)`, read straight
+    /// from the node props: no row is built, so a plant pass can list them cheaply
+    /// (#880).
+    pub fn write_guard_ranges(&self) -> Vec<(&str, &str, u64, u64)> {
+        self.constraint_nodes()
+            .into_iter()
+            .filter(|n| n.props.get("active").and_then(|v| v.as_bool()) != Some(false))
+            .filter_map(|n| {
+                let m = n.props.get("memory")?;
+                if m.get("rule")?.as_str()? != "no_agent_write" {
+                    return None;
+                }
+                Some((
+                    n.id.as_str(),
+                    m.get("target_id")?.as_str()?,
+                    m.get("addr")?.as_u64()?,
+                    m.get("len")?.as_u64()?,
+                ))
+            })
+            .collect()
+    }
+
+    /// The [`Self::active_memory_guards`] row of guard node `id` alone, if it is an
+    /// active memory guard: no scan of the other guards (#878).
+    pub fn active_memory_guard(&self, id: &str) -> Option<Value> {
+        let n = self.nodes.get(id)?;
+        if !matches!(n.kind, NodeKind::Contract | NodeKind::IntentNote) {
+            return None;
+        }
+        Self::memory_guard_row(n).map(|(row, _)| row)
+    }
+
+    /// Node `n`'s guard row and its `target_id`, when it is an active memory guard.
+    fn memory_guard_row(n: &Node) -> Option<(Value, String)> {
+        if n.props.get("active").and_then(|v| v.as_bool()) == Some(false) {
+            return None;
+        }
+        let mem_val = n.props.get("memory")?;
+        let mem = serde_json::from_value::<MemoryConstraintSpec>(mem_val.clone()).ok()?;
+        let key = n
+            .props
+            .get("key")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let kind = if n.kind == NodeKind::IntentNote {
+            "intent"
+        } else {
+            "contract"
+        };
+        let note = n
+            .props
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let mut row = json!({
+            "id": n.id,
+            "key": key,
+            "kind": kind,
+            "note": note,
+            "author": n.provenance.author,
+            "active": true,
+            "target_id": mem.target_id,
+            "addr": mem.addr,
+            "addr_hex": format!("0x{:x}", mem.addr),
+            "len": mem.len,
+            "rule": mem.rule,
+        });
+        if let Some(expr) = mem.expr {
+            row["expr"] = json!(expr);
+        }
+        if let Some(region) = mem.region {
+            row["region"] = json!(region);
+        }
+        Some((row, mem.target_id))
     }
 
     /// Active `no_agent_write` guards of `target_id` (`pid:N`) that `[addr, addr + len)`

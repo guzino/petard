@@ -147,12 +147,22 @@ impl DebugSession {
             }
         };
         if let Some((bp_id, addr)) = replant {
-            // While a vfork child shares the memory, `end_vfork` plants it.
-            if !self.int3_lifted() {
-                write_proc_mem(via, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
-            }
+            // While a vfork child shares the memory, `end_vfork` plants it. In guarded
+            // memory only while it is still code (#878): else it is disabled.
+            let planted = if self.int3_lifted() {
+                true
+            } else {
+                let gate = self.int3_gate(self.require_pid()?.as_raw());
+                let planted = self
+                    .plant_guarded_int3(via, gate.as_ref(), bp_id, addr)
+                    .map_err(|e| self.escalate_gone(e))?;
+                self.finish_int3_pass();
+                planted
+            };
             self.sync_ir_breakpoints();
-            rearmed = Some(bp_id);
+            if planted {
+                rearmed = Some(bp_id);
+            }
         }
         // A fault raised inside the popped code belongs to it: do not deliver it at the
         // caller.
