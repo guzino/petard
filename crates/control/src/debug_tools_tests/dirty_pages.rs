@@ -25,6 +25,119 @@ int main(void) {
 
 const PAGE: u64 = 4096;
 
+const RO_FIXTURE: &str = r#"#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+volatile long g_sum;
+char *g_m;
+__attribute__((noinline)) void checkpoint(int n) { __asm__ volatile("" ::: "memory"); }
+__attribute__((noinline)) void hot(long i) { g_sum += i; }
+__attribute__((noinline, aligned(4096))) void victim(void) { g_sum += 1; }
+__attribute__((noinline)) void pad_after_victim(void) { __asm__ volatile("" ::: "memory"); }
+int main(void) {
+    g_m = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memset(g_m, 1, 3 * 4096);
+    mprotect(g_m + 4096, 4096, PROT_READ);
+    checkpoint(1);
+    for (long i = 0; i < 50; i++) hot(i);
+    checkpoint(2);
+    /* Make the read-only page and victim's code page writable, writing neither. */
+    mprotect(g_m + 4096, 4096, PROT_READ | PROT_WRITE);
+    mprotect((void *)((unsigned long)victim & ~4095UL), 4096, PROT_READ | PROT_WRITE | PROT_EXEC);
+    checkpoint(3);
+    return 0;
+}
+"#;
+
+/// #869: Petard's writes into mappings without write permission (a `write_memory` into a
+/// read-only page, the int3 of a breakpoint on a never-called function) still set those
+/// pages' soft-dirty bits. When the program later makes both writable without writing
+/// them, the report must not list them as the program's: they stay Petard-only. A
+/// breakpoint hit 50 times in between (its int3 written back on each hit) does not make
+/// its code page the program's either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dirty_pages_keeps_petard_writes_into_pages_made_writable_later() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("dirty-pages-ro");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("ro.c"), RO_FIXTURE).unwrap();
+    let status = std::process::Command::new("gcc")
+        .args(["-O0", "-g", "-o", "ro", "ro.c"])
+        .current_dir(&root)
+        .status()
+        .expect("gcc available (run in the Docker test container)");
+    assert!(status.success());
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": root.join("ro"), "stop_at_exit": "never" }),
+    )
+    .await;
+    let pid = launched["pid"].as_i64().unwrap() as i32;
+    tool(&state, "set_breakpoint", json!({ "addr": "checkpoint" })).await;
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let armed = tool(&state, "dirty_pages", json!({ "arm": true })).await;
+    if armed["supported"] == false {
+        eprintln!("soft-dirty unsupported on this kernel, skipped: {armed}");
+        return;
+    }
+    let ptr = tool(&state, "read_memory", json!({ "addr": "g_m", "len": 8 })).await;
+    let m = u64::from_le_bytes(
+        hex::decode(text(&ptr["data_hex"])).unwrap()[..8]
+            .try_into()
+            .unwrap(),
+    );
+    let ro_page = m + PAGE;
+    let addr_of = |v: &Value| v["addr"].as_u64().unwrap();
+    let victim = addr_of(&tool(&state, "lookup_symbol", json!({ "query": "victim" })).await);
+    let hot = addr_of(&tool(&state, "lookup_symbol", json!({ "query": "hot" })).await);
+    let victim_page = victim / PAGE * PAGE;
+    tool(
+        &state,
+        "write_memory",
+        json!({ "addr": ro_page + 100, "data": "2222" }),
+    )
+    .await;
+    tool(&state, "set_breakpoint", json!({ "addr": "victim" })).await;
+    tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "hot", "condition": "0" }),
+    )
+    .await;
+    let recorded: Vec<u64> = crate::memory::dirty::with_petard_pages(pid, |pages| {
+        pages
+            .map(|p| p.keys().copied().collect())
+            .unwrap_or_default()
+    });
+    // checkpoint(2), past 50 auto-resumed hits on hot, then checkpoint(3).
+    for _ in 0..2 {
+        let stop = tool(&state, "continue", json!({})).await;
+        assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    }
+    let report = tool(&state, "dirty_pages", json!({})).await;
+    for (what, addr) in [("read-only page", ro_page + 100), ("victim's code", victim)] {
+        assert!(
+            range_at(&report, addr).is_none(),
+            "{what} at 0x{addr:x} is Petard's, not the program's: {report}"
+        );
+    }
+    assert!(
+        report["petard_only_pages"].as_u64().unwrap() >= 2,
+        "{report}"
+    );
+    for page in [ro_page, victim_page, hot / PAGE * PAGE] {
+        assert!(
+            recorded.contains(&page),
+            "page 0x{page:x} recorded: {recorded:x?}"
+        );
+    }
+}
+
 fn ranges_of(report: &Value) -> Vec<(u64, u64)> {
     let parse = |v: &Value| u64::from_str_radix(text(v).trim_start_matches("0x"), 16).unwrap();
     report["regions"]
