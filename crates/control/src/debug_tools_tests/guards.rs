@@ -700,3 +700,271 @@ async fn memory_guards_hold_through_shared_mappings_and_shared_address_spaces() 
     let exit = cont(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
 }
+
+/// RWX memory, a data page the program made executable, and a memfd mapped
+/// `MAP_SHARED` and `MAP_PRIVATE` whose first private page the program copied on write
+/// (its second it only read). `g_q` breaks `count == 1` throughout. `guarded_fn` runs
+/// once before checkpoint 2, then three times after the program made its page RWX, then
+/// checkpoint 3.
+const FOLLOWUPS_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <sys/mman.h>
+#include <unistd.h>
+
+unsigned char g_open[16];
+char *g_rwx;
+char *g_mx;
+char *g_s;
+char *g_p;
+struct queue {
+    unsigned count;
+    unsigned cap;
+};
+struct queue g_q = {9, 4};
+
+__attribute__((noinline)) void checkpoint(int n) {
+    __asm__ volatile("" : : "r"(n) : "memory");
+}
+
+__attribute__((noinline)) int guarded_fn(int x) {
+    __asm__ volatile("" : : "r"(x) : "memory");
+    return x * 3 + 1;
+}
+
+int main(void) {
+    g_rwx = mmap(0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    g_mx = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    g_mx[0] = 1;
+    mprotect(g_mx, 4096, PROT_READ | PROT_EXEC);
+    int fd = memfd_create("cow", 0);
+    ftruncate(fd, 8192);
+    g_s = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    g_p = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    g_p[0] = 1;
+    volatile char c = g_p[4096];
+    (void)c;
+    checkpoint(1);
+    volatile int sum = guarded_fn(7);
+    checkpoint(2);
+    long pg = sysconf(_SC_PAGESIZE);
+    mprotect((void *)((unsigned long)guarded_fn & ~(pg - 1)), pg,
+             PROT_READ | PROT_WRITE | PROT_EXEC);
+    for (int i = 0; i < 3; i++)
+        sum += guarded_fn(i);
+    checkpoint(3);
+    return 0;
+}
+"#;
+
+/// `FOLLOWUPS_FIXTURE` launched under `name` and stopped at checkpoint 1: its state, the
+/// root to keep, its pid and the checkpoint breakpoint's id.
+async fn followups_at_1(name: &str) -> (Arc<Mutex<AppState>>, std::path::PathBuf, i64, Value) {
+    let (state, root) = pthread_state(name, "followups", FOLLOWUPS_FIXTURE).await;
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "followups", "stop_at_exit": "never" }),
+    )
+    .await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "checkpoint" })).await;
+    stop_at(&state, 1).await;
+    (state, root, pid, bp["id"].clone())
+}
+
+/// Runs the followups fixture from checkpoint 2 to its exit.
+async fn followups_exit(state: &Arc<Mutex<AppState>>, bp: Value) {
+    tool(state, "remove_breakpoint", json!({ "id": bp })).await;
+    let exit = cont(state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+}
+
+// #850, 1: a guard applied over a Petard int3 already planted in data warns of it; one
+// over code holding Petard's int3 does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_guard_over_a_planted_int3_in_data_warns() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root, pid, bp) = followups_at_1("debug-guards-850-int3").await;
+    let open = addr_of(&state, "g_open").await;
+    let data_bp = tool(&state, "set_breakpoint", json!({ "addr": open })).await;
+    let applied = tool(
+        &state,
+        "apply_constraint",
+        json!({
+            "key": "open",
+            "text": "open",
+            "memory": { "target_id": format!("pid:{pid}"), "addr": open, "len": 16,
+                        "rule": "no_agent_write" },
+        }),
+    )
+    .await;
+    assert_eq!(
+        applied["petard_int3_in_data"][0]["breakpoint"], data_bp["id"],
+        "{applied}"
+    );
+    assert!(applied["warning"].as_str().is_some(), "{applied}");
+    tool(&state, "remove_breakpoint", json!({ "id": data_bp["id"] })).await;
+    // A guard over code holding Petard's int3 does not warn.
+    let checkpoint = addr_of(&state, "checkpoint").await;
+    let code = tool(
+        &state,
+        "apply_constraint",
+        json!({
+            "key": "code",
+            "text": "code",
+            "memory": { "target_id": format!("pid:{pid}"), "addr": checkpoint, "len": 4,
+                        "rule": "no_agent_write" },
+        }),
+    )
+    .await;
+    assert!(code.get("petard_int3_in_data").is_none(), "{code}");
+    stop_at(&state, 2).await;
+    followups_exit(&state, bp).await;
+}
+
+// #850, 2: RWX memory and a data page the program made executable are no code for an
+// int3 in a guarded range.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_guards_refuse_int3s_in_rwx_memory_and_data_made_executable() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root, pid, bp) = followups_at_1("debug-guards-850-rwx").await;
+    let rwx = ptr_at(&state, "g_rwx").await;
+    let mx = ptr_at(&state, "g_mx").await;
+    human_guard(&state, "rwx", pid, rwx, 16, "no_agent_write", None).await;
+    human_guard(&state, "mx", pid, mx, 16, "no_agent_write", None).await;
+    let data = refused(&state, "set_breakpoint", json!({ "addr": rwx + 4 })).await;
+    assert_eq!(data["key"], "rwx", "{data}");
+    assert!(
+        data["why"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("writable and executable"),
+        "{data}"
+    );
+    let data = refused(&state, "set_breakpoint", json!({ "addr": mx })).await;
+    assert_eq!(data["key"], "mx", "{data}");
+    assert!(
+        data["why"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no function symbol"),
+        "{data}"
+    );
+    stop_at(&state, 2).await;
+    followups_exit(&state, bp).await;
+}
+
+// #850, 3: a guarded `MAP_PRIVATE` view stays the file's even where the program copied
+// it on write: it can drop its copy (`MADV_DONTNEED`, or unmap and map again) and read the
+// file page again. So a write through the `MAP_SHARED` view is refused for the copied page
+// as for the page only read, saying the guarded range is a private mapping of the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_guards_refuse_writes_through_a_shared_view_of_a_private_guarded_mapping() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root, pid, bp) = followups_at_1("debug-guards-850-cow").await;
+    let s = ptr_at(&state, "g_s").await;
+    let p = ptr_at(&state, "g_p").await;
+    human_guard(&state, "cow", pid, p, 16, "no_agent_write", None).await;
+    human_guard(&state, "read", pid, p + 4096, 16, "no_agent_write", None).await;
+    for (key, at) in [("cow", s + 8), ("read", s + 4096 + 8)] {
+        let data = refused(&state, "write_memory", json!({ "addr": at, "data": "ff" })).await;
+        assert_eq!(data["key"], key, "{data}");
+        let via = data["via"].as_str().unwrap_or_default();
+        assert!(
+            via.contains("same file pages")
+                && via.contains("a private mapping of this file")
+                && via.contains("a write through another view could reach it"),
+            "{data}"
+        );
+        let shared = tool(&state, "read_memory", json!({ "addr": at, "len": 1 })).await;
+        assert_eq!(shared["data_hex"], "00", "{shared}");
+    }
+    // Outside the guarded file offsets the shared view is written.
+    tool(
+        &state,
+        "write_memory",
+        json!({ "addr": s + 64, "data": "ff" }),
+    )
+    .await;
+    stop_at(&state, 2).await;
+    followups_exit(&state, bp).await;
+}
+
+// #850: an int3 allowed in guarded code is not put back by the step-off once the program
+// made the page writable (`mprotect` RWX): the breakpoint is disabled, its original byte
+// stays, and the next stop says so in `breakpoint_disabled`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_guards_do_not_replant_an_int3_in_code_made_writable() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root, pid, bp) = followups_at_1("debug-guards-850-replant").await;
+    let f = addr_of(&state, "guarded_fn").await;
+    human_guard(&state, "fn", pid, f, 32, "no_agent_write", None).await;
+    let fn_bp = tool(&state, "set_breakpoint", json!({ "addr": "guarded_fn" })).await;
+    let rip = |v: &Value| v["regs"]["rip"].as_u64();
+    // While the page is code, the step-off re-plants as usual.
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["breakpoint_id"], fn_bp["id"], "{hit}");
+    let second = stop_at(&state, 2).await;
+    assert!(second.get("breakpoint_disabled").is_none(), "{second}");
+    // Made RWX: one hit, then the step-off leaves the original byte in place, and the
+    // two later calls run without stopping (the next stop is checkpoint 3).
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["breakpoint_id"], fn_bp["id"], "{hit}");
+    assert_eq!(rip(&tool(&state, "get_regs", json!({})).await), Some(f));
+    let third = stop_at(&state, 3).await;
+    let disabled = rows(&third, "breakpoint_disabled");
+    assert_eq!(disabled.len(), 1, "{third}");
+    assert_eq!(disabled[0]["id"], fn_bp["id"], "{third}");
+    let why = disabled[0]["why"].as_str().unwrap_or_default();
+    assert!(why.contains("writable and executable"), "{third}");
+    let byte = raw_target_bytes(pid, f, 1).unwrap();
+    assert_ne!(byte[0], 0xCC, "int3 re-planted at guarded_fn");
+    followups_exit(&state, bp).await;
+}
+
+// #850, 4: 70 of a person's value guards, the last one failing, and 33 of the agent's:
+// every one of the person's is checked, and the agent's left out are named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_guards_check_every_human_guard_and_name_the_skipped() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root, pid, bp) = followups_at_1("debug-guards-850-cap").await;
+    let open = addr_of(&state, "g_open").await;
+    let q = addr_of(&state, "g_q").await;
+    for i in 0..69 {
+        human_guard(
+            &state,
+            &format!("h{i:02}"),
+            pid,
+            q,
+            4,
+            "invariant",
+            Some("1".into()),
+        )
+        .await;
+    }
+    human_guard(&state, "h69", pid, q, 4, "value_eq", Some("1".into())).await;
+    for i in 0..33 {
+        agent_guard(
+            &state,
+            &format!("a{i:02}"),
+            pid,
+            open + 8,
+            4,
+            "invariant",
+            Some("1"),
+        )
+        .await;
+    }
+    let second = stop_at(&state, 2).await;
+    assert_eq!(
+        keys_of(rows(&second, "guard_violations")),
+        ["h69"],
+        "{second}"
+    );
+    assert_eq!(second["guard_checks_skipped"], 1, "{second}");
+    let skipped = second["guard_checks_skipped_keys"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{second}"));
+    assert_eq!(skipped.len(), 1, "{second}");
+    assert!(skipped[0].as_str().unwrap().starts_with('a'), "{second}");
+    followups_exit(&state, bp).await;
+}

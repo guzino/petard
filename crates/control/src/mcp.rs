@@ -2606,17 +2606,23 @@ pub(crate) async fn call_tool_with_meta(
                         project_id.as_deref(),
                     )
                     .map_err(|e| anyhow::anyhow!(e))?;
-                if memory.is_some() {
-                    // Applied again: it binds the target it names now (#845).
-                    app.session.guard_applied(&node_id);
-                }
+                // Applied again: it binds the target it names now (#845); it warns of
+                // Petard int3s already in the data it guards (#850).
+                let warned = memory
+                    .is_some()
+                    .then(|| app.session.guard_applied(&node_id))
+                    .flatten();
                 app.emit_constraints();
-                Ok(json!({
+                let mut out = json!({
                     "ok": true,
                     "node_id": node_id,
                     "edge_id": edge_id,
                     "ir_version": app.session.ir.version,
-                }))
+                });
+                if let Some(Value::Object(w)) = warned {
+                    out.as_object_mut().unwrap().extend(w);
+                }
+                Ok(out)
             }
             "list_memory_guards" => {
                 let target = args.get("target").and_then(|v| v.as_str());
