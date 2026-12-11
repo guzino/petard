@@ -104,11 +104,65 @@ impl DebugSession {
                 Err(e) => why.push(format!("{e:#}")),
             }
         }
+        // A copy-relocated global (`stdout`, `environ` in a PIE, #881): the program's
+        // DWARF only declares it, so no variable is at the program's copy. Its type is the
+        // one library defining it gives its own copy, as gdb does, and the address stays
+        // the program's copy, the one the code reads. Only for the target of an
+        // R_X86_64_COPY relocation, and only when the type is exactly as large as both
+        // copies: a library changed since the program was linked has another layout.
+        let mut copy_note = None;
+        let mut copy_why = None;
+        if let (None, None, Some(_)) = (&graph, a.ty, addr_arg.as_str()) {
+            match resolver.copy_relocation_at(addr) {
+                None => {}
+                Some(Err(why)) => copy_why = Some(why),
+                Some(Ok(c)) => {
+                    let lib = c.lib.rsplit('/').next().unwrap_or(&c.lib).to_string();
+                    let name = &c.name;
+                    let copy = format!(
+                        "{name} is the program's copy (an R_X86_64_COPY relocation) of \
+                         {lib}'s variable"
+                    );
+                    match dwarf_types::graph_for_variable_at(&c.lib, name, Some(c.lib_rel), depth) {
+                        Ok(Some(g)) => {
+                            let size = g.size(g.root);
+                            if size == Some(c.copy_size) && size == Some(c.lib_size) {
+                                copy_note = Some(format!(
+                                    "the type is {}'s definition of {name}; the program's \
+                                     copy (a copy relocation), at 0x{addr:x}, is what is read",
+                                    c.lib
+                                ));
+                                graph = Some((c.lib.clone(), g));
+                            } else {
+                                copy_why = Some(format!(
+                                    "{copy}, but its type there, {}, is {} bytes and the \
+                                     program's copy {} (st_size; {lib}'s symbol is {}): the \
+                                     library loaded is not the one the program was linked \
+                                     against",
+                                    g.name(g.root),
+                                    size.map_or_else(|| "unknown".to_string(), |s| s.to_string()),
+                                    c.copy_size,
+                                    c.lib_size
+                                ));
+                            }
+                        }
+                        Ok(None) => {
+                            copy_why =
+                                Some(format!("{copy}, and {lib}'s DWARF has no variable at it"));
+                        }
+                        Err(e) => {
+                            copy_why = Some(format!("{copy}, whose DWARF is unreadable: {e:#}"))
+                        }
+                    }
+                }
+            }
+        }
         let Some((module, g)) = graph else {
             if a.ty.is_none() {
+                let why = copy_why.map(|w| format!("; {w}")).unwrap_or_default();
                 bail!(
                     "type required: no global variable in the DWARF is at 0x{addr:x}, where {} \
-                     resolved (give type, e.g. \"struct obj\")",
+                     resolved{why} (give type, e.g. \"struct obj\")",
                     addr_arg
                 );
             }
@@ -145,6 +199,9 @@ impl DebugSession {
             "bytes_read": r.bytes_read,
             "module": module,
         });
+        if let Some(note) = copy_note {
+            out["type_from"] = Value::from(note);
+        }
         if r.unreadable {
             out["note"] = Value::from(format!("0x{addr:x} is not readable in the target"));
         }

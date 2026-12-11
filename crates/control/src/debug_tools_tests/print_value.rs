@@ -543,3 +543,288 @@ async fn print_value_picks_a_c_static_by_its_file() {
 
     cont_to_exit(&state).await;
 }
+
+/// #881, 1: `evaluate` takes the `file.c:name` its ambiguity error suggests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evaluate_takes_the_file_qualified_name_it_suggests() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let state = multi_tu_state(
+        "debug-evaluate-file-qualified",
+        "gcc",
+        "dupe",
+        &[("a.c", DUP_A), ("b.c", DUP_B)],
+    )
+    .await;
+    tool(&state, "launch", json!({ "binary": "dupe" })).await;
+    stop_at(&state, json!("main"), false).await;
+
+    let e = refused_text(&state, "evaluate", json!({ "expr": "*(u32)&g_dup" })).await;
+    assert!(e.contains("a file-qualified name like"), "{e}");
+    let a = tool(
+        &state,
+        "evaluate",
+        json!({ "expr": "*(u32)&a.c:g_dup + 1" }),
+    )
+    .await;
+    assert_eq!(a["value"], 43, "{a}");
+    let b = tool(&state, "evaluate", json!({ "expr": "&b.c:g_dup" })).await;
+    let printed = tool(&state, "print_value", json!({ "addr": "b.c:g_dup" })).await;
+    assert_eq!(b["value"], printed["addr"], "{b} {printed}");
+    let e = refused_text(&state, "evaluate", json!({ "expr": "*(u32)&c.c:g_dup" })).await;
+    assert!(e.contains("no source file c.c"), "{e}");
+
+    cont_to_exit(&state).await;
+}
+
+const HELPER_C: &str = r#"extern "C" int helper(void) { return 1; }
+int helper(int x);
+int main() { return helper() + helper(2) == 3 ? 0 : 1; }
+"#;
+
+const HELPER_CPP: &str = r#"int helper(int x) { return x; }
+"#;
+
+/// #881, 2: function names follow the same rule as data. An `extern "C" helper` in one
+/// unit and `helper(int)` in another: a bare `helper` is ambiguous (since #879), and the
+/// signature, the mangled name or a file-qualified name picks one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_c_function_and_a_cpp_overload_of_one_name_are_ambiguous() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let state = multi_tu_state(
+        "debug-symbols-c-and-cpp-helper",
+        "g++",
+        "helpers",
+        &[("main.cpp", HELPER_C), ("other.cpp", HELPER_CPP)],
+    )
+    .await;
+    tool(&state, "launch", json!({ "binary": "helpers" })).await;
+    let e = refused_text(&state, "set_breakpoint", json!({ "addr": "helper" })).await;
+    assert!(
+        e.contains("helper is at 2 addresses") && e.contains("_Z6helperi"),
+        "{e}"
+    );
+    let cpp = tool(&state, "lookup_symbol", json!({ "query": "helper(int)" })).await;
+    let mangled = tool(&state, "lookup_symbol", json!({ "query": "_Z6helperi" })).await;
+    let by_file = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": "other.cpp:helper" }),
+    )
+    .await;
+    assert_eq!(cpp["addr"], mangled["addr"], "{cpp} {mangled}");
+    assert_eq!(cpp["addr"], by_file["addr"], "{cpp} {by_file}");
+    let c = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": "main.cpp:helper" }),
+    )
+    .await;
+    assert_ne!(c["addr"], cpp["addr"], "{c}");
+    tool(&state, "set_breakpoint", json!({ "addr": "helper(int)" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["regs"]["rip"], cpp["addr"], "{regs}");
+    tool(&state, "stop", json!({})).await;
+}
+
+const COPY_RELOC: &str = r#"#include <stdio.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    fprintf(stdout, "%d\n", argc);
+    return optind == 1 ? 0 : 1;
+}
+"#;
+
+/// #881, 3: a copy-relocated libc global in a PIE (`stdout`, `optind`): the program's
+/// DWARF only declares it, so its type comes from libc's definition (libc6-dbg), and the
+/// address stays the program's copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn print_value_types_copy_relocated_globals_from_their_library() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let state = multi_tu_state(
+        "debug-print-value-copy-reloc",
+        "gcc",
+        "copyreloc",
+        &[("copyreloc.c", COPY_RELOC)],
+    )
+    .await;
+    tool(&state, "launch", json!({ "binary": "copyreloc" })).await;
+    stop_at(&state, json!("main"), false).await;
+    let out = tool(&state, "print_value", json!({ "addr": "stdout" })).await;
+    assert_eq!(out["type"], "FILE *", "{out}");
+    has(text(&out["text"]), "<_IO_2_1_stdout_>");
+    has(text(&out["type_from"]), "copy relocation");
+    let looked = tool(&state, "lookup_symbol", json!({ "query": "stdout" })).await;
+    assert_eq!(out["addr"], looked["addr"], "{out} {looked}");
+    assert!(text(&out["module"]).contains("libc"), "{out}");
+    let opt = tool(&state, "print_value", json!({ "addr": "optind" })).await;
+    assert_eq!(
+        (&opt["type"], &opt["text"]),
+        (&json!("int"), &json!("1")),
+        "{opt}"
+    );
+
+    cont_to_exit(&state).await;
+}
+
+const DATA_ONLY: &str = r#"int g_table[4] = {1, 2, 3, 4};
+"#;
+
+const DATA_MAIN: &str = r#"extern int g_table[4];
+int main(void) { return g_table[1] == 2 ? 0 : 1; }
+"#;
+
+/// #881, 4: a source file of data only has no line rows; `data.c:g_table` finds it by its
+/// compilation unit's name, in lookup_symbol, print_value and evaluate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_data_only_file_qualifies_its_globals() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let state = multi_tu_state(
+        "debug-symbols-data-only-file",
+        "gcc",
+        "dataonly",
+        &[("main.c", DATA_MAIN), ("data.c", DATA_ONLY)],
+    )
+    .await;
+    tool(&state, "launch", json!({ "binary": "dataonly" })).await;
+    stop_at(&state, json!("main"), false).await;
+    let bare = tool(&state, "lookup_symbol", json!({ "query": "g_table" })).await;
+    let by_file = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": "data.c:g_table" }),
+    )
+    .await;
+    assert_eq!(by_file["addr"], bare["addr"], "{by_file}");
+    let v = tool(&state, "print_value", json!({ "addr": "data.c:g_table" })).await;
+    assert_eq!(v["text"], "{1, 2, 3, 4}", "{v}");
+    let e = tool(
+        &state,
+        "evaluate",
+        json!({ "expr": "*(u32)&data.c:g_table" }),
+    )
+    .await;
+    assert_eq!(e["value"], 1, "{e}");
+    // main.c has code, but g_table is not its: refused, not taken from data.c.
+    let e = refused_text(&state, "print_value", json!({ "addr": "main.c:g_table" })).await;
+    assert!(e.contains("no symbol `g_table` starts in main.c"), "{e}");
+
+    cont_to_exit(&state).await;
+}
+
+const BORROW_MAIN: &str = r#"#include <stdio.h>
+extern int vgrow[2];
+extern int dupvar;
+extern int g_table[4];
+int shadow_use(void);
+int stopper(void) { return 0; }
+int main(void) {
+    fprintf(stdout, "x\n");
+    stopper();
+    return (vgrow[1] + dupvar + g_table[1] + shadow_use()) & 1;
+}
+"#;
+
+/// The program, its libraries and a data-only unit for the copy-relocation checks
+/// (#881): `vgrow` is copy-relocated from a libv.so that grew from `int[2]` to `int[8]`
+/// after the link; `dupvar` is copy-relocated and defined by liba.so and libb.so;
+/// `daylight` and `timezone` (libc names) are the program's own, from a unit built
+/// without `-g`; `sub/data.c` holds only data and is named relatively in its unit.
+async fn borrow_state(name: &str) -> (Arc<Mutex<AppState>>, std::path::PathBuf) {
+    let base = scratch(name);
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    for (file, src) in [
+        ("main.c", BORROW_MAIN),
+        ("liba.c", "int dupvar = 1;\n"),
+        ("libb.c", "int dupvar = 2;\n"),
+        ("libv1.c", "int vgrow[2] = {1, 2};\n"),
+        ("libv2.c", "int vgrow[8] = {1, 2, 3, 4, 5, 6, 7, 8};\n"),
+        (
+            "shadow.c",
+            "char daylight[3] = {7, 8, 9};\nchar timezone[2] = {1, 2};\n\
+             int shadow_use(void) { return daylight[0] + timezone[0]; }\n",
+        ),
+        ("sub/data.c", "int g_table[4] = {1, 2, 3, 4};\n"),
+    ] {
+        std::fs::write(root.join(file), src).unwrap();
+    }
+    let build = "set -e; \
+        gcc -g -O0 -shared -fPIC -o liba.so liba.c; \
+        gcc -g -O0 -shared -fPIC -o libb.so libb.c; \
+        gcc -g -O0 -shared -fPIC -Wl,-soname,libv.so -o libv.so libv1.c; \
+        gcc -O0 -c shadow.c -o shadow.o; \
+        gcc -g -O0 -Wl,--no-as-needed -o borrow main.c sub/data.c shadow.o -L. -la -lb -lv -Wl,-rpath,'$ORIGIN'; \
+        gcc -g -O0 -shared -fPIC -Wl,-soname,libv.so -o libv.so libv2.c; \
+        readelf -r borrow | grep -q 'R_X86_64_COPY.*vgrow'; \
+        readelf -r borrow | grep -q 'R_X86_64_COPY.*dupvar'";
+    let status = std::process::Command::new("sh")
+        .args(["-c", build])
+        .current_dir(&root)
+        .status()
+        .expect("gcc available (run in the Docker test container)");
+    assert!(status.success(), "borrow fixture build failed");
+    (registered_state(&base, &root).await, root)
+}
+
+/// #881 (fix round): print_value borrows a library's type only for the target of an
+/// R_X86_64_COPY relocation, and only when the type is as large as both copies; two
+/// defining libraries are listed with `lib.so!name`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn print_value_borrows_a_type_only_for_a_matching_copy_relocation() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = borrow_state("debug-print-value-copy-checks").await;
+    tool(&state, "launch", json!({ "binary": "borrow" })).await;
+    stop_at(&state, json!("stopper"), false).await;
+
+    // The program's own globals, without DWARF: no library's type, whatever it names.
+    for name in ["daylight", "timezone"] {
+        let e = refused_text(&state, "print_value", json!({ "addr": name })).await;
+        assert!(e.contains("type required"), "{e}");
+        assert!(e.contains("not the target of an R_X86_64_COPY"), "{e}");
+    }
+    // A real copy whose library changed size: refused, not read 24 bytes past it.
+    let e = refused_text(&state, "print_value", json!({ "addr": "vgrow" })).await;
+    assert!(e.contains("R_X86_64_COPY") && e.contains("32 bytes"), "{e}");
+    assert!(e.contains("program's copy 8"), "{e}");
+    let typed = tool(
+        &state,
+        "print_value",
+        json!({ "addr": "vgrow", "type": "int[2]" }),
+    )
+    .await;
+    assert_eq!(typed["text"], "{1, 2}", "{typed}");
+    // Two definers: both named, with the module!name form.
+    let e = refused_text(&state, "print_value", json!({ "addr": "dupvar" })).await;
+    assert!(
+        e.contains("liba.so!dupvar") && e.contains("libb.so!dupvar"),
+        "{e}"
+    );
+
+    // An absolute path names a unit compiled by its relative name.
+    let abs = root.join("sub/data.c").display().to_string();
+    let by_abs = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": format!("{abs}:g_table") }),
+    )
+    .await;
+    let bare = tool(&state, "lookup_symbol", json!({ "query": "g_table" })).await;
+    assert_eq!(by_abs["addr"], bare["addr"], "{by_abs}");
+    let v = tool(
+        &state,
+        "print_value",
+        json!({ "addr": format!("{abs}:g_table") }),
+    )
+    .await;
+    assert_eq!(v["text"], "{1, 2, 3, 4}", "{v}");
+    let e = tool(
+        &state,
+        "evaluate",
+        json!({ "expr": format!("*(u32)&`{abs}:g_table`") }),
+    )
+    .await;
+    assert_eq!(e["value"], 1, "{e}");
+    tool(&state, "stop", json!({})).await;
+}

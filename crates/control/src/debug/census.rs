@@ -13,16 +13,86 @@
 //! the thread whose TCB holds the futex word (glibc waits on `struct pthread.tid`).
 //! Edges go from a waiter to the owner; cycles are the strongly connected components
 //! with more than one thread, or a thread waiting on itself.
+//!
+//! Many threads usually wait in the same code on the same few objects, so the frame
+//! rules, frame locations and address classes are cached per address for one call, and
+//! the threads' registers are read once (#830: 261 threads took 4 s).
 
 use super::*;
+use crate::symbols::FrameRule;
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 /// Frames unwound per thread to find the user code it waits in (`at`).
 const MAX_FRAMES: usize = 16;
-/// `pthread_mutex_t.__data.__owner` in glibc on x86_64.
-const MUTEX_OWNER_FALLBACK: u64 = 8;
 /// `FUTEX_TID_MASK`: the owner's tid in a PI futex word.
 const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
+/// glibc's `__kind` bits: the type (normal, recursive, errorcheck, adaptive) in the low
+/// two, then robust (16), priority inheritance (32), priority protection (64), process
+/// shared (128) and the elision flags (256, 512).
+const MUTEX_KIND_BITS: u32 = 0x3 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200;
+const MUTEX_KIND_PI: u32 = 0x20;
+const MUTEX_KIND_PSHARED: u32 = 0x80;
+
+/// `pthread_mutex_t.__data`'s `__lock`, `__owner` and `__kind` offsets: from the
+/// program's DWARF when it describes the type, else glibc x86_64's 0, 8 and 16.
+struct MutexLayout {
+    lock: u64,
+    owner: u64,
+    kind: u64,
+    from_dwarf: bool,
+}
+
+impl MutexLayout {
+    fn of(resolver: &Resolver) -> MutexLayout {
+        let members = resolver
+            .main_module_path()
+            .ok()
+            .and_then(|path| {
+                crate::symbols::type_layout_live(&path, "pthread_mutex_t", 1, None).ok()
+            })
+            .map(|(_, _, members)| members)
+            .unwrap_or_default();
+        let at = |name: &str| {
+            members
+                .iter()
+                .find(|m| m.name == name)
+                .and_then(|m| m.offset)
+        };
+        match (
+            at("__data.__lock"),
+            at("__data.__owner"),
+            at("__data.__kind"),
+        ) {
+            (Some(lock), Some(owner), Some(kind)) => MutexLayout {
+                lock,
+                owner,
+                kind,
+                from_dwarf: true,
+            },
+            _ => MutexLayout {
+                lock: 0,
+                owner: 8,
+                kind: 16,
+                from_dwarf: false,
+            },
+        }
+    }
+}
+
+/// Whether the futex word at `uaddr` reads as the `__lock` of a locked non-PI glibc
+/// mutex: the lock word set, and a `__kind` of known bits without priority inheritance
+/// (a PI mutex waits in `FUTEX_LOCK_PI`). The `__kind` read, when there is one.
+fn locked_mutex_kind(
+    read_u32: &dyn Fn(u64) -> Option<u32>,
+    uaddr: u64,
+    layout: &MutexLayout,
+) -> Option<u32> {
+    let base = uaddr.checked_sub(layout.lock)?;
+    let lock = read_u32(base)?;
+    let kind = read_u32(base + layout.kind)?;
+    (lock != 0 && kind & !MUTEX_KIND_BITS == 0 && kind & MUTEX_KIND_PI == 0).then_some(kind)
+}
 
 /// What a futex wait is, by glibc's entry points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,26 +274,26 @@ impl DebugSession {
             .regions_and_resolver()
             .map_err(|e| self.escalate_gone(e))?;
         let shadow = self.breakpoint_shadow();
-        let (owner_offset, owner_offset_from) = match resolver
-            .main_module_path()
-            .ok()
-            .and_then(|path| {
-                crate::symbols::type_layout_live(&path, "pthread_mutex_t", 1, None).ok()
-            })
-            .and_then(|(_, _, members)| {
-                members
-                    .into_iter()
-                    .find(|m| m.name == "__data.__owner")
-                    .and_then(|m| m.offset)
-            }) {
-            Some(off) => (off, "dwarf"),
-            None => (MUTEX_OWNER_FALLBACK, "glibc_x86_64"),
+        let layout = MutexLayout::of(&resolver);
+        let owner_offset = layout.owner;
+        let owner_offset_from = if layout.from_dwarf {
+            "dwarf"
+        } else {
+            "glibc_x86_64"
         };
         let read_u32 = |addr: u64| {
             let mut b = [0u8; 4];
             read_proc_mem(via, addr, &mut b)
                 .ok()
                 .map(|()| u32::from_ne_bytes(b))
+        };
+        // Read once for every futex word classified, not once per word (#830).
+        let threads = self.classify_threads(&resolver).ok();
+        let mut classes: HashMap<u64, Option<memory::classify::AddrClass>> = HashMap::new();
+        let mut walk = Walk {
+            resolver: &resolver,
+            rules: RefCell::new(HashMap::new()),
+            locations: HashMap::new(),
         };
         let mut entries: Vec<Value> = Vec::new();
         let mut edges = BTreeMap::new();
@@ -232,7 +302,7 @@ impl DebugSession {
             let Some(tid) = row["tid"].as_i64().map(|t| t as i32) else {
                 continue;
             };
-            let stack = self.census_stack(tid, &resolver, &shadow);
+            let stack = census_stack(tid, &mut walk, &shadow, frames);
             let sc = &row["syscall"];
             let mut e = serde_json::json!({
                 "tid": tid,
@@ -261,7 +331,13 @@ impl DebugSession {
                 // Only a wait names a primitive and an owner: a thread in FUTEX_WAKE (an
                 // unlock) is not a waiter.
                 let waits = is_futex_wait(op);
-                let class = self.classify_with(uaddr, &regions, &resolver).ok();
+                let class = classes
+                    .entry(uaddr)
+                    .or_insert_with(|| {
+                        let t = threads.as_ref()?;
+                        Some(t.classify(uaddr, &regions, &resolver))
+                    })
+                    .clone();
                 let object = match &class {
                     Some(c) if c.class == "module" => {
                         resolver.label(uaddr).unwrap_or_else(|| c.summary.clone())
@@ -275,19 +351,52 @@ impl DebugSession {
                 let joined = tcb_of
                     .filter(|t| all.contains(t) && sc["futex"]["val"].as_u64() == Some(*t as u64));
                 let pi = op.starts_with("FUTEX_LOCK_PI");
+                // A shared futex (no FUTEX_PRIVATE_FLAG): other processes may wait and own.
+                let shared_futex = !op.contains("PRIVATE");
+                let mutex_kind = (!pi)
+                    .then(|| locked_mutex_kind(&read_u32, uaddr, &layout))
+                    .flatten();
                 let owner_word = if pi {
                     read_u32(uaddr).map(|w| w & FUTEX_TID_MASK)
                 } else {
-                    read_u32(uaddr + owner_offset)
+                    uaddr
+                        .checked_sub(layout.lock)
+                        .and_then(|base| read_u32(base + owner_offset))
                 };
                 let owner = owner_word.map(|w| w as i32).filter(|w| *w > 0);
+                // Without a glibc frame naming it, a word whose owner field names a target
+                // thread is a mutex only when the memory is one: the lock word set and a
+                // valid `__kind` at the offsets the program's DWARF gives (#830). Else
+                // that thread is only an `owner_guess`, never an edge.
+                let from_memory = waits
+                    && named.is_none()
+                    && joined.is_none()
+                    && !pi
+                    && owner.is_some_and(|o| all.contains(&o));
+                let confirmed = from_memory && layout.from_dwarf && mutex_kind.is_some();
                 let kind = match named {
                     _ if !waits => None,
                     Some(k) => Some(k),
                     None if joined.is_some() => Some(Primitive::Join),
-                    None if pi || owner.is_some_and(|o| all.contains(&o)) => Some(Primitive::Mutex),
+                    None if pi || confirmed => Some(Primitive::Mutex),
                     None => None,
                 };
+                if from_memory && !confirmed {
+                    e["owner_guess"] = serde_json::json!(owner);
+                    e["note"] = serde_json::json!(format!(
+                        "the word at +{owner_offset} names thread {}, as a mutex's owner field \
+                         would, but no glibc frame names a mutex and the memory is not \
+                         confirmed as a locked pthread_mutex_t ({}): no owner or edge",
+                        owner.unwrap_or_default(),
+                        if layout.from_dwarf {
+                            "its lock word or __kind does not match"
+                        } else {
+                            "the program's DWARF does not describe pthread_mutex_t"
+                        }
+                    ));
+                }
+                let process_shared = kind == Some(Primitive::Mutex)
+                    && (shared_futex || mutex_kind.is_some_and(|k| k & MUTEX_KIND_PSHARED != 0));
                 e["primitive"] = serde_json::json!(kind.map_or("futex", Primitive::name));
                 e["object_addr"] = serde_json::json!(uaddr);
                 e["object_addr_hex"] = serde_json::json!(format!("0x{uaddr:x}"));
@@ -336,12 +445,30 @@ impl DebugSession {
                         None
                     }
                 };
+                if process_shared {
+                    e["process_shared"] = serde_json::json!(true);
+                }
                 if let Some(owner) = owner_tid {
                     e["owner_tid"] = serde_json::json!(owner);
                     if all.contains(&owner) {
                         edges.insert(tid, owner);
                     } else if kind == Some(Primitive::Mutex) {
-                        e["owner_exited"] = serde_json::json!(true);
+                        // Not proof of an exit (#830): a tid is only looked up among this
+                        // process's threads.
+                        e["owner_not_in_target"] = serde_json::json!(true);
+                        e["note"] = serde_json::json!(if process_shared {
+                            format!(
+                                "owner {owner} is not among the target's threads: a \
+                                 process-shared mutex, so it may be a thread of another \
+                                 process"
+                            )
+                        } else {
+                            format!(
+                                "owner {owner} is not among the target's threads: it may \
+                                 have exited holding the lock (or its tid is now another \
+                                 process's)"
+                            )
+                        });
                     }
                 }
             } else if let Some(fd) = sc["fd"]["fd"].as_i64() {
@@ -388,44 +515,68 @@ impl DebugSession {
         }
         Ok(out)
     }
+}
 
-    /// Unwind `tid` up to `MAX_FRAMES` frames, as `backtrace` does.
-    fn census_stack(&self, tid: i32, resolver: &Resolver, shadow: &BTreeMap<u64, u8>) -> Stack {
-        let mut stack = Stack {
-            symbols: Vec::new(),
-            labels: Vec::new(),
-            at: None,
-        };
-        let Ok(regs) = read_user_regs(Pid::from_raw(tid)) else {
-            return stack;
-        };
-        let t = Pid::from_raw(tid);
-        let read_u64 = |addr: u64| read_u64_unpatched(t, shadow, addr);
-        let (mut pc, mut sp, mut bp) = (regs.rip, regs.rsp, regs.rbp);
-        for depth in 0..MAX_FRAMES {
-            let loc = resolver.locate_frame(pc, depth);
-            let label = loc
-                .as_ref()
-                .map_or_else(|| format!("0x{pc:x}"), |l| l.label());
-            if stack.at.is_none() && loc.as_ref().is_some_and(|l| !libc_module(&l.module)) {
-                stack.at = Some(label.clone());
-            }
-            stack
-                .symbols
-                .push(loc.as_ref().and_then(|l| l.symbol.clone()));
-            stack.labels.push(label);
-            let Ok((ra, new_sp, new_bp, _)) =
-                super::unwind::unwind_step(resolver, &read_u64, depth, pc, sp, bp)
-            else {
-                break;
-            };
-            if ra < 0x1000 || new_sp <= sp {
-                break;
-            }
-            (pc, sp, bp) = (ra, new_sp, new_bp);
+/// One census call's unwinding caches: the `.eh_frame` rule and the location of each
+/// address seen, shared by every thread unwound (they mostly run the same code).
+struct Walk<'r> {
+    resolver: &'r Resolver,
+    rules: RefCell<HashMap<u64, Option<FrameRule>>>,
+    locations: HashMap<(u64, bool), Option<Location>>,
+}
+
+/// Unwind `tid` as `backtrace` does: `frames` frames, and on (up to `MAX_FRAMES`) until
+/// the first frame outside libc (`at`).
+fn census_stack(tid: i32, walk: &mut Walk<'_>, shadow: &BTreeMap<u64, u8>, frames: usize) -> Stack {
+    let mut stack = Stack {
+        symbols: Vec::new(),
+        labels: Vec::new(),
+        at: None,
+    };
+    let Ok(regs) = read_user_regs(Pid::from_raw(tid)) else {
+        return stack;
+    };
+    let t = Pid::from_raw(tid);
+    let read_u64 = |addr: u64| read_u64_unpatched(t, shadow, addr);
+    let resolver = walk.resolver;
+    let (mut pc, mut sp, mut bp) = (regs.rip, regs.rsp, regs.rbp);
+    for depth in 0..MAX_FRAMES {
+        if depth >= frames && stack.at.is_some() {
+            break;
+        }
+        let loc = walk
+            .locations
+            .entry((pc, depth > 0))
+            .or_insert_with(|| resolver.locate_frame(pc, depth))
+            .clone();
+        let label = loc
+            .as_ref()
+            .map_or_else(|| format!("0x{pc:x}"), |l| l.label());
+        if stack.at.is_none() && loc.as_ref().is_some_and(|l| !libc_module(&l.module)) {
+            stack.at = Some(label.clone());
         }
         stack
+            .symbols
+            .push(loc.as_ref().and_then(|l| l.symbol.clone()));
+        stack.labels.push(label);
+        let rules = &walk.rules;
+        let rule_at = |at: u64| {
+            *rules
+                .borrow_mut()
+                .entry(at)
+                .or_insert_with(|| resolver.frame_rule(at))
+        };
+        let Ok((ra, new_sp, new_bp, _)) =
+            super::unwind::unwind_step_with(resolver, &rule_at, &read_u64, depth, pc, sp, bp)
+        else {
+            break;
+        };
+        if ra < 0x1000 || new_sp <= sp {
+            break;
+        }
+        (pc, sp, bp) = (ra, new_sp, new_bp);
     }
+    stack
 }
 
 #[cfg(test)]
