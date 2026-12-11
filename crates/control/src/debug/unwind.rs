@@ -24,9 +24,11 @@ impl DebugSession {
         let shadow = self.breakpoint_shadow();
         let read_u64 = |addr: u64| read_u64_unpatched(via, &shadow, addr);
         let max = max_frames.clamp(1, 256);
+        let exec = self.executable_ranges();
         let (mut walked, ended) = super::unwind_regs::unwind_frames(
             &resolver,
             &read_u64,
+            &|pc| exec.iter().any(|&(s, e)| s <= pc && pc < e),
             &regs,
             max,
             blocked_mask(tid.as_raw()),
@@ -80,6 +82,19 @@ impl DebugSession {
         }))
     }
 
+    /// The target's executable mappings `[start, end)`: a pc outside them ends an unwind
+    /// (#902). Empty (nothing ends it) when the maps cannot be read.
+    pub(super) fn executable_ranges(&mut self) -> Vec<(u64, u64)> {
+        self.maps()
+            .map(|maps| {
+                maps.iter()
+                    .filter(|m| m.perms.as_bytes().get(2) == Some(&b'x'))
+                    .map(|m| (m.start, m.end))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// The return addresses of frames 1..=n of the thread whose registers are `regs`,
     /// with the unwinder `backtrace` uses (#458): what `caller()` compares. Fewer when the
     /// unwind ends first.
@@ -90,15 +105,18 @@ impl DebugSession {
         let read_u64 = |addr: u64| read_u64_unpatched(via, &shadow, addr);
         let reg = |k: &str| regs.get(k).and_then(Value::as_u64).unwrap_or(0);
         let (mut pc, mut sp, mut bp) = (reg("rip"), reg("rsp"), reg("rbp"));
+        let mut compat = runs_32_bit(regs);
         let mut out = Vec::with_capacity(n);
         for depth in 0..n {
-            let Ok((ra, new_sp, new_bp, _)) = unwind_step(&resolver, &read_u64, depth, pc, sp, bp)
+            let Ok((ra, new_sp, new_bp, how)) =
+                unwind_step(&resolver, &read_u64, depth, pc, sp, bp, compat)
             else {
                 break;
             };
             if ra < 0x1000 || new_sp <= sp {
                 break;
             }
+            compat |= how == FAR_CALL;
             out.push(ra);
             (pc, sp, bp) = (ra, new_sp, new_bp);
         }
@@ -162,9 +180,11 @@ impl DebugSession {
             ));
         }
         // Frames 0..=frame with their registers (#436), and one more for this frame's CFA.
+        let exec = self.executable_ranges();
         let (walked, ended) = super::unwind_regs::unwind_frames(
             &resolver,
             &read_u64,
+            &|pc| exec.iter().any(|&(s, e)| s <= pc && pc < e),
             &regs,
             frame + 1,
             blocked_mask(tid.as_raw()),
@@ -445,6 +465,7 @@ pub(super) fn unwind_step(
     pc: u64,
     sp: u64,
     bp: u64,
+    compat: bool,
 ) -> std::result::Result<(u64, u64, u64, &'static str), &'static str> {
     unwind_step_with(
         resolver,
@@ -454,12 +475,130 @@ pub(super) fn unwind_step(
         pc,
         sp,
         bp,
+        compat,
     )
+}
+
+/// The thread runs 32-bit code: its CS is the 32-bit user code segment (#899).
+pub(super) const USER32_CS: u64 = 0x23;
+
+/// Whether the registers (`get_user_regs` JSON) are of a thread running 32-bit code.
+pub(super) fn runs_32_bit(regs: &Value) -> bool {
+    regs.get("cs").and_then(Value::as_u64) == Some(USER32_CS)
+}
+
+/// One stack word at `addr`: 4 bytes in 32-bit code, 8 otherwise (#899). A 4-byte word
+/// in the stack's last 4 bytes is read as the high half of the 8 bytes before it.
+pub(super) fn read_word(
+    read_u64: &dyn Fn(u64) -> Option<u64>,
+    addr: u64,
+    word: u64,
+) -> Option<u64> {
+    if word == 8 {
+        return read_u64(addr);
+    }
+    read_u64(addr)
+        .map(|v| v & 0xffff_ffff)
+        .or_else(|| read_u64(addr.checked_sub(4)?).map(|v| v >> 32))
+}
+
+/// The stack word size of a frame at `pc` unwound without CFI: 4 in an ELF32 module or
+/// when the thread runs 32-bit code (`compat`, CS 0x23: a 64-bit ELF's `.code32` code),
+/// else 8.
+pub(super) fn fallback_word(resolver: &crate::symbols::Resolver, pc: u64, compat: bool) -> u64 {
+    if compat || resolver.is_elf32_at(pc) {
+        4
+    } else {
+        8
+    }
+}
+
+/// How a frame unwound by the frame-pointer chain is marked when that chain cannot be
+/// shown to be its own (#902): its function sets up no frame pointer (no `push %rbp;
+/// mov %rsp,%rbp` / `push %ebp; mov %esp,%ebp` prologue), the pc is before that `mov`, or
+/// no function symbol covers it. rbp is then an outer frame's, so the chain skips
+/// frames: `backtrace` shows it, `step_out` and `force_return` refuse it.
+pub(super) const FP_UNVERIFIED: &str = "frame_pointer (unverified)";
+
+/// How a frame entered by a far call from 32-bit code (`lcall $0x33`) is reached (#902):
+/// its return slot holds EIP and, above it, CS 0x23, read as one 8-byte word.
+pub(super) const FAR_CALL: &str = "far_call";
+
+/// Where the frame pointer of the function covering `lookup` is set: right after its
+/// `push %rbp; mov %rsp,%rbp` (or 32-bit `push %ebp; mov %esp,%ebp`, either `mov`
+/// encoding, after an `endbr64`/`endbr32`). `None`: no symbol covers it, or it has no
+/// such prologue.
+pub(super) fn frame_pointer_set_at(
+    resolver: &crate::symbols::Resolver,
+    read_u64: &dyn Fn(u64) -> Option<u64>,
+    lookup: u64,
+) -> Option<u64> {
+    let (start, _) = resolver.function_bounds(lookup)?;
+    let mut b = [0u8; 40];
+    b[..8].copy_from_slice(&read_u64(start)?.to_le_bytes());
+    for k in 1..5 {
+        let word = read_u64(start + 8 * k as u64).unwrap_or(0);
+        b[8 * k..8 * k + 8].copy_from_slice(&word.to_le_bytes());
+    }
+    let mut i = 0;
+    if b[..3] == [0xf3, 0x0f, 0x1e] && matches!(b[3], 0xfa | 0xfb) {
+        i = 4;
+    } else if let Some((after, _)) = crate::disasm::go_stack_check(&b[..32], start) {
+        // Go: the stack check (`cmp rsp|r12,[r14+0x10]; jbe` to morestack) comes first,
+        // then `push rbp; mov rbp,rsp` (#902).
+        i = (after - start) as usize;
+        if i + 4 > b.len() {
+            return None;
+        }
+    }
+    if b[i] != 0x55 {
+        return None;
+    }
+    i += 1;
+    if b[i..i + 3] == [0x48, 0x89, 0xe5] || b[i..i + 3] == [0x48, 0x8b, 0xec] {
+        i += 3;
+    } else if b[i..i + 2] == [0x89, 0xe5] || b[i..i + 2] == [0x8b, 0xec] {
+        i += 2;
+    } else {
+        return None;
+    }
+    Some(start + i as u64)
+}
+
+/// Whether a frame-pointer unwind of the frame at `lookup` uses its own frame pointer
+/// ([`frame_pointer_set_at`]).
+pub(super) fn frame_pointer_verified(
+    resolver: &crate::symbols::Resolver,
+    read_u64: &dyn Fn(u64) -> Option<u64>,
+    lookup: u64,
+) -> bool {
+    frame_pointer_set_at(resolver, read_u64, lookup).is_some_and(|at| lookup >= at)
+}
+
+/// A return address read as an 8-byte word in 64-bit code that is a far-call slot from
+/// 32-bit code: EIP below CS 0x23 (#902). The 32-bit EIP when it is one: only when the
+/// whole word is not executable and the EIP is, so a near return into code mapped at
+/// 0x23_xxxx_xxxx (a JIT page) stays a near return.
+pub(super) fn far_call_eip(
+    resolver: &crate::symbols::Resolver,
+    ra: u64,
+    word: u64,
+    compat: bool,
+) -> Option<u64> {
+    let eip = ra & 0xffff_ffff;
+    (word == 8
+        && !compat
+        && ra >> 32 == USER32_CS
+        && eip >= 0x1000
+        && resolver.executable(ra) == Some(false)
+        && resolver.executable(eip) == Some(true))
+    .then_some(eip)
 }
 
 /// [`unwind_step`] with the `.eh_frame` rule at an address from `rule_at`: a caller
 /// unwinding many threads through the same code caches it (`thread_census`, #830), as
 /// each lookup scans `.eh_frame`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn unwind_step_with(
     resolver: &crate::symbols::Resolver,
     rule_at: &dyn Fn(u64) -> Option<crate::symbols::FrameRule>,
@@ -468,9 +607,11 @@ pub(super) fn unwind_step_with(
     pc: u64,
     sp: u64,
     bp: u64,
+    compat: bool,
 ) -> std::result::Result<(u64, u64, u64, &'static str), &'static str> {
     // A return address points after the call; look up the call itself.
     let lookup = if depth == 0 { pc } else { pc.saturating_sub(1) };
+    let word = fallback_word(resolver, lookup, compat);
     match rule_at(lookup) {
         Some(rule) => {
             let base = match rule.cfa_reg {
@@ -480,11 +621,15 @@ pub(super) fn unwind_step_with(
             let cfa = base.wrapping_add_signed(rule.cfa_offset);
             // No return-address rule: the outermost frame (e.g. _start).
             let off = rule.ra_offset.ok_or("outermost_frame")?;
-            let ra = read_u64(cfa.wrapping_add_signed(off)).ok_or("unreadable_frame")?;
+            let read = |at: u64| read_word(read_u64, at, rule.word);
+            let ra = read(cfa.wrapping_add_signed(off)).ok_or("unreadable_frame")?;
             let saved_bp = rule
                 .rbp_offset
-                .and_then(|o| read_u64(cfa.wrapping_add_signed(o)))
+                .and_then(|o| read(cfa.wrapping_add_signed(o)))
                 .unwrap_or(bp);
+            if let Some(eip) = far_call_eip(resolver, ra, rule.word, compat) {
+                return Ok((eip, cfa, saved_bp, FAR_CALL));
+            }
             Ok((ra, cfa, saved_bp, "cfi"))
         }
         // Frame 0 still with its entry's frame (no CFI, as in Go): rbp is the caller's, so
@@ -494,12 +639,26 @@ pub(super) fn unwind_step_with(
                 .function_bounds(pc)
                 .is_some_and(|(start, _)| at_entry_frame(read_u64, start, pc)) =>
         {
-            let ra = read_u64(sp).ok_or("unreadable_frame")?;
-            Ok((ra, sp.wrapping_add(8), bp, "entry"))
+            let ra = read_word(read_u64, sp, word).ok_or("unreadable_frame")?;
+            Ok((ra, sp.wrapping_add(word), bp, "entry"))
         }
         None if bp != 0 && bp > sp.saturating_sub(1) => {
-            match (read_u64(bp.wrapping_add(8)), read_u64(bp)) {
-                (Some(ra), Some(saved)) => Ok((ra, bp.wrapping_add(16), saved, "frame_pointer")),
+            match (
+                read_word(read_u64, bp.wrapping_add(word), word),
+                read_word(read_u64, bp, word),
+            ) {
+                (Some(ra), Some(saved)) => {
+                    let cfa = bp.wrapping_add(2 * word);
+                    if let Some(eip) = far_call_eip(resolver, ra, word, compat) {
+                        return Ok((eip, cfa, saved, FAR_CALL));
+                    }
+                    let how = if frame_pointer_verified(resolver, read_u64, lookup) {
+                        "frame_pointer"
+                    } else {
+                        FP_UNVERIFIED
+                    };
+                    Ok((ra, cfa, saved, how))
+                }
                 _ => Err("unreadable_frame"),
             }
         }
