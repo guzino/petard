@@ -819,6 +819,8 @@ impl ReviewStore {
                 .is_some_and(|s| s.state.root == root);
         let session = if existing_same_root {
             let mut s = self.load_session(&project_id)?;
+            // Stages a crashed propose left behind go now (#825).
+            sweep_stale_stages(&s.dir)?;
             s.state.root_id = Some(root_id);
             if s.state.git_head.is_none() {
                 s.state.git_head = git_head.map(str::to_string);
@@ -1869,6 +1871,9 @@ impl ReviewStore {
     /// snapshots, and the working tree stay.
     pub fn delete_last_revision(&mut self) -> ReviewResult<Value> {
         self.require_session()?;
+        // The root is checked before anything is deleted (#825): a missing or replaced
+        // root answers `409` with the revision still in place, not after deleting it.
+        check_root(self.session.as_ref().expect("session").root_base())?;
         let session_dir = self.session.as_ref().expect("session").dir.clone();
         let stored = stored_revision_numbers(&session_dir)?;
         let Some(n) = stored.last().copied() else {
@@ -2404,6 +2409,38 @@ fn rev_dir(session_dir: &Path, n: u32) -> PathBuf {
 
 /// Directory names under `revs/` that hold a `rev.json` (whether or not this build can
 /// parse it), not an in-memory counter.
+/// A stage directory's name, `.rev-<N>.tmp-<pid>` (#825).
+fn is_stage_name(name: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    name.strip_prefix(".rev-")
+        .and_then(|r| r.split_once(".tmp-"))
+        .is_some_and(|(n, pid)| digits(n) && digits(pid))
+}
+
+/// Removes the stage directories a crashed propose left in `revs/` (#825). They are
+/// never revisions, only a small disk leak. A `revs` that is not a directory (a symlink
+/// too) is left alone, and a stage that is a link is removed as the link.
+fn sweep_stale_stages(session_dir: &Path) -> ReviewResult<usize> {
+    let revs = session_dir.join("revs");
+    if !fs::symlink_metadata(&revs).is_ok_and(|m| m.is_dir()) {
+        return Ok(0);
+    }
+    let mut swept = 0;
+    for entry in fs::read_dir(&revs)? {
+        let entry = entry?;
+        if !entry.file_name().to_str().is_some_and(is_stage_name) {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+        swept += 1;
+    }
+    Ok(swept)
+}
+
 fn stored_revision_numbers(session_dir: &Path) -> ReviewResult<Vec<u32>> {
     let revs = session_dir.join("revs");
     if !revs.is_dir() {
@@ -7221,6 +7258,92 @@ mod tests {
             .propose(&IrGraph::new(), &[], &args("fix bound"))
             .unwrap();
         assert_eq!(store.latest_rev(), 1);
+    }
+
+    /// #825 follow-up: stage directories a crashed propose left (`.rev-N.tmp-<pid>`)
+    /// are swept when the session is registered again; revisions and other names stay.
+    #[test]
+    fn registering_again_sweeps_stale_stage_directories() {
+        let env = Env::new("review-825-sweep");
+        env.write("src/a.c", "int a;\n");
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", "int a = 1;\n");
+        store
+            .propose(&IrGraph::new(), &[], &args("fix bound"))
+            .unwrap();
+        let revs = env.review.join("projects/p1/revs");
+        fs::create_dir_all(revs.join(".rev-2.tmp-4242/tree/src")).unwrap();
+        fs::write(revs.join(".rev-2.tmp-4242/tree/src/a.c"), "x").unwrap();
+        fs::write(revs.join(".rev-3.tmp-77"), "x").unwrap();
+        // Not stage names: kept.
+        fs::create_dir_all(revs.join(".rev-x.tmp-1")).unwrap();
+        fs::create_dir_all(revs.join("notes.tmp-1")).unwrap();
+        // A stage that is a link goes as the link; what it points at stays.
+        let outside = env.workspace.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, revs.join(".rev-4.tmp-9")).unwrap();
+        assert!(is_stage_name(".rev-12.tmp-345"));
+        for bad in [
+            ".rev-.tmp-1",
+            ".rev-1.tmp-",
+            ".rev-1.tmp-1x",
+            "rev-1",
+            ".rev-1",
+        ] {
+            assert!(!is_stage_name(bad), "{bad}");
+        }
+
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+        assert_eq!(
+            rev_dir_names(&env),
+            [".rev-x.tmp-1", "notes.tmp-1", "rev-1"],
+            "stages swept"
+        );
+        assert!(outside.join("keep").is_file());
+        assert_eq!(store.latest_rev(), 1);
+    }
+
+    /// #825 follow-up: deleting the last revision with the root gone (or replaced) is
+    /// refused before anything is deleted: the revision and `state.json` stay, and it
+    /// deletes once the root is back.
+    #[test]
+    fn delete_last_revision_checks_the_root_first() {
+        let env = Env::new("review-825-delete-missing-root");
+        env.write("src/a.c", "int a;\n");
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", "int a = 1;\n");
+        store
+            .propose(&IrGraph::new(), &[], &args("fix bound"))
+            .unwrap();
+        let state = env.review.join("projects/p1/state.json");
+        let state_before = fs::read(&state).unwrap();
+        let away = env.workspace.join("p1.away");
+        fs::rename(&env.root, &away).unwrap();
+        let err = store.delete_last_revision().unwrap_err();
+        assert_eq!((err.status, reason(&err)), (409, "root_missing"));
+        assert_eq!(rev_dir_names(&env), ["rev-1"], "not deleted");
+        assert_eq!(fs::read(&state).unwrap(), state_before);
+        assert_eq!(store.latest_rev(), 1);
+        // Replaced by a symlink to another tree: refused too.
+        std::os::unix::fs::symlink(&away, &env.root).unwrap();
+        let err = store.delete_last_revision().unwrap_err();
+        assert_eq!(err.status, 409, "{err:?}");
+        assert_eq!(rev_dir_names(&env), ["rev-1"], "not deleted");
+        fs::remove_file(&env.root).unwrap();
+        fs::rename(&away, &env.root).unwrap();
+        let ok = store.delete_last_revision().unwrap();
+        assert_eq!(ok["deleted_revision"], 1);
+        assert_eq!(store.latest_rev(), 0);
     }
 
     /// #825: a base directory that does not exist is an error, never an empty tree.
