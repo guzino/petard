@@ -1874,8 +1874,8 @@ int main(int argc, char **argv) {
 "#;
 
 /// #901 (B4, B5): signals sent from outside while a thread is held after a timed-out
-/// `first` (`step` or `continue`) over a restarted `ppoll`, with a breakpoint (`kind`)
-/// on its `syscall`, then `then`. Every signal stop a native run shows (`want`) is
+/// `first` (`step` or `continue`) over a restarted `ppoll`, with a breakpoint (`kinds`:
+/// software, hardware, or both on the same instruction) on its `syscall`, then `then`. Every signal stop a native run shows (`want`) is
 /// reported, a SIGSTOP included, the restart is no second hit, and the call runs out
 /// its timeout (exit 100). `cont_after`: SIGCONT is sent once `then` returned.
 async fn outside_signals_while_held(
@@ -1884,11 +1884,13 @@ async fn outside_signals_while_held(
     want: &[&str],
     cont_after: bool,
 ) {
-    for kind in ["software", "hardware"] {
+    // One session for every case, reset between them, as a user would.
+    let (state, _root) =
+        pthread_state("debug-held-sig-901", "restartsig", RESTART_SIGNAL_FIXTURE).await;
+    let both: &[&str] = &["software", "hardware"];
+    for kinds in [&["software"][..], &["hardware"], both] {
         for (first, then) in [("step", "step"), ("continue", "step"), ("step", "continue")] {
-            let ctx = format!("{sigs:?}/{mode}/{kind}/{first}->{then}");
-            let (state, _root) =
-                pthread_state("debug-held-sig-901", "restartsig", RESTART_SIGNAL_FIXTURE).await;
+            let ctx = format!("{sigs:?}/{mode}/{kinds:?}/{first}->{then}");
             let launched = tool(
                 &state,
                 "launch",
@@ -1896,18 +1898,18 @@ async fn outside_signals_while_held(
             )
             .await;
             let pid = launched["pid"].as_i64().unwrap() as i32;
-            let bp = tool(
-                &state,
-                "set_breakpoint",
-                json!({ "addr": "restart_sys_insn", "kind": kind }),
-            )
-            .await;
-            let id = bp["id"].as_u64().unwrap();
+            let mut ids = vec![];
+            for kind in kinds {
+                let bp = tool(
+                    &state,
+                    "set_breakpoint",
+                    json!({ "addr": "restart_sys_insn", "kind": kind }),
+                )
+                .await;
+                ids.push(bp["id"].as_u64().unwrap_or_else(|| panic!("{ctx}: {bp}")));
+            }
             let stop = cont(&state).await;
-            assert_eq!(
-                stop["stop_reason"]["breakpoint_id"], bp["id"],
-                "{ctx}: {stop}"
-            );
+            assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{ctx}: {stop}");
             let stop = tool(&state, first, json!({ "timeout_ms": 300 })).await;
             assert_eq!(stop["stop_reason"]["kind"], "timeout", "{ctx}: {stop}");
             for &sig in sigs {
@@ -1952,15 +1954,20 @@ async fn outside_signals_while_held(
                 !reasons.iter().any(|r| r == "breakpoint"),
                 "{ctx}: no second hit: {reasons:?}"
             );
-            assert_eq!(
-                state.lock().await.session.hit_count(id),
-                Some(1),
-                "{ctx}: {reasons:?}"
-            );
+            for &id in &ids {
+                assert_eq!(
+                    state.lock().await.session.hit_count(id),
+                    Some(1),
+                    "{ctx}: breakpoint {id}: {reasons:?}"
+                );
+            }
             let last = stops.last().unwrap();
             assert_eq!(last["stop_reason"]["kind"], "exiting", "{ctx}: {reasons:?}");
             assert_eq!(last["stop_reason"]["exit_code"], 100, "{ctx}: {reasons:?}");
             tool(&state, "reset", json!({})).await;
+            for id in ids {
+                tool(&state, "remove_breakpoint", json!({ "id": id })).await;
+            }
         }
     }
 }
