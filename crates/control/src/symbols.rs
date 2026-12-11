@@ -5637,17 +5637,6 @@ int main(int argc, char **) {
         panic!("indexes kept being evicted");
     }
 
-    /// Waits until `path` was last changed long enough ago for its DWARF to be cached.
-    fn wait_settled(path: &Path) {
-        for _ in 0..400 {
-            if settled(&fs::metadata(path).unwrap(), SystemTime::now()) {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        panic!("{} never settled", path.display());
-    }
-
     /// A file changed less than a clock tick before it is read, or stamped in the future,
     /// is not cached: a write in the same tick would keep its mtime and ctime (#629).
     #[test]
@@ -7979,7 +7968,7 @@ int other() { return b2.t + o2.n.c[0] + n2.v + (int)an2.m.a + (int)m2.size(); }
             for head in ["S", "K", "Outer", "Node"] {
                 let walked = named_type_visits(&dwarf, head);
                 let indexed = {
-                    let _open = OpenDwarf::enter(&dwarf, Some(&id));
+                    let _open = OpenDwarf::enter(&dwarf, Some(&id), None);
                     named_type_visits(&dwarf, head)
                 };
                 assert_eq!(walked, indexed, "{ctx}: {head}");
@@ -7988,7 +7977,7 @@ int other() { return b2.t + o2.n.c[0] + n2.v + (int)an2.m.a + (int)m2.size(); }
                 ["S", "::S", "Outer::Node", "::Node", "Node", "K"]
                     .iter()
                     .map(|asked| {
-                        let _open = OpenDwarf::enter(&dwarf, known.then_some(&id));
+                        let _open = OpenDwarf::enter(&dwarf, known.then_some(&id), None);
                         match find_type_layout(&dwarf, asked, 0, None) {
                             Ok(Some(Ok((name, size, members)))) => {
                                 format!("{asked}: {name} {size:?} {}", members.len())
