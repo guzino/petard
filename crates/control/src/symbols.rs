@@ -10531,7 +10531,7 @@ pub(crate) static TEST_SLOW_INDEX: Mutex<Option<(String, std::time::Duration)>> 
 pub(crate) static TEST_INDEX_BUILT_ON: Mutex<Vec<(String, Option<String>)>> =
     Mutex::new(Vec::new());
 
-/// Files whose path ends so have an unsettled [`TypeNameIndex`] that takes this much
+/// Files whose path holds this have an unsettled [`TypeNameIndex`] that takes this much
 /// longer to build (#913): a build slower than [`UNSETTLED_INDEX_TTL`].
 #[cfg(test)]
 pub(crate) static TEST_SLOW_UNSETTLED_INDEX: Mutex<Option<(String, std::time::Duration)>> =
@@ -10541,7 +10541,7 @@ pub(crate) static TEST_SLOW_UNSETTLED_INDEX: Mutex<Option<(String, std::time::Du
 fn test_slow_unsettled_build(path: &str) {
     let delay = lock(&TEST_SLOW_UNSETTLED_INDEX)
         .as_ref()
-        .filter(|(suffix, _)| path.ends_with(suffix.as_str()))
+        .filter(|(part, _)| path.contains(part.as_str()))
         .map(|(_, d)| *d);
     if let Some(d) = delay {
         std::thread::sleep(d);
