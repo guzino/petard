@@ -19,6 +19,8 @@ anyhow = "1"
 clap = { version = "=4.5.37", features = ["derive"] }
 # Itanium C++ symbol names (`_ZN2ns6Widget4pokeEi` -> `ns::Widget::poke(int)`).
 cpp_demangle = "=0.6.0"
+# CRC32 of a `.gnu_debuglink` debug file (#433); already in the lock file through flate2.
+crc32fast = "=1.5.6"
 # Compressed DWARF (zlib, zstd) is decompressed here, not by `object`, to grow buffers only
 # as real output arrives and to check stream end, checksums and the claimed size. Both are
 # already pulled in by `object`'s `compression` feature (which also finds `.zdebug_*`).

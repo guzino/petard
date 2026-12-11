@@ -628,6 +628,7 @@ fn base_text(b: &[u8], enc: Enc, name: &str) -> String {
             ),
             8 => float_text(f64::from_bits(raw), 17, raw & 0xf_ffff_ffff_ffff),
             10 | 12 | 16 if name.contains("long double") => x87_text(b),
+            16 if name.contains("128") && !name.contains("Decimal") => binary128_text(b, name),
             _ => format!("<{}-byte float 0x{}>", n, hex_be(b)),
         },
         Enc::Signed if n == 16 => i128::from_le_bytes(b.try_into().unwrap_or([0; 16])).to_string(),
@@ -729,6 +730,44 @@ fn x87_text(b: &[u8]) -> String {
             hex_be(&b[..10])
         )
     }
+}
+
+/// An IEEE binary128 (`_Float128`, `__float128`, #852): exact when it fits a `double`, then
+/// with the 36 significant digits that read back the same binary128; else approximately,
+/// marked as such with its bytes.
+fn binary128_text(b: &[u8], name: &str) -> String {
+    let lo = le(&b[..8]);
+    let hi = le(&b[8..16]);
+    let negative = hi >> 63 != 0;
+    let exp = ((hi >> 48) & 0x7fff) as i32;
+    // The 112-bit fraction: 48 bits in `hi`, 64 in `lo`.
+    let frac_hi = hi & 0xffff_ffff_ffff;
+    let sign = if negative { "-" } else { "" };
+    if exp == 0x7fff {
+        let fraction = (u128::from(frac_hi) << 64) | u128::from(lo);
+        return match fraction {
+            0 => format!("{sign}inf"),
+            _ => format!("{sign}nan(0x{fraction:x})"),
+        };
+    }
+    if exp == 0 && frac_hi == 0 && lo == 0 {
+        return format!("{sign}0");
+    }
+    let unbiased = exp - 16383;
+    // The top 52 fraction bits, as a double keeps them.
+    let frac52 = (frac_hi << 4) | (lo >> 60);
+    let fits = exp != 0 && lo & ((1 << 60) - 1) == 0 && (-1022..=1023).contains(&unbiased);
+    if fits {
+        let bits = (u64::from(negative) << 63) | (((unbiased + 1023) as u64) << 52) | frac52;
+        return float_text(f64::from_bits(bits), 36, 0);
+    }
+    // 1.fraction (0.fraction when subnormal) times 2^unbiased, rounded to a double.
+    let lead = if exp == 0 { 0.0 } else { 1.0 };
+    let unbiased = if exp == 0 { -16382 } else { unbiased };
+    let m = lead + frac_hi as f64 / 2f64.powi(48) + lo as f64 / 2f64.powi(112);
+    let v = m * 2f64.powi(unbiased.clamp(-1100, 1100));
+    let v = if negative { -v } else { v };
+    format!("~{} <{name} 0x{}>", float_text(v, 17, 0), hex_be(&b[..16]))
 }
 
 fn hex_be(b: &[u8]) -> String {
@@ -1127,9 +1166,41 @@ mod tests {
             base_text(&u, Enc::Unsigned, "unsigned __int128"),
             "340282366920938463463374607431768211455"
         );
-        // _Float128 is not decoded: its bytes are shown, not a wrong number.
+        // _Float128 (#852): exact when a double holds it, else approximate with its
+        // bytes; inf and nan as gdb names them.
+        let f128 = |hi: u64, lo: u64| {
+            let mut b = lo.to_le_bytes().to_vec();
+            b.extend_from_slice(&hi.to_le_bytes());
+            base_text(&b, Enc::Float, "_Float128")
+        };
+        assert_eq!(f128(0, 0), "0");
+        assert_eq!(f128(1 << 63, 0), "-0");
+        assert_eq!(f128(0x3fff_8000_0000_0000, 0), "1.5");
+        assert_eq!(f128(0xbfff_8000_0000_0000, 0), "-1.5");
+        assert_eq!(f128(0x4009_0000_0000_0000, 0), "1024");
+        assert_eq!(f128(0x3ffd_0000_0000_0000, 0), "0.25");
+        // The double nearest 0.1, widened: its exact value, to 36 digits.
         assert_eq!(
-            base_text(&[0; 16], Enc::Float, "_Float128"),
+            f128(0x3ffb_9999_9999_9999, 0xa000_0000_0000_0000),
+            "0.100000000000000005551115123125782702"
+        );
+        // 0.1 as binary128 itself: more than a double holds.
+        assert_eq!(
+            f128(0x3ffb_9999_9999_9999, 0x9999_9999_9999_999a),
+            "~0.10000000000000001 <_Float128 0x3ffb999999999999999999999999999a>"
+        );
+        assert_eq!(f128(0x7fff_0000_0000_0000, 0), "inf");
+        assert_eq!(f128(0xffff_0000_0000_0000, 0), "-inf");
+        assert_eq!(
+            f128(0x7fff_8000_0000_0000, 0),
+            "nan(0x8000000000000000000000000000)"
+        );
+        assert_eq!(f128(0x7fff_0000_0000_0000, 1), "nan(0x1)");
+        // Beyond a double's range.
+        assert!(f128(0x7ffe_0000_0000_0000, 0).starts_with("~inf <_Float128 "));
+        // A 16-byte float of another name is still shown as bytes: only binary128 is.
+        assert_eq!(
+            base_text(&[0; 16], Enc::Float, "_Decimal128"),
             "<16-byte float 0x00000000000000000000000000000000>"
         );
     }

@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CHANGE_LOG_CAP: usize = 512;
@@ -563,16 +563,21 @@ impl IrGraph {
         }
     }
 
-    /// Drop session-scoped runtime nodes (keep historical Process/Module).
+    /// Drop session-scoped runtime nodes (keep historical Process/Module). A kept
+    /// breakpoint spec's node (`breakpoint:spec:...`, #438) stays: the next launch plants
+    /// it again, and evidence from every run points at it.
     pub fn clear_session_runtime(&mut self) {
         self.active_process_id = None;
-        for prefix in [
-            "breakpoint:",
-            "memory_region:",
-            "address_range:",
-            "patch:",
-            "thread:",
-        ] {
+        let runtime_bps: Vec<NodeId> = self
+            .nodes
+            .keys()
+            .filter(|k| k.starts_with("breakpoint:") && !k.starts_with(SPEC_BREAKPOINT_PREFIX))
+            .cloned()
+            .collect();
+        for id in runtime_bps {
+            self.remove_node_silent(&id);
+        }
+        for prefix in ["memory_region:", "address_range:", "patch:", "thread:"] {
             self.remove_nodes_with_prefix_silent(prefix);
         }
         self.touch();
@@ -672,23 +677,49 @@ impl IrGraph {
             .collect()
     }
 
+    /// `sync_breakpoints_with_specs` without kept specs (tests).
+    #[cfg(test)]
     pub fn sync_breakpoints(
         &mut self,
         bps: impl Iterator<Item = (u64, u64, bool, u64, String, Option<u8>)>,
         process_id: Option<&str>,
     ) {
+        self.sync_breakpoints_with_specs(bps, &BTreeMap::new(), &BTreeSet::new(), process_id);
+    }
+
+    /// `sync_breakpoints` where some breakpoints are kept specs (#438), by runtime id:
+    /// their node is keyed by the spec, not the address, so every run of the spec shares
+    /// it. `kept` are the keys of every kept spec: their nodes stay while not planted.
+    pub fn sync_breakpoints_with_specs(
+        &mut self,
+        bps: impl Iterator<Item = (u64, u64, bool, u64, String, Option<u8>)>,
+        specs: &BTreeMap<u64, BreakpointSpecNode>,
+        kept: &BTreeSet<String>,
+        process_id: Option<&str>,
+    ) {
         // Incremental: drop only stale breakpoint nodes, upsert current set.
         let mut keep = BTreeMap::<String, ()>::new();
+        for key in kept {
+            keep.insert(Self::stable_id(NodeKind::Breakpoint, key), ());
+        }
         let entries: Vec<_> = bps.collect();
         let mut by_addr = BTreeMap::<u64, Vec<u64>>::new();
         for (id, addr, ..) in &entries {
             by_addr.entry(*addr).or_default().push(*id);
         }
         for (id, addr, enabled, hit_count, kind, hw_slot) in &entries {
-            let key = Self::breakpoint_key(*id, *addr);
+            let spec = specs.get(id);
+            let key = spec.map_or_else(|| Self::breakpoint_key(*id, *addr), |s| s.key.clone());
             let node_id = Self::stable_id(NodeKind::Breakpoint, &key);
             keep.insert(node_id.clone(), ());
             let mut props = BTreeMap::new();
+            if let Some(s) = spec {
+                props.insert("spec".into(), json!(s.spec));
+                props.insert("binary".into(), json!(s.binary));
+                props.insert("project_id".into(), json!(s.project));
+                props.insert("runs".into(), json!(s.runs));
+                props.insert("hits_total".into(), json!(s.hits_total));
+            }
             props.insert("runtime_id".into(), json!(*id));
             props.insert("addr".into(), json!(*addr));
             props.insert("addr_hex".into(), json!(format!("0x{addr:x}")));
@@ -2164,6 +2195,23 @@ pub(crate) fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Node id prefix of a kept breakpoint spec (#438): it outlives its runs.
+pub const SPEC_BREAKPOINT_PREFIX: &str = "breakpoint:spec:";
+
+/// The node of a kept breakpoint spec (#438): one per spec across runs.
+pub struct BreakpointSpecNode {
+    /// `spec:<project>:<binary>:<spec>`.
+    pub key: String,
+    pub spec: String,
+    pub binary: String,
+    /// The project it is kept for.
+    pub project: Option<String>,
+    /// Launches it was planted in.
+    pub runs: u64,
+    /// Hits over every run.
+    pub hits_total: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3048,5 +3096,64 @@ mod tests {
         assert_eq!(g.nodes[&b].props["project_id"], "proj-b");
         assert_eq!(g.nodes[&a].props["text"], "Guard NULL in A");
         assert_eq!(g.nodes[&b].props["text"], "Guard NULL in B");
+    }
+    /// #438: a kept spec's node is keyed by the spec, so two runs (two runtime ids at
+    /// two addresses) share it; a session clear keeps it while the spec is kept, and a
+    /// sync without the spec drops it.
+    #[test]
+    fn a_kept_spec_keeps_one_breakpoint_node_across_runs() {
+        let mut g = IrGraph::new();
+        let pid = g.set_process(7, "/p/plan", &[], "stopped", "launch");
+        let key = "spec:p1:/p/plan:plan.c:5".to_string();
+        let spec = |runs: u64| BreakpointSpecNode {
+            key: key.clone(),
+            spec: "plan.c:5".into(),
+            binary: "/p/plan".into(),
+            project: Some("p1".into()),
+            runs,
+            hits_total: 4 * runs,
+        };
+        let kept = BTreeSet::from([key.clone()]);
+        let row = |id: u64, addr: u64| -> BpRow { (id, addr, true, 4, "software".into(), None) };
+        g.sync_breakpoints_with_specs(
+            std::iter::once(row(1, 0x5555_0000_1139)),
+            &BTreeMap::from([(1, spec(1))]),
+            &kept,
+            Some(&pid),
+        );
+        g.clear_session_runtime();
+        let node_id = IrGraph::stable_id(NodeKind::Breakpoint, &key);
+        assert!(node_id.starts_with(SPEC_BREAKPOINT_PREFIX), "{node_id}");
+        assert!(
+            g.nodes.contains_key(&node_id),
+            "a clear keeps the spec's node"
+        );
+        g.sync_breakpoints_with_specs(
+            std::iter::once(row(1, 0x7777_0000_1139)),
+            &BTreeMap::from([(1, spec(2))]),
+            &kept,
+            Some(&pid),
+        );
+        let nodes = bp_nodes(&g);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].id, node_id);
+        assert_eq!(nodes[0].props["runs"], 2);
+        assert_eq!(nodes[0].props["hits_total"], 8);
+        assert_eq!(nodes[0].props["project_id"], "p1");
+        assert_eq!(nodes[0].props["addr_hex"], "0x777700001139");
+        assert_eq!(nodes[0].provenance.author, "agent", "never human evidence");
+        // A plain runtime node next to it is dropped by a clear, as before.
+        g.sync_breakpoints_with_specs(
+            [row(1, 0x7777_0000_1139), row(2, 0x7777_0000_2000)].into_iter(),
+            &BTreeMap::from([(1, spec(2))]),
+            &kept,
+            Some(&pid),
+        );
+        assert_eq!(bp_nodes(&g).len(), 2);
+        g.clear_session_runtime();
+        assert_eq!(bp_nodes(&g).len(), 1);
+        // The spec dropped: its node goes at the next sync.
+        g.sync_breakpoints_with_specs(std::iter::empty(), &BTreeMap::new(), &BTreeSet::new(), None);
+        assert!(bp_nodes(&g).is_empty());
     }
 }

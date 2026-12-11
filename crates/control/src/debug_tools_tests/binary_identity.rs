@@ -248,10 +248,11 @@ async fn binary_identity_on_modules_and_stale_evidence_after_rebuild() {
     gcc(&build, "ident", &["-DVARIANT=1"]);
     let build_b = readelf_build_id(&bin).unwrap();
     assert_ne!(build_a, build_b);
+    // A fresh breakpoint table: the specs kept by the run before (#438) are not this test's.
     let relaunched = tool(
         &state,
         "launch",
-        json!({ "binary": bin, "stop_at_exit": "never" }),
+        json!({ "binary": bin, "stop_at_exit": "never", "breakpoints": "none" }),
     )
     .await;
     let change = &relaunched["binary_changed"];
@@ -455,10 +456,11 @@ async fn a_rebuild_never_clears_a_failing_test() {
     let build_a = readelf_build_id(&bin).unwrap();
     gcc(&build, "ident", &["-DVARIANT=1", "-O1"]);
     assert_ne!(readelf_build_id(&bin).unwrap(), build_a);
+    // A fresh breakpoint table: the specs kept by the run before (#438) are not this test's.
     let relaunched = tool(
         &state,
         "launch",
-        json!({ "binary": bin, "stop_at_exit": "never" }),
+        json!({ "binary": bin, "stop_at_exit": "never", "breakpoints": "none" }),
     )
     .await;
     assert_eq!(relaunched["binary_changed"]["stale_evidence"], 1);

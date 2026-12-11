@@ -325,6 +325,37 @@ All three take `timeout_ms` (as `continue`, default 30000) and `signal`, and ret
 { "addr": "set_state", "action": "log", "capture": ["rdi", "*(u64)(rdi+8)", "*(u32)(rsi+16)"] }
 ```
 
+### Kept specs: launch {breakpoints} / list_breakpoints (#438)
+
+A breakpoint or watchpoint is also kept as a spec when `addr` names something that the next run can look up again: `symbol`, `symbol+off`, `module!symbol` or `file:line`. The same holds for a syscall catchpoint, which names calls, not addresses. This saves redoing every `set_breakpoint` (with its condition and action) on each rerun of a hard-to-reproduce bug, where ASLR moves the PIE and library bases.
+
+- **What is kept.** The spec, kind, `len`, `condition` (normalized), `action`, `capture` and `force`, per project and per binary (its canonical path).
+  - The result of `set_breakpoint` and `catch_syscall` says `spec`, `portable: true` and `plan_id`, a string `"plan:N"` that is never a runtime id (#865).
+  - Setting the same spec again in the same project and binary (same kind, `len`, condition, action, capture and `force`) is the same entry, so setting it each run keeps one entry and one IR node; `runs` counts each target it is planted in once. A changed condition, action, capture or kind is a different spec and adds an entry: drop the old one by its `plan_id`.
+  - Not kept, and reported `portable: false` with a `portable_note`: a numeric address or register expression (it names nothing in the next run), a breakpoint scoped to `threads`, or a catchpoint scoped to a `tid` (those threads end with the target).
+- **How long.** Specs live in petard-control's memory for the session, not across a restart. A target's exit, `detach` and `reset` keep them. `remove_breakpoint` drops the spec too (`spec_dropped`).
+  - `remove_breakpoint {plan_id: "plan:N"}` drops a kept spec by its own id, also one that is not planted (an `unresolved` spec has no runtime id), with the active target's breakpoints planted from it: `{plan_id, spec_dropped, removed: [ids]}`. An `id` given as `"plan:N"` is taken the same way; a number is always a runtime id.
+  - Specs are per project: a project never claims (below) or drops another project's spec. Removing a breakpoint planted from another project's spec keeps the spec and says `spec_kept`; `plan_id` of another project's spec is an error.
+- **Relaunch.** `launch` (with `breakpoints: "keep"`, the default) plants the kept specs of the binary, oldest first.
+  - Each spec goes through `set_breakpoint`'s or `catch_syscall`'s own path, so its checks apply again: placement, instruction boundaries, the Go stack check, condition compilation, and memory guards.
+  - The result lists each under `breakpoints: [{plan_id, spec, kind, condition, action, status, id, addr_hex, location, runs, hits_total, error}]`. `status` is one of:
+    - `planted`;
+    - `unresolved`: the spec does not resolve now. A shared library is not mapped yet at the exec stop, so `libc.so.6!getpid` is unresolved there; pending breakpoints are #447.
+    - `refused`: a memory guard refused the `int3` (#845);
+    - `failed`: any other error, such as no free debug-register slot.
+  - A row has `binary_changed: true` (and a `binary_note`) when the binary's size or mtime changed since the spec was last planted: it was rebuilt, and the spec resolves in the new build, maybe somewhere else.
+  - `breakpoints: "none"` plants nothing and keeps the specs for the next launch.
+  - Setting a breakpoint again after the relaunch, exactly as it was kept (same spec, kind, `len`, condition, action, capture and `force`, not scoped), returns the breakpoint the launch planted, with `replanted_by_launch: true`, instead of planting a second one at the same site. This happens once per planted spec; a further identical `set_breakpoint` plants a new breakpoint as before. The same holds for `catch_syscall`. So an agent that redoes its `set_breakpoint` calls after each launch gets each breakpoint once.
+- **list_breakpoints.** It lists:
+  - the active target's breakpoints, with `spec`, `portable`, `plan_id`, `runs`, `hits_total`, `condition`, `action`, `capture`, `threads`, `enabled` and `hit_count`;
+  - its `syscall_catches`;
+  - `plan_only`: the kept specs of its binary that are not planted in it. Without a target, every kept spec of the project is listed there.
+- **IR.** A kept spec's breakpoint node is keyed by the spec (`breakpoint:spec:<project>:<binary>:<spec>`), not the address. Every run of the spec shares that node, so evidence from run 1 and run 7 points at the same node.
+  - Its `addr` and `addr_hex` are updated each run.
+  - `runs` counts the launches it was planted in, and `hits_total` the hits over all of them, summed over every live target of the binary. `project_id` names the project it is kept for.
+  - `reset` and the end of the target keep the node; `remove_breakpoint` drops it.
+  - It carries agent provenance, as every breakpoint node does.
+
 ## catch_syscall
 
 Stops (or logs) when the target makes chosen system calls, however it makes them: through a libc wrapper, a raw `syscall` instruction, a static or stripped binary, Go's own stubs, or `int 0x80` (#480). A breakpoint on a libc wrapper misses all but the first.
@@ -639,13 +670,13 @@ Values beyond a scalar render with `print_value`'s renderer at a compact budget 
 { "type": "struct obj", "addr_hex": "0x55d0c0de4060", "size": 264, "text": "{len = 3, next = 0x55d0c0de4010 <n1> -> {key = 3, next = 0x55d0c0de4020 <n2>}, name = \"GET\", '\\000' <repeats 12 times>, s = 0x55d0c0de2008 \"hello\\tworld\", color = BLUE, flags = (FLAG_A | FLAG_B), arr = {0, 1, 2, 3, 9 <repeats 26 times>, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39}, in = {x = 1, y = 2}, bits = {a = 5, b = -2, c = 1}, pun = {i = 1069547520, f = 1.5}, anon_x = 42, fn = 0x55d0c0de1189 <handler>, self = 0x55d0c0de4060 <g_obj> <cycle>, bad = 0x10 <unreadable>, raw = \"\\001\\002\\377\"}", "truncated": true, "truncated_by": ["depth"], "bytes_read": 296, "module": "/workspace/projects/p1/pv" }
 ```
 
-Reads a typed value at an address and renders it as gdb would print it, within a budget; it reads target memory only. `addr` takes every address form, plus `&symbol`. `type` is a C spelling looked up in the DWARF of the module holding the address, then the main module: a `struct` / `union` / `enum` tag, a typedef or base type, followed by `*`s and then `[N]` bounds (`struct node *[4]` is an array of four pointers; `int[2][3]` is two `int[3]`). Base types match in gcc's and clang's spellings and a C programmer's alike (`unsigned long` is `long unsigned int`), and a C++ name may be scoped (`ns::Derived`). Without `type`, `addr` must name a global, static or namespace-scope variable (`g_obj`, `ns::table`), whose DWARF type is used. A name that several scoped types answer to (`Derived` for `a::Derived` and `b::Derived`) is refused, listing them; so is one defined with different sizes in several units. Lookups go through the binary's name index, built on the first lookup and kept while the file is unchanged (the one `type_layout` uses), so a later call costs one read of the file, not a walk of every DIE.
+Reads a typed value at an address and renders it as gdb would print it, within a budget; it reads target memory only. `addr` takes every address form, plus `&symbol`. `type` is a C spelling looked up in the DWARF of the module holding the address, then the main module: a `struct` / `union` / `enum` tag, a typedef or base type, followed by `*`s and then `[N]` bounds (`struct node *[4]` is an array of four pointers; `int[2][3]` is two `int[3]`). Base types match in gcc's and clang's spellings and a C programmer's alike (`unsigned long` is `long unsigned int`), and a C++ name may be scoped (`ns::Derived`). Without `type`, `addr` must name a global, static or namespace-scope variable (`g_obj`, `ns::table`), whose DWARF type is used; a C++ global whose symbol GCC tags `[abi:cxx11]` (a `std::string` or `std::map`) answers to its source name (`g_str`). A name that several scoped types answer to (`Derived` for `a::Derived` and `b::Derived`) is refused, listing them; so is one defined with different sizes in several units. Lookups go through the binary's name index, built on the first lookup and kept while the file is unchanged (the one `type_layout` uses), so a later call costs one read of the file, not a walk of every DIE. That first build (seconds on a binary of hundreds of MB) runs on a worker thread with the session unlocked: other tool calls go on meanwhile, and only the `print_value` or `type_layout` call that needs it waits.
 
 - **Structs and unions** show every member, nested to `depth` (default 2; each struct level and each pointer followed to a non-struct uses one level). A union shows all of its members, each read from the same bytes: which one is meant is not known. Anonymous struct and union members inline their fields; bitfields read their own bits (sign-extended for a signed type, by name for an enum); a C++ base class reads `<Base> = {...}` and is part of its class, so it uses no `depth` level (`std::vector`'s `_Vector_base` chain reads at the default depth). A struct whose end lies on an unmapped page reads its readable members and `<unreadable>` for the rest.
 - **Arrays** show up to `max_elems` (default 16) elements; a run of more than 10 equal elements is one element with `<repeats N times>`. A flexible array member reads `<flexible array at 0x…, length unknown>`.
 - **Strings**: arrays of `char`, `signed char` or `unsigned char` read as C strings: one trailing NUL is the terminator, long runs collapse (`'\000' <repeats 12 times>`), and `\n`, `\t`, `\\`, quotes and other non-printables (`\377`) are escaped. A `char *` reads its target up to a NUL or `max_string` (default 256) characters, never past a page it cannot read: a string that runs into unmapped memory before a NUL ends `<unreadable after N bytes>` (not a `string` cut). A single `char` reads `71 'G'`.
 - **Enums** read by enumerator name. In a flag enum (non-zero enumerators with no shared bits), a combination reads `(FLAG_A | FLAG_B)` and bits no enumerator names add `unknown: 0x10` (only such bits: `(unknown: 0x40)`); any other unnamed value is a number. `frame_locals` names an enum held in a register too.
-- **Numbers**: floats read as gdb's `%g` with 17 significant digits for `double` and 9 for `float` (`0.100000001`, `3.39999995e+38`, `1.0000000000000001e+300`), `inf`, `-inf` and `nan(0x8000000000000)`. An x87 `long double` reads exactly when a `double` holds it, else `~1.2345678901234567 <long double 0x…>` (approximate, with its 10 bytes); `_Float128` shows its bytes. `__int128` and `unsigned __int128` read in decimal.
+- **Numbers**: floats read as gdb's `%g` with 17 significant digits for `double` and 9 for `float` (`0.100000001`, `3.39999995e+38`, `1.0000000000000001e+300`), `inf`, `-inf` and `nan(0x8000000000000)`. An x87 `long double` reads exactly when a `double` holds it, else `~1.2345678901234567 <long double 0x…>` (approximate, with its 10 bytes); `_Float128` the same way, with 36 digits when exact and its 16 bytes when not. `__int128` and `unsigned __int128` read in decimal.
 - **Pointers** read `0x…` with ` <symbol+off>` when they land on one, `0x0` for NULL. A pointer to a struct or other data is followed while `depth` allows (`-> {...}`); a pointer back to an object being printed reads `<cycle>`, and one whose target cannot be read reads `0x… <unreadable>`, without failing the call. Function pointers and `void *` read as their address and symbol.
 
 Every cut is marked where it happens and named in `truncated_by`: `{...}` for a struct past `depth` (or a pointer shown without `->`) is `depth`; `... (+N)` after the last element shown is `elements`; `...` after a string is `string`; `<max_bytes>` where the reads stopped is `max_bytes` (default 4096 target bytes read in all, so a million-element array reads 4096 bytes); `... <max_output>` at the end is `max_output`, the output text cap (8192 characters, or 4 × `max_bytes` when larger). `truncated` is true when any of them applied. An address that cannot be read at all gives `text` `<unreadable at 0x…>` and a `note`. Rendering a C expression (`expr`, `frame`) waits for the evaluator (#443).
@@ -670,12 +701,37 @@ JIT code outside every mapped file is named from the target's perf map, `/tmp/pe
 
 When DWARF is missing or unusable the tools say why:
 - `frame_locals` gives a `note`, for example `no variables: /app/server has no DWARF: no .debug_info section (stripped or built without -g)`. `type_layout` returns the same text as an error.
-- A binary with `.gnu_debuglink` names the file that holds its debug info: ``no .debug_info section; its debug info is in `server.debug` (.gnu_debuglink), which Petard does not load``.
+- A binary without DWARF of its own reads it from a separate debug file when one is found (see [Separate debug files](#separate-debug-files-433)); otherwise the note says what was searched: ``no .debug_info section; its debug info is in `server.debug` (.gnu_debuglink), which was not found``, then any candidate rejected and why, then where to put the debug file (`/workspace/.debug/.build-id/ab/cdef.debug`).
 - A binary built with `-gsplit-dwarf` keeps its line table, so `file:line` works, but `frame_locals` and `type_layout` report `/app/server uses split DWARF (server.dwo), which is not supported`.
 - A read failure names the section that failed and how the DWARF sections are stored, for example `DWARF of /app/server unreadable (.debug_info, .debug_line compressed with zstd): .debug_line program: ...`.
 - A `file:line` that resolves nowhere lists, in its `lookup_symbol` note, an unreadable main binary first, then the main binary if it has no DWARF, then up to 4 modules whose DWARF is unreadable, then a count of the libraries without DWARF.
 
-Not yet supported: split DWARF (`.dwo` / `.dwp` files), debug info in a separate file named by `.gnu_debuglink` or a build ID, dwz supplementary files (`.gnu_debugaltlink`, `DW_FORM_GNU_ref_alt`) and `.debug_sup`.
+Not yet supported: split DWARF (`.dwo` / `.dwp` files), dwz supplementary files (`.gnu_debugaltlink`, `DW_FORM_GNU_ref_alt`), `.debug_sup`, MiniDebugInfo (`.gnu_debugdata`) and debuginfod.
+
+### Separate debug files (#433)
+
+A mapped ELF without `.debug_info` (a distro library, a binary stripped with `objcopy --strip-debug`) gets its DWARF from a separate debug file, searched in gdb's order, first match wins:
+
+1. By GNU build-id: `<dir>/.build-id/<xx>/<rest>.debug` for each debug dir. The candidate's own build-id must match.
+2. By `.gnu_debuglink` name: in the binary's directory, in `<bindir>/.debug/`, then `<dir><bindir>/` for each debug dir. The candidate's CRC32 must match the one the link records (and its build-id, when both have one).
+
+Debug dirs are `PETARD_DEBUG_DIRS` (colon-separated absolute paths), default `/workspace/.debug:/usr/lib/debug`. The sandbox root is read-only, so a debug file comes from the image (glibc's from `libc6-dbg`) or is put under `/workspace/.debug`. A candidate that is not an ELF file, has no `.debug_info`, or fails its build-id or CRC32 check is skipped, and the reason is kept for `debug_info_status` and the notes above. The debug file then serves everything the binary's own DWARF would: lines for `backtrace`, `lookup_symbol` and `file:line` breakpoints, static function names from its `.symtab` (a stripped library keeps only `.dynsym`, so `_int_free` is named only through it; its data symbols are not added, so file-local copies such as ld.so's own `environ` do not make names ambiguous), and types and variables for `frame_locals`, `type_layout`, `print_value` and `force_return`. Compressed debug sections (Debian's `-dbg` files use `SHF_COMPRESSED` zlib) read as described above.
+
+Each search is kept by the binary's identity (path, inode, size, mtime, ctime, build-id) and is redone when a candidate it looked at appears, changes or goes away, or the debug dirs change, so a debug file put in place after a first miss is read at the next stop or DWARF call. The debug file is read again and checked on every DWARF load, like the binary itself. Its line table is read the first time a line in that module is needed (a frame or label in it, a `file:line`), not when the module is mapped, and is shared by every session through a cache keyed by the debug file's identity, so glibc's 290k rows are read once per process.
+
+## debug_info_status
+
+`debug_info_status {}` lists every mapped ELF of the active target, main binary first, and where its debug info comes from:
+
+```json
+{"modules": [{"path": "/usr/lib/x86_64-linux-gnu/libc.so.6", "main": false,
+  "build_id": "f87f3a7b...", "debug_source": "build-id",
+  "debug_file": "/usr/lib/debug/.build-id/f8/7f3a7b....debug",
+  "has_lines": true, "has_types": true, "rejected": [], "note": null}],
+ "debug_dirs": ["/workspace/.debug", "/usr/lib/debug"]}
+```
+
+`debug_source` is `inline` (its own sections), `build-id`, `debuglink` or `none`. `rejected` lists the candidates skipped (`{path, via, reason}`, e.g. `CRC32 0x1234abcd does not match the 0x9f00aa11 .gnu_debuglink records`). `note` says why a module has no DWARF and where its debug file would be read from, so the agent can ask the human to install the debug package or copy the file instead of guessing. Mapped files whose ELF could not be read are listed last with `debug_source: "none"` and the reason. Read-only.
 
 ## addr_info
 
@@ -986,7 +1042,7 @@ Evidence is tied to the build it was gathered on, not only to the source tree.
   - `sha256`: of the file's bytes.
   - `size` and `mtime_unix_ms`.
   - `producers`: the distinct `DW_AT_producer` strings of the first compile units (at most 4), e.g. `GNU C17 12.2.0 -mtune=generic -march=x86-64 -g -O0`.
-  - `debug_source`: `inline` when the file has DWARF sections, `none` otherwise.
+  - `debug_source`: `inline` when the file has DWARF sections, `none` otherwise. The IR keeps the file's own state; `debug_info_status` says whether a separate debug file supplies it (#433).
   - `identity_notes`: why a field is missing, e.g. `no build-id note (linked without --build-id); sha256 identifies it`, `no DWARF (.debug_info absent: stripped or built without -g)`, `compressed DWARF (.zdebug_info): producer not read`, or `sha256 not computed: the file is over 1024 MiB; the build-id identifies it`.
   - A stripped or build-id-less binary still launches normally; only the missing fields are absent.
 - **Cost.** Every read is bounded. The sha256 streams the file through one 64 KiB buffer, and files over 1 GiB are not hashed. The build-id comes from the note sections (or note segments when there are no section headers). Producers come from at most a 64 KiB prefix of each of the first 16 compile units and a bounded read of their abbreviations and strings. No file is read into memory whole. Identities are cached by `(dev, inode, mtime, ctime, size)` with nanoseconds, so a library shared by many targets is hashed once per change. A rewrite that puts the old mtime back (`touch -r`) still moves the ctime, which no user can set, so it is identified afresh. At most 256 distinct files are identified per process: past that, `runtime_info` reports `modules_truncated` (how many were left out) and `modules_note`. A stop whose mapped file set is unchanged does no identity work: the check is a hash over the mappings the stop already read for its own labels, with no extra `/proc` read. A stop with many libraries costs the same with or without it: 300 libraries (1571 map lines) took about 30 ms per stop both before and after binary identity, against 1.6 ms for a plain binary.

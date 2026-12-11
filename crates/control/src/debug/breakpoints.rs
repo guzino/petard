@@ -63,6 +63,8 @@ pub(super) struct Breakpoint {
     pub(super) capture_exprs: Option<Arc<[crate::eval::CompiledExpr]>>,
     /// Set by symbol or file:line: looked up again when the target execs.
     pub(super) origin: Option<SymbolicOrigin>,
+    /// Its kept spec (#438): planted again by the next launch of the binary.
+    pub(super) plan_id: Option<u64>,
     /// `threads` (#459): only these tids hit it. A DR slot is programmed on them only;
     /// an int3 traps every thread, and the others are stepped past it uncounted.
     pub(super) threads: Option<BTreeSet<i32>>,
@@ -480,6 +482,7 @@ impl DebugSession {
                         captures: None,
                         capture_exprs: None,
                         origin: None,
+                        plan_id: None,
                         threads: None,
                         temp: None,
                     },
@@ -530,6 +533,7 @@ impl DebugSession {
                         captures: None,
                         capture_exprs: None,
                         origin: None,
+                        plan_id: None,
                         threads: None,
                         temp: None,
                     },
@@ -641,8 +645,10 @@ impl DebugSession {
             Some(hw) if (hw as usize) < HW_BREAKPOINT_SLOTS => self.drop_held_dr_stops(hw),
             _ => Vec::new(),
         };
-        self.sync_ir_breakpoints();
         let mut out = serde_json::json!({ "ok": true, "kind": bp.kind.name() });
+        // Removing it drops its kept spec too (#438), only this project's (#865).
+        self.bp_plan.drop_spec(bp.plan_id, &mut out);
+        self.sync_ir_breakpoints();
         if !rewound.is_empty() {
             out["rewound_threads"] = serde_json::json!(rewound);
         }

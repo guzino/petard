@@ -16,3 +16,12 @@ repository = "https://github.com/guzino/petard"
 # the demangler optimized the whole libstdc++ load in a debug build drops to ~0.2 s.
 [profile.dev.package.cpp_demangle]
 opt-level = 3
+
+# glibc's debug file (libc6-dbg, #433) is zlib-compressed DWARF: unoptimized, inflating and
+# reading its line table took ~0.7 s of the first stop after libc maps in a debug build.
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.adler2]
+opt-level = 3
+[profile.dev.package.gimli]
+opt-level = 3
