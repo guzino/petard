@@ -1537,3 +1537,182 @@ async fn a_program_signals_eintr_is_still_a_plain_step() {
     let exit = cont_to_exit(&state).await;
     assert_eq!(exit["stop_reason"]["exit_code"], 4, "{exit}");
 }
+
+/// #907: a timed-out `continue` stops a thread blocked in a call with Petard's own
+/// SIGSTOP; one the kernel does not restart after a signal (`epoll_wait`) returned EINTR
+/// to the program on the next resume. Over each call, two timeouts, then the byte: the
+/// program gets the real result (1) and exits 7, never 4 (EINTR).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timed_out_continue_never_hands_the_program_an_eintr() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-continue-eintr-907", "stepintr", STEP_EINTR_FIXTURE).await;
+    for mode in ["epoll", "poll", "select", "read"] {
+        let launched = tool(
+            &state,
+            "launch",
+            json!({ "binary": "stepintr", "args": [mode] }),
+        )
+        .await;
+        let pid = launched["pid"].as_i64().unwrap();
+        for _ in 0..2 {
+            let stop = tool(&state, "continue", json!({ "timeout_ms": 300 })).await;
+            let reason = &stop["stop_reason"];
+            assert_eq!(reason["kind"], "timeout", "{mode}: {stop}");
+            assert_eq!(reason["idle"], true, "{mode}: {stop}");
+        }
+        let wfd = read_u64_at(&state, "wfd").await;
+        let path = format!("/proc/{pid}/fd/{wfd}");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, b"x"))
+            .unwrap_or_else(|e| panic!("{path}: {e}"));
+        let exit = cont_to_exit(&state).await;
+        assert_eq!(exit["stop_reason"]["exit_code"], 7, "{mode}: {exit}");
+    }
+}
+
+/// `waiter` blocks in `epoll_wait(-1)` (`raw_sc`) on a pipe only the test writes to
+/// (`wfd`) and stores the raw return in `result`; `main` calls `tick` every millisecond
+/// until it has one, then exits 7 for 1 (the fd ready), 4 for -EINTR, 3 otherwise
+/// (#907).
+const BYSTANDER_EINTR_FIXTURE: &str = r#"#include <pthread.h>
+#include <sys/epoll.h>
+#include <unistd.h>
+volatile unsigned long wfd;
+volatile long result = 99;
+volatile int waiting;
+int p[2], ep;
+__asm__(".text\n.globl raw_sc\n.type raw_sc,@function\nraw_sc:\n mov %rdi, %rax\n"
+        " mov %rsi, %rdi\n mov %rdx, %rsi\n mov %rcx, %rdx\n mov %r8, %r10\n"
+        " syscall\n ret\n");
+long raw_sc(long nr, long a, long b, long c, long d);
+__attribute__((noinline)) void tick(void) { __asm__ volatile(""); }
+static void *waiter(void *x) {
+    struct epoll_event out;
+    waiting = 1;
+    result = raw_sc(232, ep, (long)&out, 1, -1);
+    return x;
+}
+int main(void) {
+    pthread_t t;
+    if (pipe(p) != 0) return 1;
+    wfd = (unsigned long)p[1];
+    ep = epoll_create1(0);
+    struct epoll_event ev = {EPOLLIN, {.fd = p[0]}};
+    epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev);
+    pthread_create(&t, 0, waiter, 0);
+    while (!waiting) usleep(1000);
+    usleep(50000);
+    while (result == 99) {
+        tick();
+        usleep(1000);
+    }
+    pthread_join(t, 0);
+    return result == 1 ? 7 : result == -4 ? 4 : 3;
+}
+"#;
+
+/// #907: a thread blocked in `epoll_wait` while another hits a breakpoint is stopped by
+/// the all-stop's SIGSTOP of Petard's; resumed, it got EINTR. Over several hits it
+/// stays in its wait, and gets the real result once the byte is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bystander_in_epoll_wait_never_gets_an_eintr() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state(
+        "debug-bystander-eintr-907",
+        "bystander",
+        BYSTANDER_EINTR_FIXTURE,
+    )
+    .await;
+    let launched = tool(&state, "launch", json!({ "binary": "bystander" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    for _ in 0..4 {
+        let stop = cont(&state).await;
+        assert_eq!(stop["stop_reason"]["breakpoint_id"], bp["id"], "{stop}");
+        assert_eq!(stop["stop_reason"]["tid"].as_i64(), Some(pid), "{stop}");
+    }
+    assert_eq!(read_u64_at(&state, "result").await, 99, "still waiting");
+    tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    let wfd = read_u64_at(&state, "wfd").await;
+    let path = format!("/proc/{pid}/fd/{wfd}");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, b"x"))
+        .unwrap_or_else(|e| panic!("{path}: {e}"));
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["exit_code"], 7, "{exit}");
+}
+
+/// #907: an EINTR the program's own signal causes is left to it, though Petard stops on
+/// that signal (`signal_policy` stop) and the call's stop looks like any interrupted
+/// one: the SIGALRM is delivered, its handler (no `SA_RESTART`) runs and `epoll_wait`
+/// returns EINTR (exit 4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_signals_eintr_survives_a_stop_on_it() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-own-eintr-907", "stepintr", STEP_EINTR_FIXTURE).await;
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "stepintr", "args": ["alarm"] }),
+    )
+    .await;
+    tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["SIGALRM"], "stop": true }),
+    )
+    .await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "signal", "{stop}");
+    assert_eq!(stop["stop_reason"]["signal"], "SIGALRM", "{stop}");
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["exit_code"], 4, "{exit}");
+}
+
+/// #907: a call rewound onto a `syscall` instruction with a breakpoint on it is made
+/// anew past the int3, as a restarted call is (#707): one genuine hit, then only
+/// timeouts, then the real result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rewound_call_under_a_breakpoint_is_no_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-rewound-bp-907", "stepintr", STEP_EINTR_FIXTURE).await;
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "stepintr", "args": ["epoll"] }),
+    )
+    .await;
+    let pid = launched["pid"].as_i64().unwrap();
+    // Five 3-byte register moves, then the `syscall`.
+    let site = symbol_addr(&state, "raw_sc").await + 15;
+    let bp = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": format!("{site:#x}") }),
+    )
+    .await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["breakpoint_id"], bp["id"], "{stop}");
+    assert_eq!(stop["stop_reason"]["pc"].as_u64(), Some(site), "{stop}");
+    for _ in 0..3 {
+        let stop = tool(&state, "continue", json!({ "timeout_ms": 300 })).await;
+        assert_eq!(stop["stop_reason"]["kind"], "timeout", "{stop}");
+    }
+    let id = bp["id"].as_u64().unwrap();
+    assert_eq!(state.lock().await.session.hit_count(id).unwrap(), 1);
+    let wfd = read_u64_at(&state, "wfd").await;
+    let path = format!("/proc/{pid}/fd/{wfd}");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, b"x"))
+        .unwrap_or_else(|e| panic!("{path}: {e}"));
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["exit_code"], 7, "{exit}");
+}

@@ -647,8 +647,15 @@ impl DebugSession {
             return None;
         }
         let regs = read_user_regs(Pid::from_raw(tid)).ok()?;
-        interrupted_syscall_of(tid, &regs, None, shadow)?.restart?;
-        let site = regs.rip.checked_sub(SYSCALL_INSN_LEN)?;
+        // A call rewound onto its instruction after an EINTR of Petard's (#907) is made
+        // anew from there, as a restarted one is.
+        let site = match slot.tasks.get(tid)?.eintr_rewound_to {
+            Some(site) if site == regs.rip => site,
+            _ => {
+                interrupted_syscall_of(tid, &regs, None, shadow)?.restart?;
+                regs.rip.checked_sub(SYSCALL_INSN_LEN)?
+            }
+        };
         let id = *slot.software_ids_at(site).first()?;
         self.syscall_insn_at(site).then_some((id, site))
     }

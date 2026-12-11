@@ -144,6 +144,8 @@ impl DebugSession {
         if let Some(status) = held {
             return self.report_task_stop(tid, status);
         }
+        // A call Petard's own SIGSTOP ended with EINTR is made anew by this step (#907).
+        self.rewind_own_stop_eintr(tid);
         self.apply_breakpoints_except_rip(Pid::from_raw(tid))
             .map_err(|e| self.escalate_gone(e))?;
         // The system call instruction this step runs, if it runs one: the one at RIP, or
@@ -554,6 +556,7 @@ impl DebugSession {
     fn step_task_unaudited(&mut self, tid: i32, how: StepHow) -> Result<StepEnd> {
         self.note_restart_block(tid);
         let deliver = self.active_slot_mut()?.tasks.get_mut(tid).and_then(|task| {
+            task.eintr_rewound_to = None;
             task.wchan_before_stop = None;
             task.signal_pc = None;
             task.resumes += 1;
@@ -689,28 +692,93 @@ impl DebugSession {
     /// A call made anew waits its whole timeout again (an `epoll_wait` of 1000 ms waits
     /// 1000 ms more); `select` and `pselect6` wait what the kernel left in their timeout.
     fn rewind_bound_eintr(&mut self, tid: i32) -> bool {
-        let tp = Pid::from_raw(tid);
-        let Ok(mut regs) = read_user_regs(tp) else {
+        let Some(regs) = self.eintr_rewound_regs(tid) else {
             return false;
         };
-        if regs.rax as i64 != -(libc::EINTR as i64) || (regs.orig_rax as i64) < 0 {
-            return false;
-        }
-        let Some(insn) = regs.rip.checked_sub(SYSCALL_INSN_LEN) else {
-            return false;
-        };
-        if !self.syscall_insn_at(insn) || program_signal_pending(tid) {
-            return false;
-        }
         // The summary names the call only while rax still holds its -EINTR.
         let summary = self.thread_summary();
-        regs.rip = insn;
-        regs.rax = regs.orig_rax;
-        let rewound = write_user_regs(tp, &regs).is_ok();
+        let rewound = write_user_regs(Pid::from_raw(tid), &regs).is_ok();
         if rewound {
             self.step_timeout_summary = summary;
         }
         rewound
+    }
+
+    /// Thread `tid`'s registers with its call rewound, when a signal of Petard's ended
+    /// that call with `-EINTR` (#722, #907): RIP back onto the system call instruction
+    /// and RAX its number again, as the kernel rewinds a restarted call, so the next
+    /// resume makes it anew and the program never sees an EINTR it did not cause. `None`
+    /// when rax is no `-EINTR` of a call at RIP - 2, or a signal of the program's is
+    /// pending: that one would have interrupted the call anyway, so the EINTR is the
+    /// program's. A call made anew waits its whole timeout again.
+    pub(super) fn eintr_rewound_regs(&self, tid: i32) -> Option<libc::user_regs_struct> {
+        let mut regs = read_user_regs(Pid::from_raw(tid)).ok()?;
+        if regs.rax as i64 != -(libc::EINTR as i64) || (regs.orig_rax as i64) < 0 {
+            return None;
+        }
+        let insn = regs.rip.checked_sub(SYSCALL_INSN_LEN)?;
+        if !self.syscall_insn_at(insn) || program_signal_pending(tid) {
+            return None;
+        }
+        regs.rip = insn;
+        regs.rax = regs.orig_rax;
+        Some(regs)
+    }
+
+    /// Before thread `tid` is resumed (#907): when it sits in the stop of Petard's own
+    /// SIGSTOP (a timed-out `continue`'s, or the all-stop's for another thread's stop)
+    /// with nothing of the program's to deliver, and that SIGSTOP ended its call with
+    /// `-EINTR` (`epoll_wait`, a `poll` the kernel does not restart, ...), the call is
+    /// rewound to be made anew (`eintr_rewound_regs`, `Task::eintr_rewound_to`). True
+    /// when it was.
+    pub(super) fn rewind_own_stop_eintr(&mut self, tid: i32) -> bool {
+        let Ok(slot) = self.active_slot() else {
+            return false;
+        };
+        let petard_pid = slot.tasks.petard_pid;
+        if !slot
+            .tasks
+            .get(tid)
+            .is_some_and(|t| t.stopped && t.holds_nothing_for_resume())
+        {
+            return false;
+        }
+        let own_stop = ptrace::getsiginfo(Pid::from_raw(tid))
+            .ok()
+            .map(SigInfo::from)
+            .is_some_and(|si| {
+                si.signo() == libc::SIGSTOP && !threads::is_foreign_sigstop(Some(si), petard_pid)
+            });
+        if !own_stop {
+            return false;
+        }
+        let Some(regs) = self.eintr_rewound_regs(tid) else {
+            return false;
+        };
+        if write_user_regs(Pid::from_raw(tid), &regs).is_err() {
+            return false;
+        }
+        tracing::debug!(
+            tid,
+            rip = regs.rip,
+            "call ended with EINTR by Petard's SIGSTOP: rewound"
+        );
+        if let Ok(slot) = self.active_slot_mut() {
+            if let Some(t) = slot.tasks.get_mut(tid) {
+                t.eintr_rewound_to = Some(regs.rip);
+            }
+        }
+        true
+    }
+
+    /// `rewind_own_stop_eintr` for every thread of the active target, before a resume.
+    pub(super) fn rewind_own_stop_eintrs(&mut self) {
+        let Ok(slot) = self.active_slot() else {
+            return;
+        };
+        for tid in slot.tasks.tids() {
+            self.rewind_own_stop_eintr(tid);
+        }
     }
 
     /// PTRACE_SINGLESTEP (PTRACE_SYSCALL for `StepHow::ToSyscallEntry`). A task killed

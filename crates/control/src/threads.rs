@@ -76,6 +76,11 @@ pub struct Task {
     /// first instruction the thread runs is that `int3` (#677). Set anew at each resume,
     /// cleared at a step and once its next stop is reported.
     pub resumed_onto_int3: Option<(u64, u64)>,
+    /// The system call instruction a call that Petard's own SIGSTOP made return EINTR
+    /// was rewound onto (#907), to be made anew at the resume: a breakpoint planted
+    /// there is stepped past as for a restarted call (`step_into_restarted_calls`).
+    /// Cleared at the resume.
+    pub eintr_rewound_to: Option<u64>,
     /// RIP when that stop was reported: the faulting instruction of a fault, kept
     /// because `set_regs` may move RIP before the resume.
     pub signal_pc: Option<u64>,
