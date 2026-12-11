@@ -500,7 +500,7 @@
             ]
           },
           "label": {
-            "description": "Shown on every row of this pin; at most 128 characters, not empty or only whitespace or invisible characters, no control characters other than tab (C0, DEL, C1), line separators or bidi controls",
+            "description": "Shown on every row of this pin; at most 128 characters, not empty or only whitespace or invisible characters, no control characters other than tab (C0, DEL, C1), line separators, bidi controls or Unicode tag characters",
             "maxLength": 128,
             "type": "string"
           },
