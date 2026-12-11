@@ -741,7 +741,7 @@ pub fn tool_schemas() -> Value {
                     "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)" },
                     "len": { "type": "integer", "minimum": 1, "description": "Bytes to pin; default sizeof(type)" },
                     "type": { "type": "string", "description": "Struct/union/typedef of the object at addr: gives len and names changed fields" },
-                    "label": { "type": "string", "maxLength": 128, "description": "Shown on every row of this pin; at most 128 characters" }
+                    "label": { "type": "string", "maxLength": 128, "description": "Shown on every row of this pin; at most 128 characters, not empty or only whitespace, no control characters other than tab" }
                 },
                 "required": ["addr"]
             }
@@ -759,7 +759,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "list_pins",
-            "description": "The session's pins (#501): [{pin_id, target, live, addr, addr_hex, len, type, fields, label, unreadable, error, ended}] (ended: how its target left, exited or signaled), count, pinned_bytes, max_pins (32), max_pinned_bytes (65536).",
+            "description": "The session's pins (#501): [{pin_id, target, live, addr, addr_hex, len, type, fields, label, unreadable, error, ended}] (ended: how its target left: exited, signaled, gone (a call found the process gone, ESRCH, with no exit status seen) or dead (a sweep found it no longer alive)), count, pinned_bytes, max_pins (32), max_pinned_bytes (65536).",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
