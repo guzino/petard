@@ -277,13 +277,26 @@ impl DebugSession {
     /// threads still sit in their ptrace stops; killed with the process (`exit_group`,
     /// a fatal signal), they were woken out of them by the kill. The last traced thread
     /// of a process whose leader exited before the attach ends it either way (#593).
+    ///
+    /// A task in a thread group of its own (a `clone(CLONE_VM)` child kept as a task,
+    /// or a thread of one, #810) takes at most that group with it, never the target:
+    /// its death is a lone exit here, whatever killed it. Nor does such a task, killed
+    /// out of its stop with its own group, say that the target is dying.
     pub(super) fn group_dying_after(&self, tid: i32, status: WaitStatus) -> bool {
+        let other_group =
+            |s: &TargetSlot, t: i32| s.tasks.get(t).is_some_and(|x| x.other_tgid.is_some());
+        if self.active_slot().is_ok_and(|s| other_group(s, tid)) {
+            return false;
+        }
         if matches!(status, WaitStatus::Signaled(..)) || self.process_end(tid, status).is_some() {
             return true;
         }
         self.active_slot().is_ok_and(|s| {
             s.tasks.tids().into_iter().any(|t| {
-                t != tid && s.tasks.get(t).is_some_and(|x| x.stopped) && task_state(t) != Some('t')
+                t != tid
+                    && !other_group(s, t)
+                    && s.tasks.get(t).is_some_and(|x| x.stopped)
+                    && task_state(t) != Some('t')
             })
         })
     }
