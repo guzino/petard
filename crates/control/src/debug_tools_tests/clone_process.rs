@@ -543,6 +543,16 @@ __attribute__((noinline)) void later(int who) { __atomic_fetch_add(&hits, who, _
 
 /* The `syscall` instruction a breakpoint stops the child on. */
 __attribute__((naked, noinline)) void killer(void) { __asm__ volatile("syscall\n\tret"); }
+/* System call `nr` (a, b) made by `killer`, below the red zone. */
+static void sys_via_killer(long nr, long a, long b) {
+    register long rax __asm__("rax") = nr;
+    register long rdi __asm__("rdi") = a;
+    register long rsi __asm__("rsi") = b;
+    __asm__ volatile("sub $256, %%rsp\n\tcall killer\n\tadd $256, %%rsp"
+                     : "+r"(rax)
+                     : "r"(rdi), "r"(rsi)
+                     : "rcx", "r11", "memory");
+}
 
 static void *stk(void) {
     char *s = mmap(0, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK,
@@ -570,15 +580,9 @@ static int child_main(void *arg) {
     }
     while (!go)
         ;
-    if (!strcmp(mode, "selfkill")) {
-        register long rax __asm__("rax") = SYS_kill;
-        register long rdi __asm__("rdi") = syscall(SYS_getpid);
-        register long rsi __asm__("rsi") = SIGKILL;
-        __asm__ volatile("sub $256, %%rsp\n\tcall killer\n\tadd $256, %%rsp"
-                         : "+r"(rax)
-                         : "r"(rdi), "r"(rsi)
-                         : "rcx", "r11", "memory");
-    } else
+    if (!strcmp(mode, "selfkill"))
+        sys_via_killer(SYS_kill, syscall(SYS_getpid), SIGKILL);
+    else
         *(volatile int *)0 = 0;
     for (;;)
         ;
