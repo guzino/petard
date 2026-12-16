@@ -626,6 +626,30 @@ mod tests {
         assert!(handle.write(b"x", false).is_err(), "written after eof");
     }
 
+    /// Wait (up to 30 s) until the pipe whose write end is `fd` has no reader left. The
+    /// read end is close-on-exec, but a process another test forks holds a copy of it
+    /// until it execs or exits (several tests fork helpers that never exec and live for
+    /// their test): dropping ours closes the pipe only then (#922).
+    fn wait_for_no_reader(fd: RawFd) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: 0,
+                revents: 0,
+            };
+            // SAFETY: one pollfd on a descriptor the caller keeps open.
+            unsafe { libc::poll(&mut pfd, 1, 20) };
+            if pfd.revents & libc::POLLERR != 0 {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pipe kept a reader 30 s after ours was closed"
+            );
+        }
+    }
+
     // Dropping the handle closes the write end: a reader sees end of file.
     // #495: a write after the reader closed its end fails and leaves nothing pending.
     #[test]
@@ -633,8 +657,17 @@ mod tests {
         // SAFETY: ignoring SIGPIPE, as petard-control does, so the write sees EPIPE.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
         let (read, write) = pipe().unwrap();
+        let write_fd = write.as_raw_fd();
         let handle = InputHandle::new("pipe", write).unwrap();
+        // A copy of the read end that outlives ours a while, as a forked child's does.
+        let copy = read.try_clone().unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(copy);
+        });
         drop(read);
+        wait_for_no_reader(write_fd);
+        holder.join().unwrap();
         let err = handle.write(b"x", false).unwrap_err().to_string();
         assert!(err.contains("EPIPE"), "{err}");
         let st = handle.status();
