@@ -45,6 +45,8 @@ RUN mkdir -p crates/control/src crates/host/src crates/ui/src \
 COPY crates/control crates/control
 COPY crates/host crates/host
 COPY crates/ui crates/ui
+# petard-control embeds the container's seccomp profile (`sandbox_profile.rs`, #847).
+COPY seccomp seccomp
 RUN touch crates/control/src/main.rs crates/host/src/main.rs \
     && cargo build --release -p petard-control -p petard-host \
     && cp target/release/petard-control /usr/local/bin/petard-control \
