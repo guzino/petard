@@ -844,9 +844,18 @@ impl DebugSession {
 
     /// SIGSTOP task `tid` of `leader`'s group to stop it with the others, noted as
     /// Petard's own (`sigstop_pending`), as `stop_other_tasks` does.
+    ///
+    /// A task in another thread group (a raw `clone(CLONE_VM)` child kept as a task,
+    /// #810) is sent it with its own tgid: with the leader's, `tgkill` fails with ESRCH,
+    /// read as an exiting task, and the child is never stopped.
     pub(super) fn send_own_sigstop(&mut self, leader: i32, tid: i32) -> Result<()> {
-        let wchan = read_wchan(leader, tid);
-        let r = unsafe { libc::syscall(libc::SYS_tgkill, leader, tid, libc::SIGSTOP) };
+        let tgid = if tid == leader {
+            leader
+        } else {
+            super::attach_stop::tgid_of(tid)
+        };
+        let wchan = read_wchan(tgid, tid);
+        let r = unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, libc::SIGSTOP) };
         let failed = (r != 0).then(Errno::last);
         let slot = self.active_slot_mut()?;
         match failed {
