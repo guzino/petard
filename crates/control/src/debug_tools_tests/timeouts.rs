@@ -1847,8 +1847,9 @@ async fn a_passed_signal_during_a_restart_is_still_a_signal_stop() {
 }
 
 /// A `ppoll` with a 2 s timeout made through a raw `syscall` (`restart_sys_insn`), so a
-/// breakpoint sits on the call's own instruction. Mode `ign`: SIGUSR1 is ignored. Exit
-/// 100 when the call timed out, 150 when it ended with EINTR, +1 per SIGUSR1 handler run.
+/// breakpoint sits on the call's own instruction (and one can on the `ret` after it,
+/// `restart_sys_ret`). Mode `ign`: SIGUSR1 is ignored. Exit 100 when the call timed out,
+/// 150 when it ended with EINTR, +1 per SIGUSR1 handler run, +10 per SIGUSR2 one.
 const RESTART_SIGNAL_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <signal.h>
 #include <string.h>
@@ -1857,19 +1858,24 @@ __asm__(".text\n.globl restart_sys\n.type restart_sys,@function\nrestart_sys:\n"
         " mov %rdi, %rax\n mov %rsi, %rdi\n mov %rdx, %rsi\n mov %rcx, %rdx\n"
         " mov %r8, %r10\n xor %r8d, %r8d\n xor %r9d, %r9d\n"
         ".globl restart_sys_insn\n.type restart_sys_insn,@function\n"
-        "restart_sys_insn:\n syscall\n ret\n");
+        "restart_sys_insn:\n syscall\n"
+        ".globl restart_sys_ret\n.type restart_sys_ret,@function\n"
+        "restart_sys_ret:\n ret\n");
 long restart_sys(long nr, long a, long b, long c, long d);
-volatile int h1;
+volatile int h1, h2;
 static void on1(int s) { (void)s; h1++; }
+static void on2(int s) { (void)s; h2++; }
 int main(int argc, char **argv) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on1;
     sigaction(SIGUSR1, &sa, 0);
+    sa.sa_handler = on2;
+    sigaction(SIGUSR2, &sa, 0);
     if (argc > 1 && !strcmp(argv[1], "ign")) signal(SIGUSR1, SIG_IGN);
     struct timespec ts = {2, 0};
     long r = restart_sys(271, 0, 0, (long)&ts, 0);
-    return 100 + h1 + (r == -4 ? 50 : r == 0 ? 0 : 100);
+    return 100 + h1 + 10 * h2 + (r == -4 ? 50 : r == 0 ? 0 : 100);
 }
 "#;
 
@@ -1992,4 +1998,107 @@ async fn stop_and_cont_while_held_over_a_restart_are_no_second_hit() {
 async fn an_ignored_signal_while_held_over_a_restart_is_no_second_hit() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     outside_signals_while_held(&[libc::SIGUSR1], "ign", &["SIGUSR1"], false).await;
+}
+
+/// #901: a handler run for a signal sent while a thread is held after a timed-out
+/// `first` over the `ppoll` ends the call with EINTR, and the `ret` after it is the next
+/// instruction run. A hardware breakpoint there is hit, as natively: RF, set for a
+/// restart of the call onto the hardware breakpoint on its `syscall`, is not left in the
+/// handler's frame, which `rt_sigreturn` restores. Breakpoints of `kind` on the
+/// `syscall` and the `ret`; every `first`/`then` path; `exit`: the fixture's code.
+async fn handler_ends_the_call_while_held(sigs: &[libc::c_int], mode: &str, exit: i64) {
+    let (state, _root) =
+        pthread_state("debug-held-eintr-901", "restartsig", RESTART_SIGNAL_FIXTURE).await;
+    for kind in ["hardware", "software"] {
+        for (first, then) in [
+            ("step", "step"),
+            ("continue", "step"),
+            ("step", "continue"),
+            ("continue", "continue"),
+        ] {
+            let ctx = format!("{sigs:?}/{mode}/{kind}/{first}->{then}");
+            let launched = tool(
+                &state,
+                "launch",
+                json!({ "binary": "restartsig", "args": [mode] }),
+            )
+            .await;
+            let pid = launched["pid"].as_i64().unwrap() as i32;
+            let mut ids = vec![];
+            for at in ["restart_sys_insn", "restart_sys_ret"] {
+                let bp = tool(
+                    &state,
+                    "set_breakpoint",
+                    json!({ "addr": at, "kind": kind }),
+                )
+                .await;
+                ids.push(bp["id"].as_u64().unwrap_or_else(|| panic!("{ctx}: {bp}")));
+            }
+            let hit = |kind: &str| kind == "breakpoint" || kind == "hardware_breakpoint";
+            let stop = cont(&state).await;
+            assert!(
+                hit(stop["stop_reason"]["kind"].as_str().unwrap_or_default()),
+                "{ctx}: {stop}"
+            );
+            let stop = tool(&state, first, json!({ "timeout_ms": 300 })).await;
+            assert_eq!(stop["stop_reason"]["kind"], "timeout", "{ctx}: {stop}");
+            for &sig in sigs {
+                unsafe {
+                    libc::kill(pid, sig);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let mut stops = vec![tool(&state, then, json!({ "timeout_ms": 5000 })).await];
+            for _ in 0..8 {
+                let kind = stops.last().unwrap()["stop_reason"]["kind"].clone();
+                if kind == "exiting" || kind == "exited" {
+                    break;
+                }
+                stops.push(tool(&state, "continue", json!({ "timeout_ms": 5000 })).await);
+            }
+            let reasons: Vec<String> = stops
+                .iter()
+                .map(|s| {
+                    let r = &s["stop_reason"];
+                    format!(
+                        "{}/{}/{}",
+                        text(&r["kind"]),
+                        text(&r["signal"]),
+                        r["pc_hex"]
+                    )
+                })
+                .collect();
+            let counts = {
+                let app = state.lock().await;
+                (app.session.hit_count(ids[0]), app.session.hit_count(ids[1]))
+            };
+            assert_eq!(
+                counts,
+                (Some(1), Some(1)),
+                "{ctx}: syscall, ret: {reasons:?}"
+            );
+            let last = stops.last().unwrap();
+            assert_eq!(last["stop_reason"]["kind"], "exiting", "{ctx}: {reasons:?}");
+            assert_eq!(last["stop_reason"]["exit_code"], exit, "{ctx}: {reasons:?}");
+            for &id in &ids {
+                tool(&state, "remove_breakpoint", json!({ "id": id })).await;
+            }
+            tool(&state, "reset", json!({})).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hardware_hit_after_a_handler_ends_a_held_call_is_reported() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    handler_ends_the_call_while_held(&[libc::SIGUSR1], "", 151).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hardware_hit_after_an_ignored_then_a_handled_signal_is_reported() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    handler_ends_the_call_while_held(&[libc::SIGUSR1, libc::SIGUSR2], "ign", 160).await;
+    handler_ends_the_call_while_held(&[libc::SIGSTOP, libc::SIGCONT, libc::SIGUSR2], "ign", 160)
+        .await;
 }

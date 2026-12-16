@@ -486,6 +486,9 @@ impl DebugSession {
         self.watch_resumed |= watch || restart_watch || catching;
         // With the sandbox audit on, every syscall stops too (#492); the wait does not
         // spin for those stops.
+        // A handler's frame must not carry RF set for a restart onto a hardware
+        // breakpoint (#901).
+        self.drop_restart_rf_for_handler(tid, sig);
         let resumed = if watch || restart_watch || catching || audit_on {
             signals::syscall(Pid::from_raw(tid), sig)
         } else {
