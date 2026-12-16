@@ -2876,6 +2876,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "unicode-properties",
 ]
 
 [[package]]
