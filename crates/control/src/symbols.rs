@@ -1715,8 +1715,14 @@ fn dwarf_lookup<T>(
         }
     };
     let dwarf = borrow_dwarf(&sections, file.is_little_endian());
+    // The shared file matters only when the DWARF refers into it: a link alone (one
+    // `objcopy --add-gnu-debugaltlink` put there) blames no miss on dwz.
+    let alt = dwz_alt_link(file).filter(|_| {
+        use gimli::Section;
+        abbrevs_use_alt_forms(dwarf.debug_abbrev.reader().slice())
+    });
     let found = {
-        let _open = OpenDwarf::enter(&dwarf, id.as_ref(), dwz_alt_link(file));
+        let _open = OpenDwarf::enter(&dwarf, id.as_ref(), alt.clone());
         OpenDwarf::set_unsettled(&dwarf, unsettled);
         find(&dwarf, id.as_ref())
     };
@@ -1732,7 +1738,7 @@ fn dwarf_lookup<T>(
     let found =
         found.with_context(|| format!("DWARF of {path} unreadable ({})", dwarf_storage(file)));
     // dwz (#873): a miss may be in the shared file, which is not loaded; say so.
-    match dwz_alt_link(file).filter(|_| missed) {
+    match alt.filter(|_| missed) {
         Some(alt) => Err(match found {
             Ok(_) => anyhow!(dwz_miss(path, &alt)),
             Err(e) => e.context(dwz_miss(path, &alt)),
@@ -4435,6 +4441,44 @@ mod tests {
         let missing = type_size_in(&dwz, "shared_t").unwrap_err();
         assert!(missing.contains("uses dwz"), "{missing}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #873: a `.gnu_debugaltlink` whose DWARF never refers into the shared file (no alt
+    /// or sup forms; `objcopy --add-gnu-debugaltlink` adds such a link) blames nothing on
+    /// dwz: misses stay plain misses, and `debug_info_status` names no shared file.
+    #[test]
+    fn a_dwz_link_without_alt_forms_blames_nothing_on_dwz() {
+        let dir = crate::review::test_support::scratch("dwz-link-only");
+        let mut sections = one_unit_dwarf(false);
+        sections.push((
+            ".gnu_debugaltlink",
+            alt_link("/usr/lib/debug/.dwz/x86_64-linux-gnu/fix.debug", &[1, 2]),
+        ));
+        let linked = dir.join("linked.o").display().to_string();
+        fs::write(&linked, elf_with_sections(&sections)).unwrap();
+        let readable = readable_debug_info(&linked, false);
+        assert_eq!(readable.result, Ok(()));
+        assert_eq!(readable.dwz_alt, None);
+        assert_eq!(with_dwarf(&linked, |_| Ok(None::<()>)).unwrap(), None);
+        assert_eq!(type_size_in(&linked, "local_t"), Ok(Some(8)));
+        assert_eq!(type_size_in(&linked, "shared_t"), Err("not found".into()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alt_forms_are_found_in_any_abbreviation_table() {
+        // Two tables: the first plain (DW_AT_name / DW_FORM_string, DW_AT_byte_size /
+        // DW_FORM_implicit_const 8), the second with DW_AT_type / DW_FORM_GNU_ref_alt.
+        let plain = [1, 0x24, 0, 0x03, 0x08, 0x0b, 0x21, 0x08, 0, 0, 0];
+        assert!(!abbrevs_use_alt_forms(&plain));
+        assert!(!abbrevs_use_alt_forms(&[]));
+        let mut both = plain.to_vec();
+        both.extend([1, 0x34, 0, 0x49, 0xa0, 0x3e, 0, 0, 0]);
+        assert!(abbrevs_use_alt_forms(&both));
+        // DW_FORM_strp_sup, DW_FORM_indirect, and a table cut short.
+        assert!(abbrevs_use_alt_forms(&[1, 0x11, 1, 0x03, 0x1d, 0, 0, 0]));
+        assert!(abbrevs_use_alt_forms(&[1, 0x11, 1, 0x03, 0x16, 0, 0, 0]));
+        assert!(abbrevs_use_alt_forms(&[1, 0x11, 1, 0x03]));
     }
 
     /// `.gnu_debugaltlink` contents read leniently: a path without a build-id, control
@@ -14947,6 +14991,65 @@ fn dwz_alt_link(file: &object::File<'_>) -> Option<String> {
     use object::{Object, ObjectSection};
     let data = file.section_by_name(".gnu_debugaltlink")?.data().ok()?;
     parse_alt_link(data)
+}
+
+/// Whether any abbreviation in `.debug_abbrev` (`data`, every table) gives an attribute a
+/// form that refers into a dwz shared file: `DW_FORM_GNU_ref_alt`, `DW_FORM_GNU_strp_alt`
+/// or DWARF 5's `DW_FORM_ref_sup4`, `DW_FORM_ref_sup8`, `DW_FORM_strp_sup` (#873).
+/// `DW_FORM_indirect` (the form is in the DIE) and abbreviations that do not parse count
+/// as yes: the shared file may then be what a lookup misses.
+fn abbrevs_use_alt_forms(data: &[u8]) -> bool {
+    fn uleb(data: &[u8], at: &mut usize) -> Option<u64> {
+        let mut value = 0u64;
+        for shift in (0..64).step_by(7) {
+            let byte = *data.get(*at)?;
+            *at += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+    let mut at = 0;
+    while at < data.len() {
+        // An abbreviation's code; 0 ends a unit's table, and the next table follows.
+        let Some(code) = uleb(data, &mut at) else {
+            return true;
+        };
+        if code == 0 {
+            continue;
+        }
+        // Its tag and the children byte, then (attribute, form) pairs up to (0, 0).
+        if uleb(data, &mut at).is_none() || data.get(at).is_none() {
+            return true;
+        }
+        at += 1;
+        loop {
+            let (Some(attr), Some(form)) = (uleb(data, &mut at), uleb(data, &mut at)) else {
+                return true;
+            };
+            if attr == 0 && form == 0 {
+                break;
+            }
+            match gimli::DwForm(form as u16) {
+                gimli::DW_FORM_GNU_ref_alt
+                | gimli::DW_FORM_GNU_strp_alt
+                | gimli::DW_FORM_ref_sup4
+                | gimli::DW_FORM_ref_sup8
+                | gimli::DW_FORM_strp_sup
+                | gimli::DW_FORM_indirect => return true,
+                // Its constant is in the abbreviation (a SLEB128).
+                gimli::DW_FORM_implicit_const => {
+                    if uleb(data, &mut at).is_none() {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 fn parse_alt_link(data: &[u8]) -> Option<String> {
