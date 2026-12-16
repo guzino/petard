@@ -16,6 +16,15 @@ impl DebugSession {
         self.memory.resumed(pid);
         let started = Instant::now();
         let out = self.step_inner(timeout).map(|mut reason| {
+            // A SIGSTOP of Petard's still queued to a thread the step left stopped (#930):
+            // the all-stop's, queued to a thread that was at a syscall-entry stop, which
+            // could not take it then, and the step ran that call to its exit, past which
+            // it is still queued. Taken now, as after a `continue` (#676), so a user's
+            // SIGSTOP sent to that thread does not merge into it. Not after a timeout: the
+            // bound's SIGSTOP stays queued for the call's restart.
+            if reason.kind != "timeout" {
+                self.take_own_queued_sigstops();
+            }
             if reason.kind == "timeout" {
                 reason.timeout_ms = timeout.map(|t| t.as_millis() as u64);
                 reason.elapsed_ms = Some(started.elapsed().as_millis() as u64);
