@@ -1266,6 +1266,183 @@ int main() {
 }
 "#;
 
+    /// Builds `INDEX_FIXTURE` in a scratch dir named `tag` and stamps it an hour ahead of
+    /// this host's clock (#913): the file never settles by its stamps.
+    fn future_stamped_fixture(tag: &str) -> (std::path::PathBuf, std::time::SystemTime) {
+        let dir = crate::review::test_support::scratch(tag);
+        std::fs::write(dir.join("t.cpp"), INDEX_FIXTURE).unwrap();
+        let status = std::process::Command::new("g++")
+            .args(["-O0", "-g", "-o", "t", "t.cpp"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let path = dir.join("t");
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        set_mtime(&path, future);
+        // Let the ctime settle: only the future mtime keeps the file unsettled.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        (path, future)
+    }
+
+    fn set_mtime(path: &std::path::Path, at: std::time::SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
+    /// #913: repeated lookups on a binary stamped in the future build its name index
+    /// once: lookups while it is unsettled reuse the index of its bytes, and when its
+    /// stamps have stayed the same for 2 s by Petard's clock it is settled and that index
+    /// is the kept one.
+    #[test]
+    fn a_future_stamped_binary_builds_its_name_index_once() {
+        // Other tests' lookups can push this file's index out of either cache while it
+        // waits: then try again with a new file.
+        for attempt in 0..5 {
+            let tag = format!("913-future-{attempt}");
+            if let Some(counts) = future_stamped_builds(&tag) {
+                assert_eq!(counts, (1, 1), "builds when unsettled, then settled");
+                return;
+            }
+        }
+        panic!("the file's index kept being evicted");
+    }
+
+    /// One run of [`a_future_stamped_binary_builds_its_name_index_once`]: index builds
+    /// after the unsettled lookups and after the settled ones; `None` when another test
+    /// evicted the file's index meanwhile.
+    fn future_stamped_builds(tag: &str) -> Option<(usize, usize)> {
+        let (path, _) = future_stamped_fixture(tag);
+        let path = path.to_string_lossy().into_owned();
+        // `debug_info_status` says how far ahead it is.
+        let (which, ahead) = super::super::stamp_ahead(&path).unwrap();
+        assert_eq!(which, "mtime");
+        assert!((3500..=3600).contains(&ahead.as_secs()), "{ahead:?}");
+        let builds = || super::super::NAME_INDEX_BUILDS.with(|n| n.get());
+        let b0 = builds();
+        for _ in 0..3 {
+            let g = graph_for_name(&path, "a::Derived", 1).unwrap();
+            assert_eq!(g.size(g.root), Some(4));
+        }
+        let unsettled = builds() - b0;
+        assert!(
+            super::super::TYPE_NAME_INDEXES.of_path(&path).is_empty(),
+            "not kept while unsettled"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2200));
+        if !super::super::unsettled_index_held(&path) {
+            return None;
+        }
+        for _ in 0..2 {
+            let g = graph_for_name(&path, "::b::Derived", 1).unwrap();
+            assert_eq!(g.size(g.root), Some(16));
+        }
+        let settled = builds() - b0;
+        let kept = super::super::TYPE_NAME_INDEXES.of_path(&path).len();
+        (kept == 1).then_some((unsettled, settled))
+    }
+
+    /// #915 review: an unsettled index whose build takes longer than its reuse window
+    /// (the 245 MB case) is still the one kept once the future-stamped file settles:
+    /// its age counts from the end of the build, and promotion takes it at any age.
+    #[test]
+    fn a_slow_unsettled_index_is_still_kept_when_the_file_settles() {
+        // Other tests' lookups can push this file's index out while it waits: then try
+        // again with a new file.
+        for attempt in 0..3 {
+            let tag = format!("913-slow-{attempt}");
+            let (path, _) = future_stamped_fixture(&tag);
+            let path = path.to_string_lossy().into_owned();
+            *super::super::TEST_SLOW_UNSETTLED_INDEX.lock().unwrap() = Some((
+                format!("petard-{tag}-"),
+                super::super::UNSETTLED_INDEX_TTL + std::time::Duration::from_millis(500),
+            ));
+            let builds = || super::super::NAME_INDEX_BUILDS.with(|n| n.get());
+            let b0 = builds();
+            let t0 = std::time::Instant::now();
+            let g = graph_for_name(&path, "a::Derived", 1).unwrap();
+            assert_eq!(g.size(g.root), Some(4));
+            *super::super::TEST_SLOW_UNSETTLED_INDEX.lock().unwrap() = None;
+            if !super::super::unsettled_index_held(&path) {
+                continue;
+            }
+            // Over 5 s later the stamps have stayed the same for 2 s: settled.
+            let g = graph_for_name(&path, "::b::Derived", 1).unwrap();
+            assert_eq!(g.size(g.root), Some(16));
+            assert_eq!(builds() - b0, 1, "the slow build is the kept index");
+            assert!(
+                t0.elapsed() > super::super::UNSETTLED_INDEX_TTL,
+                "the build was slow"
+            );
+            return;
+        }
+        panic!("the file's index kept being evicted");
+    }
+
+    /// #915 review: a future-stamped file first read while its ctime had not settled
+    /// (but a clock tick after it) builds once: a later lookup finds only the future
+    /// stamp unsettled and marks the same bytes' index for keeping.
+    #[test]
+    fn a_future_stamped_file_read_before_its_ctime_settled_builds_once() {
+        let dir = crate::review::test_support::scratch("913-ctime");
+        std::fs::write(dir.join("t.cpp"), INDEX_FIXTURE).unwrap();
+        let status = std::process::Command::new("g++")
+            .args(["-O0", "-g", "-o", "t", "t.cpp"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let path = dir.join("t");
+        set_mtime(
+            &path,
+            std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+        );
+        // Past a clock tick, but not the 30 ms the ctime needs to settle.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let path = path.to_string_lossy().into_owned();
+        let builds = || super::super::NAME_INDEX_BUILDS.with(|n| n.get());
+        let b0 = builds();
+        graph_for_name(&path, "a::Derived", 1).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        graph_for_name(&path, "a::Derived", 1).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2200));
+        // Another test's lookups pushed it out meanwhile: nothing to tell.
+        if !super::super::unsettled_index_held(&path) {
+            return;
+        }
+        let g = graph_for_name(&path, "::b::Derived", 1).unwrap();
+        assert_eq!(g.size(g.root), Some(16));
+        assert_eq!(builds() - b0, 1);
+    }
+
+    /// #913: the index of unsettled bytes is theirs alone: a rewrite that keeps the
+    /// mtime but changes the size is read afresh.
+    #[test]
+    fn a_rewrite_with_the_same_mtime_and_another_size_builds_anew() {
+        let (path, future) = future_stamped_fixture("913-rewrite");
+        let shown = path.to_string_lossy().into_owned();
+        let builds = || super::super::NAME_INDEX_BUILDS.with(|n| n.get());
+        let b0 = builds();
+        graph_for_name(&shown, "a::Derived", 1).unwrap();
+        graph_for_name(&shown, "a::Derived", 1).unwrap();
+        assert_eq!(builds() - b0, 1);
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut f, &[0u8; 64]).unwrap();
+        drop(f);
+        set_mtime(&path, future);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let g = graph_for_name(&shown, "a::Derived", 1).unwrap();
+        assert_eq!(g.size(g.root), Some(4));
+        assert_eq!(builds() - b0, 2, "another size: another index");
+    }
+
     /// #445 review: a lookup by type or variable name reads the file's cached
     /// [`super::super::TypeNameIndex`] (built once per file identity, as `type_layout`'s
     /// lookups do) instead of walking every DIE on each call.

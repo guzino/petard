@@ -143,8 +143,16 @@ def main() -> int:
         )
         print("relaunch after reset: pid=", relaunched2.get("pid"))
 
-        # Example 3: project for human review
-        projected = client.tool("project")
+        # Example 3: project for human review. This session changed no file, so on a
+        # fresh workspace there is nothing to propose: `project` says so (empty_diff).
+        try:
+            projected = client.tool("project")
+        except RuntimeError as e:
+            if "empty_diff" not in str(e):
+                raise
+            print("project: nothing to propose (this session changed no file in /workspace)")
+            print("\nDebugger session OK. Next: an agent's fix in the desktop app (Human Review).")
+            return 0
         print("project:", json.dumps(projected, indent=2))
         print("\nReview the proposed revision in the Petard desktop app (Human Review).")
         return 0
