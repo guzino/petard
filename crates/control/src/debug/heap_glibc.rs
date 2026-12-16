@@ -633,14 +633,30 @@ fn main_first_chunk(mem: &Mem, heap: (u64, u64), top: u64, system_mem: u64) -> O
 /// every struct after it), or a chunk at the head of one of the main arena's fastbins or
 /// bins, or of a thread's tcache bins, in `[heap]` below it. A word overwritten in
 /// `system_mem` would otherwise put live chunks in the `gap` before the first chunk.
+/// Also a chunk at the start of `[heap]` that reads as a tcache struct (0x290 bytes,
+/// entries valid) whichever thread holds it, if any (#939): the struct of a leader that
+/// ended with `pthread_exit` is freed and may be malloc'd again, and a thread's TLS
+/// pointer to its struct may be zeroed (#916).
 fn below_first_chunk(
     mem: &Mem,
     heap: (u64, u64),
     first: u64,
     main_arena: u64,
     threads: &[(i32, Option<u64>, Option<u64>)],
+    in_heap: &dyn Fn(u64) -> bool,
 ) -> Option<String> {
     let below = |c: u64| heap.0 <= c && c < first;
+    let start = heap.0.checked_add(15)? & !15;
+    if below(start)
+        && mem.u64(start + 8).map(|s| s & !SIZE_BITS) == Some(TCACHE_CHUNK)
+        && tcache_entries_valid(mem, start + 16, in_heap).is_some()
+    {
+        return Some(format!(
+            "the chunk at {}, the start of [heap], reads as a tcache struct (glibc's first \
+             chunk)",
+            hex(start)
+        ));
+    }
     for &(tid, tc, _) in threads {
         let Some(tc) = tc else { continue };
         if below(tc.wrapping_sub(16)) {
@@ -1315,14 +1331,16 @@ pub(super) fn thread_tcache_and_arena(
 }
 
 /// glibc's (major, minor) of the libc at `path` in the target's mount namespace
-/// (`/proc/<pid>/root`), read once per file: cached by device, inode, size and mtime.
-fn libc_version(pid: i32, path: &str) -> Result<(u32, u32)> {
+/// (`/proc/<tid>/root`, `tid` a live task: a leader that ended alone with
+/// `pthread_exit` no longer serves its root (#939)), read once per file: cached by
+/// device, inode, size and mtime.
+fn libc_version(tid: i32, path: &str) -> Result<(u32, u32)> {
     use std::os::unix::fs::MetadataExt;
     use std::sync::{Mutex, OnceLock};
     /// (device, inode, size, mtime) of a libc file.
     type FileId = (u64, u64, u64, i64);
     static CACHE: OnceLock<Mutex<HashMap<FileId, (u32, u32)>>> = OnceLock::new();
-    let at = format!("/proc/{pid}/root{path}");
+    let at = format!("/proc/{tid}/root{path}");
     let meta = std::fs::metadata(&at).with_context(|| format!("stat {path}"))?;
     let key = (meta.dev(), meta.ino(), meta.size(), meta.mtime());
     let cache = CACHE.get_or_init(Default::default);
@@ -1404,7 +1422,8 @@ impl DebugSession {
             })?
             .path
             .clone();
-        let version = libc_version(self.require_pid()?.as_raw(), &libc)?;
+        // Through the task memory is read through: a live one (#939).
+        let version = libc_version(self.mem_pid()?.as_raw(), &libc)?;
         check_version(version)?;
         let heap = maps.iter().find(|m| m.path == "[heap]").ok_or_else(|| {
             anyhow!(
@@ -1565,9 +1584,12 @@ impl DebugSession {
             }
         }
         let pid = self.require_pid()?.as_raw();
+        // A task that ended (a leader that called `pthread_exit` is a zombie until the
+        // others end) has no tcache any more: glibc freed it (#939).
         let tids: Vec<i32> = read_task_threads(pid)
             .map_err(|e| self.escalate_gone(e))?
             .into_iter()
+            .filter(|(_, state)| !matches!(state.as_str(), "Z" | "X"))
             .map(|(t, _)| t)
             .collect();
         let fs_bases: Vec<(i32, u64)> = tids
@@ -1607,7 +1629,8 @@ impl DebugSession {
         // when nothing outside it says the arena's chunks start lower (#925).
         let mut first_refused = None;
         if let (Some(named), Some(m)) = (named_first, main_arena) {
-            if let Some(why) = below_first_chunk(mem, heap, named, m, &threads) {
+            let in_heap = |x: u64| regions.iter().any(|r| r.contains(x));
+            if let Some(why) = below_first_chunk(mem, heap, named, m, &threads, &in_heap) {
                 first_refused = Some(format!(
                     "main_arena.system_mem puts the main arena's first chunk at {}, past memory sbrk'd before malloc's, but {why}: the walk starts at the start of [heap] instead",
                     hex(named)
