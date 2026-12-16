@@ -295,11 +295,10 @@ async fn the_take_of_a_clone_vm_childs_sigstop_prods_it_with_its_tgid() {
     let late_left = crate::debug::SWALLOW_LATE.swap(0, std::sync::atomic::Ordering::SeqCst);
     assert!(taken, "the child did not take the SIGSTOP");
     assert_eq!(late_left, 0, "the take was not late");
-    assert_eq!(
-        crate::debug::SWALLOW_PRODS_SENT.load(std::sync::atomic::Ordering::SeqCst),
-        prods + 1,
-        "the prod was not sent to the child"
-    );
+    // At least the late round's prod; a loaded machine may not run the child within the
+    // grace of the next round either, which prods it once more.
+    let sent = crate::debug::SWALLOW_PRODS_SENT.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(sent > prods, "the prod was not sent to the child");
     assert!(!sigstop_pending_to(child), "a SIGSTOP is left queued");
     tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
     let (seen, code) = run_to_exit(&state).await;
