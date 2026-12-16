@@ -39,6 +39,9 @@ object = { version = "=0.40.0", default-features = false, features = ["read_core
 # Ed25519 checks on human-only routes (#778); petard-host already pins it.
 ring = "=0.17.14"
 rustc-demangle = "=0.1.28"
+# General category (marks) and emoji properties for pin labels (#864); already in the lock
+# file through rustybuzz.
+unicode-properties = { version = "=0.1.5", default-features = false, features = ["general-category", "emoji"] }
 ruzstd = "=0.9.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

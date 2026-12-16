@@ -718,12 +718,14 @@ impl DebugSession {
     /// onto an enabled hardware execute breakpoint gets RF (EFLAGS bit 16), so the
     /// restarted system call instruction runs without tripping it, as the CPU leaves RF
     /// after a breakpoint's own trap. The call was counted when it was first reached;
-    /// its restart is the same call. A handler run in its place clears RF (the kernel
-    /// does on signal delivery), so a call that ends with EINTR leaves it unused.
+    /// its restart is the same call.
     ///
-    /// A thread with a signal to deliver gets it too: a signal the program ignores, or
-    /// whose default is to continue or be ignored (a SIGCONT after a SIGSTOP), restarts
-    /// the call onto the site just the same, and a handler clears RF before it runs.
+    /// A thread with a signal to deliver gets it too when no handler runs for it: a
+    /// signal the program ignores, or whose default is to continue or be ignored (a
+    /// SIGCONT after a SIGSTOP), restarts the call onto the site just the same. Not for
+    /// a signal the program catches: the kernel saves RF in the handler's frame and
+    /// `rt_sigreturn` restores it, so a call that ended with EINTR would pass the next
+    /// instruction's hardware breakpoint unseen (`drop_restart_rf_for_handler`).
     pub(super) fn pass_restarted_hw_sites(&self, tids: &[i32]) {
         let Ok(slot) = self.active_slot() else {
             return;
@@ -735,11 +737,14 @@ impl DebugSession {
         }
         let shadow = self.breakpoint_shadow();
         for &tid in tids {
-            if !slot
+            let Some(task) = slot
                 .tasks
                 .get(tid)
-                .is_some_and(|t| t.holds_nothing_for_resume_but_a_delivery())
-            {
+                .filter(|t| t.holds_nothing_for_resume_but_a_delivery())
+            else {
+                continue;
+            };
+            if task.deliver.is_some_and(|sig| caught_by_program(tid, sig)) {
                 continue;
             }
             let Some(site) = self.restart_site_unchecked(tid, &shadow) else {
@@ -758,6 +763,47 @@ impl DebugSession {
                     tracing::warn!(tid, site, "restart onto hardware breakpoint: RF: {e:#}");
                 }
             }
+        }
+    }
+
+    /// Before a resume of `tid` that delivers `sig` (#901): when the program catches it
+    /// and the thread's interrupted call would restart onto an enabled hardware execute
+    /// breakpoint, RF is cleared. It was set for that restart (`pass_restarted_hw_sites`,
+    /// before a signal stop came in its place), and the kernel saves it in the handler's
+    /// frame: `rt_sigreturn` puts it back, so the first instruction after the handler
+    /// would run past a hardware breakpoint unseen, the instruction after the call when
+    /// the handler ends it with EINTR. Kept for `-ERESTARTNOINTR`, which restarts the
+    /// call after any handler. A `-ERESTARTSYS` call restarted by an `SA_RESTART`
+    /// handler (its flags are not known here) trips the breakpoint again on the restart,
+    /// as without Petard's RF: a repeated hit rather than a lost one.
+    pub(super) fn drop_restart_rf_for_handler(&self, tid: i32, sig: Option<Signal>) {
+        if !sig.is_some_and(|s| caught_by_program(tid, s)) {
+            return;
+        }
+        let tp = Pid::from_raw(tid);
+        let Ok(mut regs) = read_user_regs(tp) else {
+            return;
+        };
+        if regs.eflags & EFLAGS_RF == 0 {
+            return;
+        }
+        let Ok(slot) = self.active_slot() else {
+            return;
+        };
+        let shadow = self.breakpoint_shadow();
+        let restart = interrupted_syscall_of(tid, &regs, None, &shadow).and_then(|i| i.restart);
+        let Some(code) = restart.filter(|&c| c != "ERESTARTNOINTR") else {
+            return;
+        };
+        let Some(site) = regs.rip.checked_sub(SYSCALL_INSN_LEN) else {
+            return;
+        };
+        if slot.hw_exec_ids_at(site).is_empty() {
+            return;
+        }
+        regs.eflags &= !EFLAGS_RF;
+        if let Err(e) = write_user_regs(tp, &regs) {
+            tracing::warn!(tid, site, code, "handler over a restart site: RF: {e:#}");
         }
     }
 

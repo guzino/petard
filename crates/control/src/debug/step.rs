@@ -576,6 +576,9 @@ impl DebugSession {
             restore_siginfo(tid, sig, si);
             Some(sig)
         });
+        // A handler's frame must not carry RF set for a restart onto a hardware
+        // breakpoint (#901).
+        self.drop_restart_rf_for_handler(tid, deliver);
         self.ptrace_step(tid, deliver, how)?;
         self.step_loop(tid, how, None)
     }
