@@ -507,7 +507,7 @@
             ]
           },
           "label": {
-            "description": "Shown on every row of this pin; at most 128 characters, not empty or only whitespace or invisible characters, no control characters other than tab (C0, DEL, C1), line separators, bidi controls or Unicode tag characters",
+            "description": "Shown on every row of this pin; at most 128 characters, not empty or only whitespace or invisible characters, no control characters other than tab (C0, DEL, C1), line separators, bidi controls, Unicode tag characters or the unassigned rest of their block (U+E0080..U+E00FF, U+E01F0..U+E0FFF), a variation selector not right after a base it applies to, or more invisible characters than visible ones (the joiners and selectors of an emoji sequence do not count)",
             "maxLength": 128,
             "type": "string"
           },

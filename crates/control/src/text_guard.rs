@@ -675,19 +675,23 @@ fn is_location(loc: &str) -> bool {
     let mut parts = loc.split(':');
     let path = parts.next().unwrap_or("");
     let nums: Vec<&str> = parts.collect();
+    // The path with module versions and version directories taken out, for the token
+    // tests below (#887).
+    let Some(plain) = plain_module_path(path) else {
+        return false;
+    };
     loc.len() <= MAX_LOCATION
         && (1..=2).contains(&nums.len())
         && nums
             .iter()
             .all(|n| (1..=7).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
         && path.contains(['.', '/'])
-        && path
+        && plain
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-' | b'@'))
-        && path.split('/').all(at_sign_ok)
-        && !path.split(['/', '.', '@']).any(token_part)
+        && !plain.split(['/', '.', '@']).any(token_part)
         // A token split across directories (`aws/AKIAIOSFO/DNN7EXAMPLE.rs`).
-        && !split_token_in_path(path)
+        && !split_token_in_path(&plain)
         // A directory named for a secret (`password/x.rs`, `pin/482913.rs`): its file
         // names may be values.
         && !secret_file(path)
@@ -695,29 +699,147 @@ fn is_location(loc: &str) -> bool {
         && redact_text(path, MAX_LOCATION) == path
 }
 
-/// A path component with `@` only as an npm scope (`@babel`) or a module version
-/// (`go-cmp@v0.6.0`): `admin@x` or `bob@x.example` may hold a password after the `@`
-/// (#887).
-fn at_sign_ok(part: &str) -> bool {
-    match part.matches('@').count() {
-        0 => true,
-        1 if part.starts_with('@') => true,
-        1 => part
-            .split_once('@')
-            .is_some_and(|(name, v)| !name.is_empty() && version_tag(v)),
-        _ => false,
+/// `path` with what package managers add to names taken out (#887): a module version
+/// after `@` (`go-cmp@v0.6.0`, `docker@v24.0.7+incompatible`, a Go pseudo-version, npm's
+/// `react-dom@18.2.0`), a directory that is only a version (`MSVC/14.38.33130`), pnpm's
+/// `@scope+name@1.2.3` as `@scope/name`, and in Go's module cache (`pkg/mod/`) the `!`
+/// that marks a capital (`!azure` for `Azure`). `None` when an `@` is anything else: an
+/// npm scope that is no identifier (`@hunter2pw`) or a value after a name
+/// (`admin@hunter2pw`, `bob@v1-hunter2pw`) may be a password.
+fn plain_module_path(path: &str) -> Option<String> {
+    let comps: Vec<&str> = path.split('/').collect();
+    let mut out: Vec<String> = Vec::new();
+    for (i, c) in comps.iter().enumerate() {
+        let go_mod_cache = comps[..i].windows(2).any(|w| w == ["pkg", "mod"]);
+        let c = if go_mod_cache && c.contains('!') {
+            go_capitals(c)?
+        } else {
+            c.to_string()
+        };
+        if version_dir(&c) {
+            continue;
+        }
+        match c.matches('@').count() {
+            0 => out.push(c),
+            1 if c.starts_with('@') => {
+                if !npm_scope(&c[1..]) {
+                    return None;
+                }
+                out.push(c);
+            }
+            // pnpm's store: `@babel+core@7.24.0`.
+            2 if c.starts_with('@') => {
+                let (scoped, v) = c[1..].split_once('@')?;
+                let (scope, name) = scoped.split_once('+')?;
+                if !npm_scope(scope) || name.is_empty() || !module_version(v) {
+                    return None;
+                }
+                out.push(format!("@{scope}"));
+                out.push(name.to_string());
+            }
+            1 => {
+                let (name, v) = c.split_once('@')?;
+                if name.is_empty() || !module_version(v) {
+                    return None;
+                }
+                out.push(name.to_string());
+            }
+            _ => return None,
+        }
     }
+    Some(out.join("/"))
 }
 
-/// `v` and a numeral, then numerals, dots and the `-`-joined pseudo-version parts of a
-/// Go module (`v0.6.0`, `v0.0.0-20240101123456-abcdef123456`).
-fn version_tag(v: &str) -> bool {
-    let mut parts = v.split('-');
-    let semver = parts.next().unwrap_or("");
-    semver.strip_prefix('v').is_some_and(|n| {
-        n.starts_with(|c: char| c.is_ascii_digit())
-            && n.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-    }) && parts.all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric()))
+/// A Go module cache name with `!` and a lower-case letter for each capital
+/// (`!azure` for `Azure`); `None` for any other `!`.
+fn go_capitals(c: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = c.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '!' {
+            out.push(
+                chars
+                    .next()
+                    .filter(char::is_ascii_lowercase)?
+                    .to_ascii_uppercase(),
+            );
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+/// A directory that is only a dotted version (`14.38.33130`, `3.28.1`, `8.0.0`).
+fn version_dir(c: &str) -> bool {
+    let n: Vec<&str> = c.split('.').collect();
+    (2..=4).contains(&n.len())
+        && n.iter()
+            .all(|p| (1..=6).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// An npm scope (`babel`, `aws-sdk`, `esbuild`): lower-case letters and `-`, or with
+/// numerals only if it reads as words ([`identifier_like`]); `hunter2pw` does not.
+fn npm_scope(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_lowercase())
+        && (s.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+            || (s
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && identifier_like(s, false)))
+}
+
+/// A module version after `@` (#887): `v` (Go) or nothing (npm), then three numbers
+/// (`v0.6.0`, `18.2.0`); a pre-release of numbers and short words (`-rc.1`,
+/// `-beta.2`) ending, for a Go pseudo-version, in a 14-numeral time and a 12-character
+/// hex commit (`v0.0.0-20240119083558-1b970713d09a`, `v1.2.4-0.20240101123456-...`);
+/// and for Go only `+incompatible`. `v1-hunter2pw` is not.
+fn module_version(v: &str) -> bool {
+    let (go, v) = match v.strip_prefix('v') {
+        Some(rest) => (true, rest),
+        None => (false, v),
+    };
+    let (v, build) = match v.split_once('+') {
+        Some((v, b)) => (v, Some(b)),
+        None => (v, None),
+    };
+    if build.is_some_and(|b| !go || b != "incompatible") {
+        return false;
+    }
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (v, None),
+    };
+    let numeral =
+        |p: &str, max: usize| (1..=max).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
+    let core: Vec<&str> = core.split('.').collect();
+    if core.len() != 3 || !core.iter().all(|p| numeral(p, 6)) {
+        return false;
+    }
+    let Some(pre) = pre else {
+        return true;
+    };
+    // A Go pseudo-version ends in `yyyymmddhhmmss-` and 12 hex characters.
+    let (pre, commit) = match pre.rsplit_once('-') {
+        Some((p, c)) if go => (p, Some(c)),
+        _ => (pre, None),
+    };
+    let ids: Vec<&str> = pre.split('.').collect();
+    let id_ok = |p: &&str| {
+        numeral(p, 4) || ((1..=10).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_lowercase()))
+    };
+    match commit {
+        None => ids.iter().all(id_ok),
+        Some(c) => {
+            let (time, rest) = ids.split_last().expect("split yields one part");
+            numeral(time, 14)
+                && time.len() == 14
+                && rest.iter().all(id_ok)
+                && c.len() == 12
+                && c.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }
+    }
 }
 
 /// A part of a location that is a token (`sk_live_` and 24 mixed characters), not words
@@ -727,7 +849,16 @@ fn token_part(p: &str) -> bool {
     token_shaped(p)
         && !p
             .split(['-', '_'])
-            .all(|w| w.len() <= 4 || w.chars().all(|c| c.is_ascii_alphabetic()))
+            .all(|w| w.len() <= 4 || w.chars().all(|c| c.is_ascii_alphabetic()) || build_hash(w))
+}
+
+/// A 16-character lower-case hex hash cargo puts after a name
+/// (`index.crates.io-6f17d22bba15001f`, `egui-2a1b3c4d5e6f7a8b`, `ring-9f8e7d6c5b4a3f2e`).
+fn build_hash(w: &str) -> bool {
+    w.len() == 16
+        && w.bytes().any(|b| b.is_ascii_digit())
+        && w.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// A file a location names under a directory named for a secret: any under a strong
@@ -789,11 +920,13 @@ fn split_token_in_path(path: &str) -> bool {
     let parts: Vec<&str> = path.split(['/', '.']).filter(|p| !p.is_empty()).collect();
     (0..parts.len()).any(|i| {
         let mut join = String::from(parts[i]);
-        let mut words = identifier_like(parts[i]);
+        let mut words = identifier_like(parts[i], false);
+        let mut lower_words = identifier_like(parts[i], true);
         parts[i + 1..].iter().any(|p| {
             join.push_str(p);
-            words &= identifier_like(p);
-            joined_token(&join, words)
+            words &= identifier_like(p, false);
+            lower_words &= identifier_like(p, true);
+            joined_token(&join, words, lower_words)
         })
     })
 }
@@ -842,6 +975,23 @@ ug ui ul um un uo up ur us ut uu ux uy uz va ve vf vi vm vn vo vs wa wd we wh wi
 wk wl wn wo wr ws wt xa xb xc xd xe xf xi xo xp xs xt xx xy ya yb yc yd ye yg yi \
 yl ym yn yo yp yr ys yt yz za ze zi zl zo zy zz";
 
+/// Words of lower-case system paths that [`identifier_like`]'s other rules do not read
+/// as words (#887), for lower-case joins only: two-letter directories and chip makers'
+/// letters (`gpu/drm/i915/gt`, `crypto/fipsmodule/ec`, `torch/nn`, `wm8994`,
+/// `af9035`), and names without a vowel or with an odd pair (`dvb-usb-v2`, `ffmpeg`,
+/// `libavcodec`). A short list: each word is one more a random token's piece may be.
+const LOWER_PATH_WORDS: &[&str] = &[
+    "af",
+    "ec",
+    "gt",
+    "nn",
+    "wm",
+    "dvb",
+    "usb",
+    "ffmpeg",
+    "libavcodec",
+];
+
 /// Whether a path part reads as an identifier made of words (#887): split at `-` and
 /// `_`, then into camel-case segments (an upper-case run, an upper-case letter with
 /// the lower-case run after it, a lower-case run, a numeral run), every segment is a
@@ -852,7 +1002,14 @@ yl ym yn yo yp yr ys yt yz za ze zi zl zo zy zz";
 /// 16-numeral build hash (`0a1b2c3d4e5f6a7b`) are; a random token cut up
 /// (`NQXCcl3Kp1`, `ABCD-1234-EFGH`) is not: some segment is a vowel-less run or an
 /// odd pair.
-fn identifier_like(part: &str) -> bool {
+///
+/// `lower`: read for a join of parts in lower case only, as system paths are
+/// (`drivers/gpu/drm/i915/gt/intel_gt.c`, `sound/soc/codecs/wm8994.c`): there a
+/// 16-character hex build hash after a name (`index.crates.io-6f17d22bba15001f`,
+/// `ring-9f8e7d6c5b4a3f2e`) and the words of [`LOWER_PATH_WORDS`] read as words too,
+/// and a word with 3+ runs of numerals (`t7b1y1eof3`) does not. Joins in both cases,
+/// where random tokens are most often cut up, do not get these (#887).
+fn identifier_like(part: &str, lower: bool) -> bool {
     if part.len() == 16
         && part
             .bytes()
@@ -867,6 +1024,21 @@ fn identifier_like(part: &str) -> bool {
     // Acronyms count only beside words (`DAGToDAG`, `SHA256Digest`): `GPJ` alone is not.
     let mut acronym_letters = 0;
     for word in part.split(['-', '_']) {
+        if lower && !cased {
+            if build_hash(word) {
+                has_word = true;
+                continue;
+            }
+            // Letters and numerals in turn (`t7b1y1eof3`): a chip or version has at
+            // most two runs of numerals (`v4l2`, `s3c2410`).
+            let runs = word
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|r| !r.is_empty())
+                .count();
+            if runs >= 3 {
+                return false;
+            }
+        }
         let c: Vec<char> = word.chars().collect();
         let mut i = 0;
         while i < c.len() {
@@ -922,6 +1094,20 @@ fn identifier_like(part: &str) -> bool {
                     }
                 }
                 1 => {}
+                // A word of system paths in a lower-case join, alone (`gt`, `usb`) or
+                // before the numerals of a chip (`wm8994`).
+                n if lower
+                    && !cased
+                    && start == 0
+                    && (i == c.len()
+                        || (c.len() - i >= 3 && c[i..].iter().all(char::is_ascii_digit)))
+                    && LOWER_PATH_WORDS.contains(&seg.as_str()) =>
+                {
+                    if n >= 3 {
+                        has_word = true;
+                        word_letters += n;
+                    }
+                }
                 // In camel case a two-letter word is capitalized (`To`, `Id`).
                 2 => {
                     if !SHORT_WORDS.contains(&seg.as_str())
@@ -962,8 +1148,9 @@ fn identifier_like(part: &str) -> bool {
 }
 
 /// [`split_token_in_path`]'s test of one join.
-/// `words`: every part joined reads as an identifier ([`identifier_like`]).
-fn joined_token(s: &str, words: bool) -> bool {
+/// `words`, `lower_words`: every part joined reads as an identifier
+/// ([`identifier_like`]), in a join in both cases or in lower case.
+fn joined_token(s: &str, words: bool, lower_words: bool) -> bool {
     if !s
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
@@ -988,13 +1175,15 @@ fn joined_token(s: &str, words: bool) -> bool {
     // lower case and numerals: a token, unless every part joined reads as words.
     let upper = s.chars().any(|c| c.is_ascii_uppercase());
     let lower = s.chars().any(|c| c.is_ascii_lowercase());
-    let mixed =
-        digits >= 3 && lower && ((upper && s.len() >= 20) || (!upper && s.len() >= 16)) && !words;
-    // Hex split up (`9f86d081884c7d65/9a2feaa0c55ad015`).
-    let hex = s.len() >= 32
-        && digits > 0
-        && s.chars().all(|c| c.is_ascii_hexdigit())
-        && s.chars().any(|c| c.is_ascii_alphabetic());
+    let mixed = digits >= 3
+        && lower
+        && ((upper && s.len() >= 20 && !words) || (!upper && s.len() >= 16 && !lower_words));
+    // Hex split up (`9f86d081884c7d65/9a2feaa0c55ad015`), or in lower case 16+ with 3+
+    // numerals (`a3ddee1/23d6b4eeedb14`): paths' words are seldom all hex letters.
+    let all_hex =
+        s.chars().all(|c| c.is_ascii_hexdigit()) && s.chars().any(|c| c.is_ascii_alphabetic());
+    let hex =
+        all_hex && ((s.len() >= 32 && digits > 0) || (!upper && s.len() >= 16 && digits >= 3));
     prefixed || mixed || hex
 }
 
@@ -1934,5 +2123,183 @@ mod tests {
             }
         }
         assert_eq!(tried, 4000);
+    }
+
+    /// #887 (#914 follow-up): a seeded xorshift for the property tests below.
+    fn xorshift(seed: u64) -> impl FnMut(usize) -> usize {
+        let mut x = seed;
+        move |n| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        }
+    }
+
+    /// `t` cut at `k` distinct random places into path parts.
+    fn cut_up(next: &mut impl FnMut(usize) -> usize, t: &str, k: usize) -> String {
+        let mut cuts: Vec<usize> = Vec::new();
+        while cuts.len() < k {
+            let c = 1 + next(t.len() - 1);
+            if !cuts.contains(&c) {
+                cuts.push(c);
+            }
+        }
+        cuts.sort_unstable();
+        let mut parts = Vec::new();
+        let mut prev = 0;
+        for c in cuts.into_iter().chain([t.len()]) {
+            parts.push(&t[prev..c]);
+            prev = c;
+        }
+        parts.join("/")
+    }
+
+    /// #887 (#914 follow-up): real paths of systems code and package caches keep their
+    /// location: two-letter directories and chip names in lower-case paths, module
+    /// versions after `@`, pnpm's store, Go's `!` capitals, version directories and
+    /// cargo's build hashes. Values after `@` do not.
+    #[test]
+    fn system_and_package_paths_keep_their_location() {
+        let hash = "6f17d22bba15001f";
+        let commit = ["1b97", "0713", "d09a"].concat();
+        let kept = [
+            "drivers/gpu/drm/i915/gt/intel_gt.c:12".to_string(),
+            "sound/soc/codecs/wm8994.c:12".to_string(),
+            "drivers/media/usb/dvb-usb-v2/af9035.c:12".to_string(),
+            "third_party/boringssl/src/crypto/fipsmodule/ec/p256-nistz.c:9".to_string(),
+            "lib/python3.12/site-packages/torch/nn/modules/conv.py:3".to_string(),
+            "src/ffmpeg/libavcodec/h264dec.c:4".to_string(),
+            "drivers/gpu/drm/amd/amdgpu/gfx_v11_0_3.c:1234".to_string(),
+            "drivers/media/v4l2-core/v4l2-ioctl.c:7".to_string(),
+            "src/x86_64/sse4_2/crc32c.c:1".to_string(),
+            "go/pkg/mod/github.com/docker/docker@v24.0.7+incompatible/client/x.go:3".to_string(),
+            "go/pkg/mod/github.com/!azure/azure-sdk-for-go/sdk/azcore@v1.9.1/core.go:9".to_string(),
+            format!("go/pkg/mod/golang.org/x/net@v0.0.0-20240119083558-{commit}/http2/frame.go:9"),
+            format!("go/pkg/mod/golang.org/x/text@v0.3.8-0.20211004125949-{commit}/a.go:9"),
+            "go/pkg/mod/github.com/google/go-cmp@v0.6.0/cmp/compare.go:9".to_string(),
+            "go/pkg/mod/k8s.io/client-go@v0.29.1/kubernetes/clientset.go:9".to_string(),
+            "x/name@v1.2.3-rc.1/a.go:3".to_string(),
+            "node_modules/@babel/core/lib/index.js:3".to_string(),
+            "node_modules/@esbuild/linux-x64/bin/esbuild:3".to_string(),
+            "node_modules/.pnpm/@babel+core@7.24.0/node_modules/@babel/core/lib/index.js:3"
+                .to_string(),
+            "node_modules/.pnpm/react-dom@18.2.0/node_modules/react-dom/cjs/index.js:3".to_string(),
+            format!(".cargo/registry/src/index.crates.io-{hash}/serde-1.0.197/src/de/mod.rs:10"),
+            format!("target/debug/build/ring-{hash}/out/x.rs:2"),
+            "VC/Tools/MSVC/14.38.33130/include/xmemory:4".to_string(),
+            "build/CMakeFiles/3.28.1/CompilerIdC/a.c:1".to_string(),
+        ];
+        for loc in &kept {
+            assert!(is_location(loc), "{loc}");
+        }
+        let v = ["hunter", "2", "pw"].concat();
+        let dropped = [
+            format!("x/bob@v1-{v}/a.go:3"),
+            format!("x/name@v1.2.3-{v}/a.go:3"),
+            format!("x/name@v1.2.3+{v}/a.go:3"),
+            "x/name@1.2.3+incompatible/a.js:3".to_string(),
+            format!("x/name@v0.0.0-20240101123456-{v}/a.go:3"),
+            format!("x/name@v0.0.0-2024010112345-{commit}/a.go:3"),
+            format!("x/@{v}/a.js:3"),
+            format!("x/@{v}+core@1.2.3/a.js:3"),
+            format!("x/@babel+core@{v}/a.js:3"),
+            format!("x/admin@{v}/a.go:3"),
+            format!("x/{v}!x/a.go:3"),
+            format!("go/pkg/mod/x/{v}!2/a.go:3"),
+            // A version between the pieces of a token does not hide it.
+            format!("x/{}@v1.2.3/{}/m.rs:1", "Zq3xY7kP", "w2Rt9LmN4vB8"),
+            format!("x/{}/1.2.3/{}/m.rs:1", "Zq3xY7kP", "w2Rt9LmN4vB8"),
+        ];
+        for loc in &dropped {
+            assert!(!is_location(loc), "{loc}");
+        }
+    }
+
+    /// #887 (#914 follow-up): lower-case hex of 16-40 characters with 3+ numerals,
+    /// cut into 2-5 pieces at random, is never kept as a location (main kept about 1 in
+    /// 12 of these). Seeded, so it is the same run every time.
+    #[test]
+    fn random_hex_tokens_cut_up_are_never_kept() {
+        const HEX: &[u8] = b"0123456789abcdef";
+        let mut next = xorshift(0x9e37_79b9_7f4a_7c15);
+        let mut tried = 0;
+        while tried < 4000 {
+            let len = 16 + next(25);
+            let t: String = (0..len).map(|_| HEX[next(HEX.len())] as char).collect();
+            let digits = t.chars().filter(char::is_ascii_digit).count();
+            if digits < 3 || digits == len {
+                continue;
+            }
+            let k = 1 + next(4);
+            let loc = format!("src/{}.rs:12", cut_up(&mut next, &t, k));
+            assert!(!is_location(&loc), "{loc}");
+            tried += 1;
+        }
+    }
+
+    /// #887 (#914 follow-up): a random value in both cases with a numeral after an `@`,
+    /// as an npm scope, a module version, a pre-release, a build or pnpm's version, is
+    /// never kept. Seeded.
+    #[test]
+    fn random_values_after_at_signs_are_never_kept() {
+        const B62: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        let mut next = xorshift(0x2545_f491_4f6c_dd1d);
+        let mut tried = 0;
+        while tried < 2000 {
+            let len = 6 + next(19);
+            let v: String = (0..len).map(|_| B62[next(B62.len())] as char).collect();
+            if !v.chars().any(|c| c.is_ascii_digit())
+                || !v.chars().any(|c| c.is_ascii_uppercase())
+                || !v.chars().any(|c| c.is_ascii_lowercase())
+            {
+                continue;
+            }
+            for loc in [
+                format!("x/@{v}/a.js:3"),
+                format!("x/name@{v}/a.go:3"),
+                format!("x/name@v{v}/a.go:3"),
+                format!("x/name@v1.2.3-{v}/a.go:3"),
+                format!("x/name@v1.2.3+{v}/a.go:3"),
+                format!("x/name@v0.0.0-20240101123456-{v}/a.go:3"),
+                format!("x/@babel+core@{v}/a.js:3"),
+                format!("x/@{v}+core@1.2.3/a.js:3"),
+            ] {
+                assert!(!is_location(&loc), "{loc}");
+            }
+            tried += 1;
+        }
+    }
+
+    /// #887 (#914 follow-up): module versions: semver with or without `v`, a pre-release
+    /// of numbers and words, a Go pseudo-version and Go's `+incompatible`.
+    #[test]
+    fn module_versions() {
+        let commit = ["abcd", "ef12", "3456"].concat();
+        for v in [
+            "v0.6.0".to_string(),
+            "18.2.0".to_string(),
+            "v1.2.3-rc.1".to_string(),
+            "v24.0.7+incompatible".to_string(),
+            format!("v0.0.0-20240101123456-{commit}"),
+            format!("v1.2.4-0.20240101123456-{commit}"),
+            format!("v2.0.0-beta.1.0.20240101123456-{commit}"),
+        ] {
+            assert!(module_version(&v), "{v}");
+        }
+        for v in [
+            "v1".to_string(),
+            "v1.2".to_string(),
+            "v1-x".to_string(),
+            "1.2.3+incompatible".to_string(),
+            "v1.2.3+build".to_string(),
+            "v1.2.3-".to_string(),
+            "v1.2.3-RC".to_string(),
+            format!("v0.0.0-20240101123456-{}", &commit[1..]),
+            format!("v0.0.0-2024010112345-{commit}"),
+            format!("v0.0.0-20240101123456-{}", commit.to_uppercase()),
+        ] {
+            assert!(!module_version(&v), "{v}");
+        }
     }
 }

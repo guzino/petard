@@ -754,7 +754,7 @@ pub fn tool_schemas() -> Value {
                     "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)" },
                     "len": { "type": "integer", "minimum": 1, "description": "Bytes to pin; default sizeof(type)" },
                     "type": { "type": "string", "description": "Struct/union/typedef of the object at addr: gives len and names changed fields" },
-                    "label": { "type": "string", "maxLength": 128, "description": "Shown on every row of this pin; at most 128 characters, not empty or only whitespace or invisible characters, no control characters other than tab (C0, DEL, C1), line separators, bidi controls or Unicode tag characters" }
+                    "label": { "type": "string", "maxLength": 128, "description": "Shown on every row of this pin; at most 128 characters, not empty or only whitespace or invisible characters, no control characters other than tab (C0, DEL, C1), line separators, bidi controls, Unicode tag characters or the unassigned rest of their block (U+E0080..U+E00FF, U+E01F0..U+E0FFF), a variation selector not right after a base it applies to, or more invisible characters than visible ones (the joiners and selectors of an emoji sequence do not count)" }
                 },
                 "required": ["addr"]
             }

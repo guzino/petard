@@ -636,8 +636,29 @@ mod tests {
 
     /// A 768 MiB file is hashed through the fixed buffer: the peak resident size grows by
     /// far less than the file, which a whole-file read would add.
+    ///
+    /// The peak (`VmHWM`) is the whole process's, so tests running beside this one move
+    /// it (#921): the measurement runs in a child of the test binary that runs this test
+    /// alone, and the parent checks that it ran and passed.
     #[test]
     fn large_file_is_hashed_without_reading_it_into_memory() {
+        const ALONE: &str = "PETARD_TEST_HASH_ALONE";
+        const NAME: &str = "binary_id::tests::large_file_is_hashed_without_reading_it_into_memory";
+        if std::env::var_os(ALONE).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "{text}");
+            assert!(text.contains("test result: ok. 1 passed"), "{text}");
+            return;
+        }
         let path = scratch("big").join("sparse.bin");
         let f = File::create(&path).unwrap();
         let size = 768u64 << 20;
