@@ -770,12 +770,57 @@ fn go_capitals(c: &str) -> Option<String> {
     Some(out)
 }
 
-/// A directory that is only a dotted version (`14.38.33130`, `3.28.1`, `8.0.0`).
+/// A directory that is only a dotted version (#887): 2-4 numbers of at most five
+/// numerals, as versions are (`14.38.33130`, `10.0.22621.0`, `3.28.1`, `2023.2.1`,
+/// `8.0.100`): the first of at most four, at most one of three or more, and at most ten
+/// numerals in all; or a build number with two long numbers in the shape its maker
+/// gives it, without a leading `0` (`120.0.6099.109` of Chromium and Edge,
+/// `17.8.34330.188` of Visual Studio, `233.13135.103` of JetBrains, `22631.2861` of
+/// Windows). Other numbers (`482913.551902`, `18.90195.1.341`) may be a code.
 fn version_dir(c: &str) -> bool {
     let n: Vec<&str> = c.split('.').collect();
-    (2..=4).contains(&n.len())
-        && n.iter()
-            .all(|p| (1..=6).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+    if !(2..=4).contains(&n.len())
+        || !n
+            .iter()
+            .all(|p| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    let len: Vec<usize> = n.iter().map(|p| p.len()).collect();
+    let short = len[0] <= 4
+        && len.iter().filter(|&&l| l > 2).count() <= 1
+        && len.iter().sum::<usize>() <= 10;
+    let no_leading_zero = n.iter().all(|p| p.len() == 1 || !p.starts_with('0'));
+    let build = no_leading_zero
+        && ((n[1] == "0" && matches!(len[..], [2 | 3, 1, 3..=5, 1..=3]))
+            || matches!(
+                len[..],
+                [2, 1 | 2, 5, 1..=3] | [3, 4 | 5, 1..=3] | [5, 3 | 4]
+            ));
+    short || build
+}
+
+/// The `yyyymmddhhmmss` of a Go pseudo-version: a UTC time from Go's first year (2009)
+/// to 2099 (#887). Any other 14 numerals may be a value.
+fn go_commit_time(t: &str) -> bool {
+    if t.len() != 14 || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let n = |r: std::ops::Range<usize>| t[r].parse::<u32>().unwrap_or(u32::MAX);
+    let (year, month, day) = (n(0..4), n(4..6), n(6..8));
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (2009..=2099).contains(&year)
+        && (1..=days).contains(&day)
+        && n(8..10) < 24
+        && n(10..12) < 60
+        && n(12..14) < 60
 }
 
 /// An npm scope (`babel`, `aws-sdk`, `esbuild`): lower-case letters and `-`, or with
@@ -789,10 +834,13 @@ fn npm_scope(s: &str) -> bool {
                 && identifier_like(s, false)))
 }
 
+/// The most dot-separated ids a module version's pre-release has ([`module_version`]).
+const PRE_RELEASE_IDS: usize = 4;
+
 /// A module version after `@` (#887): `v` (Go) or nothing (npm), then three numbers
-/// (`v0.6.0`, `18.2.0`); a pre-release of numbers and short words (`-rc.1`,
-/// `-beta.2`) ending, for a Go pseudo-version, in a 14-numeral time and a 12-character
-/// hex commit (`v0.0.0-20240119083558-1b970713d09a`, `v1.2.4-0.20240101123456-...`);
+/// (`v0.6.0`, `18.2.0`); a pre-release of at most four numbers and short words
+/// (`-rc.1`, `-beta.2`) ending, for a Go pseudo-version, in a commit's UTC time
+/// ([`go_commit_time`]) and a 12-character hex commit (`v0.0.0-20240119083558-1b970713d09a`, `v1.2.4-0.20240101123456-...`);
 /// and for Go only `+incompatible`. `v1-hunter2pw` is not.
 fn module_version(v: &str) -> bool {
     let (go, v) = match v.strip_prefix('v') {
@@ -825,6 +873,11 @@ fn module_version(v: &str) -> bool {
         _ => (pre, None),
     };
     let ids: Vec<&str> = pre.split('.').collect();
+    // Real pre-releases have a few ids (`rc.1`, `alpha.1.next`, a pseudo-version's
+    // `0.20240101123456`); more could spell out a value a piece at a time (#887).
+    if ids.len() > PRE_RELEASE_IDS {
+        return false;
+    }
     let id_ok = |p: &&str| {
         numeral(p, 4) || ((1..=10).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_lowercase()))
     };
@@ -832,8 +885,7 @@ fn module_version(v: &str) -> bool {
         None => ids.iter().all(id_ok),
         Some(c) => {
             let (time, rest) = ids.split_last().expect("split yields one part");
-            numeral(time, 14)
-                && time.len() == 14
+            go_commit_time(time)
                 && rest.iter().all(id_ok)
                 && c.len() == 12
                 && c.bytes()
@@ -976,21 +1028,33 @@ wk wl wn wo wr ws wt xa xb xc xd xe xf xi xo xp xs xt xx xy ya yb yc yd ye yg yi
 yl ym yn yo yp yr ys yt yz za ze zi zl zo zy zz";
 
 /// Words of lower-case system paths that [`identifier_like`]'s other rules do not read
-/// as words (#887), for lower-case joins only: two-letter directories and chip makers'
-/// letters (`gpu/drm/i915/gt`, `crypto/fipsmodule/ec`, `torch/nn`, `wm8994`,
-/// `af9035`), and names without a vowel or with an odd pair (`dvb-usb-v2`, `ffmpeg`,
-/// `libavcodec`). A short list: each word is one more a random token's piece may be.
-const LOWER_PATH_WORDS: &[&str] = &[
-    "af",
-    "ec",
-    "gt",
-    "nn",
-    "wm",
-    "dvb",
-    "usb",
-    "ffmpeg",
-    "libavcodec",
-];
+/// as words (#887), for lower-case joins only, each alone between `-`, `_` and `/`:
+/// two-letter directories (`gpu/drm/i915/gt`, `crypto/fipsmodule/ec`, `torch/nn`) and
+/// names without a vowel or with an odd pair (`dvb-usb-v2`, `ffmpeg`, `libavcodec`). A
+/// short list: each word is one more a random token's piece may be.
+const LOWER_PATH_WORDS: &[&str] = &["ec", "gt", "nn", "dvb", "usb", "ffmpeg", "libavcodec"];
+
+/// Chip makers' letters in lower-case system paths (`wm8994`, `af9035`), read as a
+/// word only in a part that is the letters and four numerals, alone or with one word
+/// of lower-case letters beside it (`af9013_priv`, `gpio-wm8994`) (#887): `af466` or
+/// `wm8994x` is no chip.
+const CHIP_LETTERS: &[&str] = &["af", "wm"];
+
+/// Whether `word` of `part` may be a chip: the whole part, or one of two words of
+/// which the other is 3+ lower-case letters (`wm8994-regulator`, `gpio-wm8994`).
+fn chip_beside_word(part: &str, word: &str) -> bool {
+    let words: Vec<&str> = part.split(['-', '_']).collect();
+    match words[..] {
+        [w] => w == word,
+        [a, b] => {
+            let other = if a == word { b } else { a };
+            (a == word || b == word)
+                && other.len() >= 3
+                && other.bytes().all(|b| b.is_ascii_lowercase())
+        }
+        _ => false,
+    }
+}
 
 /// Whether a path part reads as an identifier made of words (#887): split at `-` and
 /// `_`, then into camel-case segments (an upper-case run, an upper-case letter with
@@ -1094,14 +1158,16 @@ fn identifier_like(part: &str, lower: bool) -> bool {
                     }
                 }
                 1 => {}
-                // A word of system paths in a lower-case join, alone (`gt`, `usb`) or
-                // before the numerals of a chip (`wm8994`).
+                // A word of system paths in a lower-case join, alone (`gt`, `usb`), or a
+                // chip that is the whole part (`wm8994`).
                 n if lower
                     && !cased
                     && start == 0
-                    && (i == c.len()
-                        || (c.len() - i >= 3 && c[i..].iter().all(char::is_ascii_digit)))
-                    && LOWER_PATH_WORDS.contains(&seg.as_str()) =>
+                    && ((i == c.len() && LOWER_PATH_WORDS.contains(&seg.as_str()))
+                        || (chip_beside_word(part, word)
+                            && c.len() - i == 4
+                            && c[i..].iter().all(char::is_ascii_digit)
+                            && CHIP_LETTERS.contains(&seg.as_str()))) =>
                 {
                     if n >= 3 {
                         has_word = true;
@@ -2301,5 +2367,109 @@ mod tests {
         ] {
             assert!(!module_version(&v), "{v}");
         }
+    }
+
+    /// #887 (#923 follow-up): what a version or chip may hold is bounded. A Go
+    /// pseudo-version's time is a real UTC time from 2009 to 2099; a pre-release has at
+    /// most four ids; a version directory has a version's numbers ([`version_dir`]); a
+    /// chip name is two letters and four numerals, the whole part.
+    #[test]
+    fn versions_and_chips_hold_only_their_own_shapes() {
+        let commit = ["9f86", "d081", "884c"].concat();
+        let pseudo = |t: &str| format!("v0.0.0-{t}-{commit}");
+        let t = |s: &[&str]| s.concat();
+        for time in [
+            t(&["2024", "0229", "235959"]),
+            t(&["2009", "1110", "000000"]),
+            t(&["2099", "1231", "235959"]),
+            t(&["2023", "0430", "120000"]),
+        ] {
+            assert!(module_version(&pseudo(&time)), "{time}");
+        }
+        for time in [
+            t(&["2023", "0229", "120000"]),
+            t(&["2100", "0229", "120000"]),
+            t(&["2008", "1231", "235959"]),
+            t(&["2100", "0101", "000000"]),
+            t(&["2024", "1301", "000000"]),
+            t(&["2024", "0001", "000000"]),
+            t(&["2024", "0100", "000000"]),
+            t(&["2024", "0431", "000000"]),
+            t(&["2024", "0101", "240000"]),
+            t(&["2024", "0101", "006000"]),
+            t(&["2024", "0101", "000060"]),
+            "9".repeat(14),
+        ] {
+            assert!(!module_version(&pseudo(&time)), "{time}");
+        }
+        let ids = |n: usize| {
+            (0..n)
+                .map(|i| ["rc", "7"][i % 2])
+                .collect::<Vec<_>>()
+                .join(".")
+        };
+        for v in [
+            "1.0.0-alpha.1.next".to_string(),
+            format!("1.2.3-{}", ids(4)),
+            format!("v1.2.3-pre.0.{}-{commit}", t(&["2024", "0101", "123456"])),
+        ] {
+            assert!(module_version(&v), "{v}");
+        }
+        for v in [
+            format!("1.2.3-{}", ids(5)),
+            format!(
+                "v1.2.3-pre.1.0.2.{}-{commit}",
+                t(&["2024", "0101", "123456"])
+            ),
+        ] {
+            assert!(!module_version(&v), "{v}");
+        }
+        for v in [
+            &["14.38.", "33130"][..],
+            &["10.0.", "22621.0"],
+            &["3.", "28.1"],
+            &["2023.", "2.1"],
+            &["8.0.", "100"],
+            &["120.0.", "6099.109"],
+            &["17.8.", "34330.188"],
+            &["233.", "13135.103"],
+            &["22631.", "2861"],
+        ] {
+            assert!(version_dir(&t(v)), "{}", t(v));
+        }
+        for v in [
+            &["482913", ".551902"][..],
+            &["4111.1111.", "1111.1111"],
+            &["18.90195.", "1.341"],
+            &["12345.", "6.7"],
+            &["1.2.", "12345678"],
+            &["120.1.", "6099.109"],
+            &["233.", "03135.103"],
+            &["22631.", "28611"],
+        ] {
+            assert!(!version_dir(&t(v)), "{}", t(v));
+        }
+        let chip = |s: &[&str]| identifier_like(&s.concat(), true);
+        assert!(chip(&["wm", "8994"]));
+        assert!(chip(&["af", "9035"]));
+        assert!(chip(&["gt"]) && chip(&["dvb-usb-v2"]));
+        assert!(chip(&["wm", "8994-regulator"]) && chip(&["af", "9013_priv"]));
+        assert!(chip(&["gpio-", "wm", "8994"]));
+        for no in [
+            &["af", "466"][..],
+            &["wm", "40621"],
+            &["af"],
+            &["wm", "8994", "-x"],
+            &["x-", "af", "9035"],
+            &["gt", "506"],
+            &["nn", "2271"],
+            &["wm", "8994-ab"],
+            &["af", "9013-priv-x"],
+            &["wm", "8994-k7f2"],
+        ] {
+            assert!(!chip(no), "{}", no.concat());
+        }
+        let v = ["4829", "13.55", "1902"].concat();
+        assert!(!is_location(&format!("otp/{v}/a.rs:1")));
     }
 }
