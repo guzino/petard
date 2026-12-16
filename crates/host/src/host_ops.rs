@@ -523,6 +523,63 @@ const WRAPPERS: &[(&[&str], &[&str], usize)] = &[
     (&["watch"], &["-n", "--interval", "-q", "--equexit"], 0),
 ];
 
+/// `w` is a shell assignment (`NAME=value`), not a program or a quoted command that
+/// holds a `=` (`'curl --user=bob:x https://x'`).
+fn is_assignment(w: &str) -> bool {
+    w.split_once('=').is_some_and(|(name, _)| {
+        name.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// `ssh` options that take the next word as their value: the first word past them is
+/// the host, the rest the remote command.
+const SSH_VALUED: &[&str] = &[
+    "-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p",
+    "-Q", "-R", "-S", "-W", "-w",
+];
+
+/// `env -S 'cmd args'` (also `-Scmd`, `--split-string=cmd`) among `env`'s options at
+/// `toks[from..b]`: the string is the command, redacted as one. True when there is one.
+fn env_split_string(
+    toks: &[Tok],
+    from: usize,
+    b: usize,
+    depth: usize,
+    edits: &mut Vec<Edit>,
+) -> bool {
+    let mut i = from;
+    while i < b {
+        let t = &toks[i];
+        let w = t.text.as_str();
+        if w == "-S" || w == "--split-string" {
+            if let Some(j) = value_after(toks, i).filter(|&j| j < b) {
+                push_inner(&toks[j], depth, edits);
+            }
+            return true;
+        }
+        if let Some(rest) = w.strip_prefix("--split-string=") {
+            push_inner_text(t, "--split-string=", rest, depth, edits);
+            return true;
+        }
+        if let Some(rest) = w.strip_prefix("-S").filter(|r| !r.is_empty()) {
+            push_inner_text(t, "-S", rest, depth, edits);
+            return true;
+        }
+        if !w.starts_with('-') && !w.contains('=') {
+            return false;
+        }
+        i += if matches!(w, "-u" | "-C" | "--unset" | "--chdir") {
+            2
+        } else {
+            1
+        };
+    }
+    false
+}
+
 /// Shells whose `-c` runs a command string: it is redacted as a command itself.
 const SHELLS: &[&str] = &[
     "sh", "bash", "zsh", "dash", "ksh", "ash", "mksh", "fish", "busybox",
@@ -603,12 +660,15 @@ fn redact_segment(toks: &[Tok], a: usize, b: usize, depth: usize, edits: &mut Ve
             return;
         }
         let w = toks[p].text.as_str();
-        if w.contains('=') && !w.starts_with('-') && !w.starts_with('=') {
+        if is_assignment(w) {
             p += 1;
             continue;
         }
         let name = w.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
         let name = name.strip_suffix(".exe").unwrap_or(&name).to_string();
+        if name == "env" && env_split_string(toks, p + 1, b, depth, edits) {
+            return;
+        }
         if let Some(&(_, valued, positionals)) =
             WRAPPERS.iter().find(|(n, ..)| n.contains(&name.as_str()))
         {
@@ -616,13 +676,39 @@ fn redact_segment(toks: &[Tok], a: usize, b: usize, depth: usize, edits: &mut Ve
             continue;
         }
         // A whole command in one word (`watch "sshpass -p x ssh h"`).
-        if w.chars().any(char::is_whitespace) && depth > 0 {
+        if w.chars().any(char::is_whitespace) {
             push_inner(&toks[p], depth, edits);
             return;
         }
         break name;
     };
     let args: Vec<&str> = toks[p + 1..b].iter().map(|t| t.text.as_str()).collect();
+    if prog == "ssh" {
+        // `ssh [options] host [command...]`: the remote command, as a command.
+        let host = skip_options(toks, p + 1, b, SSH_VALUED);
+        if host < b {
+            redact_segment(toks, host + 1, b, depth, edits);
+        }
+        return;
+    }
+    if prog == "find" {
+        // `find ... -exec cmd {} ;` (also `+`, `-execdir`, `-ok`, `-okdir`).
+        let mut i = p + 1;
+        while i < b {
+            if matches!(
+                toks[i].text.as_str(),
+                "-exec" | "-execdir" | "-ok" | "-okdir"
+            ) {
+                let end = (i + 1..b)
+                    .find(|&j| matches!(toks[j].text.as_str(), ";" | "+"))
+                    .unwrap_or(b);
+                redact_segment(toks, i + 1, end, depth, edits);
+                i = end;
+            }
+            i += 1;
+        }
+        return;
+    }
     if SHELLS.contains(&prog.as_str()) || prog == "eval" {
         // `bash -c 'cmd'`, `bash -lc 'cmd'`, `eval 'cmd'`: the command string, redacted.
         let script = if prog == "eval" {
@@ -639,7 +725,7 @@ fn redact_segment(toks: &[Tok], a: usize, b: usize, depth: usize, edits: &mut Ve
                 })
                 .and_then(|i| value_after(toks, i))
         };
-        if let Some(i) = script.filter(|&i| i < b && depth > 0) {
+        if let Some(i) = script.filter(|&i| i < b) {
             push_inner(&toks[i], depth, edits);
         }
         return;
@@ -743,9 +829,22 @@ fn redact_segment(toks: &[Tok], a: usize, b: usize, depth: usize, edits: &mut Ve
 
 /// `tok`, a command in one word (`sh -c '…'`), with its own credentials redacted.
 fn push_inner(tok: &Tok, depth: usize, edits: &mut Vec<Edit>) {
-    let inner = apply_edits(&tok.text, credential_edits(&tok.text, depth - 1));
-    if inner != tok.text {
-        edits.push((tok.s, tok.e, format!("'{inner}'")));
+    push_inner_text(tok, "", &tok.text, depth, edits);
+}
+
+/// `tok` as `prefix` and the command `text` (`-S` and `sshpass -p x` of `-S'sshpass -p
+/// x'`), with the command's credentials redacted. Past the nesting limit the command is
+/// not read: all of it is redacted, as it may hold anything.
+fn push_inner_text(tok: &Tok, prefix: &str, text: &str, depth: usize, edits: &mut Vec<Edit>) {
+    if depth == 0 {
+        if !text.trim().is_empty() {
+            edits.push((tok.s, tok.e, format!("{prefix}'[redacted]'")));
+        }
+        return;
+    }
+    let inner = apply_edits(text, credential_edits(text, depth - 1));
+    if inner != text {
+        edits.push((tok.s, tok.e, format!("{prefix}'{inner}'")));
     }
 }
 
@@ -758,7 +857,7 @@ fn redact_flags(toks: &[Tok], from: usize, b: usize, spec: &CliSpec, edits: &mut
         let short = w.len() > 2 && w.starts_with('-') && !w.starts_with("--");
         let mut next = i + 1;
         for f in spec.pw {
-            if w == *f || (short && f.len() == 2 && w.ends_with(&f[1..]) && cluster(w)) {
+            if w == *f || (short && f.len() == 2 && cluster(w, f)) {
                 if spec.spaced {
                     if let Some(j) =
                         value_after(toks, i).filter(|&j| j < b || toks[i + 1].text == "\n")
@@ -779,7 +878,7 @@ fn redact_flags(toks: &[Tok], from: usize, b: usize, spec: &CliSpec, edits: &mut
             }
         }
         for &(f, sep) in spec.user_pw {
-            if w == f || (short && f.len() == 2 && w.ends_with(&f[1..]) && cluster(w)) {
+            if w == f || (short && f.len() == 2 && cluster(w, f)) {
                 if let Some(j) = value_after(toks, i).filter(|&j| j < b) {
                     let red = redact_user_pass(&toks[j].text, sep);
                     if red != toks[j].text {
@@ -802,11 +901,15 @@ fn redact_flags(toks: &[Tok], from: usize, b: usize, spec: &CliSpec, edits: &mut
     }
 }
 
-/// `w` is short options run together (`-su`, `-ku`): letters only. Its last is the
-/// value flag; one whose first is the value flag is an attached value (`-ubob:x`),
-/// matched before.
-fn cluster(w: &str) -> bool {
-    w[1..].chars().all(|ch| ch.is_ascii_alphabetic())
+/// `w` is short options run together ending in the value flag `f` (`-su` for `-u`):
+/// letters only. A word that starts with `f` is `f` with an attached value instead
+/// (`-pabcp` is the password `abcp`, even when it ends in `p`).
+fn cluster(w: &str, f: &str) -> bool {
+    f.len() == 2
+        && w.len() > 2
+        && w.ends_with(&f[1..])
+        && !w.starts_with(f)
+        && w[1..].chars().all(|ch| ch.is_ascii_alphabetic())
 }
 
 /// `s` with `edits` applied; of overlapping edits the first (outermost, earliest) wins.
@@ -1915,6 +2018,66 @@ mod tests {
         }
         // The text redaction still takes `htpasswd` for a key (not this table's doing).
         assert_eq!(redact_cli_credentials("htpasswd -c f u"), "htpasswd -c f u");
+    }
+
+    /// #887 follow-ups of #924: the remote command of `ssh`, the string of `env -S`, the
+    /// command of `find -exec`; and `sh -c` nested past the reading limit is redacted
+    /// whole instead of shown.
+    #[test]
+    fn terminal_summaries_hide_credentials_in_remote_and_nested_commands() {
+        let s = format!("hunter{}pw", 2);
+        let sp = format!("sshpass -p {s} ssh h");
+        // `user:password` built apart from `curl`, so the secret scan sees no literal pair.
+        let up = format!("bob:{s}");
+        for cmd in [
+            format!("ssh bob@h {sp}"),
+            format!("ssh -p 2222 -i k.pem bob@h {sp}"),
+            format!("ssh -o ProxyJump=j -tt h \"{sp}\""),
+            format!("ssh h 'cd x && {sp}'"),
+            format!("sudo ssh -l bob h mysql -u root -p{s} db"),
+            format!("env -S \"{sp}\""),
+            format!("env -i -S'{sp}'"),
+            format!("env --split-string='{sp}'"),
+            format!("find . -name '*.c' -exec sshpass -p {s} scp {{}} h: \\;"),
+            format!("find . -execdir curl -u {up} -T {{}} https://x ';'"),
+            format!("find . -ok zip -P {s} {{}}.zip {{}} +"),
+            format!("find . -exec sh -c '{sp}' \\;"),
+            // A quoted command holding `=` is no assignment to skip.
+            format!("ssh h 'curl --user={up} https://x'"),
+            format!("watch \"mysql --password={s} db\""),
+            // An attached password of letters ending in the flag's letter is no cluster.
+            format!("mysql -u root -p{s}p db"),
+            format!("sshpass -p{s}p ssh h"),
+            format!("7z x -p{s}p a.7z"),
+        ] {
+            let args = json!({ "command": cmd });
+            for out in [
+                summary("terminal", &args),
+                crate::turn::host_local_args_summary("terminal", &args),
+                redact_cli_credentials(&cmd),
+            ] {
+                assert!(!out.contains(&s), "{cmd:?} -> {out}");
+            }
+        }
+        // `sh -c` nested 1 to 6 deep, each level single-quoted the shell's way.
+        let quote = |c: &str| format!("'{}'", c.replace('\'', "'\\''"));
+        let mut cmd = sp.clone();
+        for level in 1..=6 {
+            cmd = format!("sh -c {}", quote(&cmd));
+            let out = redact_cli_credentials(&cmd);
+            assert!(!out.contains(&s), "depth {level}: {cmd} -> {out}");
+        }
+        for cmd in [
+            "ssh -p 22 bob@h",
+            "ssh h ls -la",
+            "ssh -N -L 8080:db:5432 h",
+            "ssh h 'cd x && make -j8'",
+            "env -S 'make -j8'",
+            "find . -name '*.o' -exec rm {} \\;",
+            "find . -type f -execdir chmod 644 {} +",
+        ] {
+            assert_eq!(redact_cli_credentials(cmd), cmd);
+        }
     }
 
     /// #887 follow-up, by seeded random shapes: a credential form of the table, its value
