@@ -707,6 +707,12 @@ fn x87_text(b: &[u8]) -> String {
     let negative = se & 0x8000 != 0;
     let exp = i32::from(se & 0x7fff);
     let sign = if negative { "-" } else { "" };
+    // The explicit integer bit clear with a nonzero exponent: a pseudo-infinity,
+    // pseudo-NaN or unnormal, which the x87 (since the 387) and glibc's printf treat as
+    // invalid, a NaN (#875).
+    if exp != 0 && mantissa >> 63 == 0 {
+        return format!("{sign}nan <invalid long double 0x{}>", hex_be(&b[..10]));
+    }
     if exp == 0x7fff {
         return match mantissa << 1 {
             0 => format!("{sign}inf"),
@@ -720,15 +726,14 @@ fn x87_text(b: &[u8]) -> String {
     // exponent of the smallest normal, -16382.
     let unbiased = exp - 16383;
     let exact = mantissa.trailing_zeros() >= 11 && (-1022..=1023).contains(&unbiased);
-    let m = mantissa as f64 / 2f64.powi(63);
     let e = if exp == 0 { -16382 } else { unbiased };
     if exact {
-        let v = scale2(m, e);
+        let v = scale2(mantissa as f64 / 2f64.powi(63), e);
         float_text(if negative { -v } else { v }, 18, 0)
     } else {
         format!(
             "~{} <long double 0x{}>",
-            approx_text(m, e, negative),
+            approx_text(u128::from(mantissa), e - 63, negative),
             hex_be(&b[..10])
         )
     }
@@ -748,38 +753,118 @@ fn scale2(mut x: f64, mut e: i32) -> f64 {
     x * 2f64.powi(e)
 }
 
-/// `m * 2^e` (`m` in [0, 2), not 0), negated when `negative`, as an approximation of a
-/// wider float: with 17 significant digits when a double holds it as a normal number,
-/// else in decimal from its logarithm with 15, beyond a double's range or below its
-/// normal one (a subnormal double keeps fewer digits) (#875).
-fn approx_text(m: f64, e: i32, negative: bool) -> String {
-    let v = scale2(m, e);
+/// `mant * 2^e2` (`mant` not 0), negated when `negative`, as an approximation of a wider
+/// float: with 17 significant digits when a double holds it as a normal number, else
+/// (beyond a double's range or below its normal one, where a subnormal double keeps
+/// fewer digits) in decimal with 15, rounded from its exact value as printf's `%.14e`
+/// rounds it (#875).
+fn approx_text(mant: u128, e2: i32, negative: bool) -> String {
+    let v = scale2(mant as f64, e2);
     if v.is_finite() && v.abs() >= f64::MIN_POSITIVE {
         return float_text(if negative { -v } else { v }, 17, 0);
     }
-    // log10(2) split so that `e * LOG10_2_HI` is exact (36 significant bits, |e| < 2^15).
-    const LOG10_2_HI: f64 = 0.3010299956513336;
-    const LOG10_2_LO: f64 = 1.2647602381650425e-11;
-    // `m` into [1, 2) first (exact: powers of 2), so its logarithm is small and keeps
-    // the digits a subnormal's large one would round away.
-    let (mut m, mut e) = (m, e);
-    while m < 1.0 {
-        m *= 2.0;
-        e -= 1;
-    }
-    let whole = f64::from(e) * LOG10_2_HI;
-    let int = whole.floor();
-    let rest = (whole - int) + f64::from(e) * LOG10_2_LO + m.log10();
-    let mut exp10 = int + rest.floor();
-    let mut digits = format!("{:.14}", 10f64.powf(rest - rest.floor()));
-    if digits.starts_with("10") {
-        digits = format!("{:.14}", 1.0);
-        exp10 += 1.0;
-    }
-    let digits = digits.trim_end_matches('0').trim_end_matches('.');
+    let (digits, exp10) = rounded_decimal(mant, e2, 15);
+    let (first, rest) = digits.split_at(1);
+    let rest = rest.trim_end_matches('0');
     let sign = if negative { "-" } else { "" };
-    let esign = if exp10 < 0.0 { '-' } else { '+' };
-    format!("{sign}{digits}e{esign}{:02}", exp10.abs() as i64)
+    let dot = if rest.is_empty() { "" } else { "." };
+    let esign = if exp10 < 0 { '-' } else { '+' };
+    format!("{sign}{first}{dot}{rest}e{esign}{:02}", exp10.unsigned_abs())
+}
+
+/// The exact value `mant * 2^e2` (`mant` not 0) rounded to `n` significant decimal
+/// digits, ties to even: the digits, and the decimal exponent of the first one. Exact
+/// big-integer arithmetic (#875): `mant << e2`, or `mant * 5^-e2` scaled by `10^e2`. At
+/// the extremes (a binary128 subnormal) that is a number of about 39000 bits.
+fn rounded_decimal(mant: u128, e2: i32, n: usize) -> (String, i32) {
+    let mut big: Vec<u64> = vec![mant as u64, (mant >> 64) as u64];
+    let mut scale10 = 0i32;
+    if e2 >= 0 {
+        let (limbs, bits) = ((e2 / 64) as usize, (e2 % 64) as u32);
+        if bits > 0 {
+            let mut carry = 0u64;
+            for limb in &mut big {
+                let next = *limb >> (64 - bits);
+                *limb = (*limb << bits) | carry;
+                carry = next;
+            }
+            big.push(carry);
+        }
+        big.splice(0..0, std::iter::repeat_n(0, limbs));
+    } else {
+        // 5^27 is the largest power of 5 below 2^64.
+        let mut k = e2.unsigned_abs();
+        while k > 0 {
+            let step = k.min(27);
+            big_mul_small(&mut big, 5u64.pow(step));
+            k -= step;
+        }
+        scale10 = e2;
+    }
+    // Decimal, 19 digits at a time from the low end.
+    let mut chunks = Vec::new();
+    while big.iter().any(|&l| l != 0) {
+        chunks.push(big_divmod_small(&mut big, 10_000_000_000_000_000_000));
+    }
+    let mut all = chunks.pop().map(|c| c.to_string()).unwrap_or_default();
+    for c in chunks.iter().rev() {
+        all.push_str(&format!("{c:019}"));
+    }
+    let exp10 = all.len() as i32 - 1 + scale10;
+    if all.len() <= n {
+        return (format!("{all:0<n$}"), exp10);
+    }
+    let (kept, dropped) = all.split_at(n);
+    let mut digits = kept.as_bytes().to_vec();
+    let first = dropped.as_bytes()[0];
+    let beyond = dropped.bytes().skip(1).any(|d| d != b'0');
+    let odd = digits[n - 1] % 2 == 1;
+    if first > b'5' || (first == b'5' && (beyond || odd)) {
+        let mut i = n;
+        loop {
+            if i == 0 {
+                // 99..9 rounded up: 10..0, one decimal place higher.
+                digits.insert(0, b'1');
+                digits.truncate(n);
+                return (String::from_utf8(digits).unwrap_or_default(), exp10 + 1);
+            }
+            i -= 1;
+            if digits[i] == b'9' {
+                digits[i] = b'0';
+            } else {
+                digits[i] += 1;
+                break;
+            }
+        }
+    }
+    (String::from_utf8(digits).unwrap_or_default(), exp10)
+}
+
+/// `big *= m` (little-endian 64-bit limbs).
+fn big_mul_small(big: &mut Vec<u64>, m: u64) {
+    let mut carry = 0u128;
+    for limb in big.iter_mut() {
+        let p = u128::from(*limb) * u128::from(m) + carry;
+        *limb = p as u64;
+        carry = p >> 64;
+    }
+    if carry != 0 {
+        big.push(carry as u64);
+    }
+}
+
+/// `big /= d`, returning the remainder; drops the high zero limbs.
+fn big_divmod_small(big: &mut Vec<u64>, d: u64) -> u64 {
+    let mut rem = 0u128;
+    for limb in big.iter_mut().rev() {
+        let cur = (rem << 64) | u128::from(*limb);
+        *limb = (cur / u128::from(d)) as u64;
+        rem = cur % u128::from(d);
+    }
+    while big.last() == Some(&0) {
+        big.pop();
+    }
+    rem as u64
 }
 
 /// An IEEE binary128 (`_Float128`, `__float128`, #852): exact when it fits a `double`, then
@@ -811,13 +896,14 @@ fn binary128_text(b: &[u8], name: &str) -> String {
         let bits = (u64::from(negative) << 63) | (((unbiased + 1023) as u64) << 52) | frac52;
         return float_text(f64::from_bits(bits), 36, 0);
     }
-    // 1.fraction (0.fraction when subnormal) times 2^unbiased, rounded to a double.
-    let lead = if exp == 0 { 0.0 } else { 1.0 };
+    // 1.fraction (0.fraction when subnormal) times 2^unbiased: the 113-bit significand
+    // times 2^(unbiased - 112).
+    let lead = if exp == 0 { 0 } else { 1u128 << 112 };
     let unbiased = if exp == 0 { -16382 } else { unbiased };
-    let m = lead + frac_hi as f64 / 2f64.powi(48) + lo as f64 / 2f64.powi(112);
+    let mant = lead | (u128::from(frac_hi) << 64) | u128::from(lo);
     format!(
         "~{} <{name} 0x{}>",
-        approx_text(m, unbiased, negative),
+        approx_text(mant, unbiased - 112, negative),
         hex_be(&b[..16])
     )
 }
@@ -1184,6 +1270,17 @@ mod tests {
     }
 
     #[test]
+    fn rounded_decimal_rounds_the_exact_value_ties_to_even() {
+        assert_eq!(rounded_decimal(125, 0, 2), ("12".to_string(), 2));
+        assert_eq!(rounded_decimal(135, 0, 2), ("14".to_string(), 2));
+        assert_eq!(rounded_decimal(1251, 0, 2), ("13".to_string(), 3));
+        assert_eq!(rounded_decimal(999, 0, 2), ("10".to_string(), 3));
+        // 0.5 and 3 * 2^70 = 3541774862152233910272.
+        assert_eq!(rounded_decimal(1, -1, 3), ("500".to_string(), -1));
+        assert_eq!(rounded_decimal(3, 70, 4), ("3542".to_string(), 21));
+    }
+
+    #[test]
     fn long_double_int128_and_odd_floats() {
         let x87 = |mantissa: u64, se: u16| {
             let mut b = mantissa.to_le_bytes().to_vec();
@@ -1209,6 +1306,25 @@ mod tests {
         );
         let t = x87(0xc000_0000_0000_0000, 0x3bf9);
         assert!(t.starts_with("~1.30375421396906e-310 <long double "), "{t}");
+        // Out of a double's range, the 15 digits are those of the exact value, as printf's
+        // `%.14Le` rounds it, not of a logarithm (#875): these two came out one off.
+        let t = x87(0x8b9c_7bec_3d9c_1724, 0x678f);
+        assert!(t.starts_with("~7.40468486533487e+3048 <"), "{t}");
+        let t = x87(0x8d6d_e72e_f5a2_d879, 0x357f);
+        assert!(t.starts_with("~7.49378285518118e-810 <"), "{t}");
+        // Invalid encodings (#875): the integer bit clear with a nonzero exponent is a
+        // NaN to the x87 and to glibc's printf, not a number or `inf`.
+        assert_eq!(
+            x87(0x4000_0000_0000_0000, 0x3fff),
+            "nan <invalid long double 0x3fff4000000000000000>"
+        );
+        assert_eq!(x87(0, 0x7fff), "nan <invalid long double 0x7fff0000000000000000>");
+        assert_eq!(
+            x87(0x4000_0000_0000_0000, 0xffff),
+            "-nan <invalid long double 0xffff4000000000000000>"
+        );
+        // A pseudo-denormal (exponent 0, integer bit set) is valid: 2^-16382.
+        assert!(x87(0x8000_0000_0000_0000, 0).starts_with("~3.36210314311209e-4932 <"));
         // More precision than a double holds: approximate, and says so with its bytes.
         let t = x87(0x8000_0000_0000_0001, 0x3fff);
         assert!(
@@ -1274,6 +1390,9 @@ mod tests {
             "{}",
             f128(0xbbf9_8000_0000_0000, 0)
         );
+        // All 113 bits count, not a double's 53 (#875).
+        let t = f128(0x4df1_e5a8_6914_06be, 0x110d_7c25_ccf3_d0b3);
+        assert!(t.starts_with("~9.01934440872686e+1074 <"), "{t}");
         // A binary128 subnormal, 3 * 2^-16494 = 1.94255253583140753...e-4965 (#875).
         assert!(
             f128(0, 3).starts_with("~1.94255253583141e-4965 <_Float128 "),
