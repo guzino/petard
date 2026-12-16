@@ -12,7 +12,7 @@ This guide takes you from a fresh clone to a first debugging session. You build 
 |------|------------|-------|
 | x86_64 machine | everything | The sandbox and its debugger are x86_64 only. Apple Silicon Macs are not supported: ptrace under amd64 emulation does not work. |
 | Docker Engine 24+ or Docker Desktop | the sandbox | Compose v2 (`docker compose version`) is used in step 2. Without the Compose plugin, use the plain `docker` commands under step 2. |
-| About 15 GB free disk | the sandbox | See [Measured](#measured). |
+| About 10 GB free disk | the sandbox | The image is 2.4 GB; the build needs more while it runs. See [Measured](#measured). |
 | git | the clone | |
 | Python 3.8+ | step 3 | Standard library only, nothing to install. |
 | Rust (rustup, stable) | the desktop app only | The sandbox image installs its own Rust 1.91.1 (`PETARD_RUST_VERSION`). For the app, use 1.91.1 or newer. On Windows you also need the Visual Studio 2022 Build Tools; see [rust-ui-migration.md](rust-ui-migration.md). |
@@ -77,13 +77,14 @@ docker build -t petard-control:phase4 .
 docker run -d --name petard-control --env-file .env \
   -p 127.0.0.1:7400:7400 -p 127.0.0.1:7410:7410 \
   -v "$PWD/workspace:/workspace" -v "$PWD/review:/review" \
+  -v "$PWD/targets/hello/hello.c:/workspace/hello.c:ro" \
   --cap-drop ALL --cap-add SYS_PTRACE --cap-add KILL \
   --security-opt seccomp=seccomp/ptrace.json --security-opt no-new-privileges:true \
   --read-only --tmpfs /tmp:exec,size=128m,mode=1777 --tmpfs /home/petard:size=32m,mode=1777 \
   petard-control:phase4
 ```
 
-If the health check fails, read the logs with `docker compose logs control` (or `docker logs petard-control`).
+Without BuildKit (Docker's legacy builder), `docker build` runs the Dockerfile's stages one after another, which is slower but gives the same image. If the health check fails, read the logs with `docker compose logs control` (or `docker logs petard-control`).
 
 ## 3. First debugging session
 
@@ -96,16 +97,22 @@ python3 examples/agent_loop.py
 On Windows, run `python` instead of `python3`. The script does the following:
 
 1. Lists the tools.
-2. Launches the sample target `hello` under ptrace.
+2. Launches the sample target `hello` under ptrace, stopped at its first instruction.
 3. Reads its registers and plants a breakpoint at the current instruction.
-4. Reads the planted `int3` back from memory.
-5. Continues to the breakpoint, then continues past it.
+4. Reads the memory there. `read_memory` shows the program's own bytes, with Petard's `int3` masked and listed under `masked_breakpoints`.
+5. Writes one byte back, continues to the breakpoint, then continues past it until `hello` exits.
 6. Relaunches the target, also after a `reset`.
-7. Calls `project`, which freezes the session as a **Proposed** revision for human review.
+7. Calls `project`, which freezes the session's file changes as a **Proposed** revision for human review. This session changed no file, so on a fresh workspace `project` has nothing to propose and the script says so.
 
-It ends with `Review the proposed revision in the Petard desktop app (Human Review).` Every call also shows up in the app's Console and IR Graph.
+On a fresh workspace it ends with:
 
-To see the revision without the app:
+```text
+project: nothing to propose (this session changed no file in /workspace)
+
+Debugger session OK. Next: an agent's fix in the desktop app (Human Review).
+```
+
+Every call also shows up in the app's Console and IR Graph. The review state, still `idle` with no revision, is at `http://127.0.0.1:7410/api/review`:
 
 ```bash
 curl -s http://127.0.0.1:7410/api/review | python3 -m json.tool | head -40
@@ -125,12 +132,14 @@ The first build of the app takes several minutes. The app is developed and teste
    - Open **Settings > Connection > Human signing key** and copy the `PETARD_HUMAN_PUBKEY=...` line into `.env`.
    - Restart the stack with `docker compose up -d`.
    - Human-only actions (approve, reject, restore, commit, model settings) are refused until the stack trusts this key. See [isolation.md](isolation.md#human-only-routes-are-signed-by-the-desktop-app-778).
-2. **Review.** Open **Human Review** to see the revision from step 3. Approve it, or reject it with a note.
-3. **Optional: run a model.** Add a model key under **Settings > Run** (see [Real model provider](../README.md#real-model-provider)).
-4. **Attach and debug.**
+2. **Add a model.** Add a model key under **Settings > Run** (see [Real model provider](../README.md#real-model-provider)). Without one, the offline `stub` model runs a fixed scripted turn, which shows the flow but fixes nothing.
+3. **Attach and debug.**
    - Open **Agents**, click **Attach**, then **New chat project**.
    - Ask the agent to debug the sample with a known bug, `targets/bugsum/bugsum.c`. It is also at `/opt/petard/bugsum.c` in the sandbox, and has an off-by-one in its loop.
-   - The agent builds it, breaks in the loop, inspects `i` and `sum` live, and proposes the fix. You approve or reject it in Human Review.
+   - The agent builds it, breaks in the loop, inspects `i` and `sum` live, edits the source and calls `project`.
+4. **Review.** The fix appears in **Human Review** as a Proposed revision, with the debugger ops behind it. Approve it, or reject it with a note.
+
+Step 4 was not run for this guide's measurements, which were taken on a machine without a display; see [Measured](#measured).
 
 ## Stop and clean up
 
