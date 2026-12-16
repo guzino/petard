@@ -778,6 +778,15 @@ impl DebugSession {
         }
     }
 
+    /// Tests only: `requeue_signal_with` of `sig` to thread `tid` of the active target,
+    /// named as every caller names it (with the leader's pid), as a signal a thread took
+    /// and cannot be delivered on its next resume is queued to it again.
+    pub(crate) fn requeue_signal_for_test(&mut self, tid: i32, sig: i32, si: Option<SigInfo>) {
+        let tgid = self.active_pid.expect("a target");
+        let sig = Signal::try_from(sig).expect("a signal");
+        requeue_signal_with(tgid, tid, sig, si);
+    }
+
     /// Tests only: `swallow_queued_sigstop` of stopped thread `tid`'s own SIGSTOP of
     /// Petard's, as `take_own_queued_sigstops` takes it. True once taken.
     pub(crate) fn swallow_own_sigstop_for_test(&mut self, tid: i32) -> bool {

@@ -146,26 +146,51 @@ fn sigstop_pending_to(tid: i64) -> bool {
         .is_some_and(|m| m & (1 << (libc::SIGSTOP - 1)) != 0)
 }
 
-// #810: a signal the step-off of the child's breakpoint takes and cannot deliver on
-// this resume (a second pass-through one) is queued to the child again with its own
-// tgid. With the leader's, `tgkill` failed with ESRCH and the signal was lost.
+// #810: a signal a task took and cannot have delivered on its next resume is queued to
+// it again (`requeue_signal_with`, from the holding take of #676, the step-offs of #617,
+// the step over a syscall of #657 and more), with its siginfo (`rt_tgsigqueueinfo`) or
+// without (`tgkill`). Every caller names the target's leader: a task in another thread
+// group is named with its own tgid. With the leader's both calls failed with ESRCH and
+// the signal was lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_signal_requeued_to_a_clone_vm_child_is_delivered() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    let (state, _pid, child, _bp) = child_at("debug-810-requeue", "sig", "probe").await;
+    let (state, _pid, child, bp) = child_at("debug-810-requeue", "sig", "probe").await;
+    tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
     tool(
         &state,
         "signal_policy",
         json!({ "signals": ["SIGUSR1", "SIGUSR2"], "stop": false, "pass": true }),
     )
     .await;
-    for sig in [libc::SIGUSR1, libc::SIGUSR2] {
-        // SAFETY: tgkill takes plain integers; the child is this test's target.
-        let rc = unsafe { libc::syscall(libc::SYS_tgkill, child, child, sig) };
-        assert_eq!(rc, 0, "queued to the child");
+    let c32 = child as i32;
+    // SAFETY: getuid cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let me = std::process::id() as i32;
+    for (sig, si) in [
+        (libc::SIGUSR1, None),
+        (
+            libc::SIGUSR2,
+            Some(crate::siginfo::SigInfo::sent_by(libc::SIGUSR2, me, uid)),
+        ),
+    ] {
+        let s = state.clone();
+        crate::tracer::run(move || {
+            s.blocking_lock()
+                .session
+                .requeue_signal_for_test(c32, sig, si)
+        })
+        .await
+        .unwrap();
+        let pending = proc_status(child, "SigPnd:")
+            .and_then(|m| u64::from_str_radix(m.trim(), 16).ok())
+            .unwrap_or(0);
+        assert_ne!(
+            pending & (1 << (sig - 1)),
+            0,
+            "signal {sig} not queued to the child"
+        );
     }
-    // The breakpoint stays: the `continue` steps the child off it, and that step takes
-    // both signals before the instruction runs.
     let (seen, code) = run_to_exit(&state).await;
     assert_eq!(read_u64_at(&state, "usr1s").await, 1, "{seen:?}");
     assert_eq!(read_u64_at(&state, "usr2s").await, 1, "{seen:?}");
