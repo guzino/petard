@@ -38,8 +38,9 @@ int go[2], done[2];
 unsigned char vfork_read[2];
 static char stack[256 * 1024] __attribute__((aligned(16)));
 
-__attribute__((noinline)) void probe(int who) { hits += who; }
-__attribute__((noinline)) void later(int who) { hits += who; }
+/* Atomic: parent and child (sharing the memory) can be in these at once. */
+__attribute__((noinline)) void probe(int who) { __atomic_fetch_add(&hits, who, __ATOMIC_SEQ_CST); }
+__attribute__((noinline)) void later(int who) { __atomic_fetch_add(&hits, who, __ATOMIC_SEQ_CST); }
 
 static int child_main(void *arg) {
     int calls = (int)(long)arg;
