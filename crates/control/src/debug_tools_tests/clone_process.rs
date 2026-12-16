@@ -21,6 +21,10 @@ use super::*;
 /// spins until the parent, past `probe(1)`, lets it end; `vforkthread`
 /// (`CLONE_VM | CLONE_VFORK | CLONE_THREAD | CLONE_SIGHAND`) calls `probe(2)`, reads the
 /// two bytes and calls `later(2)` while the parent waits in the vfork.
+///
+/// `vm0spin` (`CLONE_VM`, exit signal 0) is a clone event's child kept as a task (as
+/// `vm0`) that spins like `vmspin`: it is running in its own thread group when the
+/// parent hits `probe` (#810).
 const CLONE_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <sched.h>
 #include <signal.h>
@@ -94,6 +98,9 @@ int main(int argc, char **argv) {
         fn = exec_main;
     } else if (!strcmp(mode, "vmspin")) {
         flags = CLONE_VM | SIGCHLD;
+        fn = spin_main;
+    } else if (!strcmp(mode, "vm0spin")) {
+        flags = CLONE_VM;
         fn = spin_main;
     } else if (!strcmp(mode, "vforkthread")) {
         flags = CLONE_VM | CLONE_VFORK | CLONE_THREAD | CLONE_SIGHAND;
@@ -359,6 +366,15 @@ async fn clone_vm_sigchld_child_that_execs_is_released() {
 async fn clone_vm_sigchld_spinning_child_is_released() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     assert_parent_only("vmspin", 2).await;
+}
+
+/// A `CLONE_VM` child kept as a task is in its own thread group: the all-stop at the
+/// parent's hit stops it too (`tgkill` with its own tgid), so the hit is reported at
+/// once, with no thread left unstopped (#810, the `vm0` flake).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clone_vm_running_child_is_stopped_with_the_parent() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    assert_parent_only("vm0spin", 2).await;
 }
 
 /// `CLONE_VFORK | CLONE_THREAD` keeps the vfork path: the child runs with the int3s
