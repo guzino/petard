@@ -294,6 +294,8 @@ pub(super) struct Heap<'a> {
     pub arenas: Vec<u64>,
     /// (tid, tcache struct user address or None, arena of the thread or None).
     pub threads: Vec<(i32, Option<u64>, Option<u64>)>,
+    /// Why the main arena's first chunk `system_mem` names was not taken (#925).
+    pub first_refused: Option<String>,
 }
 
 impl<'a> Heap<'a> {
@@ -625,13 +627,68 @@ fn main_first_chunk(mem: &Mem, heap: (u64, u64), top: u64, system_mem: u64) -> O
     (search.starts_run(first) != Some(false)).then_some(first)
 }
 
+/// Why the main arena's chunks cannot start at `first` in `[heap]` (`heap`), the place
+/// `system_mem` names (#925), or None: a thread's tcache struct in `[heap]` below it
+/// (glibc allocates the first malloc's thread's struct as the arena's first chunk, and
+/// every struct after it), or a chunk at the head of one of the main arena's fastbins or
+/// bins, or of a thread's tcache bins, in `[heap]` below it. A word overwritten in
+/// `system_mem` would otherwise put live chunks in the `gap` before the first chunk.
+fn below_first_chunk(
+    mem: &Mem,
+    heap: (u64, u64),
+    first: u64,
+    main_arena: u64,
+    threads: &[(i32, Option<u64>, Option<u64>)],
+) -> Option<String> {
+    let below = |c: u64| heap.0 <= c && c < first;
+    for &(tid, tc, _) in threads {
+        let Some(tc) = tc else { continue };
+        if below(tc.wrapping_sub(16)) {
+            return Some(format!(
+                "thread {tid}'s tcache struct is the chunk at {}, below it",
+                hex(tc - 16)
+            ));
+        }
+        for i in 0..TCACHE_BINS {
+            let e = mem.u64(tc + 2 * TCACHE_BINS + 8 * i).unwrap_or(0);
+            if e != 0 && below(e.wrapping_sub(16)) {
+                return Some(format!(
+                    "thread {tid}'s tcache bin {i} starts with the chunk at {}, below it",
+                    hex(e - 16)
+                ));
+            }
+        }
+    }
+    for i in 0..NFASTBINS {
+        let c = mem.u64(main_arena + OFF_FASTBINS + 8 * i).unwrap_or(0);
+        if c != 0 && below(c) {
+            return Some(format!(
+                "the main arena's fastbin {i} starts with the chunk at {}, below it",
+                hex(c)
+            ));
+        }
+    }
+    for i in 0..2 * (NBINS - 1) {
+        let c = mem.u64(main_arena + OFF_BINS + 8 * i).unwrap_or(0);
+        if below(c) {
+            return Some(format!(
+                "a bin of the main arena links the chunk at {}, below it",
+                hex(c)
+            ));
+        }
+    }
+    None
+}
+
 /// Why the free chunk `c` of size `size` cannot be as large as its header says (#916),
 /// or None. `normal_bin`: it is on the unsorted, a small or a large bin (or its next
 /// chunk's `PREV_INUSE` is clear), not in a tcache or a fastbin.
 /// - glibc's fenceposts inside it: glibc never merges a free chunk over them, so its
 ///   size was overwritten larger (an enlarged old top swallowing them and the foreign
 ///   memory after them). A first fencepost of 0x10 counts when its `prev_size` points
-///   back at `c` (the old top was freed, then its size changed).
+///   back at `c` (the old top was freed, then its size changed). Not when 0x11 fills
+///   their `prev_size` words too, nor in a chunk on a normal bin whose size its next
+///   chunk records (#925): the program's stale data.
 /// - the header at its end is no chunk, no real fencepost and not `top`.
 /// - on a normal bin: the next chunk does not record it (`prev_size` equal to its size,
 ///   `PREV_INUSE` clear), which glibc writes on every free and checks itself ("corrupted
@@ -645,6 +702,16 @@ fn freed_chunk_overrun(
     normal_bin: bool,
 ) -> Option<String> {
     let end = c + size;
+    // The next chunk records this size as glibc wrote it on free (#925): then the size is
+    // the real one, and fencepost-shaped words inside are the program's stale data (a
+    // freed buffer of 17s), not fenceposts it was enlarged over.
+    let recorded = normal_bin
+        && top != Some(end)
+        && end + CHUNK_HDR <= region.end
+        && mem.u64(end) == Some(size)
+        && mem
+            .u64(end + 8)
+            .is_some_and(|sf| sf & PREV_INUSE == 0 && bad_chunk(end, sf, region).is_none());
     let fenceposts_at = |f: u64| -> bool {
         let w = |a: u64| mem.u64(a);
         let last = if region.main { 0x11 } else { PREV_INUSE };
@@ -653,10 +720,15 @@ fn freed_chunk_overrun(
             Some(0x10) => w(f) == Some(f - c),
             _ => false,
         };
-        first_ok && w(f + 0x18) == Some(last)
+        // 0x11 in every word around them too is a fill, not glibc's markers: glibc
+        // writes only the two size fields (#925).
+        let fill = w(f) == Some(0x11) && w(f + 0x10) == Some(0x11);
+        first_ok && w(f + 0x18) == Some(last) && !fill
     };
     // Fenceposts end at a page boundary (main arena) or at the heap's end (thread arena).
-    let candidates: Vec<u64> = if region.main {
+    let candidates: Vec<u64> = if recorded {
+        Vec::new()
+    } else if region.main {
         let lo = (c + MINSIZE + 2 * CHUNK_HDR).next_multiple_of(PAGE);
         (0..1u64 << 14)
             .map(|i| lo + i * PAGE)
@@ -1433,11 +1505,11 @@ impl DebugSession {
         }
         // Memory someone else sbrk'd before malloc's first sbrk comes before the main
         // arena's first chunk (#916).
-        let first = main_arena
+        let named_first = main_arena
             .and_then(|m| Some((mem.u64(m + OFF_TOP)?, mem.u64(m + OFF_SYSTEM_MEM)?)))
             .filter(|&(t, _)| heap.0 <= t && t < heap.1)
-            .and_then(|(t, sys)| main_first_chunk(mem, heap, t, sys))
-            .unwrap_or(heap.0);
+            .and_then(|(t, sys)| main_first_chunk(mem, heap, t, sys));
+        let first = named_first.unwrap_or(heap.0);
         let mut regions = vec![HeapRegion {
             start: heap.0,
             end: heap.1,
@@ -1498,14 +1570,21 @@ impl DebugSession {
             .into_iter()
             .map(|(t, _)| t)
             .collect();
-        let mut threads = Vec::new();
-        {
-            let in_heap = |x: u64| regions.iter().any(|r| r.contains(x));
-            let is_first = |c: u64| regions.iter().any(|r| r.first == c);
-            for tid in tids {
+        let fs_bases: Vec<(i32, u64)> = tids
+            .into_iter()
+            .map(|tid| {
                 let fs = read_user_regs(Pid::from_raw(tid))
                     .map(|r| r.fs_base)
                     .unwrap_or(0);
+                (tid, fs)
+            })
+            .collect();
+        let threads_of = |regions: &[HeapRegion]| {
+            let first = regions[0].first;
+            let in_heap = |x: u64| regions.iter().any(|r| r.contains(x));
+            let is_first = |c: u64| regions.iter().any(|r| r.first == c);
+            let mut threads = Vec::new();
+            for &(tid, fs) in &fs_bases {
                 let (mut tc, arena) = if fs == 0 {
                     (None, None)
                 } else {
@@ -1521,6 +1600,21 @@ impl DebugSession {
                 }
                 threads.push((tid, tc, arena));
             }
+            threads
+        };
+        let mut threads = threads_of(&regions);
+        // `system_mem` is one word of the target's: a first chunk it names is taken only
+        // when nothing outside it says the arena's chunks start lower (#925).
+        let mut first_refused = None;
+        if let (Some(named), Some(m)) = (named_first, main_arena) {
+            if let Some(why) = below_first_chunk(mem, heap, named, m, &threads) {
+                first_refused = Some(format!(
+                    "main_arena.system_mem puts the main arena's first chunk at {}, past memory sbrk'd before malloc's, but {why}: the walk starts at the start of [heap] instead",
+                    hex(named)
+                ));
+                regions[0].first = heap.0;
+                threads = threads_of(&regions);
+            }
         }
         Ok(Heap {
             mem,
@@ -1531,6 +1625,7 @@ impl DebugSession {
             main_arena_candidates: candidates,
             arenas,
             threads,
+            first_refused,
         })
     }
 
@@ -1541,6 +1636,9 @@ impl DebugSession {
             "main_arena": heap.main_arena.map(hex),
             "main_arena_from": heap.main_arena_from,
         });
+        if let Some(why) = &heap.first_refused {
+            out["first_chunk_note"] = why.clone().into();
+        }
         if !heap.main_arena_candidates.is_empty() {
             out["main_arena_candidates"] = json!(heap
                 .main_arena_candidates
@@ -1911,6 +2009,7 @@ mod tests {
             main_arena_candidates: vec![],
             arenas: vec![],
             threads: vec![],
+            first_refused: None,
         };
         heap.walk_single(first, 16, 100)
     }
@@ -2506,6 +2605,23 @@ mod tests {
         m.put(H + 0xff8, 0x11);
         m.put(c + 0x2000 + 8, 0x31);
         assert_eq!(check(&m, 0x2000, false), None);
+        // #925: a freed buffer of 17s is a fill, not fenceposts.
+        let mut m = Fake(BTreeMap::new());
+        for a in (H + 0xfe0..H + 0x1000).step_by(8) {
+            m.put(a, 0x11);
+        }
+        m.put(c + 0x2000 + 8, 0x31);
+        assert_eq!(check(&m, 0x2000, false), None);
+        // #925: on a normal bin, a size the next chunk records is the real one: fencepost
+        // shapes inside it are stale data. Not recorded, they still count.
+        let mut m = Fake(BTreeMap::new());
+        m.put(H + 0xfe8, 0x11);
+        m.put(H + 0xff8, 0x11);
+        m.put(c + 0x2000, 0x2000);
+        m.put(c + 0x2000 + 8, 0x30);
+        assert_eq!(check(&m, 0x2000, true), None);
+        m.put(c + 0x2000, 0x40);
+        assert!(check(&m, 0x2000, true).unwrap().contains("fenceposts at"));
     }
 
     #[test]
