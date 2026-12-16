@@ -1,0 +1,156 @@
+# Quickstart
+
+This guide takes you from a fresh clone to a first debugging session. You build the sandbox image locally, start it, and drive a live process through the MCP debugger. Then you open the desktop app to review what the session proposed.
+
+<!-- TODO(#791): once the owner publishes the sandbox image, add the "pull a published image" path here (registry, tag scheme, verification) as the fast alternative to step 2. Until then, build locally. -->
+
+> **Published image: not available yet.** There is no public registry image of the sandbox. Build it from this repository as shown in step 2.
+
+## Prerequisites
+
+| What | Needed for | Notes |
+|------|------------|-------|
+| x86_64 machine | everything | The sandbox and its debugger are x86_64 only. Apple Silicon Macs are not supported: ptrace under amd64 emulation does not work. |
+| Docker Engine 24+ or Docker Desktop | the sandbox | Compose v2 (`docker compose version`) is used in step 2. Without the Compose plugin, use the plain `docker` commands under step 2. |
+| About 15 GB free disk | the sandbox | See [Measured](#measured). |
+| git | the clone | |
+| Python 3.8+ | step 3 | Standard library only, nothing to install. |
+| Rust (rustup, stable) | the desktop app only | The sandbox image installs its own Rust 1.91.1 (`PETARD_RUST_VERSION`). For the app, use 1.91.1 or newer. On Windows you also need the Visual Studio 2022 Build Tools; see [rust-ui-migration.md](rust-ui-migration.md). |
+
+### Kernel, ptrace and seccomp
+
+The debugger uses `ptrace` inside the container. The compose file grants it like this:
+
+- **Capabilities.** It drops all capabilities and adds back only `SYS_PTRACE` and `KILL`.
+- **Seccomp.** It loads the repository's own profile, `seccomp/ptrace.json`. That profile is Docker's default plus `ptrace` and `process_vm_*`, with namespaces kept closed. See [isolation.md](isolation.md#seccomp-profile).
+- **Privileges.** It sets `no-new-privileges`.
+
+You do not need `--privileged`, and you do not need to change any host setting, as long as the following hold:
+
+- **Yama `ptrace_scope` is 0, 1 or 2** (`cat /proc/sys/kernel/yama/ptrace_scope`). Petard traces processes it starts, and the container has `CAP_SYS_PTRACE`. A value of 3 disables ptrace entirely, and the debugger cannot work.
+- **Docker's own security profile does not block ptrace.** AppArmor's `docker-default` profile, used on Ubuntu and Debian, allows ptrace between processes in the same container. On hosts that enforce SELinux (Fedora, RHEL), the bind mounts of `./workspace` and `./review` may need relabeling. That setup has not been tested.
+- **Optional for `dirty_pages`:** a kernel with soft-dirty bits (`CONFIG_MEM_SOFT_DIRTY`). Without them the tool reports `unsupported`, and every other tool works. Linux 6.7+ reads the bits faster (`PAGEMAP_SCAN`); older kernels use the slower pagemap method.
+
+**Windows (WSL2).**
+
+- Use Docker Desktop with the WSL2 backend, or Docker Engine installed inside a WSL2 distribution.
+- Clone into the WSL file system (for example `~/src`), not under `/mnt/c`. Builds there are much faster, and file ownership on the bind mounts behaves as on Linux.
+- The WSL2 kernel (6.6) has ptrace and seccomp. It has no `PAGEMAP_SCAN`, so `dirty_pages` uses the pagemap method.
+- Run the desktop app on Windows itself, not inside WSL. It reaches the sandbox on `127.0.0.1`.
+
+**Linux file ownership.** The container runs as uid 1000 and writes to `./workspace` and `./review`. If your uid is not 1000 (check with `id -u`), make those two directories writable for it before step 2:
+
+```bash
+chmod -R a+rwX workspace review
+```
+
+## 1. Clone
+
+```bash
+git clone https://github.com/guzino/petard.git
+cd petard
+cp .env.example .env
+```
+
+`.env` is gitignored. The defaults are fine for this guide: the model provider is `stub`, an offline scripted model.
+
+## 2. Build and start the sandbox
+
+```bash
+docker compose up --build -d
+```
+
+The first build compiles Petard and installs the sandbox toolchains (gcc, g++, Rust, Go, Node, Python). It takes a while; see [Measured](#measured). Later builds reuse Docker's layer cache.
+
+Check that the sandbox is up:
+
+```bash
+curl -s http://127.0.0.1:7410/health
+```
+
+The answer is a JSON object with `"ok": true`. The MCP endpoint listens on `127.0.0.1:7400`, and the API for the desktop app on `127.0.0.1:7410`. Both are published on the loopback interface only.
+
+**Without the Compose plugin.** These two commands do the same with plain Docker:
+
+```bash
+docker build -t petard-control:phase4 .
+docker run -d --name petard-control --env-file .env \
+  -p 127.0.0.1:7400:7400 -p 127.0.0.1:7410:7410 \
+  -v "$PWD/workspace:/workspace" -v "$PWD/review:/review" \
+  --cap-drop ALL --cap-add SYS_PTRACE --cap-add KILL \
+  --security-opt seccomp=seccomp/ptrace.json --security-opt no-new-privileges:true \
+  --read-only --tmpfs /tmp:exec,size=128m,mode=1777 --tmpfs /home/petard:size=32m,mode=1777 \
+  petard-control:phase4
+```
+
+If the health check fails, read the logs with `docker compose logs control` (or `docker logs petard-control`).
+
+## 3. First debugging session
+
+A short scripted agent drives the debugger over MCP, the way a model does:
+
+```bash
+python3 examples/agent_loop.py
+```
+
+On Windows, run `python` instead of `python3`. The script does the following:
+
+1. Lists the tools.
+2. Launches the sample target `hello` under ptrace.
+3. Reads its registers and plants a breakpoint at the current instruction.
+4. Reads the planted `int3` back from memory.
+5. Continues to the breakpoint, then continues past it.
+6. Relaunches the target, also after a `reset`.
+7. Calls `project`, which freezes the session as a **Proposed** revision for human review.
+
+It ends with `Review the proposed revision in the Petard desktop app (Human Review).` Every call also shows up in the app's Console and IR Graph.
+
+To see the revision without the app:
+
+```bash
+curl -s http://127.0.0.1:7410/api/review | python3 -m json.tool | head -40
+```
+
+## 4. Review in the desktop app
+
+Run the app on the same machine as Docker:
+
+```bash
+cargo run -p petard-ui --release
+```
+
+The first build of the app takes several minutes. The app is developed and tested on Windows. Linux and macOS builds of the app are not covered by CI yet.
+
+1. **Trust the app's signing key.**
+   - Open **Settings > Connection > Human signing key** and copy the `PETARD_HUMAN_PUBKEY=...` line into `.env`.
+   - Restart the stack with `docker compose up -d`.
+   - Human-only actions (approve, reject, restore, commit, model settings) are refused until the stack trusts this key. See [isolation.md](isolation.md#human-only-routes-are-signed-by-the-desktop-app-778).
+2. **Review.** Open **Human Review** to see the revision from step 3. Approve it, or reject it with a note.
+3. **Optional: run a model.** Add a model key under **Settings > Run** (see [Real model provider](../README.md#real-model-provider)).
+4. **Attach and debug.**
+   - Open **Agents**, click **Attach**, then **New chat project**.
+   - Ask the agent to debug the sample with a known bug, `targets/bugsum/bugsum.c`. It is also at `/opt/petard/bugsum.c` in the sandbox, and has an off-by-one in its loop.
+   - The agent builds it, breaks in the loop, inspects `i` and `sum` live, and proposes the fix. You approve or reject it in Human Review.
+
+## Stop and clean up
+
+```bash
+docker compose down                      # or: docker rm -f petard-control
+docker image rm petard-control:phase4    # the image
+docker builder prune                     # Docker's build cache
+```
+
+`./workspace` and `./review` keep the session's files until you delete them.
+
+## Measured
+
+Measured with the steps above on a fresh checkout. The machine was an x86_64 Linux VM with 16 vCPUs and 64 GB RAM, Docker Engine with an empty build cache, a datacenter network link and kernel 7.0.
+
+| Step | Time | Disk |
+|------|------|------|
+| Step 2, first build | MEASURE | image MEASURE, build cache MEASURE |
+| Step 2, start until `/health` answers | MEASURE | |
+| Step 3, `agent_loop.py` | MEASURE | `workspace/` + `review/` MEASURE |
+| Step 2 again, no changes (cached) | MEASURE | |
+
+On a laptop with fewer cores, or behind a slower link, expect the first build to take several times as long.
