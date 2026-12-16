@@ -25,11 +25,17 @@ use super::*;
 /// `vm0spin` (`CLONE_VM`, exit signal 0) is a clone event's child kept as a task (as
 /// `vm0`) that spins like `vmspin`: it is running in its own thread group when the
 /// parent hits `probe` (#810).
+///
+/// `vm0exitgroup` (the same flags) calls `exit_group(7)` at once, and the parent reaps
+/// it before `probe(1)`; `vm0spinexitgroup` spins like `vm0spin` and then calls
+/// `exit_group(7)`, while the parent goes on to `later(1)` and reaps it. Either
+/// `exit_group` ends the child's own thread group only, not the target (#810).
 const CLONE_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -69,6 +75,14 @@ static int spin_main(void *arg) {
     return 0;
 }
 
+static int exitgroup_main(void *arg) {
+    if (arg)
+        while (!stop_spin)
+            ;
+    syscall(SYS_exit_group, 7);
+    return 0;
+}
+
 static int vfork_main(void *arg) {
     (void)arg;
     probe(2);
@@ -103,6 +117,13 @@ int main(int argc, char **argv) {
     } else if (!strcmp(mode, "vm0spin")) {
         flags = CLONE_VM;
         fn = spin_main;
+    } else if (!strcmp(mode, "vm0exitgroup")) {
+        flags = CLONE_VM;
+        fn = exitgroup_main;
+        calls = 0;
+    } else if (!strcmp(mode, "vm0spinexitgroup")) {
+        flags = CLONE_VM;
+        fn = exitgroup_main;
     } else if (!strcmp(mode, "vforkthread")) {
         flags = CLONE_VM | CLONE_VFORK | CLONE_THREAD | CLONE_SIGHAND;
         fn = vfork_main;
@@ -121,6 +142,13 @@ int main(int argc, char **argv) {
     }
     printf("child pid %d\n", pid);
     fflush(stdout);
+    int st = 0;
+    if (fn == exitgroup_main && !calls) {
+        if (waitpid(pid, &st, __WALL) != pid)
+            return 6;
+        printf("child exit %d\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+        fflush(stdout);
+    }
     probe(1);
     if (fn == child_main) {
         write(go[1], "x", 1);
@@ -130,14 +158,19 @@ int main(int argc, char **argv) {
         printf("child read %02x %02x\n", own[0], own[1]);
     } else if (fn == vfork_main)
         printf("child read %02x %02x\n", vfork_read[0], vfork_read[1]);
-    else if (fn == spin_main)
+    else if (fn == spin_main || fn == exitgroup_main)
         stop_spin = 1;
     fflush(stdout);
     later(1);
-    int st = 0;
     /* A thread is not waited for: it ends with the process (or has ended, vfork). */
-    if (!(flags & CLONE_THREAD) &&
-        (waitpid(pid, &st, __WALL) != pid || !WIFEXITED(st) || WEXITSTATUS(st)))
+    if (fn == exitgroup_main) {
+        if (calls) {
+            if (waitpid(pid, &st, __WALL) != pid)
+                return 6;
+            printf("child exit %d\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+        }
+    } else if (!(flags & CLONE_THREAD) &&
+               (waitpid(pid, &st, __WALL) != pid || !WIFEXITED(st) || WEXITSTATUS(st)))
         printf("child status %x\n", st);
     printf("hits %d\n", hits);
     return 0;
@@ -376,6 +409,47 @@ async fn clone_vm_sigchld_spinning_child_is_released() {
 async fn clone_vm_running_child_is_stopped_with_the_parent() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     assert_parent_only("vm0spin", 2).await;
+}
+
+/// A `CLONE_VM` child kept as a task calls `exit_group`: that ends its own thread
+/// group, not the target. No `exiting` stop is reported for it, and the parent goes on:
+/// it reaps the child (exit 7), both its breakpoints hit, and it exits 0 at once
+/// (#810). Before, the child's exit was the target's `exiting` stop, followed ~5 s
+/// later by `exited` with the parent's hits and output lost.
+async fn assert_child_exit_group_is_its_own(mode: &str) {
+    let started = std::time::Instant::now();
+    let run = assert_parent_only(mode, 2).await;
+    let took = started.elapsed();
+    for stop in &run.stops {
+        if text(&stop["kind"]) == "exiting" {
+            assert_eq!(
+                stop["tid"], run.pid,
+                "{mode}: the child's exit as the target's: {stop}"
+            );
+        }
+    }
+    assert!(
+        run.stdout.contains("child exit 7"),
+        "{mode}: {}",
+        run.stdout
+    );
+    assert!(
+        took < std::time::Duration::from_secs(4),
+        "{mode}: took {took:?}: {:?}",
+        run.stops
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clone_vm_child_exit_group_before_the_parents_hits_ends_only_the_child() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    assert_child_exit_group_is_its_own("vm0exitgroup").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clone_vm_child_exit_group_between_the_parents_hits_ends_only_the_child() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    assert_child_exit_group_is_its_own("vm0spinexitgroup").await;
 }
 
 /// `CLONE_VFORK | CLONE_THREAD` keeps the vfork path: the child runs with the int3s
