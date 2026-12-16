@@ -173,11 +173,11 @@ use self::syscall_catch::*;
 pub(crate) use self::tasks::ABANDON_WAIT;
 #[cfg(test)]
 pub(crate) use self::tasks::OWED_SIGSTOPS_TAKEN;
-#[cfg(test)]
-pub(crate) use self::tasks::SWALLOW_LATE;
 use self::tasks::*;
 #[cfg(test)]
 pub(crate) use self::tasks::{SendInHoldingSwallow, SEND_IN_HOLDING_SWALLOW};
+#[cfg(test)]
+pub(crate) use self::tasks::{SWALLOW_LATE, SWALLOW_PRODS_SENT};
 use self::threads_info::*;
 use self::type_layout::*;
 use self::unwind::*;
@@ -930,7 +930,7 @@ impl DebugSession {
     /// trap is dequeued first and the SIGSTOP stays queued behind it).
     #[cfg(test)]
     pub(crate) fn queue_own_sigstop_for_test(&mut self, tid: i32) {
-        let tgid = self.active_pid.expect("a target");
+        let tgid = self::attach_stop::tgid_for(self.active_pid.expect("a target"), tid);
         // SAFETY: tgkill takes plain integers.
         unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, libc::SIGSTOP) };
         let task = self.active_slot_mut().unwrap().tasks.get_mut(tid).unwrap();

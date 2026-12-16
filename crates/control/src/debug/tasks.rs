@@ -28,6 +28,12 @@ pub(crate) static OWED_SIGSTOPS_TAKEN: std::sync::atomic::AtomicUsize =
 pub(crate) static SWALLOW_LATE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Tests only: how many prods `resume_to_take_sigstop` has sent that `tgkill` accepted
+/// (#810: a task in another thread group was named with the leader's tgid, ESRCH).
+#[cfg(test)]
+pub(crate) static SWALLOW_PRODS_SENT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Tests only: a signal another process sends (#676) when `swallow_queued_sigstop` is
 /// about to resume a thread that holds a trap or signal stop to take its own SIGSTOP of
 /// Petard's: after the pending checks, before the resume. Sent once, from a forked
@@ -1050,7 +1056,10 @@ impl DebugSession {
         letting_go: bool,
     ) -> Result<bool> {
         let slot = self.active_slot()?;
-        let (tgid, petard_pid) = (slot.pid.as_raw(), slot.tasks.petard_pid);
+        // A task in another thread group is prodded and sent its signals back with its own
+        // tgid (#810).
+        let tgid = super::attach_stop::tgid_for(slot.pid.as_raw(), tid);
+        let petard_pid = slot.tasks.petard_pid;
         let Some(task) = slot.tasks.get(tid) else {
             return Ok(false);
         };
@@ -1200,7 +1209,13 @@ impl DebugSession {
             }
             if Instant::now() >= deadline {
                 // Not stopped at once: stopped as any other thread is.
-                unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, libc::SIGSTOP) };
+                let sent = unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, libc::SIGSTOP) };
+                #[cfg(test)]
+                if sent == 0 {
+                    SWALLOW_PRODS_SENT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                #[cfg(not(test))]
+                let _ = sent;
                 if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
                     t.sigstop_pending = true;
                 }

@@ -394,6 +394,23 @@ pub(super) fn stopped_by_foreign_sigstop(tid: i32, petard_pid: Option<i32>) -> b
 }
 
 /// Thread group of `tid`, from `/proc/<tid>/status` (`tid` itself if unreadable).
+/// The thread group to name with `tid` in `tgkill` or `rt_tgsigqueueinfo`: `leader`'s,
+/// but a task in another thread group (a raw `clone(CLONE_VM)` child kept as a task,
+/// #810) is in its own, and with the leader's the call fails with ESRCH. `leader` when
+/// the task's status cannot be read (it is gone: the call fails either way).
+pub(super) fn tgid_for(leader: i32, tid: i32) -> i32 {
+    if tid == leader {
+        return leader;
+    }
+    fs::read_to_string(format!("/proc/{tid}/status"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("Tgid:")?.trim().parse().ok())
+        })
+        .unwrap_or(leader)
+}
+
 pub(super) fn tgid_of(tid: i32) -> i32 {
     fs::read_to_string(format!("/proc/{tid}/status"))
         .ok()

@@ -316,14 +316,16 @@ impl DebugSession {
         let uid = unsafe { libc::getuid() };
         let signo = sig.as_i32();
         let info = value.map(|v| SigInfo::queued(signo, me, uid, v).raw());
+        // A task in another thread group is named with its own tgid (#810).
+        let tgid = tid.map_or(pid, |t| super::attach_stop::tgid_for(pid, t));
         // SAFETY: plain integers, and `info` outlives the call.
         let rc = unsafe {
             match (tid, &info) {
-                (Some(t), None) => libc::syscall(libc::SYS_tgkill, pid, t, signo),
+                (Some(t), None) => libc::syscall(libc::SYS_tgkill, tgid, t, signo),
                 (None, None) => libc::kill(pid, signo) as libc::c_long,
                 (Some(t), Some(info)) => libc::syscall(
                     libc::SYS_rt_tgsigqueueinfo,
-                    pid,
+                    tgid,
                     t,
                     signo,
                     info as *const libc::siginfo_t,
@@ -438,6 +440,8 @@ impl DebugSession {
 /// be worse than the rare loss of one the thread blocks and then exits with. Both
 /// limits are in docs/tools.md.
 pub(super) fn requeue_signal(tgid: i32, tid: i32, sig: Signal) {
+    // A task in another thread group is named with its own tgid (#810).
+    let tgid = super::attach_stop::tgid_for(tgid, tid);
     // SAFETY: tgkill takes plain integers.
     let rc = unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, sig.as_i32()) };
     if rc != 0 {
@@ -452,6 +456,7 @@ pub(super) fn requeue_signal(tgid: i32, tid: i32, sig: Signal) {
 /// same sender; other user codes (`SI_QUEUE`, `SI_TIMER`, `SI_MESGQ`) go as they were. A
 /// kernel's own code (`SI_KERNEL`, `CLD_*`) cannot be sent at all: `requeue_signal`.
 pub(super) fn requeue_signal_with(tgid: i32, tid: i32, sig: Signal, si: Option<SigInfo>) {
+    let tgid = super::attach_stop::tgid_for(tgid, tid);
     let Some(mut raw) = si
         .filter(|si| si.signo() == sig.as_i32())
         .map(|si| si.raw())

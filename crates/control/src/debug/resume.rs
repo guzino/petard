@@ -778,6 +778,13 @@ impl DebugSession {
         }
     }
 
+    /// Tests only: `swallow_queued_sigstop` of stopped thread `tid`'s own SIGSTOP of
+    /// Petard's, as `take_own_queued_sigstops` takes it. True once taken.
+    pub(crate) fn swallow_own_sigstop_for_test(&mut self, tid: i32) -> bool {
+        self.swallow_queued_sigstop(tid, false, false)
+            .unwrap_or(false)
+    }
+
     /// `status`, the first stop of a `continue` of `pid`, reported by `tid`, is a trap
     /// that a test wants the deadline's SIGSTOP to lose to (`INTERRUPT_AT_TRAP_FOR`), with
     /// the other threads in the state it asks for: the caller sends that SIGSTOP.
