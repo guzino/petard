@@ -849,11 +849,7 @@ impl DebugSession {
     /// #810) is sent it with its own tgid: with the leader's, `tgkill` fails with ESRCH,
     /// read as an exiting task, and the child is never stopped.
     pub(super) fn send_own_sigstop(&mut self, leader: i32, tid: i32) -> Result<()> {
-        let tgid = if tid == leader {
-            leader
-        } else {
-            super::attach_stop::tgid_of(tid)
-        };
+        let tgid = super::attach_stop::tgid_for(leader, tid);
         let wchan = read_wchan(tgid, tid);
         let r = unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, libc::SIGSTOP) };
         let failed = (r != 0).then(Errno::last);
