@@ -153,13 +153,18 @@ docker builder prune                     # Docker's build cache
 
 ## Measured
 
-Measured with the steps above on a fresh checkout. The machine was an x86_64 Linux VM with 16 vCPUs and 64 GB RAM, Docker Engine with an empty build cache, a datacenter network link and kernel 7.0.
+Measured with the steps above on a fresh checkout. The setup:
+
+- an x86_64 Linux VM with 16 vCPUs and 64 GB RAM, kernel 7.0;
+- a datacenter network link;
+- Docker Engine without the Compose and buildx plugins, so the plain `docker` commands of step 2 were used, with Docker's legacy builder (no BuildKit);
+- the first build ran with `--no-cache` to stand for a newcomer's empty cache.
 
 | Step | Time | Disk |
 |------|------|------|
-| Step 2, first build | MEASURE | image MEASURE, build cache MEASURE |
-| Step 2, start until `/health` answers | MEASURE | |
-| Step 3, `agent_loop.py` | MEASURE | `workspace/` + `review/` MEASURE |
-| Step 2 again, no changes (cached) | MEASURE | |
+| Step 2, first build | 9 min 41 s | image 2.36 GB; about 8 GB in use on the disk while building, mostly intermediate images of the legacy builder |
+| Step 2, start until `/health` answers | under 1 s | |
+| Step 3, `agent_loop.py` | 5 s | `workspace/` 24 KB, `review/` 80 KB |
+| Step 2 again, no changes (cached) | 1 to 3 s | |
 
-On a laptop with fewer cores, or behind a slower link, expect the first build to take several times as long.
+With Compose and BuildKit, independent stages build in parallel, so the first build should be no slower than this. On a laptop with fewer cores, or behind a slower link, expect the first build to take several times as long. `docker image rm petard-control:phase4` gives the image's space back; with the legacy builder, intermediate images of the stages stay until `docker image prune`.
