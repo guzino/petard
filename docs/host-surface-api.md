@@ -55,7 +55,9 @@ What the signature does not stop: a process of the agent's uid that stands in fo
 
 The review store under `/review` stays writable by the agent's uid, so an approval there is only a signature the app made: Commit and Create PR verify it against the tree they export ([Signed approvals](#signed-approvals-commit-verifies-the-tree-it-exports-782)). Snapshots are not signed: a doctored snapshot that the person restores brings in its IR, including constraints marked `author: human`, and its copy of the project files.
 
-Still open, tracked separately: `terminal` `git push` gets a host-minted write token and the agent can write `/workspace/.petard/github_installation.json` (#783; where VCS operations run is #779); and a process of the agent's uid can stand in for a daemon on its port (for petard-control, that includes showing the person one diff while reporting another tree's fingerprint).
+The GitHub App installation that `POST /github/installation` connects (its id, the repos tokens are minted for, and the commit name and email) is kept in petard-host's memory only, like the desktop session: nothing in the container is out of the agent's uid's reach, so a file would let a shell change it without a signature. After a restart the app connects it again; a `/workspace/.petard/github_installation.json` left from before is never read, and petard-host notes it once on the `petard_host::audit` log at startup (#783).
+
+Still open, tracked separately: `terminal` `git push` gets a host-minted write token (#783; where VCS operations run is #779); and a process of the agent's uid can stand in for a daemon on its port (for petard-control, that includes showing the person one diff while reporting another tree's fingerprint).
 
 **Base URLs**
 
