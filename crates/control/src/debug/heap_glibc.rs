@@ -634,9 +634,10 @@ fn main_first_chunk(mem: &Mem, heap: (u64, u64), top: u64, system_mem: u64) -> O
 /// bins, or of a thread's tcache bins, in `[heap]` below it. A word overwritten in
 /// `system_mem` would otherwise put live chunks in the `gap` before the first chunk.
 /// Also a chunk at the start of `[heap]` that reads as a tcache struct (0x290 bytes,
-/// entries valid) whichever thread holds it, if any (#939): the struct of a leader that
-/// ended with `pthread_exit` is freed and may be malloc'd again, and a thread's TLS
-/// pointer to its struct may be zeroed (#916).
+/// entries valid) whether or not a thread's TLS points at it (#939): a leader that ended
+/// with `pthread_exit` leaves its struct allocated with no live thread to name it (glibc
+/// frees a struct only when a thread it started ends), and a thread's TLS pointer to its
+/// struct may be zeroed (#916).
 fn below_first_chunk(
     mem: &Mem,
     heap: (u64, u64),
@@ -1585,7 +1586,7 @@ impl DebugSession {
         }
         let pid = self.require_pid()?.as_raw();
         // A task that ended (a leader that called `pthread_exit` is a zombie until the
-        // others end) has no tcache any more: glibc freed it (#939).
+        // others end) has no TLS and no tcache any more (#939).
         let tids: Vec<i32> = read_task_threads(pid)
             .map_err(|e| self.escalate_gone(e))?
             .into_iter()

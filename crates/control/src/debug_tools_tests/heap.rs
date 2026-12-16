@@ -1019,14 +1019,11 @@ async fn heap_chunk_reports_an_enlarged_old_top_as_corrupt() {
 
 /// #939: `M_ARENA_MAX=1`. `main` records `[heap]`'s start (`heap0`) and mallocs as the
 /// #846 fixture's `truth()`, then `before` and `a` .. `d`, starts a worker and calls
-/// `pthread_exit`. The worker mallocs `w` first (its tcache struct lands past `d`); once
-/// the leader is a zombie (glibc freed its tcache struct, the first chunk), by mode:
-/// - `exit`: nothing more.
-/// - `reuse`: `reused = malloc(0x288)`, the leader's freed struct at `[heap]`'s start.
-/// - `reuseforge`: as `reuse`, then the main arena's `system_mem` is overwritten to name
-///   `c`'s chunk as the first chunk (#925).
-///
-/// Then `checkpoint`.
+/// `pthread_exit`. The worker mallocs `w` first (its tcache struct lands past `d`) and
+/// waits until the leader is a zombie. The leader's tcache struct, the first chunk, stays
+/// allocated: glibc frees a struct only when a thread it started ends. By mode, `exit`:
+/// nothing more; `forge`: the main arena's `system_mem` is overwritten to name `c`'s
+/// chunk as the first chunk (#925). Then `checkpoint`.
 const HEAP_939_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <fcntl.h>
 #include <malloc.h>
@@ -1037,7 +1034,7 @@ const HEAP_939_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <unistd.h>
 
 unsigned long arena_truth;
-void *heap0, *before, *a, *b, *c, *d, *w, *reused;
+void *heap0, *before, *a, *b, *c, *d, *w;
 const char *mode;
 pthread_barrier_t ready;
 
@@ -1070,11 +1067,7 @@ static void *worker(void *x) {
     w = malloc(0x48);
     pthread_barrier_wait(&ready);
     while (!leader_ended()) usleep(1000);
-    if (!strncmp(mode, "reuse", 5)) {
-        reused = malloc(0x288);
-        if ((unsigned long)reused != (((unsigned long)heap0 + 15) & ~15ul) + 16) _exit(5);
-    }
-    if (!strcmp(mode, "reuseforge")) {
+    if (!strcmp(mode, "forge")) {
         unsigned long top = ((unsigned long *)arena_truth)[12];
         unsigned long end = top + (((unsigned long *)top)[1] & ~7ul);
         *(unsigned long *)(arena_truth + 2184) = end - ((unsigned long)c - 16);
@@ -1121,76 +1114,64 @@ async fn at_939(state: &Arc<Mutex<AppState>>, mode: &str) -> (i64, i64) {
     (pid, tid)
 }
 
-fn heap_start(c: &Value) -> u64 {
-    let s = c["heap"]["start"].as_str().unwrap_or_else(|| panic!("{c}"));
-    u64::from_str_radix(s.trim_start_matches("0x"), 16).unwrap()
+/// The start of `[heap]` from the fixture's `heap0`, aligned as glibc's first chunk.
+async fn heap_start_939(state: &Arc<Mutex<AppState>>, tid: i64) -> u64 {
+    (ptr_at(state, tid, "heap0", 0).await + 15) & !15
 }
 
 // #939: the leader called `pthread_exit` while the worker runs (a zombie, its
 // `/proc/<pid>/root` and memory gone). heap_chunk and heap_bins read libc and the heap
-// through a live task: every chunk reads in_use where it is, the leader's freed tcache
-// struct (the first chunk) is free, or the worker's `reused`, and only the worker has a
-// tcache (its own, past `d`).
+// through a live task: every chunk reads in_use where it is, the leader's tcache struct
+// (the first chunk) too, and only the worker has a tcache (its own, past `d`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn heap_tools_read_after_the_leader_ends() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let (state, _root) = pthread_state("debug-heap-939", "heap939", HEAP_939_FIXTURE).await;
-    for mode in ["exit", "reuse"] {
-        let (_pid, tid) = at_939(&state, mode).await;
-        let truth = ptr_at(&state, tid, "arena_truth", 0).await;
-        let mut start = None;
-        for s in ["before", "a", "b", "c", "d", "w"] {
-            let p = ptr_at(&state, tid, s, 0).await;
-            let c = chunk(&state, p).await;
-            assert_eq!(c["state"], "in_use", "{mode} {s}: {c}");
-            assert_eq!(c["chunk"], hex(p - 16), "{mode} {s}: {c}");
-            assert!(c.get("first_chunk_note").is_none(), "{mode} {s}: {c}");
-            start = Some(heap_start(&c));
-        }
-        let start = start.unwrap();
-        let first = chunk(&state, start + 0x20).await;
-        assert_eq!(first["chunk"], hex(start), "{mode}: {first}");
-        assert_eq!(first["size"], "0x290", "{mode}: {first}");
-        if mode == "reuse" {
-            assert_eq!(ptr_at(&state, tid, "reused", 0).await, start + 16, "{mode}");
-            assert_eq!(first["state"], "in_use", "{mode}: {first}");
-        } else {
-            assert_eq!(first["state"], "freed", "{mode}: {first}");
-        }
-        let bins = tool(&state, "heap_bins", json!({})).await;
-        assert_eq!(bins["main_arena"], hex(truth), "{mode}: {bins}");
-        let w = ptr_at(&state, tid, "w", 0).await;
-        let tcaches = bins["tcache"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{bins}"));
-        assert_eq!(tcaches.len(), 1, "{mode}: only the worker's: {bins}");
-        assert_eq!(tcaches[0]["tid"], tid, "{mode}: {bins}");
-        let tc = u64::from_str_radix(
-            tcaches[0]["tcache"]
-                .as_str()
-                .unwrap()
-                .trim_start_matches("0x"),
-            16,
-        )
-        .unwrap();
-        assert!(
-            start < tc && tc < w,
-            "{mode}: the worker's own struct: {bins}"
-        );
-        tool(&state, "stop", json!({})).await;
+    let (_pid, tid) = at_939(&state, "exit").await;
+    let truth = ptr_at(&state, tid, "arena_truth", 0).await;
+    let start = heap_start_939(&state, tid).await;
+    for s in ["before", "a", "b", "c", "d", "w"] {
+        let p = ptr_at(&state, tid, s, 0).await;
+        let c = chunk(&state, p).await;
+        assert_eq!(c["state"], "in_use", "{s}: {c}");
+        assert_eq!(c["chunk"], hex(p - 16), "{s}: {c}");
+        assert!(c.get("first_chunk_note").is_none(), "{s}: {c}");
     }
+    let first = chunk(&state, start + 0x20).await;
+    assert_eq!(first["chunk"], hex(start), "{first}");
+    assert_eq!(first["size"], "0x290", "{first}");
+    assert_eq!(first["state"], "in_use", "{first}");
+    let bins = tool(&state, "heap_bins", json!({})).await;
+    assert_eq!(bins["main_arena"], hex(truth), "{bins}");
+    let w = ptr_at(&state, tid, "w", 0).await;
+    let tcaches = bins["tcache"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{bins}"));
+    assert_eq!(tcaches.len(), 1, "only the worker's: {bins}");
+    assert_eq!(tcaches[0]["tid"], tid, "{bins}");
+    let tc = u64::from_str_radix(
+        tcaches[0]["tcache"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{bins}"))
+            .trim_start_matches("0x"),
+        16,
+    )
+    .unwrap();
+    assert!(start < tc && tc < w, "the worker's own struct: {bins}");
+    tool(&state, "stop", json!({})).await;
 }
 
-// #939 / #925: the worker mallocs the leader's freed tcache struct again (no thread's
-// struct is at [heap]'s start any more), then `system_mem` is overwritten to name `c`'s
+// #939 / #925: after the leader ends no live thread names its tcache struct at [heap]'s
+// start, and the worker's struct is past `c`. `system_mem` is overwritten to name `c`'s
 // chunk as the first. The chunk at [heap]'s start still reads as a tcache struct, so the
 // name is refused: `before`, `a` and `b` read in_use, not hidden in a gap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_forged_system_mem_is_refused_after_the_leader_ends() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let (state, _root) = pthread_state("debug-heap-939-forge", "heap939", HEAP_939_FIXTURE).await;
-    let (_pid, tid) = at_939(&state, "reuseforge").await;
-    for s in ["reused", "before", "a", "b", "c", "d", "w"] {
+    let (_pid, tid) = at_939(&state, "forge").await;
+    let start = heap_start_939(&state, tid).await;
+    for s in ["before", "a", "b", "c", "d", "w"] {
         let p = ptr_at(&state, tid, s, 0).await;
         let c = chunk(&state, p).await;
         assert_eq!(c["state"], "in_use", "{s}: {c}");
@@ -1198,5 +1179,8 @@ async fn a_forged_system_mem_is_refused_after_the_leader_ends() {
         let note = c["first_chunk_note"].as_str().unwrap_or_default();
         assert!(note.contains("reads as a tcache struct"), "{s}: {c}");
     }
+    let first = chunk(&state, start + 0x20).await;
+    assert_eq!(first["chunk"], hex(start), "{first}");
+    assert_eq!(first["state"], "in_use", "{first}");
     tool(&state, "stop", json!({})).await;
 }
