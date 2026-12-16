@@ -770,18 +770,34 @@ fn go_capitals(c: &str) -> Option<String> {
     Some(out)
 }
 
-/// A directory that is only a dotted version (`14.38.33130`, `10.0.22621.0`, `3.28.1`,
-/// `2023.2.1`, `8.0.100`), as versions are: 2-4 numbers of at most five numerals, the
-/// first of at most four, at most one of three or more, and at most ten numerals in
-/// all. Other numbers (`482913.551902`, `18.90195.1.341`) may be a code (#887).
+/// A directory that is only a dotted version (#887): 2-4 numbers of at most five
+/// numerals, as versions are (`14.38.33130`, `10.0.22621.0`, `3.28.1`, `2023.2.1`,
+/// `8.0.100`): the first of at most four, at most one of three or more, and at most ten
+/// numerals in all; or a build number with two long numbers in the shape its maker
+/// gives it, without a leading `0` (`120.0.6099.109` of Chromium and Edge,
+/// `17.8.34330.188` of Visual Studio, `233.13135.103` of JetBrains, `22631.2861` of
+/// Windows). Other numbers (`482913.551902`, `18.90195.1.341`) may be a code.
 fn version_dir(c: &str) -> bool {
     let n: Vec<&str> = c.split('.').collect();
-    (2..=4).contains(&n.len())
-        && n[0].len() <= 4
-        && n.iter().filter(|p| p.len() > 2).count() <= 1
-        && n.iter().map(|p| p.len()).sum::<usize>() <= 10
-        && n.iter()
+    if !(2..=4).contains(&n.len())
+        || !n
+            .iter()
             .all(|p| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    let len: Vec<usize> = n.iter().map(|p| p.len()).collect();
+    let short = len[0] <= 4
+        && len.iter().filter(|&&l| l > 2).count() <= 1
+        && len.iter().sum::<usize>() <= 10;
+    let no_leading_zero = n.iter().all(|p| p.len() == 1 || !p.starts_with('0'));
+    let build = no_leading_zero
+        && ((n[1] == "0" && matches!(len[..], [2 | 3, 1, 3..=5, 1..=3]))
+            || matches!(
+                len[..],
+                [2, 1 | 2, 5, 1..=3] | [3, 4 | 5, 1..=3] | [5, 3 | 4]
+            ));
+    short || build
 }
 
 /// The `yyyymmddhhmmss` of a Go pseudo-version: a UTC time from Go's first year (2009)
@@ -1019,9 +1035,26 @@ yl ym yn yo yp yr ys yt yz za ze zi zl zo zy zz";
 const LOWER_PATH_WORDS: &[&str] = &["ec", "gt", "nn", "dvb", "usb", "ffmpeg", "libavcodec"];
 
 /// Chip makers' letters in lower-case system paths (`wm8994`, `af9035`), read as a
-/// word only in a part that is the letters and four numerals and nothing else (#887):
-/// `af466` or `wm8994x` is no chip.
+/// word only in a part that is the letters and four numerals, alone or with one word
+/// of lower-case letters beside it (`af9013_priv`, `gpio-wm8994`) (#887): `af466` or
+/// `wm8994x` is no chip.
 const CHIP_LETTERS: &[&str] = &["af", "wm"];
+
+/// Whether `word` of `part` may be a chip: the whole part, or one of two words of
+/// which the other is 3+ lower-case letters (`wm8994-regulator`, `gpio-wm8994`).
+fn chip_beside_word(part: &str, word: &str) -> bool {
+    let words: Vec<&str> = part.split(['-', '_']).collect();
+    match words[..] {
+        [w] => w == word,
+        [a, b] => {
+            let other = if a == word { b } else { a };
+            (a == word || b == word)
+                && other.len() >= 3
+                && other.bytes().all(|b| b.is_ascii_lowercase())
+        }
+        _ => false,
+    }
+}
 
 /// Whether a path part reads as an identifier made of words (#887): split at `-` and
 /// `_`, then into camel-case segments (an upper-case run, an upper-case letter with
@@ -1131,7 +1164,7 @@ fn identifier_like(part: &str, lower: bool) -> bool {
                     && !cased
                     && start == 0
                     && ((i == c.len() && LOWER_PATH_WORDS.contains(&seg.as_str()))
-                        || (word == part
+                        || (chip_beside_word(part, word)
                             && c.len() - i == 4
                             && c[i..].iter().all(char::is_ascii_digit)
                             && CHIP_LETTERS.contains(&seg.as_str()))) =>
@@ -2397,6 +2430,10 @@ mod tests {
             &["3.", "28.1"],
             &["2023.", "2.1"],
             &["8.0.", "100"],
+            &["120.0.", "6099.109"],
+            &["17.8.", "34330.188"],
+            &["233.", "13135.103"],
+            &["22631.", "2861"],
         ] {
             assert!(version_dir(&t(v)), "{}", t(v));
         }
@@ -2406,6 +2443,9 @@ mod tests {
             &["18.90195.", "1.341"],
             &["12345.", "6.7"],
             &["1.2.", "12345678"],
+            &["120.1.", "6099.109"],
+            &["233.", "03135.103"],
+            &["22631.", "28611"],
         ] {
             assert!(!version_dir(&t(v)), "{}", t(v));
         }
@@ -2413,6 +2453,8 @@ mod tests {
         assert!(chip(&["wm", "8994"]));
         assert!(chip(&["af", "9035"]));
         assert!(chip(&["gt"]) && chip(&["dvb-usb-v2"]));
+        assert!(chip(&["wm", "8994-regulator"]) && chip(&["af", "9013_priv"]));
+        assert!(chip(&["gpio-", "wm", "8994"]));
         for no in [
             &["af", "466"][..],
             &["wm", "40621"],
@@ -2421,6 +2463,9 @@ mod tests {
             &["x-", "af", "9035"],
             &["gt", "506"],
             &["nn", "2271"],
+            &["wm", "8994-ab"],
+            &["af", "9013-priv-x"],
+            &["wm", "8994-k7f2"],
         ] {
             assert!(!chip(no), "{}", no.concat());
         }
