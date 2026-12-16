@@ -599,7 +599,6 @@ impl HostState {
         let model_baseline = model.model.clone();
         let effort_baseline = model.reasoning_effort.clone();
         let context_window_baseline = model.context_window_tokens;
-        let github_install_path = workspace.join(".petard").join("github_installation.json");
         Self {
             status: HostStatus::Idle,
             session_id: new_session_id(),
@@ -681,7 +680,7 @@ impl HostState {
             mcp_ext: mcp_ext::Pool::default(),
             context_index: context_index::IndexState::default(),
             github_session: Arc::new(github_auth::DesktopSessionStore::new()),
-            github_installs: Arc::new(github_auth::InstallationStore::new(github_install_path)),
+            github_installs: Arc::new(github_auth::InstallationStore::new()),
             github_api_base: "https://api.github.com".to_string(),
             multiagent: Arc::new(std::sync::Mutex::new(
                 multiagent::MultiAgentRegistry::default(),
@@ -5253,6 +5252,7 @@ async fn main() -> Result<()> {
         model = %model.model,
         "petard-host starting"
     );
+    github_auth::note_retired_workspace_record(&workspace);
     let state = Arc::new(Mutex::new(HostState::new(control, workspace, model)));
     if let Some(reason) = state.lock().await.human.unconfigured_reason() {
         tracing::warn!(
