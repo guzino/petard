@@ -769,7 +769,10 @@ fn approx_text(mant: u128, e2: i32, negative: bool) -> String {
     let sign = if negative { "-" } else { "" };
     let dot = if rest.is_empty() { "" } else { "." };
     let esign = if exp10 < 0 { '-' } else { '+' };
-    format!("{sign}{first}{dot}{rest}e{esign}{:02}", exp10.unsigned_abs())
+    format!(
+        "{sign}{first}{dot}{rest}e{esign}{:02}",
+        exp10.unsigned_abs()
+    )
 }
 
 /// The exact value `mant * 2^e2` (`mant` not 0) rounded to `n` significant decimal
@@ -1318,7 +1321,10 @@ mod tests {
             x87(0x4000_0000_0000_0000, 0x3fff),
             "nan <invalid long double 0x3fff4000000000000000>"
         );
-        assert_eq!(x87(0, 0x7fff), "nan <invalid long double 0x7fff0000000000000000>");
+        assert_eq!(
+            x87(0, 0x7fff),
+            "nan <invalid long double 0x7fff0000000000000000>"
+        );
         assert_eq!(
             x87(0x4000_0000_0000_0000, 0xffff),
             "-nan <invalid long double 0xffff4000000000000000>"
