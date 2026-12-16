@@ -821,7 +821,9 @@ impl ReviewStore {
             let mut s = self.load_session(&project_id)?;
             // Stages a crashed propose left behind go now (#825). A stage that cannot be
             // removed is logged and left: it never fails the registration.
-            let swept = sweep_stale_stages(&s.dir);
+            let named =
+                |n: u32| s.state.latest_rev == n || s.state.history.iter().any(|h| h.rev == n);
+            let swept = sweep_stale_stages(&s.dir, named);
             if swept != Swept::default() {
                 tracing::info!(?swept, "review store: stale stage directories");
             }
@@ -2436,21 +2438,59 @@ fn is_stage_name(name: &str) -> bool {
     stage_pid(name).is_some()
 }
 
-/// Whether the stage `name` belongs to a live process other than this one: a second
-/// control process may be writing it (#825).
+/// Whether the stage `name` belongs to a live process other than this one that runs
+/// this same program: a second control process may be writing it (#825). A pid that an
+/// unrelated process took over since (pid 1, a shell) does not keep the stage.
 fn stage_of_another_live_process(name: &str) -> bool {
     stage_pid(name)
         .and_then(|p| p.parse::<u32>().ok())
-        .is_some_and(|pid| pid != std::process::id() && Path::new(&format!("/proc/{pid}")).exists())
+        .is_some_and(|pid| {
+            pid != std::process::id()
+                && Path::new(&format!("/proc/{pid}")).exists()
+                && runs_this_program(&pid.to_string())
+        })
+}
+
+/// Whether process `pid` runs the same program as this one (#825): the same
+/// `/proc/<pid>/exe` (a binary replaced on disk since reads ` (deleted)` after its
+/// path), or, when either link cannot be read, the same `/proc/<pid>/comm`. When
+/// neither can be read the process counts as this program, so its stage is kept.
+fn runs_this_program(pid: &str) -> bool {
+    let exe = |p: &str| {
+        let link = fs::read_link(format!("/proc/{p}/exe")).ok()?;
+        let link = link.to_str()?.to_string();
+        Some(
+            link.strip_suffix(" (deleted)")
+                .map(str::to_string)
+                .unwrap_or(link),
+        )
+    };
+    if let (Some(own), Some(other)) = (exe("self"), exe(pid)) {
+        return own == other;
+    }
+    let comm = |p: &str| fs::read(format!("/proc/{p}/comm")).ok();
+    match (comm("self"), comm(pid)) {
+        (Some(own), Some(other)) => own == other,
+        _ => true,
+    }
 }
 
 /// What [`sweep_stale_stages`] did: stages removed, stages that could not be (each
-/// logged), and stages left to a live process.
+/// logged), stages left to a live process, and tombstones kept because they hold a
+/// revision `state.json` still names.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Swept {
     removed: usize,
     failed: usize,
     live: usize,
+    held: usize,
+}
+
+/// The revision number of a `.rev-<N>.del-<pid>` tombstone; `None` for a propose
+/// stage (`.tmp-`) or any other name.
+fn tombstone_rev(name: &str) -> Option<u32> {
+    let (n, _) = name.strip_prefix(".rev-")?.split_once(".del-")?;
+    is_stage_name(name).then(|| n.parse().ok()).flatten()
 }
 
 /// Removes the stage directories a crashed propose or delete left in `revs/` (#825).
@@ -2458,7 +2498,12 @@ struct Swept {
 /// that cannot be removed is logged, counted and left. A `revs` that is not a directory
 /// (a symlink too) is left alone, a stage that is a link is removed as the link, and a
 /// stage of another live process is skipped.
-fn sweep_stale_stages(session_dir: &Path) -> Swept {
+///
+/// A delete tombstone (`.rev-N.del-<pid>`) holding a `rev.json` is kept while `named(N)`
+/// (`state.json` still names revision N) and `rev-N` holds no `rev.json`: a delete whose
+/// rollback failed left the revision only there, and sweeping it would lose a revision
+/// the state still names (#825).
+fn sweep_stale_stages(session_dir: &Path, named: impl Fn(u32) -> bool) -> Swept {
     let mut swept = Swept::default();
     let revs = session_dir.join("revs");
     if !fs::symlink_metadata(&revs).is_ok_and(|m| m.is_dir()) {
@@ -2490,6 +2535,18 @@ fn sweep_stale_stages(session_dir: &Path) -> Swept {
         if stage_of_another_live_process(name) {
             swept.live += 1;
             continue;
+        }
+        if let Some(n) = tombstone_rev(name).filter(|&n| named(n)) {
+            if entry.path().join("rev.json").is_file()
+                && !rev_dir(session_dir, n).join("rev.json").is_file()
+            {
+                tracing::error!(
+                    "review store: {} holds revision {n}, which state.json still names; kept",
+                    entry.path().display()
+                );
+                swept.held += 1;
+                continue;
+            }
         }
         match remove_entry(&entry.path()) {
             Ok(()) => swept.removed += 1,
@@ -2536,20 +2593,76 @@ fn free_stage(revs: &Path, n: u32, kind: &str) -> ReviewResult<PathBuf> {
 /// Deletes the revision directory `dir` by moving it to `tomb`, running `check`, and
 /// only then removing it; a failed check moves it back and is the error (#825). A
 /// tombstone that cannot be removed is logged and left for the next sweep.
+///
+/// When the check fails and the revision cannot be moved back (something took
+/// `rev-N` meanwhile, or `revs/` changed), it is moved to `rev-N.orphan-<secs>`, a name
+/// no sweep removes, and the error names it as `orphaned_revision`. If even that fails
+/// it stays as the tombstone, named as `stranded_revision`, which the sweep keeps while
+/// `state.json` names the revision.
 fn delete_aside(
     dir: &Path,
     tomb: &Path,
     check: impl FnOnce() -> ReviewResult<()>,
 ) -> ReviewResult<()> {
     fs::rename(dir, tomb)?;
-    if let Err(e) = check() {
-        fs::rename(tomb, dir)?;
+    if let Err(mut e) = check() {
+        if let Err(back) = fs::rename(tomb, dir) {
+            let (key, kept) = match move_to_orphan(dir, tomb) {
+                Ok(orphan) => ("orphaned_revision", orphan),
+                Err(o) => {
+                    tracing::error!(
+                        "review store: cannot move {} back ({back}) or aside ({o})",
+                        tomb.display()
+                    );
+                    ("stranded_revision", tomb.to_path_buf())
+                }
+            };
+            tracing::error!(
+                "review store: {} could not be moved back ({back}); it is at {}",
+                dir.display(),
+                kept.display()
+            );
+            if let Some(body) = e.body.as_object_mut() {
+                let name = kept.file_name().map(|n| n.to_string_lossy().into_owned());
+                body.insert(
+                    key.to_string(),
+                    json!(format!("revs/{}", name.unwrap_or_default())),
+                );
+            }
+        }
         return Err(e);
     }
     if let Err(e) = fs::remove_dir_all(tomb) {
         tracing::warn!("review store: cannot remove {}: {e}", tomb.display());
     }
     Ok(())
+}
+
+/// Moves the tombstone `tomb` of revision directory `dir` to a free
+/// `<dir>.orphan-<secs>[-k]` beside it (#825): not a stage name, so no sweep removes
+/// it, and not `rev-N`, so it is no revision either.
+fn move_to_orphan(dir: &Path, tomb: &Path) -> std::io::Result<PathBuf> {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let base = format!(
+        "{}.orphan-{secs}",
+        dir.file_name().unwrap_or_default().to_string_lossy()
+    );
+    let parent = dir.parent().unwrap_or(Path::new("."));
+    for k in 0..64u32 {
+        let orphan = match k {
+            0 => parent.join(&base),
+            _ => parent.join(format!("{base}-{k}")),
+        };
+        if fs::symlink_metadata(&orphan).is_ok() {
+            continue;
+        }
+        return fs::rename(tomb, &orphan).map(|()| orphan);
+    }
+    Err(std::io::Error::other(format!(
+        "no free orphan name for {base}"
+    )))
 }
 
 fn stored_revision_numbers(session_dir: &Path) -> ReviewResult<Vec<u32>> {
@@ -7511,7 +7624,7 @@ mod tests {
         assert!(!names.contains(&format!(".rev-9.tmp-{dead}")), "{names:?}");
         if enforced {
             assert!(stuck.is_dir() && own.is_dir(), "{names:?}");
-            let again = sweep_stale_stages(&env.review.join("projects/p1"));
+            let again = sweep_stale_stages(&env.review.join("projects/p1"), |_| false);
             assert_eq!(again.failed, 2, "{again:?}");
             assert_eq!(again.removed, 0, "{again:?}");
             // `propose` builds revision 2 under a fresh name and renames it in place.
@@ -7534,9 +7647,35 @@ mod tests {
         assert!(!names.iter().any(|n| n.starts_with(".rev-")), "{names:?}");
     }
 
-    /// #898: a stage whose pid is a live process other than this one may be another
-    /// control process writing it: the sweep leaves it; once that process is gone it
-    /// goes.
+    /// Not a test of its own: the "another control process" that
+    /// [`a_stage_of_another_live_process_is_left_alone`] starts, this same binary
+    /// running only this, which sleeps until it is killed.
+    #[test]
+    #[ignore = "helper process for a_stage_of_another_live_process_is_left_alone"]
+    fn helper_another_control_process() {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+
+    /// This same test binary, running [`helper_another_control_process`]: a live
+    /// process of this program other than this one.
+    fn another_control_process() -> std::process::Child {
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "review::tests::helper_another_control_process",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    /// #898: a stage whose pid is a live process of this program other than this one
+    /// may be another control process writing it: the sweep leaves it; once that
+    /// process is gone it goes. A live pid an unrelated program holds (a pid reused
+    /// since the crash) keeps nothing.
     #[test]
     fn a_stage_of_another_live_process_is_left_alone() {
         let env = Env::new("review-898-live-stage");
@@ -7546,24 +7685,34 @@ mod tests {
             .register_session("p1", &env.root, None, &IrGraph::new())
             .unwrap();
         let revs = env.review.join("projects/p1/revs");
-        let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+        let mut other = another_control_process();
         let live = revs.join(format!(".rev-1.tmp-{}", other.id()));
         fs::create_dir_all(live.join("tree")).unwrap();
+        let mut unrelated = Command::new("sleep").arg("60").spawn().unwrap();
+        let reused = revs.join(format!(".rev-1.tmp-{}", unrelated.id()));
+        fs::create_dir_all(reused.join("tree")).unwrap();
         let dead = revs.join(format!(".rev-1.tmp-{}", dead_pid()));
         fs::create_dir_all(&dead).unwrap();
         let own = revs.join(format!(".rev-1.tmp-{}", std::process::id()));
         fs::create_dir_all(&own).unwrap();
 
-        let swept = sweep_stale_stages(&env.review.join("projects/p1"));
+        let swept = sweep_stale_stages(&env.review.join("projects/p1"), |_| false);
+        unrelated.kill().unwrap();
+        unrelated.wait().unwrap();
         assert_eq!(
             swept,
             Swept {
-                removed: 2,
+                removed: 3,
                 failed: 0,
-                live: 1
+                live: 1,
+                held: 0,
             }
         );
         assert!(live.join("tree").is_dir() && !dead.exists() && !own.exists());
+        assert!(
+            !reused.exists(),
+            "a pid another program holds keeps no stage"
+        );
         let mut store = env.signed_store();
         store
             .register_session("p1", &env.root, None, &IrGraph::new())
@@ -7622,6 +7771,207 @@ mod tests {
             .unwrap();
         store.delete_last_revision().unwrap();
         assert_eq!(rev_dir_names(&env), Vec::<String>::new());
+    }
+
+    /// The pid-reuse check: this process and another of this same binary run this
+    /// program; `sleep` and pid 1 here (the test runs under an init, or is pid 1's
+    /// child) do not, unless pid 1 is this binary.
+    #[test]
+    fn only_a_process_of_this_program_counts_as_another_control_process() {
+        let mut other = another_control_process();
+        let mut sleep = Command::new("sleep").arg("60").spawn().unwrap();
+        let (same, unrelated) = (
+            runs_this_program(&other.id().to_string()),
+            runs_this_program(&sleep.id().to_string()),
+        );
+        for child in [&mut other, &mut sleep] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert!(runs_this_program("self"));
+        assert!(same, "another process of this binary");
+        assert!(!unrelated, "sleep is another program");
+        let exe = fs::read_link("/proc/1/exe").ok();
+        if exe.is_some() && exe != fs::read_link("/proc/self/exe").ok() {
+            assert!(!runs_this_program("1"));
+        }
+        // A binary replaced on disk since it started still counts as itself.
+        assert!(!stage_of_another_live_process(&format!(
+            ".rev-1.tmp-{}",
+            std::process::id()
+        )));
+    }
+
+    /// A revision directory `revs/rev-3` with a `rev.json` and one tree file.
+    fn rev3(revs: &Path) -> PathBuf {
+        let dir = revs.join("rev-3");
+        fs::create_dir_all(dir.join("tree/src")).unwrap();
+        fs::write(dir.join("rev.json"), "{}").unwrap();
+        fs::write(dir.join("tree/src/a.c"), "int a;\n").unwrap();
+        dir
+    }
+
+    /// #898 testing: the second root check fails and the revision cannot be moved back
+    /// because something made a non-empty `rev-3` meanwhile. It is moved to
+    /// `rev-3.orphan-<secs>`, the error names it, and no sweep removes it.
+    #[test]
+    fn a_failed_rollback_leaves_the_revision_under_an_orphan_name() {
+        let env = Env::new("review-825-orphan");
+        let revs = env.workspace.join("revs");
+        let dir = rev3(&revs);
+        let tomb = free_stage(&revs, 3, "del").unwrap();
+        let err = delete_aside(&dir, &tomb, || {
+            fs::create_dir_all(dir.join("squatter")).unwrap();
+            Err(root_missing("the project root /p is gone"))
+        })
+        .unwrap_err();
+        assert_eq!((err.status, reason(&err)), (409, "root_missing"));
+        let orphan = err.body["orphaned_revision"]
+            .as_str()
+            .expect("named")
+            .to_string();
+        assert!(orphan.starts_with("revs/rev-3.orphan-"), "{orphan}");
+        assert!(err.body.get("stranded_revision").is_none());
+        let orphan = env.workspace.join(&orphan);
+        assert_eq!(fs::read(orphan.join("tree/src/a.c")).unwrap(), b"int a;\n");
+        assert!(orphan.join("rev.json").is_file() && !tomb.exists());
+
+        let swept = sweep_stale_stages(&env.workspace, |_| true);
+        assert_eq!(swept, Swept::default());
+        assert!(
+            orphan.join("rev.json").is_file(),
+            "no sweep removes an orphan"
+        );
+        assert_eq!(
+            stored_revision_numbers(&env.workspace).unwrap(),
+            Vec::<u32>::new()
+        );
+
+        // A second orphan (of the same second, mostly) takes a free name beside the first.
+        let revs2 = env.workspace.join("revs2");
+        let mut orphans = Vec::new();
+        for _ in 0..2 {
+            let dir = rev3(&revs2);
+            let tomb = free_stage(&revs2, 3, "del").unwrap();
+            fs::rename(&dir, &tomb).unwrap();
+            orphans.push(move_to_orphan(&dir, &tomb).unwrap());
+            assert!(!tomb.exists() && !dir.exists());
+        }
+        assert_ne!(orphans[0], orphans[1]);
+        assert!(
+            orphans.iter().all(|o| o.join("rev.json").is_file()),
+            "{orphans:?}"
+        );
+    }
+
+    /// #898 testing: when neither the move back nor the move to an orphan name works
+    /// (`revs/` turned read-only), the revision stays as the tombstone, the error names
+    /// it, and the sweep keeps it while `state.json` names the revision and `rev-3` has
+    /// no `rev.json`; otherwise it is swept as before.
+    #[test]
+    fn a_stranded_tombstone_is_kept_while_the_state_names_its_revision() {
+        use std::os::unix::fs::PermissionsExt;
+        let env = Env::new("review-825-stranded");
+        let revs = env.workspace.join("revs");
+        let dir = rev3(&revs);
+        let tomb = free_stage(&revs, 3, "del").unwrap();
+        let mode = |m| fs::set_permissions(&revs, fs::Permissions::from_mode(m)).unwrap();
+        let err = delete_aside(&dir, &tomb, || {
+            mode(0o555);
+            Err(root_missing("the project root /p is gone"))
+        })
+        .unwrap_err();
+        mode(0o755);
+        assert_eq!((err.status, reason(&err)), (409, "root_missing"));
+        if dir.is_dir() {
+            eprintln!("running as root: a read-only revs/ does not stop the rename");
+            return;
+        }
+        let stranded = err.body["stranded_revision"].as_str().expect("named");
+        assert_eq!(env.workspace.join(stranded), tomb);
+        assert!(tomb.join("rev.json").is_file());
+
+        let held = sweep_stale_stages(&env.workspace, |n| n == 3);
+        assert_eq!(
+            held,
+            Swept {
+                held: 1,
+                ..Swept::default()
+            }
+        );
+        assert!(tomb.join("tree/src/a.c").is_file(), "kept");
+        // Not named by the state: an ordinary leftover tombstone, swept.
+        let swept = sweep_stale_stages(&env.workspace, |n| n == 2);
+        assert_eq!(
+            swept,
+            Swept {
+                removed: 1,
+                ..Swept::default()
+            }
+        );
+        assert!(!tomb.exists());
+
+        // Named, but `rev-3` holds a revision again: the tombstone is a leftover.
+        let dir = rev3(&revs);
+        let tomb = free_stage(&revs, 3, "del").unwrap();
+        fs::create_dir_all(&tomb).unwrap();
+        fs::write(tomb.join("rev.json"), "{}").unwrap();
+        let swept = sweep_stale_stages(&env.workspace, |n| n == 3);
+        assert_eq!(
+            swept,
+            Swept {
+                removed: 1,
+                ..Swept::default()
+            }
+        );
+        assert!(dir.join("rev.json").is_file() && !tomb.exists());
+        // Named, and only a propose stage of revision 3: never held.
+        let stage = revs.join(format!(".rev-3.tmp-{}", dead_pid()));
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(stage.join("rev.json"), "{}").unwrap();
+        fs::remove_file(dir.join("rev.json")).unwrap();
+        let swept = sweep_stale_stages(&env.workspace, |_| true);
+        assert_eq!(
+            swept,
+            Swept {
+                removed: 1,
+                ..Swept::default()
+            }
+        );
+        for (name, rev) in [
+            (".rev-3.del-9", Some(3)),
+            (".rev-12.del-9-2", Some(12)),
+            (".rev-3.tmp-9", None),
+            (".rev-3.del-", None),
+            (".rev-x.del-9", None),
+            ("rev-3.orphan-17", None),
+        ] {
+            assert_eq!(tombstone_rev(name), rev, "{name}");
+        }
+    }
+
+    /// Through the store: a registration keeps a stranded tombstone of the revision
+    /// `state.json` still names as latest.
+    #[test]
+    fn registering_again_keeps_a_tombstone_the_state_still_names() {
+        let env = Env::new("review-825-stranded-store");
+        env.write("src/a.c", "int a;\n");
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", "int a = 1;\n");
+        store
+            .propose(&IrGraph::new(), &[], &args("fix bound"))
+            .unwrap();
+        let revs = env.review.join("projects/p1/revs");
+        let tomb = revs.join(format!(".rev-1.del-{}", dead_pid()));
+        fs::rename(revs.join("rev-1"), &tomb).unwrap();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+        assert!(tomb.join("rev.json").is_file(), "{:?}", rev_dir_names(&env));
     }
 
     /// #825 follow-up: deleting the last revision with the root gone (or replaced) is
