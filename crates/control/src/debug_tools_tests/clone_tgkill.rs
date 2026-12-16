@@ -280,26 +280,34 @@ async fn the_take_of_a_clone_vm_childs_sigstop_prods_it_with_its_tgid() {
     let _unset = Unset;
     let (state, _pid, child, bp) = child_at("debug-810-take", "take", "probe").await;
     let c32 = child as i32;
-    let s = state.clone();
-    crate::tracer::run(move || s.blocking_lock().session.queue_own_sigstop_for_test(c32))
-        .await
-        .unwrap();
-    assert!(sigstop_pending_to(child), "queued to the child");
-    let prods = crate::debug::SWALLOW_PRODS_SENT.load(std::sync::atomic::Ordering::SeqCst);
-    crate::debug::SWALLOW_LATE.store(1, std::sync::atomic::Ordering::SeqCst);
-    let s = state.clone();
-    let taken =
-        crate::tracer::run(move || s.blocking_lock().session.swallow_own_sigstop_for_test(c32))
+    // The late tracer sends the prod only when its first look, made at once, finds the
+    // child still running: a child already stopped by then needs none. Tried again until
+    // one is sent.
+    let mut prodded = false;
+    for _ in 0..20 {
+        let s = state.clone();
+        crate::tracer::run(move || s.blocking_lock().session.queue_own_sigstop_for_test(c32))
             .await
             .unwrap();
-    let late_left = crate::debug::SWALLOW_LATE.swap(0, std::sync::atomic::Ordering::SeqCst);
-    assert!(taken, "the child did not take the SIGSTOP");
-    assert_eq!(late_left, 0, "the take was not late");
-    // At least the late round's prod; a loaded machine may not run the child within the
-    // grace of the next round either, which prods it once more.
-    let sent = crate::debug::SWALLOW_PRODS_SENT.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(sent > prods, "the prod was not sent to the child");
-    assert!(!sigstop_pending_to(child), "a SIGSTOP is left queued");
+        assert!(sigstop_pending_to(child), "queued to the child");
+        let prods = crate::debug::SWALLOW_PRODS_SENT.load(std::sync::atomic::Ordering::SeqCst);
+        crate::debug::SWALLOW_LATE.store(1, std::sync::atomic::Ordering::SeqCst);
+        let s = state.clone();
+        let taken =
+            crate::tracer::run(move || s.blocking_lock().session.swallow_own_sigstop_for_test(c32))
+                .await
+                .unwrap();
+        let late_left = crate::debug::SWALLOW_LATE.swap(0, std::sync::atomic::Ordering::SeqCst);
+        assert!(taken, "the child did not take the SIGSTOP");
+        assert_eq!(late_left, 0, "the take was not late");
+        assert!(!sigstop_pending_to(child), "a SIGSTOP is left queued");
+        let sent = crate::debug::SWALLOW_PRODS_SENT.load(std::sync::atomic::Ordering::SeqCst);
+        if sent > prods {
+            prodded = true;
+            break;
+        }
+    }
+    assert!(prodded, "no prod was sent to the child");
     tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
     let (seen, code) = run_to_exit(&state).await;
     assert!(!seen.iter().any(|s| s.contains("SIGSTOP")), "{seen:?}");
