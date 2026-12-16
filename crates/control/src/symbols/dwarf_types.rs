@@ -867,8 +867,9 @@ pub(super) fn graph_in(
 /// recently for its index to be kept (#875): reading its DWARF here would only be done
 /// again by the lookup.
 pub fn warm_type_index(path: &str) {
-    let settled_now = std::fs::metadata(path)
-        .is_ok_and(|meta| super::settled(&meta, std::time::SystemTime::now()));
+    let settled_now = std::fs::metadata(path).is_ok_and(|meta| {
+        super::settled(&meta, std::time::SystemTime::now()) || super::seen_long_enough(&meta)
+    });
     if settled_now && regular_file(path).is_ok() {
         let _ = with_dwarf(path, |dwarf| Ok(OpenDwarf::type_names(dwarf).map(|_| ())));
     }

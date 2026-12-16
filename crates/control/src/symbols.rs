@@ -1631,13 +1631,15 @@ fn with_identified_dwarf<T>(
 
 /// The whole of `handle` (at `path`, whose metadata before the read is `meta`), and
 /// whether those bytes are known to be the ones `meta` describes: the file did not change
-/// while it was read and was left alone long enough before (#629).
+/// while it was read and was left alone long enough before (#629), by the wall clock or
+/// since this process first saw it (#913).
 fn read_unchanged(
     handle: &mut fs::File,
     path: &str,
     meta: &fs::Metadata,
     started: SystemTime,
 ) -> Result<(Vec<u8>, bool)> {
+    let seen = settled(meta, started) || seen_long_enough(meta);
     let mut data = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     handle
         .read_to_end(&mut data)
@@ -1645,9 +1647,54 @@ fn read_unchanged(
     let unchanged = handle.metadata().ok().is_some_and(|after| {
         DwarfFileId::new(path, &after, None) == DwarfFileId::new(path, meta, None)
             && after.len() == data.len() as u64
-            && settled(meta, started)
+            && seen
     });
     Ok((data, unchanged))
+}
+
+/// The stamps that tell one version of a file from another: device, inode, size, mtime
+/// and ctime (with nanoseconds).
+type FileStamps = (u64, u64, u64, (i64, i64), (i64, i64));
+
+/// When this process first saw each recent version of a file that was not [`settled`]
+/// by the wall clock, the most recently used last; at most [`MAX_SEEN_STAMPS`].
+static FIRST_SEEN: Mutex<Vec<(FileStamps, std::time::Instant)>> = Mutex::new(Vec::new());
+const MAX_SEEN_STAMPS: usize = 1024;
+
+/// Whether the version of a file `meta` describes was first seen by this process at
+/// least a settle margin ago on the monotonic clock, so a read starting now reads the
+/// bytes those stamps stand for (#913). The change that gave the file these stamps came
+/// before they were first seen, and a write that keeps them falls in the writer's clock
+/// tick of that change, so within the margin after it, whatever the wall clock reads. A
+/// file stamped in the future (clock skew, an extracted tarball) is never [`settled`] by
+/// the wall clock; without this its DWARF would be indexed anew on every call. Records
+/// stamps not seen before.
+fn seen_long_enough(meta: &fs::Metadata) -> bool {
+    let stamps: FileStamps = (
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        (meta.mtime(), meta.mtime_nsec()),
+        (meta.ctime(), meta.ctime_nsec()),
+    );
+    let margin = if meta.mtime_nsec() == 0 || meta.ctime_nsec() == 0 {
+        SETTLE_WHOLE_SECONDS
+    } else {
+        SETTLE_FINE
+    };
+    let now = std::time::Instant::now();
+    let mut seen = lock(&FIRST_SEEN);
+    if let Some(i) = seen.iter().position(|(s, _)| *s == stamps) {
+        let entry = seen.remove(i);
+        let first = entry.1;
+        seen.push(entry);
+        return now.duration_since(first) >= margin;
+    }
+    if seen.len() >= MAX_SEEN_STAMPS {
+        seen.remove(0);
+    }
+    seen.push((stamps, now));
+    false
 }
 
 /// Runs `find` over the DWARF of `file` (named `path` in errors; `key` remembers a
@@ -8062,14 +8109,16 @@ int other() { return b2.t + o2.n.c[0] + n2.v + (int)an2.m.a + (int)m2.size(); }
         let shared = format!(
             "typedef struct {{ int k; }} K;\nstruct S {{ {chain} p; }};\n\
              struct Outer {{ struct Node {{ char c[7]; }}; Node n; }};\n\
-             struct Node {{ int v; Node *next; }};\n"
+             struct Node {{ int v; Node *next; }};\n\
+             namespace ns {{ struct A {{ struct In {{ short s[3]; }}; In in; long l; }}; }}\n"
         );
         let u1 = format!(
-            "{shared}S s1; Outer o1; Node n1; int other();\n\
-             int main() {{ return o1.n.c[0] + n1.v + other(); }}\n"
+            "{shared}S s1; Outer o1; Node n1; ns::A a1; int other();\n\
+             int main() {{ return o1.n.c[0] + n1.v + a1.in.s[0] + other(); }}\n"
         );
         let u2 = format!(
-            "{shared}S s2; Outer o2; Node n2;\nint other() {{ return o2.n.c[0] + n2.v; }}\n"
+            "{shared}S s2; Outer o2; Node n2; ns::A a2;\n\
+             int other() {{ return o2.n.c[0] + n2.v + a2.in.s[1]; }}\n"
         );
         let types4: &[&str] = &["-gdwarf-4", "-fdebug-types-section"];
         let types5: &[&str] = &["-gdwarf-5", "-fdebug-types-section"];
@@ -8093,7 +8142,9 @@ int other() { return b2.t + o2.n.c[0] + n2.v + (int)an2.m.a + (int)m2.size(); }
             let dwarf = borrow_dwarf(&sections, file.is_little_endian());
             let id = DwarfFileId::new(&path, &fs::metadata(&path).unwrap(), None);
 
-            for head in ["S", "K", "Outer", "Node"] {
+            // g++'s DWARF 4 type units define `ns::A` outside `ns`; its nested `In` is
+            // `ns::A::In` to the walk as to the index (#913).
+            for head in ["S", "K", "Outer", "Node", "A", "In"] {
                 let walked = named_type_visits(&dwarf, head);
                 let indexed = {
                     let _open = OpenDwarf::enter(&dwarf, Some(&id), None);
@@ -8102,20 +8153,29 @@ int other() { return b2.t + o2.n.c[0] + n2.v + (int)an2.m.a + (int)m2.size(); }
                 assert_eq!(walked, indexed, "{ctx}: {head}");
             }
             let answers = |known: bool| -> Vec<String> {
-                ["S", "::S", "Outer::Node", "::Node", "Node", "K"]
-                    .iter()
-                    .map(|asked| {
-                        let _open = OpenDwarf::enter(&dwarf, known.then_some(&id), None);
-                        match find_type_layout(&dwarf, asked, 0, None) {
-                            Ok(Some(Ok((name, size, members)))) => {
-                                format!("{asked}: {name} {size:?} {}", members.len())
-                            }
-                            Ok(Some(Err(e))) => format!("{asked}: {e}"),
-                            Ok(None) => format!("{asked}: none"),
-                            Err(e) => format!("{asked}: {e:#}"),
+                [
+                    "S",
+                    "::S",
+                    "Outer::Node",
+                    "::Node",
+                    "Node",
+                    "K",
+                    "ns::A::In",
+                    "A::In",
+                ]
+                .iter()
+                .map(|asked| {
+                    let _open = OpenDwarf::enter(&dwarf, known.then_some(&id), None);
+                    match find_type_layout(&dwarf, asked, 0, None) {
+                        Ok(Some(Ok((name, size, members)))) => {
+                            format!("{asked}: {name} {size:?} {}", members.len())
                         }
-                    })
-                    .collect()
+                        Ok(Some(Err(e))) => format!("{asked}: {e}"),
+                        Ok(None) => format!("{asked}: none"),
+                        Err(e) => format!("{asked}: {e:#}"),
+                    }
+                })
+                .collect()
             };
             let settled = answers(true);
             if flags.contains(&"-fdebug-types-section") {
@@ -8124,9 +8184,127 @@ int other() { return b2.t + o2.n.c[0] + n2.v + (int)an2.m.a + (int)m2.size(); }
                     "{ctx}: {settled:?}"
                 );
             }
+            assert!(
+                settled[6].starts_with("ns::A::In: In Some(6) 1"),
+                "{ctx}: {settled:?}"
+            );
             for known in [false, true, false, false] {
                 assert_eq!(answers(known), settled, "{ctx}: identity known: {known}");
             }
+        }
+    }
+
+    /// A file stamped in the future (clock skew, an extracted tarball) is never settled by
+    /// the wall clock. Its stamps, seen unchanged for a settle margin by this process, are
+    /// (#913): the version first seen is not, the same version a margin later is, and a
+    /// change makes a new version that has to wait again.
+    #[test]
+    fn future_stamped_files_settle_once_seen_long_enough() {
+        let dir = crate::review::test_support::scratch("913-seen");
+        let path = dir.join("f");
+        fs::write(&path, b"x").unwrap();
+        let future = SystemTime::now() + std::time::Duration::from_secs(3600);
+        let set_future = || {
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(future)
+                .unwrap();
+        };
+        set_future();
+        let meta = fs::metadata(&path).unwrap();
+        assert!(!settled(&meta, SystemTime::now()));
+        assert!(!seen_long_enough(&meta), "first seen just now");
+        assert!(!seen_long_enough(&meta), "seen again at once");
+        std::thread::sleep(SETTLE_WHOLE_SECONDS + std::time::Duration::from_millis(50));
+        assert!(seen_long_enough(&meta), "seen unchanged for a margin");
+        assert!(!settled(&meta, SystemTime::now()), "still in the future");
+        // Rewritten and stamped back to the same future mtime: the ctime moved.
+        fs::write(&path, b"y").unwrap();
+        set_future();
+        let again = fs::metadata(&path).unwrap();
+        assert_eq!(again.mtime(), meta.mtime());
+        assert!(!seen_long_enough(&again), "a new version waits again");
+    }
+
+    /// Needs g++. A binary stamped in the future gets an identity, so what is derived from
+    /// its DWARF is kept, from its second lookup on (#913) instead of never: each lookup
+    /// built a throwaway type index. Answers do not change.
+    #[test]
+    fn a_future_stamped_binary_keeps_its_type_index() {
+        let dir = crate::review::test_support::scratch("913-future");
+        fs::write(
+            dir.join("a.cpp"),
+            "struct T913 { int a; long b; } t; int main() { return t.a; }\n",
+        )
+        .unwrap();
+        compile(&dir, "g++", &["-O0", "-g", "a.cpp", "-o", "a"]);
+        let path = dir.join("a");
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() + std::time::Duration::from_secs(3600))
+            .unwrap();
+        let path = path.to_str().unwrap();
+        let mut known = Vec::new();
+        for _ in 0..3 {
+            let answer = with_identified_dwarf(path, |dwarf, id| {
+                known.push(id.is_some());
+                Ok(find_type_layout(dwarf, "T913", 0, None)?.and_then(Result::ok))
+            })
+            .unwrap()
+            .map(|(name, size, members)| format!("{name} {size:?} {}", members.len()));
+            assert_eq!(answer.as_deref(), Some("T913 Some(16) 2"));
+            std::thread::sleep(SETTLE_WHOLE_SECONDS + std::time::Duration::from_millis(50));
+        }
+        assert_eq!(known, [false, true, true], "identity known on each call");
+    }
+
+    /// Needs g++ (clang++ too when installed). A scoped request reads only the DIEs of its
+    /// scoped name (#913): `big::S150::In` among 200 classes named `In`, each in its own
+    /// type unit with clang's `-fdebug-types-section`, reads that one, not all 200.
+    #[test]
+    fn a_scoped_request_reads_only_its_scoped_name() {
+        let n = 200;
+        let mut src = String::from("namespace big {\n");
+        for i in 0..n {
+            src.push_str(&format!(
+                "struct S{i} {{ int a; struct In {{ char c[{}]; }} in; }};\n",
+                i % 7 + 1
+            ));
+        }
+        src.push_str("}\n");
+        for i in 0..n {
+            src.push_str(&format!("big::S{i} g{i};\n"));
+        }
+        src.push_str("int main() { return g0.a; }\n");
+        let types4: &[&str] = &["-gdwarf-4", "-fdebug-types-section"];
+        for (cc, flags) in cxx_runs(&[types4, &["-gdwarf-5"]]) {
+            let ctx = format!("{cc} {flags:?}");
+            let dir = crate::review::test_support::scratch("913-scoped");
+            fs::write(dir.join("big.cpp"), &src).unwrap();
+            let mut args = vec!["-O0", "-g"];
+            args.extend(flags.iter().copied());
+            args.extend(["big.cpp", "-o", "big"]);
+            compile(&dir, cc, &args);
+            let path = dir.join("big").display().to_string();
+            wait_settled(Path::new(&path));
+            for (asked, size) in [("big::S150::In", 150 % 7 + 1), ("big::S7::In", 1)] {
+                let reads = || NAMED_TYPE_READS.with(std::cell::Cell::get);
+                let before = reads();
+                let (name, got, _) = type_layout(&path, asked, 0).unwrap();
+                assert_eq!((name.as_str(), got), ("In", Some(size)), "{ctx}: {asked}");
+                // Once to gather the definitions, once to lay the chosen one out; g++'s
+                // type units add a stub of the same name. Not one per `In`.
+                let read = reads() - before;
+                assert!((2..=4).contains(&read), "{ctx}: {asked}: {read} DIEs read");
+            }
+            // An unscoped name still reads every `In`, and is refused as ambiguous.
+            let err = type_layout(&path, "In", 0).unwrap_err().to_string();
+            assert!(err.contains("different types"), "{ctx}: {err}");
+            assert!(type_layout(&path, "big::S9999::In", 0).is_err(), "{ctx}");
         }
     }
 
@@ -9253,6 +9431,15 @@ fn definition_tier(found: &[Definition]) -> Vec<&Definition> {
     }
 }
 
+/// The one scoped name a `type_layout` request (`asked`, without its leading `::`) can
+/// take a definition by, when there is one: a scoped request without template arguments
+/// matches only a DIE whose scoped name it is ([`named_definitions`]), so the others
+/// need not be read (#913). A request with template arguments also takes names that
+/// read alike.
+fn only_scoped_name(asked: &str, scoped: bool) -> Option<&str> {
+    (scoped && !asked.contains('<')).then_some(asked)
+}
+
 /// Every struct, class or union definition the type name `name` may mean (see
 /// [`find_type_layout`]), in walk order.
 fn named_definitions(
@@ -9290,6 +9477,7 @@ fn named_definitions(
         &head,
         &own_name,
         scoped,
+        only_scoped_name(asked, scoped),
         &mut |spelled, full, origin, u, offset| {
             seq += 1;
             let Ok(die) = u.entry(offset) else {
@@ -9842,6 +10030,7 @@ fn instance_constants(
             &head,
             &own_name,
             scoped,
+            None,
             &mut |spelled, _, _, u, offset| {
                 let Some((_, args)) = template_split(spelled) else {
                     return true;
@@ -10015,6 +10204,7 @@ fn find_type_layout<'a>(
         &head,
         &own_name,
         scoped,
+        only_scoped_name(asked, scoped),
         &mut |spelled, _, _, u, offset| {
             seq += 1;
             if seq != chosen {
@@ -10131,15 +10321,17 @@ type DefinitionVisit<'v, 'a> = dyn FnMut(&str, &str, &gimli::Unit<Reader<'a>>, &
 /// `head` (before any `<`, spaces dropped) and passes `own`, in the order of
 /// [`for_each_named_type`]. `visit` gets the DIE's name (scoped, `n1::L`, with
 /// `scoped`), its scoped name, the unit holding that DIE, and the definition's unit and
-/// offset, and returns `false` to stop.
+/// offset, and returns `false` to stop. With `only`, just the DIEs of that scoped name
+/// ([`only_scoped_name`]).
 fn for_each_named_definition<'a>(
     dwarf: &gimli::Dwarf<Reader<'a>>,
     head: &str,
     own: &dyn Fn(&str) -> bool,
     scoped: bool,
+    only: Option<&str>,
     visit: &mut DefinitionVisit<'_, 'a>,
 ) -> Result<()> {
-    for_each_named_type(dwarf, head, &mut |name, full, unit, at| {
+    for_each_named_type_as(dwarf, head, only, &mut |name, full, unit, at| {
         if !own(name) {
             return true;
         }
@@ -10186,9 +10378,27 @@ fn for_each_named_type<'a>(
     head: &str,
     visit: &mut NamedTypeVisit<'_, 'a>,
 ) -> Result<()> {
+    for_each_named_type_as(dwarf, head, None, visit)
+}
+
+/// [`for_each_named_type`] for the DIEs whose scoped name is `scoped` alone, when given:
+/// the index skips the others before reading their unit (#913: `big::S15000::In` among
+/// 30000 classes named `In`, each in its own type unit).
+fn for_each_named_type_as<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    head: &str,
+    scoped: Option<&str>,
+    visit: &mut NamedTypeVisit<'_, 'a>,
+) -> Result<()> {
     if let Some(index) = OpenDwarf::type_names(dwarf).filter(|i| i.complete) {
         let mut units: Vec<((bool, usize), gimli::Unit<Reader<'a>>)> = Vec::new();
         for at in index.named(head) {
+            let full = index.full_name(at.step);
+            if scoped.is_some_and(|s| full.as_deref() != Some(s)) {
+                continue;
+            }
+            #[cfg(test)]
+            NAMED_TYPE_READS.with(|n| n.set(n.get() + 1));
             let key = (at.in_types, at.unit);
             let i = match units.iter().position(|(k, _)| *k == key) {
                 Some(i) => i,
@@ -10207,7 +10417,6 @@ fn for_each_named_type<'a>(
             let Some(name) = die_name(dwarf, unit, &e) else {
                 continue;
             };
-            let full = index.full_name(at.step);
             if !visit(&name, full.as_deref(), unit, at.die) {
                 return Ok(());
             }
@@ -10216,7 +10425,27 @@ fn for_each_named_type<'a>(
     }
     let mut each = |unit: gimli::Unit<Reader<'a>>| {
         let mut go = true;
+        // The scoped names of the definitions outside their scope (gcc's DWARF 4 type
+        // units) that the current DIE is in or is, by depth: they and the classes they
+        // hold are named after the declaration's scope, as the index names them (#913).
+        let mut moved: Vec<(usize, String)> = Vec::new();
         walk_scopes(dwarf, &unit, |e, path| {
+            let depth = path.len().saturating_sub(1);
+            moved.retain(|(d, _)| *d < depth);
+            let classy = matches!(
+                e.tag(),
+                gimli::DW_TAG_structure_type
+                    | gimli::DW_TAG_class_type
+                    | gimli::DW_TAG_union_type
+                    | gimli::DW_TAG_typedef
+                    | gimli::DW_TAG_enumeration_type
+            );
+            if classy && e.attr_value(gimli::DW_AT_specification).is_some() {
+                if let Some(q) = qualified_name(dwarf, &unit, e.offset()) {
+                    let q = q.strip_prefix("::").map(str::to_string).unwrap_or(q);
+                    moved.push((depth, q));
+                }
+            }
             // A nameless stub is named after its class for the scopes inside it only.
             if !is_named_type(e) || e.attr_value(gimli::DW_AT_name).is_none() {
                 return true;
@@ -10225,13 +10454,14 @@ fn for_each_named_type<'a>(
                 Some((_, n)) if !n.is_empty() && name_head(n) == head => n.clone(),
                 _ => return true,
             };
-            // A definition outside its scope (gcc's DWARF 4 type units) takes its
-            // declaration's.
-            let full = match e.attr_value(gimli::DW_AT_specification) {
-                Some(_) => qualified_name(dwarf, &unit, e.offset())
-                    .map(|n| n.strip_prefix("::").map(str::to_string).unwrap_or(n)),
+            let full = match moved.last() {
+                Some((d, q)) if *d == depth => Some(q.clone()),
+                Some((d, q)) => path_name(&path[d + 1..]).map(|rest| format!("{q}::{rest}")),
                 None => path_name(path),
             };
+            if scoped.is_some_and(|s| full.as_deref() != Some(s)) {
+                return true;
+            }
             go = visit(&name, full.as_deref(), &unit, e.offset());
             go
         });
@@ -10333,6 +10563,12 @@ pub(crate) fn base_type_key(name: &str) -> String {
 thread_local! {
     /// [`TypeNameIndex`] builds on this thread, so a test can tell a cached lookup.
     pub(crate) static NAME_INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// DIEs [`for_each_named_type_as`] read through the index on this thread (#913).
+    pub(crate) static NAMED_TYPE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
