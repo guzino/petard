@@ -10,8 +10,8 @@ This guide takes you from a fresh clone to a first debugging session. You build 
 
 | What | Needed for | Notes |
 |------|------------|-------|
-| x86_64 machine | everything | The sandbox and its debugger are x86_64 only. Apple Silicon Macs are not supported: ptrace under amd64 emulation does not work. |
-| Docker Engine 24+ or Docker Desktop | the sandbox | Compose v2 (`docker compose version`) is used in step 2. Without the Compose plugin, use the plain `docker` commands under step 2. |
+| x86_64 machine | everything | The sandbox and its debugger are x86_64 only. Apple Silicon Macs are not supported (the debugger would run under amd64 emulation). |
+| Docker Engine or Docker Desktop (tested with Engine 29.1) | the sandbox | Compose v2 (`docker compose version`) is used in step 2. Without the Compose plugin, use the plain `docker` commands under step 2. |
 | About 10 GB free disk | the sandbox | The image is 2.4 GB; the build needs more while it runs. See [Measured](#measured). |
 | git | the clone | |
 | Python 3.8+ | step 3 | Standard library only, nothing to install. |
@@ -157,7 +157,7 @@ Measured with the steps above on a fresh checkout. The setup:
 
 - an x86_64 Linux VM with 16 vCPUs and 64 GB RAM, kernel 7.0;
 - a datacenter network link;
-- Docker Engine without the Compose and buildx plugins, so the plain `docker` commands of step 2 were used, with Docker's legacy builder (no BuildKit);
+- Docker Engine 29.1 without the Compose and buildx plugins, so the plain `docker` commands of step 2 were used, with Docker's legacy builder (no BuildKit);
 - the first build ran with `--no-cache` to stand for a newcomer's empty cache.
 
 | Step | Time | Disk |
