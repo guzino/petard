@@ -516,3 +516,203 @@ async fn step_off_replant_esrch_retries_through_another_stopped_thread() {
     assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
     assert_eq!(stdout, "shared=3\n", "{end}");
 }
+
+/// `cs <mode>`: the parent clones a `CLONE_VM` child (exit signal 0, kept as a task in
+/// its own thread group), calls `probe(1)`, lets the child go on, reaps it, prints its
+/// status, calls `later(1)` and exits 0. The child, once let go, dies of a signal it
+/// is stepped through (#810):
+/// - `selfkill`: `kill(getpid(), SIGKILL)` from the `syscall` at `killer`;
+/// - `segv`: a store to address 0;
+/// - `thrsegv`: a thread the child made (`CLONE_THREAD`, in the child's group) stores
+///   to address 0, which takes the child's whole group, the child included.
+const STEP_DEATH_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+volatile int go, thr_up, hits;
+const char *mode;
+
+__attribute__((noinline)) void probe(int who) { __atomic_fetch_add(&hits, who, __ATOMIC_SEQ_CST); }
+__attribute__((noinline)) void later(int who) { __atomic_fetch_add(&hits, who, __ATOMIC_SEQ_CST); }
+
+/* The `syscall` instruction a breakpoint stops the child on. */
+__attribute__((naked, noinline)) void killer(void) { __asm__ volatile("syscall\n\tret"); }
+
+static void *stk(void) {
+    char *s = mmap(0, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK,
+                   -1, 0);
+    return s + (1 << 20);
+}
+
+static int thr_main(void *arg) {
+    (void)arg;
+    thr_up = 1;
+    while (!go)
+        ;
+    *(volatile int *)0 = 0;
+    for (;;)
+        ;
+}
+
+static int child_main(void *arg) {
+    (void)arg;
+    if (!strcmp(mode, "thrsegv")) {
+        clone(thr_main, stk(), CLONE_VM | CLONE_THREAD | CLONE_SIGHAND | CLONE_FS | CLONE_FILES,
+              0);
+        for (;;)
+            ;
+    }
+    while (!go)
+        ;
+    if (!strcmp(mode, "selfkill")) {
+        register long rax __asm__("rax") = SYS_kill;
+        register long rdi __asm__("rdi") = syscall(SYS_getpid);
+        register long rsi __asm__("rsi") = SIGKILL;
+        __asm__ volatile("sub $256, %%rsp\n\tcall killer\n\tadd $256, %%rsp"
+                         : "+r"(rax)
+                         : "r"(rdi), "r"(rsi)
+                         : "rcx", "r11", "memory");
+    } else
+        *(volatile int *)0 = 0;
+    for (;;)
+        ;
+}
+
+int main(int argc, char **argv) {
+    mode = argc > 1 ? argv[1] : "segv";
+    setvbuf(stdout, 0, _IONBF, 0);
+    pid_t c = clone(child_main, stk(), CLONE_VM, 0);
+    if (c < 0)
+        return 2;
+    if (!strcmp(mode, "thrsegv"))
+        while (!thr_up)
+            ;
+    probe(1);
+    go = 1;
+    int st = 0;
+    pid_t w = waitpid(c, &st, __WALL);
+    printf("child waited %d signal %d\n", w == c, WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+    later(1);
+    printf("hits %d\n", hits);
+    return 0;
+}
+"#;
+
+/// A `CLONE_VM` child kept as a task, or a thread of it, stepped through its own death
+/// by a signal: the step ends as that thread's (`thread_exited`), at once, not as the
+/// target's death after a wait on the live parent. The parent then hits `later`, reaps
+/// the child and exits 0 (#810).
+async fn assert_step_through_child_death(mode: &str, stop_at_exit: &str, signal: i32) {
+    let run = format!("{mode}/{stop_at_exit}");
+    let (state, _root) = pthread_state(
+        &format!("clone-step-death-{mode}-{stop_at_exit}"),
+        "cs",
+        STEP_DEATH_FIXTURE,
+    )
+    .await;
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "cs", "args": [mode], "stop_at_exit": stop_at_exit }),
+    )
+    .await;
+    let pid = launched["pid"].as_i64().unwrap();
+    tool(&state, "set_breakpoint", json!({ "addr": "probe" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{run}: {stop}");
+    assert_eq!(stop["stop_reason"]["tid"], pid, "{run}: {stop}");
+    let mut stdout = text(&stop["stop_reason"]["output"]["stdout"]["text"]).to_string();
+    tool(&state, "set_breakpoint", json!({ "addr": "later" })).await;
+    if mode == "selfkill" {
+        tool(&state, "set_breakpoint", json!({ "addr": "killer" })).await;
+    }
+    // The child (or its thread) stops before its death: on `killer`, or at the fault.
+    let stop = cont(&state).await;
+    let reason = &stop["stop_reason"];
+    stdout.push_str(text(&reason["output"]["stdout"]["text"]));
+    let doomed = reason["tid"].as_i64().unwrap();
+    assert_ne!(doomed, pid, "{run}: {stop}");
+    if mode == "selfkill" {
+        assert_eq!(reason["kind"], "breakpoint", "{run}: {stop}");
+        assert!(
+            text(&reason["location"]).starts_with("killer"),
+            "{run}: {stop}"
+        );
+    } else {
+        assert_eq!(reason["kind"], "signal", "{run}: {stop}");
+        assert_eq!(reason["signal"], "SIGSEGV", "{run}: {stop}");
+    }
+    let started = std::time::Instant::now();
+    let step = tool(&state, "step", json!({})).await;
+    let took = started.elapsed();
+    let reason = &step["stop_reason"];
+    stdout.push_str(text(&reason["output"]["stdout"]["text"]));
+    assert_eq!(reason["kind"], "thread_exited", "{run}: {step}");
+    assert_eq!(reason["tid"], doomed, "{run}: {step}");
+    assert!(
+        took < std::time::Duration::from_secs(3),
+        "{run}: the step took {took:?}"
+    );
+    // The parent lives on: its `later`, then its own end.
+    let mut kinds = Vec::new();
+    for _ in 0..6 {
+        let stop = cont(&state).await;
+        let reason = &stop["stop_reason"];
+        stdout.push_str(text(&reason["output"]["stdout"]["text"]));
+        let kind = text(&reason["kind"]).to_string();
+        if kind == "breakpoint" {
+            assert_eq!(reason["tid"], pid, "{run}: {stop}");
+            assert!(
+                text(&reason["location"]).starts_with("later"),
+                "{run}: {stop}"
+            );
+        }
+        if kind == "exiting" {
+            assert_eq!(reason["tid"], pid, "{run}: {stop}");
+        }
+        kinds.push(kind.clone());
+        if kind == "exited" {
+            assert_eq!(reason["exit_code"], 0, "{run}: {stop}");
+            break;
+        }
+    }
+    let expected: &[&str] = match stop_at_exit {
+        "never" => &["breakpoint", "exited"],
+        _ => &["breakpoint", "exiting", "exited"],
+    };
+    assert_eq!(kinds, expected, "{run}: {stdout}");
+    assert!(
+        stdout.contains(&format!("child waited 1 signal {signal}\n")) && stdout.contains("hits 2"),
+        "{run}: {stdout}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stepping_a_clone_vm_child_through_its_sigkill_ends_only_the_child() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for stop_at_exit in ["process", "never"] {
+        assert_step_through_child_death("selfkill", stop_at_exit, libc::SIGKILL).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stepping_a_clone_vm_child_through_its_sigsegv_ends_only_the_child() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for stop_at_exit in ["process", "never"] {
+        assert_step_through_child_death("segv", stop_at_exit, libc::SIGSEGV).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stepping_a_clone_vm_childs_thread_through_its_sigsegv_ends_only_the_child() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for stop_at_exit in ["process", "never"] {
+        assert_step_through_child_death("thrsegv", stop_at_exit, libc::SIGSEGV).await;
+    }
+}
