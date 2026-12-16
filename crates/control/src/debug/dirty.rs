@@ -617,7 +617,23 @@ impl DebugSession {
                 unread = Some((end, r.end));
             }
             let whole = vma_info.iter().any(|v| v.start == r.start && v.soft_dirty);
+            let vma = vma_info
+                .iter()
+                .find(|v| v.start == r.start && v.end == r.end);
             let mut ranges = Vec::new();
+            // An anonymous mapping that holds no page has no soft-dirty page to keep: its
+            // bits are not read, PROT_NONE reservations of many GiB included, whose pages
+            // the pagemap method would read one by one (#878). Not by its protection: a
+            // mapping made PROT_NONE after a write still holds the written page.
+            if r.inode == 0 && vma.is_some_and(|v| v.holds_no_pages()) {
+                maps.push(sd::FoldedMap {
+                    id: map_id(r),
+                    flagged: whole,
+                    ranges,
+                    unread: None,
+                });
+                continue;
+            }
             let read = if whole {
                 sd::present_dirty_ranges(via, r.start, end, &mut ranges)
             } else {
