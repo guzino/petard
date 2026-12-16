@@ -381,6 +381,13 @@ pub fn present_dirty_ranges(
     )
 }
 
+/// The present or swapped pages of `[start, end)` of `pid`, whatever their soft-dirty
+/// bits: where Petard cleared the bits unread, a page there may have been written (#878).
+pub fn present_ranges(pid: i32, start: u64, end: u64, out: &mut Vec<(u64, u64)>) -> io::Result<()> {
+    let f = File::open(format!("/proc/{pid}/pagemap"))?;
+    pagemap_matching(&f, start, end, |e| e & (PRESENT | SWAPPED) != 0, out)
+}
+
 /// What smaps says about one mapping (#841).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VmaInfo {
@@ -392,6 +399,22 @@ pub struct VmaInfo {
     pub anon_huge_kib: u64,
     /// `KernelPageSize`, KiB (4 for ordinary pages, 2048 for hugetlb).
     pub kernel_page_kib: u64,
+    /// `Rss`, `Swap`, `Private_Hugetlb` and `Shared_Hugetlb` together, KiB: the pages it
+    /// holds, present or swapped (#878); `None` without an `Rss` line.
+    pub held_kib: Option<u64>,
+    /// `pf`, `io` or `mm` in `VmFlags`: raw page frames, which `Rss` does not count.
+    pub raw_frames: bool,
+}
+
+impl VmaInfo {
+    /// It holds no page whose soft-dirty bit could be set: nothing present or swapped
+    /// and no raw page frames, so pagemap has nothing to say for it unless the kernel
+    /// flagged it whole, and then only about pages it holds (#878). A page the program
+    /// wrote since the arm stays present or swapped until it is unmapped, and an
+    /// unmapped page has lost its bit to any read.
+    pub fn holds_no_pages(&self) -> bool {
+        self.held_kib == Some(0) && !self.raw_frames
+    }
 }
 
 /// Every mapping's [`VmaInfo`] from `/proc/<pid>/smaps`, read line by line.
@@ -410,6 +433,21 @@ pub fn vma_info(pid: i32) -> io::Result<Vec<VmaInfo>> {
         if let Some(rest) = line.strip_prefix("VmFlags:") {
             if let Some(v) = out.last_mut() {
                 v.soft_dirty = rest.split_whitespace().any(|f| f == "sd");
+                v.raw_frames = rest
+                    .split_whitespace()
+                    .any(|f| matches!(f, "pf" | "io" | "mm"));
+            }
+        } else if let Some(rest) = line.strip_prefix("Rss:") {
+            if let Some(v) = out.last_mut() {
+                v.held_kib = Some(v.held_kib.unwrap_or(0) + kib(rest));
+            }
+        } else if let Some(rest) = ["Swap:", "Private_Hugetlb:", "Shared_Hugetlb:"]
+            .iter()
+            .find_map(|k| line.strip_prefix(k))
+        {
+            // Never below `Rss`, which every kernel prints first.
+            if let Some(held) = out.last_mut().and_then(|v| v.held_kib.as_mut()) {
+                *held += kib(rest);
             }
         } else if let Some(rest) = line.strip_prefix("AnonHugePages:") {
             if let Some(v) = out.last_mut() {
@@ -473,6 +511,168 @@ struct Recorder {
     /// Armed tgid -> its recorded pages whose mapping was not writable at Petard's last
     /// write there (#869).
     read_only: HashMap<i32, std::collections::HashSet<u64>>,
+    /// Armed tgid -> what its soft-dirty bits said when Petard cleared them after a plant
+    /// (#878).
+    folded: HashMap<i32, Folded>,
+}
+
+/// The soft-dirty state since an arm that a clear by Petard after a plant wiped from the
+/// kernel's bits (#878), kept for the report and the recorder: the bits are read as this
+/// and the kernel's bits together. One entry per mapping and fold.
+#[derive(Default)]
+struct Folded {
+    maps: Vec<FoldedMap>,
+}
+
+/// A mapping as `/proc/<pid>/maps` names it: an entry folded for it applies only to the
+/// same mapping, or a part of it left by a split or shrink, never to another mapping at
+/// the same addresses (#878).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapId {
+    pub start: u64,
+    pub end: u64,
+    pub dev: String,
+    pub inode: u64,
+    /// The file offset in bytes, as `maps` shows it (0 for an anonymous mapping).
+    pub offset: u64,
+}
+
+impl MapId {
+    /// Whether `other` is this mapping or a part of it: overlapping, the same file, and
+    /// for a file the same offset at the same address. `maps` shows no offset for an
+    /// anonymous mapping, so one made anew at the same addresses is told only by the
+    /// kernel flagging it soft-dirty whole ([`folded_for`]).
+    fn holds(&self, other: &MapId) -> bool {
+        self.start < other.end
+            && other.start < self.end
+            && self.dev == other.dev
+            && self.inode == other.inode
+            && (self.inode == 0
+                || self.offset.wrapping_sub(self.start) == other.offset.wrapping_sub(other.start))
+    }
+}
+
+/// One mapping's soft-dirty state when Petard cleared the bits (#878).
+#[derive(Debug, Clone)]
+pub struct FoldedMap {
+    pub id: MapId,
+    /// The kernel had flagged it soft-dirty whole (#841): the clear unflags it, so it is
+    /// still read as flagged.
+    pub flagged: bool,
+    /// Its soft-dirty pages then (present ones, when flagged), sorted and coalesced.
+    pub ranges: Vec<(u64, u64)>,
+    /// Its part whose bits could not be read before the clear (past the pagemap
+    /// method's cap): a write there before the clear cannot be told from none.
+    pub unread: Option<(u64, u64)>,
+}
+
+impl FoldedMap {
+    fn has(&self, page: u64) -> bool {
+        let i = self.ranges.partition_point(|&(_, e)| e <= page);
+        self.ranges.get(i).is_some_and(|&(s, _)| s <= page)
+            || self.unread.is_some_and(|(s, e)| s <= page && page < e)
+    }
+}
+
+impl Folded {
+    /// Whether `page` was soft-dirty, or unread, at a fold. Any entry holding it counts,
+    /// also one whose mapping changed since: the answer is never "clean" by mistake.
+    fn has(&self, page: u64) -> bool {
+        self.maps.iter().any(|m| m.has(page))
+    }
+}
+
+/// `a` and `b` together, sorted, overlapping and touching ranges coalesced.
+pub fn union_ranges(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut all: Vec<(u64, u64)> = a.iter().chain(b).copied().filter(|(s, e)| s < e).collect();
+    all.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(all.len());
+    for (s, e) in all {
+        match out.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => out.push((s, e)),
+        }
+    }
+    out
+}
+
+/// Keep what the soft-dirty bits of armed `tgid`'s address space say, per mapping
+/// (`maps`, every mapping there now), before Petard clears them after a plant (#878).
+/// An earlier fold's entry is merged into the entry of the same mapping, kept while a
+/// part of its mapping is still there, and dropped once its mapping is gone. Nothing is
+/// kept for a process not armed.
+pub fn fold_soft_dirty(tgid: i32, maps: Vec<FoldedMap>) {
+    let mut r = recorder().lock().unwrap();
+    if !r.armed.contains_key(&tgid) {
+        return;
+    }
+    let f = r.folded.entry(tgid).or_default();
+    let mut maps = maps;
+    for old in std::mem::take(&mut f.maps) {
+        if let Some(m) = maps.iter_mut().find(|m| m.id == old.id) {
+            m.flagged |= old.flagged;
+            m.ranges = union_ranges(&m.ranges, &old.ranges);
+            m.unread = match (m.unread, old.unread) {
+                (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+                (a, b) => a.or(b),
+            };
+        } else if maps.iter().any(|m| old.id.holds(&m.id)) {
+            maps.push(old);
+        }
+    }
+    f.maps = maps;
+}
+
+/// What was folded for a mapping of armed `tgid`, within `[start, end)` of it
+/// ([`fold_soft_dirty`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct FoldedView {
+    pub ranges: Vec<(u64, u64)>,
+    /// A folded mapping it is part of was flagged soft-dirty whole.
+    pub flagged: bool,
+    /// Its parts whose bits were cleared unread.
+    pub unread: Vec<(u64, u64)>,
+}
+
+/// The folded state of mapping `id` of armed `tgid`, clipped to `[start, end)`. Only
+/// entries of the same mapping count ([`MapId`]). A mapping the kernel flags soft-dirty
+/// whole now (`kernel_flagged`) that was not flagged at the fold is new since the clear
+/// (or grew, its pages then read as new or grown): what was folded at its addresses was
+/// another mapping's.
+pub fn folded_for(tgid: i32, id: &MapId, kernel_flagged: bool, start: u64, end: u64) -> FoldedView {
+    let mut view = FoldedView::default();
+    if !ANY_ARMED.load(Ordering::Acquire) {
+        return view;
+    }
+    let r = recorder().lock().unwrap();
+    let Some(f) = r.folded.get(&tgid) else {
+        return view;
+    };
+    let clip = |&(s, e): &(u64, u64)| (s.max(start), e.min(end));
+    for m in f.maps.iter().filter(|m| m.id.holds(id)) {
+        if kernel_flagged && !m.flagged {
+            continue;
+        }
+        view.flagged |= m.flagged;
+        let ranges: Vec<_> = m.ranges.iter().map(clip).collect();
+        view.ranges = union_ranges(&view.ranges, &ranges);
+        if let Some(u) = m.unread.as_ref().map(clip) {
+            view.unread = union_ranges(&view.unread, &[u]);
+        }
+    }
+    view
+}
+
+/// Whether `page` of the address space of `pid` was soft-dirty (or unread) when Petard
+/// folded and cleared the bits of its armed process ([`fold_soft_dirty`]).
+pub fn folded_dirty(pid: i32, page: u64) -> bool {
+    let Some(tgid) = armed_in_mm(pid) else {
+        return false;
+    };
+    let r = recorder().lock().unwrap();
+    r.folded
+        .get(&tgid)
+        .is_some_and(|f| f.has(page / PAGE * PAGE))
 }
 
 static ANY_ARMED: AtomicBool = AtomicBool::new(false);
@@ -495,6 +695,7 @@ pub fn arm_petard_writes(tgid: i32) {
     let mut r = recorder().lock().unwrap();
     r.armed.insert(tgid, BTreeMap::new());
     r.read_only.remove(&tgid);
+    r.folded.remove(&tgid);
     ANY_ARMED.store(true, Ordering::Release);
 }
 
@@ -528,6 +729,7 @@ pub fn disarm_petard_writes(tgid: i32) {
     let mut r = recorder().lock().unwrap();
     r.armed.remove(&tgid);
     r.read_only.remove(&tgid);
+    r.folded.remove(&tgid);
     r.tgids.retain(|_, g| *g != tgid);
     ANY_ARMED.store(!r.armed.is_empty(), Ordering::Release);
 }
@@ -563,8 +765,12 @@ pub fn before_petard_write(tid: i32, addr: u64, data: &[u8]) {
         }
     };
     let Recorder {
-        armed, read_only, ..
+        armed,
+        read_only,
+        folded,
+        ..
     } = &mut *r;
+    let folded = folded.get(&tgid);
     let Some(pages) = armed.get_mut(&tgid) else {
         return;
     };
@@ -579,7 +785,9 @@ pub fn before_petard_write(tid: i32, addr: u64, data: &[u8]) {
         let mut fresh = false;
         if !pages.contains_key(&page) && pages.len() < PETARD_PAGES {
             fresh = true;
-            let program_wrote = soft_dirty_now(tgid, page).unwrap_or(true);
+            // A bit Petard cleared after a plant counts as it was then (#878).
+            let program_wrote =
+                soft_dirty_now(tgid, page).unwrap_or(true) || folded.is_some_and(|f| f.has(page));
             let before = read_page(tid, page);
             pages.insert(
                 page,
@@ -693,6 +901,152 @@ pub fn with_petard_pages<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mapping of `[start, end)` at file offset page `offset` (`maps` shows 0 for an
+    /// anonymous one).
+    fn id(start: u64, end: u64, inode: u64, offset: u64) -> MapId {
+        MapId {
+            start,
+            end,
+            dev: if inode == 0 { "00:00" } else { "08:01" }.into(),
+            inode,
+            offset: offset * PAGE,
+        }
+    }
+
+    /// #878: ranges join, overlapping or touching ones coalesced; a page is folded when
+    /// it is in an entry's ranges or its unread part.
+    #[test]
+    fn folded_ranges_union_and_lookup() {
+        let p = PAGE;
+        let u = union_ranges(
+            &[(0, p), (4 * p, 5 * p)],
+            &[(p, 2 * p), (3 * p, 4 * p), (9 * p, 9 * p)],
+        );
+        assert_eq!(u, vec![(0, 2 * p), (3 * p, 5 * p)]);
+        assert_eq!(union_ranges(&[(0, 3 * p)], &[(p, 2 * p)]), vec![(0, 3 * p)]);
+        let f = Folded {
+            maps: vec![FoldedMap {
+                id: id(0, 100 * p, 0, 0),
+                flagged: false,
+                ranges: u,
+                unread: Some((50 * p, 100 * p)),
+            }],
+        };
+        for (page, has) in [
+            (0, true),
+            (p, true),
+            (2 * p, false),
+            (3 * p, true),
+            (4 * p, true),
+            (5 * p, false),
+            (49 * p, false),
+            (50 * p, true),
+            (99 * p, true),
+            (100 * p, false),
+        ] {
+            assert_eq!(f.has(page), has, "page {page:#x}");
+        }
+        // Not armed: nothing is kept, nothing read back.
+        fold_soft_dirty(-7, f.maps.clone());
+        assert_eq!(
+            folded_for(-7, &id(0, 100 * p, 0, 0), false, 0, 100 * p),
+            FoldedView::default()
+        );
+    }
+
+    /// #878: an entry applies to its mapping and to what a split or shrink left of it,
+    /// never to another mapping at its addresses: another file, another offset, or a
+    /// new mapping the kernel flags whole (unless it was flagged at the fold too). Its
+    /// ranges and unread part are clipped to the window asked. A later fold merges the
+    /// same mapping's entry and drops one whose mapping is gone.
+    #[test]
+    fn folded_entries_follow_their_mapping() {
+        let p = PAGE;
+        // A tgid no process has: the record is keyed by it alone.
+        let me = -42;
+        let big = id(1000 * p, 1100 * p, 0, 0);
+        let file = id(2000 * p, 2010 * p, 77, 0);
+        let gone = id(3000 * p, 3010 * p, 0, 0);
+        arm_petard_writes(me);
+        fold_soft_dirty(
+            me,
+            vec![
+                FoldedMap {
+                    id: big.clone(),
+                    flagged: false,
+                    ranges: vec![(1001 * p, 1002 * p)],
+                    unread: Some((1080 * p, 1100 * p)),
+                },
+                FoldedMap {
+                    id: file.clone(),
+                    flagged: true,
+                    ranges: vec![(2003 * p, 2004 * p)],
+                    unread: None,
+                },
+                FoldedMap {
+                    id: gone.clone(),
+                    flagged: false,
+                    ranges: vec![(3001 * p, 3002 * p)],
+                    unread: None,
+                },
+            ],
+        );
+        // The big mapping shrunk to its first 50 pages, and its tail split off.
+        let head = id(1000 * p, 1050 * p, 0, 0);
+        let got = folded_for(me, &head, false, head.start, head.end);
+        assert_eq!(got.ranges, vec![(1001 * p, 1002 * p)]);
+        assert!(got.unread.is_empty() && !got.flagged);
+        let tail = id(1090 * p, 1100 * p, 0, 0);
+        let got = folded_for(me, &tail, false, tail.start, tail.end);
+        assert_eq!(got.unread, vec![(1090 * p, 1100 * p)]);
+        // A window: the report's scan cap.
+        let got = folded_for(me, &big, false, big.start, 1001 * p);
+        assert!(got.ranges.is_empty());
+        // Another mapping at the same addresses: an anonymous one made anew (the kernel
+        // flags it), the file at another offset, another file.
+        let empty = FoldedView::default();
+        assert_eq!(folded_for(me, &big, true, big.start, big.end), empty);
+        let moved = id(2000 * p, 2010 * p, 77, 5);
+        assert_eq!(folded_for(me, &moved, false, file.start, file.end), empty);
+        let other = id(1000 * p, 1100 * p, 78, 0);
+        assert_eq!(folded_for(me, &other, false, big.start, big.end), empty);
+        // The file mapping's part from page 3 on, split off: its offset is in step.
+        let file_part = id(2003 * p, 2010 * p, 77, 3);
+        let got = folded_for(me, &file_part, false, file_part.start, file_part.end);
+        assert_eq!(got.ranges, vec![(2003 * p, 2004 * p)]);
+        // Flagged at the fold: still flagged, also when the kernel flags it again.
+        let got = folded_for(me, &file, true, file.start, file.end);
+        assert!(got.flagged);
+        assert_eq!(got.ranges, vec![(2003 * p, 2004 * p)]);
+        // A second fold: the file mapping again, the big one shrunk to its tail, `gone`
+        // unmapped.
+        fold_soft_dirty(
+            me,
+            vec![
+                FoldedMap {
+                    id: file.clone(),
+                    flagged: false,
+                    ranges: vec![(2005 * p, 2006 * p)],
+                    unread: None,
+                },
+                FoldedMap {
+                    id: tail.clone(),
+                    flagged: false,
+                    ranges: Vec::new(),
+                    unread: None,
+                },
+            ],
+        );
+        let got = folded_for(me, &file, false, file.start, file.end);
+        assert!(got.flagged);
+        assert_eq!(got.ranges, vec![(2003 * p, 2004 * p), (2005 * p, 2006 * p)]);
+        assert_eq!(folded_for(me, &gone, false, gone.start, gone.end), empty);
+        let got = folded_for(me, &tail, false, tail.start, tail.end);
+        assert_eq!(got.unread, vec![(1090 * p, 1100 * p)]);
+        disarm_petard_writes(me);
+        assert_eq!(folded_for(me, &file, false, file.start, file.end), empty);
+    }
 
     #[test]
     fn pagemap_scan_ioctl_number_matches_the_kernel_header() {
@@ -813,6 +1167,47 @@ mod tests {
         let mut present = Vec::new();
         present_dirty_ranges(pid, start, start + len, &mut present).unwrap();
         assert_eq!(present, vec![(start + 2 * PAGE, start + 3 * PAGE)]);
+        unsafe { libc::munmap(p, len as usize) };
+    }
+
+    /// smaps counts the pages a mapping holds (#878): none for a fresh `PROT_NONE`
+    /// reservation, so the fold may skip it; a page written before `PROT_NONE` stays held.
+    #[test]
+    fn vma_info_counts_held_pages_whatever_the_protection() {
+        let len = 64 * PAGE;
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len as usize,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(p, libc::MAP_FAILED);
+        let start = p as u64;
+        let info_of = |start: u64| {
+            vma_info(std::process::id() as i32)
+                .unwrap()
+                .into_iter()
+                .find(|v| v.start <= start && start < v.end)
+                .expect("the mapping in smaps")
+        };
+        let v = info_of(start);
+        assert_eq!(v.held_kib, Some(0), "{v:?}");
+        assert!(v.holds_no_pages(), "{v:?}");
+        unsafe {
+            assert_eq!(
+                libc::mprotect(p, len as usize, libc::PROT_READ | libc::PROT_WRITE),
+                0
+            );
+            std::ptr::write_volatile((p as *mut u8).add(3 * PAGE as usize), 1);
+            assert_eq!(libc::mprotect(p, len as usize, libc::PROT_NONE), 0);
+        }
+        let v = info_of(start);
+        assert_eq!(v.held_kib, Some(4), "{v:?}");
+        assert!(!v.holds_no_pages(), "{v:?}");
         unsafe { libc::munmap(p, len as usize) };
     }
 

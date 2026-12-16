@@ -70,7 +70,7 @@ async fn addr_of(state: &Arc<Mutex<AppState>>, name: &str) -> u64 {
 }
 
 /// A person's guard, as `POST /api/constraints` makes it (project `p1`).
-async fn human_guard(
+pub(super) async fn human_guard(
     state: &Arc<Mutex<AppState>>,
     key: &str,
     pid: i64,
@@ -1351,21 +1351,38 @@ async fn exit_code(state: &Arc<Mutex<AppState>>) -> Value {
 // program write on it. The plant pass before the call refuses the site; the page holds
 // the bytes Petard left, so the int3 is Petard's and is taken out. The function runs
 // whole and the program exits 0 (before: the 0xCC stayed with no record, its trap was a
-// bare SIGTRAP resumed one byte into the function, and the program crashed).
+// bare SIGTRAP resumed one byte into the function, and the program crashed). #878: the
+// same with `dirty_pages` armed before the breakpoint is set: Petard's int3 write is its
+// own, so the int3 is still taken out (before, the page's writer was unknown and the
+// 0xCC stayed).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_guards_take_out_their_own_int3_from_a_page_made_writable() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    let (state, pid, f, _) = replant_at_1("debug-guards-880-nowrite", "nowrite").await;
-    let bp = tool(&state, "set_breakpoint", json!({ "addr": "guarded_fn" })).await;
-    stop_at(&state, 2).await;
-    let third = stop_at(&state, 3).await;
-    assert!(
-        disabled_ids(&third).contains(&bp["id"].as_u64().unwrap()),
-        "{third}"
-    );
-    assert_ne!(raw_target_bytes(pid, f, 1).unwrap()[0], 0xCC);
-    assert_eq!(exit_code(&state).await, 0);
-    let _ = call_tool("reset", json!({}), &state).await;
+    for armed in [false, true] {
+        let name = format!("debug-guards-880-nowrite-{}", u8::from(armed));
+        let (state, pid, f, _) = replant_at_1(&name, "nowrite").await;
+        if armed {
+            tool(&state, "dirty_pages", json!({ "arm": true })).await;
+        }
+        let bp = tool(&state, "set_breakpoint", json!({ "addr": "guarded_fn" })).await;
+        stop_at(&state, 2).await;
+        let third = stop_at(&state, 3).await;
+        let row = third["breakpoint_disabled"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["id"] == bp["id"]).cloned())
+            .unwrap_or_else(|| panic!("armed {armed}: {third}"));
+        assert!(
+            text(&row["why"]).contains("taken out"),
+            "armed {armed}: {third}"
+        );
+        assert_ne!(
+            raw_target_bytes(pid, f, 1).unwrap()[0],
+            0xCC,
+            "armed {armed}"
+        );
+        assert_eq!(exit_code(&state).await, 0, "armed {armed}");
+        let _ = call_tool("reset", json!({}), &state).await;
+    }
 }
 
 // #880: the same, but the program wrote another byte of the page, so the 0xCC at the site
@@ -1410,15 +1427,28 @@ async fn memory_guards_take_a_hit_at_a_site_left_with_its_int3() {
 // them. That 0xCC is the program's own: its trap is reported as a SIGTRAP signal stop and
 // delivered to the program, whose handler runs; the site keeps its 0xCC. Before, the trap
 // was taken as the breakpoint, stepped over, and the next pass put the old original byte
-// back.
+// back. #878: the same with `dirty_pages` armed before the breakpoint is set, whose int3
+// write the record holds as Petard's (before, that write's soft-dirty bit made the page's
+// writer unknown: the trap was stepped over and the handler never ran). Armed, the
+// report still lists the program's later write of `g_byte`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_guards_deliver_the_trap_of_the_programs_own_int3() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    for armed in [false, true] {
-        let name = format!("debug-guards-880-trap-{}", u8::from(armed));
+    for (n, armed) in [
+        "not armed",
+        "armed after the plant",
+        "armed before the plant",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("debug-guards-880-trap-{n}");
         let (state, pid, _, f2) = replant_at_1(&name, "clobber_trap").await;
+        if n == 2 {
+            tool(&state, "dirty_pages", json!({ "arm": true })).await;
+        }
         let bp2 = tool(&state, "set_breakpoint", json!({ "addr": "guarded_fn2" })).await;
-        if armed {
+        if n == 1 {
             tool(&state, "dirty_pages", json!({ "arm": true })).await;
         }
         stop_at(&state, 2).await;
@@ -1434,11 +1464,26 @@ async fn memory_guards_deliver_the_trap_of_the_programs_own_int3() {
         assert_eq!(raw_target_bytes(pid, f2, 1).unwrap()[0], 0xCC);
         stop_at(&state, 3).await;
         let g_byte = tool(&state, "read_memory", json!({ "addr": "g_byte", "len": 1 })).await;
-        assert_eq!(g_byte["data_hex"], "cc", "armed {armed}: {g_byte}");
+        assert_eq!(g_byte["data_hex"], "cc", "{armed}: {g_byte}");
+        if n > 0 {
+            let report = tool(&state, "dirty_pages", json!({})).await;
+            let at = addr_of(&state, "g_byte").await;
+            let listed = report["regions"].as_array().is_some_and(|rs| {
+                rs.iter()
+                    .flat_map(|r| r["ranges"].as_array().into_iter().flatten())
+                    .any(|g| {
+                        let hex = |v: &Value| {
+                            u64::from_str_radix(text(v).trim_start_matches("0x"), 16).unwrap()
+                        };
+                        hex(&g["start_hex"]) <= at && at < hex(&g["end_hex"])
+                    })
+            });
+            assert!(listed, "{armed}: g_byte's page not written: {report}");
+        }
         assert_eq!(
             exit_code(&state).await,
             0,
-            "armed {armed}: the handler ran and the site held 0xCC"
+            "{armed}: the handler ran and the site held 0xCC"
         );
         let _ = call_tool("reset", json!({}), &state).await;
     }
