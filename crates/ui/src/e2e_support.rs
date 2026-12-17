@@ -36,12 +36,37 @@ pub fn register_fake_host(surface: &str) {
     }
 }
 
-/// Forgets `surface`: the fake host behind it is gone, and its port may now belong to
-/// anything. The fake host calls this when it is dropped.
+/// Where the app's pollers are pointed once a scenario's app or host is gone: a surface the
+/// test target holds for the life of the process, so they never reach a released port.
+static PARKING: Mutex<Option<String>> = Mutex::new(None);
+
+/// Sets the process-lifetime parking surface (see [`PARKING`]); the test target calls this
+/// with a port it holds until the process exits.
+pub fn set_parking_surface(surface: &str) {
+    if let Ok(mut p) = PARKING.lock() {
+        *p = Some(surface.trim_end_matches('/').to_string());
+    }
+}
+
+/// Points the process-wide endpoints at the parking surface, if one is set. The app's
+/// background pollers outlive the harness and read the endpoints on every request.
+fn park_endpoints() {
+    let parking = PARKING.lock().ok().and_then(|p| p.clone());
+    if let Some(parking) = parking {
+        endpoints::configure(Endpoints::new(&parking, None));
+    }
+}
+
+/// Forgets `surface`: the fake host behind it is going away, and its port may then belong to
+/// anything. If the endpoints still point at it, they move to the parking surface first. The
+/// fake host calls this when it is dropped, before it stops answering on the port.
 pub fn unregister_fake_host(surface: &str) {
+    let s = surface.trim_end_matches('/');
     if let Ok(mut hosts) = FAKE_HOSTS.lock() {
-        let s = surface.trim_end_matches('/');
         hosts.retain(|h| h != s);
+    }
+    if endpoints::current().surface_base() == s {
+        park_endpoints();
     }
 }
 
@@ -187,6 +212,14 @@ impl E2eApp {
     /// How far the split diff's code columns are scrolled sideways, in points.
     pub fn review_h_scroll(&self) -> f32 {
         self.app.review_view.cache.split_h_scroll
+    }
+}
+
+impl Drop for E2eApp {
+    /// The pollers keep running after the app is dropped: send them to the parking surface
+    /// before the scenario releases its host's port.
+    fn drop(&mut self) {
+        park_endpoints();
     }
 }
 

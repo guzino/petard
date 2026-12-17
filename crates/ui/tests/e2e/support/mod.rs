@@ -66,6 +66,7 @@ pub fn app_at(size: WindowSize, surface: &str) -> Harness<'static, E2eApp> {
     if adapter().is_some() {
         builder = builder.renderer(egui_kittest::wgpu::WgpuTestRenderer::new());
     }
+    fake_host::park_pollers();
     let surface = surface.to_string();
     builder.build_eframe(move |cc| E2eApp::new(cc, &surface))
 }

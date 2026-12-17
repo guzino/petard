@@ -70,3 +70,8 @@ wgpu = { version = "24", default-features = false, features = ["dx12"] }
 egui_kittest = { version = "0.31", features = ["eframe", "snapshot", "wgpu"] }
 # A dead surface for e2e that keeps its port bound without listening (connections refused).
 socket2 = "0.6"
+
+# The e2e fake hosts take their ports with SO_EXCLUSIVEADDRUSE on Windows, so no other socket
+# (a wildcard bind included) can share them.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Networking_WinSock"] }
