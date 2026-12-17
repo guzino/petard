@@ -62,6 +62,11 @@ pub fn normalize_repo_input(raw: &str) -> Result<String, String> {
     Ok(parsed.clean)
 }
 
+/// Names the session bar: the token the host uses for git fetch, pull, push and clone.
+const SESSION_PREFIX: &str = "Sandbox git access:";
+/// What the gh CLI sign-in is for in this sheet, and nothing more.
+const GH_LIST_ONLY: &str = "used only to list repositories to clone";
+
 pub struct GithubFlow {
     pub job: Job,
     /// `None` while `gh auth status` runs.
@@ -327,7 +332,13 @@ impl GithubFlow {
             .inner_margin(egui::Margin::symmetric(8, 6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&self.session_text).size(12.5).color(t.ink));
+                    // Two sign-ins meet here: this bar is the host's git token, the gh line
+                    // below only lists repositories. Name each (#993 M5).
+                    ui.label(
+                        RichText::new(format!("{SESSION_PREFIX} {}", self.session_text))
+                            .size(12.5)
+                            .color(t.ink),
+                    );
                     if self.session_busy {
                         ui.add(egui::Spinner::new().size(12.0).color(shell::ACCENT));
                     } else if self.session_connected {
@@ -381,7 +392,7 @@ impl GithubFlow {
             Some(GhAuthStatus::Authenticated { login, .. }) => {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("Signed in as {login} via gh"))
+                        RichText::new(format!("gh CLI signed in as {login}: {GH_LIST_ONLY}"))
                             .size(13.0)
                             .color(t.ink),
                     );
@@ -672,6 +683,46 @@ mod tests {
             });
         });
         actions
+    }
+
+    #[test]
+    fn the_two_github_sign_ins_are_named_so_they_never_contradict() {
+        // #993 M5: "Not connected [Connect]" sat over "Signed in as alice via gh".
+        let mut f = GithubFlow::new();
+        f.on_status(signed_in());
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let env = FlowEnv::test();
+        let mut out = None;
+        for _ in 0..2 {
+            out = Some(ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = f.show(ui, &Tokens::default(), &env);
+                });
+            }));
+        }
+        let out = out.unwrap();
+        let texts: Vec<String> = out
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.label().or(n.value()).map(str::to_string))
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "Sandbox git access: Not connected"),
+            "session bar unnamed: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "gh CLI signed in as alice: used only to list repositories to clone"),
+            "gh line does not say what it is for: {texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t == "Not connected"), "{texts:?}");
     }
 
     #[test]

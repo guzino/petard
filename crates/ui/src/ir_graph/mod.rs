@@ -494,6 +494,47 @@ fn sync_layout(view: &mut IrViewState, feed: &IrFeedState) {
     }
 }
 
+/// Cards are painted, not widgets: give each on-screen card an AccessKit node (title and
+/// primary line, selected state, bounds) so screen readers and UI scenarios can find it
+/// (#993 m6).
+fn publish_card_nodes(ctx: &egui::Context, view: &IrViewState, canvas_rect: Rect) {
+    for card in &view.layout.cards {
+        let r = view.xf.rect_to_screen(card.rect);
+        if !canvas_rect.intersects(r) {
+            continue;
+        }
+        let r = r.intersect(canvas_rect);
+        let label = format!("{}: {}", card.display.title, card.display.primary);
+        let selected = view.selected.as_deref() == Some(card.id.as_str());
+        ctx.accesskit_node_builder(ir_tab_id().with(("card", &card.id)), |node| {
+            node.set_role(egui::accesskit::Role::Button);
+            node.set_label(label);
+            node.set_selected(selected);
+            node.set_bounds(egui::accesskit::Rect {
+                x0: r.min.x.into(),
+                y0: r.min.y.into(),
+                x1: r.max.x.into(),
+                y1: r.max.y.into(),
+            });
+        });
+    }
+}
+
+/// The empty canvas text and, for a failed fetch, the raw error for its tooltip.
+fn empty_state_text(err: Option<&str>) -> (String, Option<String>) {
+    match err {
+        None => (EMPTY_IR_TEXT.into(), None),
+        Some(e) if e.contains("status code 404") => (
+            "No IR snapshot for this project yet".into(),
+            Some(e.to_string()),
+        ),
+        Some(e) => (
+            "IR unavailable: the Petard surface did not answer. Hover for details.".into(),
+            Some(e.to_string()),
+        ),
+    }
+}
+
 pub fn draw_ir_panel(
     ui: &mut Ui,
     t: &Tokens,
@@ -536,17 +577,19 @@ pub fn draw_ir_panel(
         view.menu_card = None;
         view.kb_cursor = None;
         view.find.open = false;
-        let msg = if let Some(err) = &feed.last_error {
-            format!("No IR yet\n{err}")
-        } else {
-            EMPTY_IR_TEXT.into()
-        };
-        // A raw OS network error can be far wider than the canvas (#304): wrap it to the
-        // canvas, elide past a few rows, and keep the whole text in a tooltip.
+        let (msg, detail) = empty_state_text(feed.last_error.as_deref());
+        // Wrap to the canvas and elide past a few rows (#304); the raw error, with its URL,
+        // only shows in the tooltip (#993 m5).
         let job = empty_state_job(&msg, canvas_rect, t.muted);
         let galley = ui.fonts(|f| f.layout_job(job));
-        if galley.elided {
-            canvas_resp.clone().on_hover_text(&msg);
+        match detail {
+            Some(detail) => {
+                canvas_resp.clone().on_hover_text(detail);
+            }
+            None if galley.elided => {
+                canvas_resp.clone().on_hover_text(&msg);
+            }
+            None => {}
         }
         let pos = empty_state_origin(canvas_rect, galley.rect);
         ui.painter()
@@ -589,6 +632,7 @@ pub fn draw_ir_panel(
         };
         let painter = ui.painter().with_clip_rect(canvas_rect);
         paint::paint_graph(&painter, t, &view.layout, &view.xf, &hl);
+        publish_card_nodes(ui.ctx(), view, canvas_rect);
         // The keyboard cursor's focus ring.
         if let Some(card) = view
             .kb_cursor
@@ -1996,6 +2040,165 @@ mod tests {
         let labels = menu_labels(&node_menu_rows(&view.layout, plain, false));
         assert!(!labels.iter().any(|l| l.ends_with("group")), "{labels:?}");
         assert!(labels.contains(&"Mention in Chat"));
+    }
+
+    /// One settled frame of the panel: every painted text and every AccessKit node.
+    fn render_ir(feed: &IrFeedState, expand_groups: bool) -> (Vec<String>, Vec<(String, bool)>) {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let t = Tokens::default();
+        let mut view = IrViewState::default();
+        let mut out = None;
+        for frame in 0..3 {
+            if frame == 1 && expand_groups {
+                let keys: Vec<String> = view
+                    .layout
+                    .cards
+                    .iter()
+                    .filter_map(|c| match &c.kind {
+                        CardKind::MemoryGroup { key, .. } => Some(key.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                view.expanded_groups.extend(keys.into_iter().skip(1));
+                view.layout_dirty = true;
+            }
+            out = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        draw_ir_panel(ui, &t, "IR", feed, &mut view);
+                    });
+                },
+            ));
+        }
+        let out = out.unwrap();
+        fn walk(shape: &egui::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(ts) => texts.push(ts.galley.job.text.clone()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, texts)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            walk(&cs.shape, &mut texts);
+        }
+        let nodes = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .map(|(_, n)| {
+                let name = n.label().or(n.value()).unwrap_or_default().to_string();
+                (name, n.is_disabled())
+            })
+            .collect();
+        (texts, nodes)
+    }
+
+    fn has_icon_font_glyph(s: &str) -> bool {
+        s.chars().any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c))
+    }
+
+    #[test]
+    fn graph_chrome_and_cards_draw_vector_icons_and_name_their_controls() {
+        // #993 M6: the header info, zoom bar and expand chips were Material font glyphs
+        // (the info icon reached AccessKit as `\u{e88e}`).
+        for expand in [false, true] {
+            let (texts, nodes) = render_ir(&live_feed(), expand);
+            assert!(!texts.is_empty());
+            for text in &texts {
+                assert!(!has_icon_font_glyph(text), "painted glyph text {text:?}");
+            }
+            for (name, _) in &nodes {
+                assert!(!has_icon_font_glyph(name), "AccessKit glyph {name:?}");
+            }
+            for want in [
+                "Lock layout (L)",
+                "Zoom out (-)",
+                "Zoom in (+)",
+                "Fit graph to view (F)",
+                "Reset to 100% (0)",
+                "How to read the graph",
+            ] {
+                assert!(
+                    nodes.iter().any(|(n, disabled)| n == want && !disabled),
+                    "{want} missing or disabled: {nodes:?}"
+                );
+            }
+        }
+        let crate_name = concat!("egui_material", "_icons");
+        for (file, src) in [
+            ("mod.rs", include_str!("mod.rs")),
+            ("paint.rs", include_str!("paint.rs")),
+            ("layout.rs", include_str!("layout.rs")),
+        ] {
+            assert!(
+                !src.contains(crate_name),
+                "ir_graph/{file} uses icon-font glyphs"
+            );
+        }
+    }
+
+    #[test]
+    fn on_screen_cards_are_in_the_accessibility_tree() {
+        // #993 m6: cards were painted only, so no scenario could find or select one.
+        let feed = live_feed();
+        let (_, nodes) = render_ir(&feed, false);
+        let graph = feed.graph.as_ref().unwrap();
+        let card_labels: Vec<String> = graph
+            .nodes
+            .iter()
+            .filter(|n| n.kind == "process")
+            .map(|n| {
+                let d = crate::ir_graph::feed::display_for(n);
+                format!("{}: {}", d.title, d.primary)
+            })
+            .collect();
+        assert!(!card_labels.is_empty());
+        assert!(
+            nodes.iter().any(|(n, _)| card_labels.contains(n)),
+            "no process card node; want one of {card_labels:?} in {nodes:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_graph_explains_itself_without_the_raw_url_and_disables_the_zoom_bar() {
+        // #993 m5: the canvas printed "No IR yet / http://127.0.0.1:…/api/ir: status code
+        // 404" and the zoom bar stayed live on an empty graph.
+        for (err, want) in [
+            (
+                "http://127.0.0.1:57616/api/ir: status code 404",
+                "No IR snapshot for this project yet",
+            ),
+            (
+                "error sending request for url (http://127.0.0.1:7410/api/ir?since=0)",
+                "IR unavailable",
+            ),
+        ] {
+            let feed = IrFeedState {
+                last_error: Some(err.into()),
+                ..IrFeedState::default()
+            };
+            let (texts, nodes) = render_ir(&feed, false);
+            assert!(texts.iter().any(|t| t.contains(want)), "{want}: {texts:?}");
+            assert!(
+                !texts.iter().any(|t| t.contains("http")),
+                "raw URL painted: {texts:?}"
+            );
+            for name in ["Zoom in (+)", "Zoom out (-)", "Fit graph to view (F)"] {
+                assert!(
+                    nodes.iter().any(|(n, disabled)| n == name && *disabled),
+                    "{name} not disabled on an empty graph: {nodes:?}"
+                );
+            }
+        }
     }
 
     #[test]

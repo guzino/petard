@@ -656,6 +656,9 @@ fn draw_group_header(
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
     crate::shell::paint_row_focus(ui, &resp);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, heading)
+    });
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         crate::icons::paint_chevron(
@@ -703,6 +706,15 @@ fn draw_item_row(
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
     crate::shell::paint_row_focus(ui, &resp);
+    // Rows are painted: name them for AccessKit and UI scenarios (#993 m6).
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            true,
+            selected,
+            item.display_name(),
+        )
+    });
     if ui.is_rect_visible(rect) {
         paint_row_bg(ui, rect, selected, resp.hovered());
         let p = ui.painter();
@@ -774,6 +786,15 @@ fn draw_detected_row(
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
     crate::shell::paint_row_focus(ui, &resp);
+    // Rows are painted: name them for AccessKit and UI scenarios (#993 m6).
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            true,
+            selected,
+            detected.rel_path.as_str(),
+        )
+    });
     if ui.is_rect_visible(rect) {
         paint_row_bg(ui, rect, selected, resp.hovered());
         let p = ui.painter();
@@ -806,6 +827,15 @@ fn draw_tool_row(ui: &mut Ui, t: &Tokens, tool: &ToolEntryDto, selected: bool) -
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
     crate::shell::paint_row_focus(ui, &resp);
+    // Rows are painted: name them for AccessKit and UI scenarios (#993 m6).
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            true,
+            selected,
+            tool.name.as_str(),
+        )
+    });
     if ui.is_rect_visible(rect) {
         paint_row_bg(ui, rect, selected, resp.hovered());
         let p = ui.painter();
@@ -853,6 +883,15 @@ fn draw_agent_row(
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
     crate::shell::paint_row_focus(ui, &resp);
+    // Rows are painted: name them for AccessKit and UI scenarios (#993 m6).
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            true,
+            selected,
+            agent.title.as_str(),
+        )
+    });
     if ui.is_rect_visible(rect) {
         paint_row_bg(ui, rect, selected, resp.hovered());
         let p = ui.painter();
@@ -914,6 +953,15 @@ fn draw_mcp_row(
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
     crate::shell::paint_row_focus(ui, &resp);
+    // Rows are painted: name them for AccessKit and UI scenarios (#993 m6).
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            true,
+            selected,
+            mcp.name.as_str(),
+        )
+    });
     if ui.is_rect_visible(rect) {
         paint_row_bg(ui, rect, selected, resp.hovered());
         let p = ui.painter();
@@ -1077,11 +1125,68 @@ mod tests {
     }
 
     #[test]
+    fn every_painted_row_and_group_is_named_in_the_accessibility_tree() {
+        // #993 m6: rows were painted only, so no scenario could find "workspace_list" or
+        // "AGENTS.md" by name.
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let t = Tokens::default();
+        let mut state = FactsViewState::fixture();
+        let first = state.index.items[0].display_name();
+        state.selected = Some(FactsSelection::Item(state.index.items[0].id.clone()));
+        let mut out = None;
+        for _ in 0..2 {
+            out = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 4000.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut actions = Vec::new();
+                        draw_index_list(ui, &t, &mut state, &mut actions);
+                    });
+                },
+            ));
+        }
+        let out = out.unwrap();
+        let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+        let find = |name: &str| {
+            nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(name))
+                .map(|(_, n)| n.clone())
+        };
+        let row = find(&first).unwrap_or_else(|| panic!("no node for item {first}"));
+        assert_eq!(
+            row.toggled(),
+            Some(egui::accesskit::Toggled::True),
+            "selected row reports it"
+        );
+        let mut names = vec![];
+        names.extend(state.index.detected.iter().map(|d| d.rel_path.clone()));
+        names.extend(
+            state
+                .index
+                .tools
+                .iter()
+                .filter(|tool| !tool.id.starts_with("tool:mcp:"))
+                .take(3)
+                .map(|tool| tool.name.clone()),
+        );
+        names.extend(state.index.agents.iter().map(|a| a.title.clone()));
+        for name in names {
+            assert!(find(&name).is_some(), "no node for row {name}");
+        }
+        assert!(find("GUIDELINES").is_some(), "group header unnamed");
+    }
+
+    #[test]
     fn right_click_and_arrows_drive_the_list() {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let t = Tokens::default();
-        let mut state = FactsViewState::default();
+        let mut state = FactsViewState::fixture();
         let mut frame_no = 0u32;
         let mut run = |events: Vec<egui::Event>, state: &mut FactsViewState| {
             frame_no += 1;
