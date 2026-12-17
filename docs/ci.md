@@ -148,10 +148,10 @@ PETARD_E2E_NO_WGPU=1 \
 A missing required variable fails the scenario with a message; nothing falls back to a default stack. Each scenario does the following (`crates/ui/tests/e2e_stack/stack.rs`):
 
 - It creates the app's signing key in a temporary folder (`e2e_support::stack_signing_key`) and gives its public key to the container as `PETARD_HUMAN_PUBKEY`. Approvals made in the app are signed as in production.
-- It runs the image with `--rm --init`, the compose file's capabilities and seccomp profile, `PETARD_SCRIPTED_PROVIDER=1` and a random `PETARD_HOST_TOKEN`, passed through the environment, not the command line. The surface is mapped to a free loopback port, never 7410 or 7420.
+- It runs the image with `--init`, the compose file's capabilities and seccomp profile, `PETARD_SCRIPTED_PROVIDER=1` and a random `PETARD_HOST_TOKEN`, passed through the environment, not the command line. The surface is mapped to a free loopback port, never 7410 or 7420.
 - The app is built with `E2eApp::for_stack(url)`. It accepts exactly that address, on a loopback IP literal and off 7410 and 7420, so a scenario cannot reach a stack the developer runs.
 - It loads the model's steps through `/api/host/test/script` with the token, and reads what the model was sent from `/api/host/test/script/inputs`.
-- Dropping the stack, a failed scenario included, moves the app's pollers to the parking surface and then kills the container.
+- Dropping the stack, a failed scenario included, moves the app's pollers to the parking surface and then kills and removes the container (`docker rm -f`). The container is not run with `--rm`, so one that exits by itself keeps its logs for the failure message.
 
 The scenarios:
 

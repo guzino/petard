@@ -125,20 +125,20 @@ impl Stack {
         let seccomp = root.join("seccomp/ptrace.json");
         let bin = bin.canonicalize().expect("PETARD_E2E_STACK_BIN");
         let mut cmd = Command::new(&docker);
-        cmd.args(["run", "--rm", "--init", "-d", "--name", &name])
+        cmd.args(["run", "--init", "-d", "--name", &name])
             .args(["-p", &format!("127.0.0.1:{port}:7410")])
             .args(["--memory=2g", "--memory-swap=2g", "--cap-drop", "ALL"])
             .args(["--cap-add", "SYS_PTRACE", "--cap-add", "KILL"])
             .args(["--security-opt", &format!("seccomp={}", seccomp.display())])
             .args(["--security-opt", "no-new-privileges:true"])
             .args(["-v", &format!("{}:/opt/petard-bin:ro", bin.display())])
+            // Run with bash, as the image's own entrypoint line does, but this tree's
+            // script: a checkout need not keep its executable bit.
             .args([
                 "-v",
-                &format!(
-                    "{}:/usr/local/bin/petard-entrypoint.sh:ro",
-                    entrypoint.display()
-                ),
+                &format!("{}:/opt/petard-entrypoint.sh:ro", entrypoint.display()),
             ])
+            .args(["--entrypoint", "/bin/bash"])
             .args(["-e", "PETARD_BIN_DIR=/opt/petard-bin"])
             .args(["-e", "PETARD_SCRIPTED_PROVIDER=1"])
             .args(["-e", &format!("PETARD_HUMAN_PUBKEY={pubkey}")])
@@ -146,13 +146,13 @@ impl Stack {
             .args(["-e", "PETARD_HOST_TOKEN"])
             .env("PETARD_HOST_TOKEN", &token)
             .arg(&image)
+            .args([
+                "-c",
+                "mkdir -p /workspace/.cargo /workspace/.petard/tmp \
+                 && exec /bin/bash /opt/petard-entrypoint.sh",
+            ])
             .stdin(Stdio::null());
         let out = cmd.output().expect("run docker");
-        assert!(
-            out.status.success(),
-            "docker run failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
         let stack = Self {
             name,
             docker,
@@ -160,6 +160,11 @@ impl Stack {
             token,
             _key_dir: key_dir,
         };
+        assert!(
+            out.status.success(),
+            "docker run failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         stack.wait_ready(Duration::from_secs(60));
         stack
     }
@@ -278,8 +283,10 @@ impl Drop for Stack {
     /// scenario's outcome.
     fn drop(&mut self) {
         petard_ui::e2e_support::release_surface(&self.url);
+        // `rm -f` kills it and removes it; not `--rm`, so a container that exits on its own
+        // keeps its logs for the failure message until then.
         let _ = Command::new(&self.docker)
-            .args(["kill", &self.name])
+            .args(["rm", "-f", &self.name])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
