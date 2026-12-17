@@ -46,9 +46,15 @@ jobs:
           TAG: ${{ github.ref_name }}
         # vX.Y.Z, optionally with a pre-release suffix (v1.2.0-rc.1). Anything else is
         # refused before a build, so a stray `v*` tag cannot publish an odd image tag.
-        # Only a plain vX.Y.Z moves :latest (latest=true); a pre-release does not.
+        # Only a plain vX.Y.Z moves :latest (latest=true); a pre-release does not. At most
+        # 64 characters: a Docker tag allows 128, and a longer one is refused here with a
+        # clear error rather than by docker as an invalid reference.
         run: |
           version="${TAG#v}"
+          if (( ${#version} > 64 )); then
+            echo "::error::tag '$TAG' is longer than 65 characters; nothing is published"
+            exit 1
+          fi
           if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             latest=true
           elif [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.]+$ ]]; then

@@ -1,8 +1,8 @@
 # Quickstart
 
-This guide takes you from a fresh clone to a first debugging session. You pull the published sandbox image (or build it from this repository), start it, and drive a live process through the MCP debugger. Then you open the desktop app to review what the session proposed.
+This guide takes you from a fresh clone to a first debugging session. You build the sandbox image from this repository (or pull a published release), start it, and drive a live process through the MCP debugger. Then you open the desktop app to review what the session proposed.
 
-> **Published image.** Releases are published as `ghcr.io/guzino/petard-control` for **linux/amd64** only: `:latest` is the newest release and `:X.Y.Z` a fixed one. Step 2 pulls it; building from source is the alternative there.
+> **Published image.** Releases are published as `ghcr.io/guzino/petard-control` for **linux/amd64** only: `:latest` is the newest release and `:X.Y.Z` a fixed one. Pulling works only once a release has been published (a `vX.Y.Z` tag, with the package set to public). Until then, build from source. A pull that fails with `denied` means the image is not published, or not public, yet. Step 2 builds from source first and shows the pull as the alternative.
 
 ## Prerequisites
 
@@ -54,22 +54,22 @@ cp .env.example .env
 
 ## 2. Start the sandbox
 
-Pull the published image and start it:
+Build the image from this checkout and start it:
+
+```bash
+docker compose up --build -d
+```
+
+The first build compiles Petard and installs the sandbox toolchains (gcc, g++, Rust, Go, Node, Python). It takes a while; see [Measured](#measured). Later builds reuse Docker's layer cache. The build is tagged with the published name, `ghcr.io/guzino/petard-control:latest`, so later `docker compose up` runs use it until the next `docker compose pull`.
+
+**Or pull a published release.** Pulling works only once a release has been published (a `vX.Y.Z` tag, with the package set to public). Until then, build from source. A pull that fails with `denied` means the image is not published, or not public, yet. Once a release exists:
 
 ```bash
 docker compose pull
 docker compose up -d
 ```
 
-The image is `ghcr.io/guzino/petard-control:latest`, built for linux/amd64. To stay on one release, set `PETARD_IMAGE_TAG` in `.env` (for example `PETARD_IMAGE_TAG=0.1.0`) before pulling.
-
-**Or build it from source.** To run your own checkout, or to change the image:
-
-```bash
-docker compose up --build -d
-```
-
-The first build compiles Petard and installs the sandbox toolchains (gcc, g++, Rust, Go, Node, Python). It takes a while; see [Measured](#measured). Later builds reuse Docker's layer cache. The build is tagged with the published name, so later `docker compose up` runs use it until the next `docker compose pull`.
+The image is built for linux/amd64. To stay on one release, set `PETARD_IMAGE_TAG` in `.env` (for example `PETARD_IMAGE_TAG=0.1.0`) before pulling.
 
 Check that the sandbox is up:
 
@@ -79,7 +79,7 @@ curl -s http://127.0.0.1:7410/health
 
 The answer is a JSON object with `"ok": true`. The MCP endpoint listens on `127.0.0.1:7400`, and the API for the desktop app on `127.0.0.1:7410`. Both are published on the loopback interface only.
 
-**Without the Compose plugin.** These commands do the same with plain Docker (`docker pull ghcr.io/guzino/petard-control:latest` instead of the `docker build` line to use the published image):
+**Without the Compose plugin.** These commands do the same with plain Docker. Once a release is published, `docker pull ghcr.io/guzino/petard-control:latest` can replace the `docker build` line; until then it fails with `denied`.
 
 ```bash
 docker build -t ghcr.io/guzino/petard-control:latest .
