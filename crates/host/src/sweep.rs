@@ -352,10 +352,16 @@ mod tests {
     async fn sweep_runs_the_grid_and_flags_the_varying_parameter() {
         let dir = std::env::temp_dir().join(format!("petard-sweep-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // The terminal runs `sh` here and `cmd.exe` on Windows.
+        let command = if cfg!(windows) {
+            "echo errors: {b}& rem {a}"
+        } else {
+            "echo \"errors: $(( {a} * 0 + {b} ))\""
+        };
         let out = run_tool(
             &dir,
             &json!({
-                "command": "echo \"errors: $(( {a} * 0 + {b} ))\"",
+                "command": command,
                 "params": { "a": [1, 2], "b": [5, 7] },
                 "extract": "errors: ",
                 "repeat": 2

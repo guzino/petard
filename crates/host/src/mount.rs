@@ -1182,10 +1182,16 @@ mod tests {
         let expected = fs::canonicalize(&repo).unwrap();
         assert_eq!(resolve_local_dir(&ws, "repos/demo").unwrap(), expected);
         assert_eq!(resolve_local_dir(&ws, "./repos/demo").unwrap(), expected);
-        assert_eq!(
-            resolve_local_dir(&ws, expected.to_str().unwrap()).unwrap(),
-            expected
-        );
+        // An absolute path is the sandbox's view (`/workspace/...`); a Windows path with a
+        // drive prefix is refused.
+        if cfg!(windows) {
+            assert!(resolve_local_dir(&ws, expected.to_str().unwrap()).is_err());
+        } else {
+            assert_eq!(
+                resolve_local_dir(&ws, expected.to_str().unwrap()).unwrap(),
+                expected
+            );
+        }
 
         for bad in [
             "",

@@ -1,0 +1,197 @@
+# Copyright 2026 Guzino (https://github.com/guzino)
+# SPDX-License-Identifier: Apache-2.0
+#
+# petard-ui (the desktop app) and petard-host, built and tested natively on Windows, Linux and
+# macOS (#790), and unsigned release archives of petard-ui on `v*` tags. The sandbox job in
+# ci.yml is unchanged. See docs/ci.md.
+name: Desktop
+
+on:
+  # Only when the desktop app, the host, the dependencies or this workflow change. Path
+  # filters are not applied to tag pushes, so a `v*` tag always builds its release.
+  pull_request:
+    paths:
+      - "crates/ui/**"
+      - "crates/host/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - ".github/workflows/desktop.yml"
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "crates/ui/**"
+      - "crates/host/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - ".github/workflows/desktop.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Must match RUST_VERSION in Dockerfile and ci.yml; part of the cargo cache key.
+  RUST_VERSION: "1.91.1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: petard-ui and petard-host (${{ matrix.os }})
+    # macOS minutes cost 10x: it runs on pushes to main, tags and manual runs, not on PRs.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","macos-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy
+          rustup default "$RUST_VERSION"
+          rustc --version
+
+      # eframe (winit, x11 and wayland) and its clipboard link these at build or run time.
+      - name: Install Linux GUI build dependencies
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libxcb1-dev libvulkan-dev
+
+      # One immutable entry per OS, Rust version and lock file, as in ci.yml: no fallback
+      # key, workspace crates pruned before the save, saved only when missing.
+      - name: Restore cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: desktop-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
+
+      - name: cargo clippy -p petard-ui
+        run: cargo clippy --locked -p petard-ui --all-targets -- -D warnings
+
+      - name: cargo test -p petard-ui
+        id: test-ui
+        run: cargo test --locked -p petard-ui
+
+      - name: cargo test -p petard-host
+        id: test-host
+        if: ${{ !cancelled() && steps.test-ui.outcome != 'skipped' }}
+        run: cargo test --locked -p petard-host
+
+      - name: Prune workspace crates from the cargo cache
+        if: ${{ !cancelled() && steps.test-ui.outcome == 'success' && steps.test-host.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        run: |
+          cd target/debug 2>/dev/null || exit 0
+          rm -rf deps/petard_* deps/libpetard_* .fingerprint/petard-* build/petard-* \
+            incremental petard-control* petard-host* petard-ui*
+          du -sh ../../target ~/.cargo/registry 2>/dev/null || true
+
+      - name: Save cargo cache
+        if: ${{ !cancelled() && steps.test-ui.outcome == 'success' && steps.test-host.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  # Unsigned petard-ui archives on the GitHub Release of a `v*` tag (created if missing).
+  # Code signing and notarization need the owner's certificates: see docs/ci.md.
+  release:
+    name: petard-ui release archive (${{ matrix.os }})
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x86_64
+          - os: windows-latest
+            platform: windows-x86_64
+          - os: macos-latest
+            platform: macos-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+
+      - name: Install Linux GUI build dependencies
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libxcb1-dev libvulkan-dev
+
+      - name: cargo build --release -p petard-ui
+        run: cargo build --locked --release -p petard-ui
+
+      - name: Package
+        id: package
+        env:
+          TAG: ${{ github.ref_name }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          name="petard-ui-${TAG}-${PLATFORM}"
+          mkdir -p "dist/$name"
+          cp LICENSE README.md "dist/$name/"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp target/release/petard-ui.exe "dist/$name/"
+            archive="$name.zip"
+            (cd dist && 7z a -tzip "$archive" "$name" >/dev/null)
+          else
+            cp target/release/petard-ui "dist/$name/"
+            archive="$name.tar.gz"
+            tar -C dist -czf "dist/$archive" "$name"
+          fi
+          (cd dist && sha256sum "$archive" > "$archive.sha256" 2>/dev/null \
+            || shasum -a 256 "$archive" > "$archive.sha256")
+          echo "archive=dist/$archive" >> "$GITHUB_OUTPUT"
+
+      # The gh CLI on the runner with this job's GITHUB_TOKEN; no third-party release
+      # action. The three jobs race to create the release: the losers find it there.
+      - name: Upload to the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+        run: |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+                 --title "$TAG" --notes "Unsigned builds of petard-ui. See docs/ci.md." \
+            || gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
+          gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE.sha256" \
+            --repo "$GITHUB_REPOSITORY" --clobber

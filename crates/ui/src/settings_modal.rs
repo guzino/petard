@@ -2448,9 +2448,15 @@ fn open_settings_folder(path: &Path) {
             let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
         }
     }
+    // Finder (`open -R`) or the file manager (`xdg-open`) elsewhere (#790).
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = path;
+        if path.exists() {
+            let _ = crate::chat::popups::show_in_folder(path);
+        } else if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = crate::chat::popups::show_in_folder(dir);
+        }
     }
 }
 

@@ -135,24 +135,74 @@ fn safe_rel(path: &str) -> Result<PathBuf> {
     Ok(clean)
 }
 
+/// `p` resolved as `fs::canonicalize` does, but on Windows without the `\\?\` prefix where
+/// the plain path means the same (`C:\x`, below the 260-character limit, no reserved or
+/// trailing-dot names): cargo and the user see plain paths, and a verbatim path takes `/`
+/// as a name character, so `join("../x")` would not climb (#790).
+pub(crate) fn canonical(p: &Path) -> std::io::Result<PathBuf> {
+    let c = p.canonicalize()?;
+    #[cfg(windows)]
+    {
+        if let Some(plain) = plain_verbatim(&c) {
+            return Ok(plain);
+        }
+    }
+    Ok(c)
+}
+
+#[cfg(windows)]
+fn plain_verbatim(c: &Path) -> Option<PathBuf> {
+    let s = c.to_str()?;
+    let rest = s.strip_prefix(r"\\?\")?;
+    let b = rest.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return None;
+    }
+    if rest.len() >= 260 || rest.contains('/') {
+        return None;
+    }
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    for name in rest[3..].split('\\').filter(|n| !n.is_empty()) {
+        let stem = name.split('.').next().unwrap_or("").trim_end();
+        if name.ends_with('.')
+            || name.ends_with(' ')
+            || RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem))
+        {
+            return None;
+        }
+    }
+    Some(PathBuf::from(rest))
+}
+
+/// `p` with its longest existing ancestor resolved ([`canonical`]) and the rest, which
+/// does not exist yet, appended as given.
+fn canonical_prefix(p: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut at = p;
+    loop {
+        if let Ok(c) = canonical(at) {
+            return rest.iter().rev().fold(c, |acc: PathBuf, n| acc.join(n));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                at = parent;
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
 fn resolve_in_project(root: &Path, rel: &str) -> Result<PathBuf> {
     let clean = safe_rel(rel)?;
     let full = root.join(&clean);
-    let root_c = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let check = if full.exists() {
-        full.canonicalize().unwrap_or(full.clone())
-    } else if let Some(parent) = full.parent() {
-        let pc = if parent.exists() {
-            parent
-                .canonicalize()
-                .unwrap_or_else(|_| parent.to_path_buf())
-        } else {
-            parent.to_path_buf()
-        };
-        pc.join(full.file_name().unwrap_or_default())
-    } else {
-        full.clone()
-    };
+    let root_c = canonical(root).unwrap_or_else(|_| root.to_path_buf());
+    // A missing file's nearest existing ancestor, resolved: on macOS the temp dir
+    // (`/var/...`) resolves to `/private/var/...`, and on Windows to `\\?\` paths (#790).
+    let check = canonical_prefix(&full);
     if !check.starts_with(&root_c) && check != root_c {
         bail!("path escapes project workspace");
     }
@@ -423,6 +473,14 @@ async fn build_c(project_root: &Path, args: &Value) -> Result<Value> {
         resolved.push(path);
     }
     let out = resolve_in_project(project_root, output)?;
+    // gcc on Windows (MinGW) writes `ab.exe` for `-o ab`: name the file it writes, so the
+    // cache finds it and `binary` points at it (#790).
+    #[cfg(windows)]
+    let out = if out.extension().is_none() {
+        out.with_extension("exe")
+    } else {
+        out
+    };
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).ok();
     }
@@ -859,9 +917,7 @@ fn go_package_arg(project_root: &Path, args: &Value) -> Result<String> {
             (resolve_in_project(project_root, rel)?, recursive)
         }
     };
-    let root = project_root
-        .canonicalize()
-        .unwrap_or_else(|_| project_root.to_path_buf());
+    let root = canonical(project_root).unwrap_or_else(|_| project_root.to_path_buf());
     go_mod_stays_in_project(project_root, &root, &dir)?;
     go_inputs_stay_in_project(&root, &dir, recursive, 0)?;
     Ok(raw.to_string())
@@ -874,7 +930,7 @@ fn go_mod_stays_in_project(project_root: &Path, root: &Path, dir: &Path) -> Resu
     loop {
         let go_mod = at.join("go.mod");
         if go_mod.symlink_metadata().is_ok() {
-            if let Ok(target) = go_mod.canonicalize() {
+            if let Ok(target) = canonical(&go_mod) {
                 if !target.starts_with(root) {
                     let shown = go_mod.strip_prefix(project_root).unwrap_or(&go_mod);
                     bail!(
@@ -908,7 +964,7 @@ fn go_inputs_stay_in_project(root: &Path, dir: &Path, recursive: bool, depth: u3
         };
         if kind.is_symlink() {
             // `go` reads a symlinked file but never descends into a symlinked directory.
-            if let Ok(target) = path.canonicalize() {
+            if let Ok(target) = canonical(&path) {
                 if !target.starts_with(root) && !target.is_dir() {
                     let shown = path.strip_prefix(root).unwrap_or(&path);
                     bail!(
@@ -1036,7 +1092,7 @@ pub(crate) fn pin_cargo_target_dir(cmd: &mut Command, project_root: &Path) {
 /// outside the project, one that cannot be resolved, or a manifest cargo refuses on the
 /// way (nothing builds there) counts as the project's own.
 pub(crate) fn in_other_cargo_workspace(project_root: &Path, cwd: &Path) -> bool {
-    let (Ok(root), Ok(cwd)) = (project_root.canonicalize(), cwd.canonicalize()) else {
+    let (Ok(root), Ok(cwd)) = (canonical(project_root), canonical(cwd)) else {
         return false;
     };
     if cwd == root || !cwd.starts_with(&root) {
@@ -1063,7 +1119,7 @@ pub(crate) fn in_other_cargo_workspace(project_root: &Path, cwd: &Path) -> bool 
 /// dangling. Any other manifest cargo itself
 /// refuses is left to cargo, whose error names it.
 fn ensure_cargo_workspace_in_project(project_root: &Path) -> Result<()> {
-    let Ok(root) = project_root.canonicalize() else {
+    let Ok(root) = canonical(project_root) else {
         return Ok(());
     };
     match cargo_workspace_root(&root) {
@@ -1212,15 +1268,18 @@ fn pointer_root(
     // `metadata`, as `exists` (a directory named `Cargo.toml` is a manifest cargo fails to
     // read), but telling a regular file on the path (cargo's ENOTDIR) from a missing one.
     if let Err(err) = std::fs::metadata(&manifest) {
+        // Windows says "not found" where Linux says ENOTDIR: a file on the way (#790).
+        let not_a_directory =
+            err.kind() == std::io::ErrorKind::NotADirectory || ws.ancestors().any(Path::is_file);
         return Err(WorkspaceLookupError::Dangling {
             pointer: dir.join("Cargo.toml"),
             key,
             root: ws,
-            not_a_directory: err.kind() == std::io::ErrorKind::NotADirectory,
+            not_a_directory,
         });
     }
     match CargoWorkspace::read(&ws)? {
-        WorkspaceConfig::Root(_) => Ok(ws.canonicalize().unwrap_or(ws)),
+        WorkspaceConfig::Root(_) => Ok(canonical(&ws).unwrap_or(ws)),
         _ => Err(WorkspaceLookupError::manifest(
             &manifest,
             format!(
@@ -2059,18 +2118,48 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// #790: a verbatim path is shown plain only where the plain path means the same.
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_paths_are_plain_only_where_they_mean_the_same() {
+        let plain = |s: &str| plain_verbatim(Path::new(s)).map(|p| p.display().to_string());
+        assert_eq!(plain(r"\\?\C:\a\b"), Some(r"C:\a\b".to_string()));
+        for kept in [
+            r"\\?\UNC\server\share\x",
+            r"\\?\C:\a\CON",
+            r"\\?\C:\a\nul.txt",
+            r"\\?\C:\a\b.",
+            r"\\?\C:\a\b ",
+            r"\\?\Volume{0}\x",
+            r"C:\a",
+        ] {
+            assert_eq!(plain(kept), None, "{kept}");
+        }
+        let long = format!(r"\\?\C:\{}", "a".repeat(300));
+        assert_eq!(plain(&long), None);
+        let dir = temp_project();
+        let c = canonical(&dir).unwrap();
+        assert!(!c.to_string_lossy().starts_with(r"\\?\"), "{}", c.display());
+        assert_eq!(
+            canonical_prefix(&dir.join("no/such")),
+            c.join("no").join("such")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// A fixture tree for the #694 cargo workspace cases.
     struct Tree(PathBuf);
 
     impl Tree {
         fn new() -> Self {
-            Self(temp_project().canonicalize().unwrap())
+            Self(canonical(&temp_project()).unwrap())
         }
         fn path(&self, rel: &str) -> PathBuf {
             if rel.is_empty() || rel == "." {
                 self.0.clone()
             } else {
-                self.0.join(rel)
+                // Native separators, so the paths shown match Petard's and cargo's (#790).
+                self.0.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
             }
         }
         /// Writes `rel/Cargo.toml`.
@@ -2099,7 +2188,7 @@ mod tests {
         /// Petard's root for a cargo command in `cwd`: the nearest package from the physical
         /// `cwd` up, as cargo finds it.
         fn root_from(&self, cwd: &str) -> std::result::Result<PathBuf, WorkspaceLookupError> {
-            let cwd = self.path(cwd).canonicalize().unwrap();
+            let cwd = canonical(&self.path(cwd)).unwrap();
             let package = cwd
                 .ancestors()
                 .find(|d| d.join("Cargo.toml").exists())
@@ -2132,13 +2221,13 @@ mod tests {
                         cargo.to_string_lossy()
                     )
                 });
-            let canonical = |p: &str| {
+            let resolved = |p: &str| {
                 let p = PathBuf::from(p);
-                p.canonicalize().unwrap_or(p)
+                canonical(&p).unwrap_or(p)
             };
             if out.status.success() {
                 let meta: Value = serde_json::from_slice(&out.stdout).unwrap();
-                return Ok(canonical(meta["workspace_root"].as_str().unwrap()));
+                return Ok(resolved(meta["workspace_root"].as_str().unwrap()));
             }
             let stderr = String::from_utf8_lossy(&out.stderr).to_string();
             if stderr.contains("believes it's in a workspace when it's not") {
@@ -2147,7 +2236,12 @@ mod tests {
                     .find_map(|l| l.trim().strip_prefix("workspace:"))
                     .unwrap()
                     .trim();
-                return Ok(canonical(manifest.trim_end_matches("/Cargo.toml")));
+                return Ok(resolved(
+                    Path::new(manifest)
+                        .parent()
+                        .and_then(Path::to_str)
+                        .unwrap_or(manifest),
+                ));
             }
             Err(stderr)
         }
@@ -2164,10 +2258,13 @@ mod tests {
                 (Ok(a), Ok(b)) => assert_eq!(a, b, "{cwd}: Petard vs cargo"),
                 (Err(a), Err(b)) => {
                     let manifest = a.failed_manifest();
-                    let here = self.path(cwd).canonicalize().unwrap();
+                    let here = canonical(&self.path(cwd)).unwrap();
                     let relative = manifest.parent().and_then(|dir| {
                         let up = here.strip_prefix(dir).ok()?.components().count();
-                        Some(format!(" --> {}Cargo.toml:", "../".repeat(up)))
+                        Some(format!(
+                            " --> {}Cargo.toml:",
+                            format!("..{}", std::path::MAIN_SEPARATOR).repeat(up)
+                        ))
                     });
                     assert!(
                         b.contains(&format!("`{}`", manifest.display()))
