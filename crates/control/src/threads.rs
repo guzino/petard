@@ -127,6 +127,10 @@ pub struct Task {
     pub exit_seen: bool,
     /// Its exit stop is the one that ends the whole process (`kind: "exiting"`).
     pub group_exit: bool,
+    /// The task's own thread group when it is not the target's: a raw
+    /// `clone(CLONE_VM)` child kept as a task (#810), or a thread of one. Its
+    /// `exit_group` or fatal signal ends that group only, never the target.
+    pub other_tgid: Option<i32>,
     /// A thread born traced under an earlier session's options and taken over by an
     /// attach in another stop, its start-up SIGSTOP still queued (#628). The kernel
     /// queues that one with no siginfo, so it reads as `SI_USER` from pid 0, like a

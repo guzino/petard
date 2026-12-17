@@ -15,8 +15,8 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{compiler_fence, AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::atomic::{compiler_fence, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -242,7 +242,7 @@ impl SessionThenEnv {
     pub(crate) fn from_session(session: Arc<DesktopSessionStore>) -> Self {
         Self {
             session,
-            installs: Arc::new(InstallationStore::ephemeral()),
+            installs: Arc::new(InstallationStore::new()),
             api_base: "https://api.github.com".into(),
             env: EnvSource::process(),
         }
@@ -313,30 +313,27 @@ struct CachedMint {
     expires_at_unix: u64,
 }
 
-/// Installation id and identity on disk. Minted tokens live only in `cache`.
+/// The GitHub App installation the person connected (`POST /github/installation`, signed
+/// by the desktop app) and the tokens minted for it, in petard-host's memory only (#783).
+///
+/// It used to be `/workspace/.petard/github_installation.json`, read again on every use.
+/// The agent's commands run as the same uid as petard-host, so they could rewrite the
+/// installation id, the repos tokens are minted for and the commit identity there without
+/// the signed route, and no other path in the container is out of their reach. The record
+/// now lives where the desktop session does: in the daemon (non-dumpable, #775), set and
+/// cleared only by the signed route; after a restart the app connects again. The old file
+/// is never read ([`note_retired_workspace_record`]).
 pub(crate) struct InstallationStore {
-    path: PathBuf,
+    record: Mutex<Option<InstallationRecord>>,
     cache: Mutex<BTreeMap<String, CachedMint>>,
 }
 
 impl InstallationStore {
-    pub(crate) fn new(path: PathBuf) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            path,
+            record: Mutex::new(None),
             cache: Mutex::new(BTreeMap::new()),
         }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn ephemeral() -> Self {
-        static N: AtomicU64 = AtomicU64::new(1);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        Self::new(std::env::temp_dir().join(format!("petard-gh-app-absent-{n}.json")))
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
     }
 
     fn cache_key(installation_id: u64, repo: &str, scope: TokenScope) -> String {
@@ -349,42 +346,24 @@ impl InstallationStore {
     }
 
     pub(crate) fn record(&self) -> Option<InstallationRecord> {
-        let bytes = std::fs::read(&self.path).ok()?;
-        let value: Value = serde_json::from_slice(&bytes).ok()?;
-        if value_has_secret_field(&value) {
-            return None;
-        }
-        parse_record(&value)
+        self.record
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub(crate) fn save(&self, record: &InstallationRecord) -> Result<(), &'static str> {
-        let value = record.to_value();
-        if value_has_secret_field(&value) {
+        if value_has_secret_field(&record.to_value()) {
             return Err("installation record must not contain a token");
         }
-        let text =
-            serde_json::to_string_pretty(&value).map_err(|_| "installation record failed")?;
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|_| "installation record failed")?;
-        }
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, &text).map_err(|_| "installation record failed")?;
-        if std::fs::rename(&tmp, &self.path).is_err() {
-            let _ = std::fs::remove_file(&self.path);
-            if std::fs::rename(&tmp, &self.path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-                return Err("installation record failed");
-            }
-        }
+        *self.record.lock().unwrap_or_else(PoisonError::into_inner) = Some(record.clone());
         self.clear_cache();
         Ok(())
     }
 
     pub(crate) fn disconnect(&self) -> Result<(), &'static str> {
+        *self.record.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.clear_cache();
-        if self.path.exists() {
-            std::fs::remove_file(&self.path).map_err(|_| "installation record failed")?;
-        }
         Ok(())
     }
 
@@ -467,6 +446,34 @@ impl Drop for InstallationStore {
     fn drop(&mut self) {
         self.clear_cache();
     }
+}
+
+/// The store petard-host makes for `workspace` (a test seam for #783's tests).
+#[cfg(test)]
+pub(crate) fn store_for_workspace(_workspace: &Path) -> InstallationStore {
+    InstallationStore::new()
+}
+
+/// Where the installation record used to be, under the workspace (#783).
+pub(crate) const RETIRED_INSTALLATION_FILE: &str = ".petard/github_installation.json";
+
+/// At startup: says once, on the audit log, that a workspace installation record is no
+/// longer read (#783). Its bytes are agent-writable, so it is not migrated: importing it
+/// would trust whatever the agent last wrote there. Only `symlink_metadata` is taken (no
+/// link followed, nothing opened, renamed or removed), so a symlink, hard link, FIFO or
+/// directory in its place changes nothing. Returns whether something was there.
+pub(crate) fn note_retired_workspace_record(workspace: &Path) -> bool {
+    let path = workspace.join(RETIRED_INSTALLATION_FILE);
+    if std::fs::symlink_metadata(&path).is_err() {
+        return false;
+    }
+    tracing::warn!(
+        target: "petard_host::audit",
+        path = %path.display(),
+        "github installation record in the workspace is no longer read (#783); \
+         the desktop app connects the installation again"
+    );
+    true
 }
 
 struct SecretText(String);
@@ -1484,12 +1491,12 @@ mod tests {
     }
 
     #[test]
-    fn installation_file_keeps_the_id_and_identity_and_drops_the_cached_token() {
+    fn installation_record_keeps_the_id_and_identity_and_drops_the_cached_token() {
         assert_eq!(parse_unix_utc("1970-01-01T00:00:00Z"), Some(0));
         let dir = std::env::temp_dir().join(format!("petard-app-record-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let store = InstallationStore::new(dir.join("github_installation.json"));
+        let store = store_for_workspace(&dir);
         let record = connect_record(&json!({
             "installation_id": 42,
             "login": "guzino",
@@ -1499,12 +1506,13 @@ mod tests {
         }))
         .unwrap();
         store.save(&record).unwrap();
-        let text = std::fs::read_to_string(store.path()).unwrap();
-        assert!(text.contains("\"installation_id\": 42"));
-        assert!(text.contains("guzino"));
-        assert!(text.contains("sam@example.com"));
-        assert!(!text.contains("token"));
-        assert!(!text.contains("private"));
+        let kept = store.record().unwrap();
+        assert_eq!(kept.installation_id, 42);
+        assert_eq!(kept.login, "guzino");
+        assert_eq!(kept.email, "sam@example.com");
+        assert_eq!(kept.repos, ["guzino/petard"]);
+        // Nothing is written in the workspace (#783).
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
         assert!(connect_record(&json!({
             "installation_id": 42,
             "login": "guzino",
@@ -1536,10 +1544,7 @@ mod tests {
             )
             .is_none());
         assert!(DROP_SAW_ZEROED.with(|flag| flag.get()));
-        let after = std::fs::read_to_string(store.path()).unwrap();
-        assert!(!after.contains("ghs_cached_sentinel"));
         store.disconnect().unwrap();
-        assert!(!store.path().exists());
         assert!(store.record().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1586,7 +1591,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("petard-app-mint-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let installs = Arc::new(InstallationStore::new(dir.join("github_installation.json")));
+        let installs = Arc::new(InstallationStore::new());
         let mut raw = Vec::new();
         let mut body = json!({
             "installation_id": 42,
@@ -1600,9 +1605,6 @@ mod tests {
         assert_eq!(status, 200, "{reply}");
         assert!(reply.get("token").is_none());
         assert_eq!(reply["installation_id"], 42);
-        let on_disk = std::fs::read_to_string(installs.path()).unwrap();
-        assert!(!on_disk.contains("ghs_"));
-        assert!(!on_disk.contains("BEGIN PRIVATE KEY"));
 
         env.remove(APP_ID_ENV);
         env.remove(APP_KEY_ENV);
@@ -1672,7 +1674,147 @@ mod tests {
             .unwrap();
         assert_eq!(after.source, TokenSource::EnvFallback);
         assert_eq!(after.as_str(), "from-env-should-lose");
-        assert!(!installs.path().exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A record as the agent would write it at the old path: another installation id, a
+    /// repo of its choosing and its own commit identity.
+    fn agent_record() -> String {
+        json!({
+            "installation_id": 666,
+            "login": "agent",
+            "name": "Agent",
+            "email": "agent@example.invalid",
+            "repos": ["guzino/petard", "agent/exfil"],
+        })
+        .to_string()
+    }
+
+    /// #783: the agent rewriting `/workspace/.petard/github_installation.json` (as a
+    /// file, or a symlink or hard link to one it controls), before or after the person
+    /// connected, changes neither the installation tokens are minted for, nor the repos
+    /// they are minted for, nor the commit identity.
+    #[tokio::test]
+    async fn an_agent_edit_of_the_old_installation_file_changes_nothing() {
+        let env = isolated_env();
+        env.set(APP_ID_ENV, "4242");
+        env.set(APP_KEY_ENV, "not a key: minting must not be reached");
+        for variant in ["file", "symlink", "hardlink"] {
+            let dir = std::env::temp_dir()
+                .join(format!("petard-783-edit-{}-{variant}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join(".petard")).unwrap();
+            let old = dir.join(RETIRED_INSTALLATION_FILE);
+            let plant = |old: &Path| {
+                let _ = std::fs::remove_file(old);
+                let src = dir.join("agent.json");
+                std::fs::write(&src, agent_record()).unwrap();
+                match variant {
+                    "file" => std::fs::write(old, agent_record()).unwrap(),
+                    #[cfg(unix)]
+                    "symlink" => std::os::unix::fs::symlink(&src, old).unwrap(),
+                    "hardlink" => std::fs::hard_link(&src, old).unwrap(),
+                    _ => std::fs::write(old, agent_record()).unwrap(),
+                }
+            };
+            // Before the person connects: nothing is connected.
+            plant(&old);
+            let store = store_for_workspace(&dir);
+            assert!(store.record().is_none(), "{variant}");
+            let minted = store
+                .mint_for(
+                    "agent",
+                    "exfil",
+                    TokenScope::WriteRepoAndPr,
+                    "http://127.0.0.1:1",
+                    unix_now(),
+                    &env,
+                )
+                .await
+                .unwrap();
+            assert!(minted.is_none(), "{variant}");
+            // The person connects; the agent rewrites the old file afterwards.
+            let record = connect_record(&json!({
+                "installation_id": 42,
+                "login": "guzino",
+                "name": "Sam",
+                "email": "sam@example.com",
+                "repos": ["guzino/petard"],
+            }))
+            .unwrap();
+            store.save(&record).unwrap();
+            plant(&old);
+            let kept = store.record().unwrap();
+            assert_eq!(kept.installation_id, 42, "{variant}");
+            assert_eq!(kept.repos, ["guzino/petard"], "{variant}");
+            assert_eq!(kept.email, "sam@example.com", "{variant}");
+            assert!(!kept.allows("agent", "exfil"), "{variant}");
+            let minted = store
+                .mint_for(
+                    "agent",
+                    "exfil",
+                    TokenScope::WriteRepoAndPr,
+                    "http://127.0.0.1:1",
+                    unix_now(),
+                    &env,
+                )
+                .await
+                .unwrap();
+            assert!(minted.is_none(), "{variant}");
+            // A disconnect stays a disconnect whatever the file says.
+            store.disconnect().unwrap();
+            plant(&old);
+            assert!(store.record().is_none(), "{variant}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #783: an installation record left in the workspace from before is not migrated
+    /// (its bytes are the agent's to write) and is only noted at startup: whatever is
+    /// in its place (a file, a symlink to a file outside the workspace, a directory) is
+    /// neither read, followed, moved nor removed, and nothing is created there.
+    #[test]
+    fn a_workspace_installation_record_is_retired_not_migrated() {
+        let dir = std::env::temp_dir().join(format!("petard-783-retire-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!note_retired_workspace_record(&dir));
+        assert!(!dir.join(".petard").exists());
+
+        std::fs::create_dir_all(dir.join(".petard")).unwrap();
+        let old = dir.join(RETIRED_INSTALLATION_FILE);
+        std::fs::write(&old, agent_record()).unwrap();
+        assert!(note_retired_workspace_record(&dir));
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), agent_record());
+        assert!(store_for_workspace(&dir).record().is_none());
+
+        // A symlink out of the workspace is not followed, and its target is untouched.
+        let outside = dir.with_extension("outside");
+        std::fs::write(&outside, agent_record()).unwrap();
+        std::fs::remove_file(&old).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &old).unwrap();
+            assert!(note_retired_workspace_record(&dir));
+            assert!(std::fs::symlink_metadata(&old)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), agent_record());
+            assert!(store_for_workspace(&dir).record().is_none());
+            std::fs::remove_file(&old).unwrap();
+            // A dangling symlink is still something in its place.
+            std::os::unix::fs::symlink(dir.join("nowhere"), &old).unwrap();
+            assert!(note_retired_workspace_record(&dir));
+            std::fs::remove_file(&old).unwrap();
+        }
+        // A directory in its place.
+        std::fs::create_dir_all(&old).unwrap();
+        assert!(note_retired_workspace_record(&dir));
+        assert!(old.is_dir());
+        let entries: Vec<_> = std::fs::read_dir(dir.join(".petard")).unwrap().collect();
+        assert_eq!(entries.len(), 1);
+        let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

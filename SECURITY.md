@@ -38,7 +38,7 @@ The guarantees Petard makes are the ones described in [docs/isolation.md](docs/i
 These are documented in [docs/isolation.md](docs/isolation.md) and tracked. Reports that only restate them will be closed as duplicates; a way around a fix, once one has landed, is welcome.
 
 - **The review store is writable by the agent's uid (#782, fix in review).** A shell can edit `/review/state.json`, swap a frozen revision's tree, or doctor a snapshot that a later restore reads back, without any route.
-- **`terminal` `git push` gets a host-minted write token, and the agent can write `/workspace/.petard/github_installation.json` (#783).** Where VCS operations should run is #779.
+- **`terminal` `git push` gets a host-minted write token (#783).** Where VCS operations should run is #779.
 - **Same-uid stand-ins and replay.** The agent runs as the same uid as both daemons, so a stand-in can kill a daemon and listen on its port. It receives what the desktop app sends next (for example a model key typed in Settings), and can replay a captured signed request to the real daemon within the 60 s window, with the limits described in [docs/isolation.md](docs/isolation.md#human-only-routes-are-signed-by-the-desktop-app-778). A same-uid ptrace of a daemon is refused (#775).
 - **Unsigned chat.** `POST /chat` and `/chat/steer` (the person's messages to the agent) are not signed yet; a steer also answers an open `ask_user` question.
 - **Remaining #772 gaps, tracked in #797** (see [Secrets and the agent's shell](docs/isolation.md#secrets-and-the-agents-shell-772)):
