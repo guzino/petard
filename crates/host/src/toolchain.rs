@@ -204,17 +204,205 @@ fn canonical_prefix(p: &Path) -> PathBuf {
     }
 }
 
+/// Symlinks followed while resolving one path before it is refused as a loop (Linux's
+/// `MAXSYMLINKS`).
+const MAX_LINK_HOPS: u32 = 40;
+
+/// `rel` under `root`, refused when it, or what a tool writing to it would follow, leaves
+/// the project. Every existing component that is a symlink (or a Windows junction) is
+/// expanded through its target even when the target is missing, so a dangling link to a
+/// file or directory outside is refused, not followed by gcc, cargo or Petard (#954).
+/// The check is not atomic: a link swapped in after it is followed on use.
 fn resolve_in_project(root: &Path, rel: &str) -> Result<PathBuf> {
     let clean = safe_rel(rel)?;
-    let full = root.join(&clean);
+    check_beneath(root, &clean)?;
+    Ok(root.join(&clean))
+}
+
+/// [`resolve_in_project`]'s check of `clean` (relative, no `..`).
+fn check_beneath(root: &Path, clean: &Path) -> Result<()> {
     let root_c = canonical(root).unwrap_or_else(|_| root.to_path_buf());
-    // A missing file's nearest existing ancestor, resolved: on macOS the temp dir
-    // (`/var/...`) resolves to `/private/var/...`, and on Windows to `\\?\` paths (#790).
-    let check = canonical_prefix(&full);
+    let resolved = expand_links(&root_c, clean)?;
+    // The expanded path's nearest existing ancestor, resolved, for a comparable form: on
+    // macOS the temp dir (`/var/...`) resolves to `/private/var/...`, and on Windows to
+    // `\\?\` paths (#790).
+    let check = canonical_prefix(&resolved);
     if !check.starts_with(&root_c) && check != root_c {
         bail!("path escapes project workspace");
     }
-    Ok(full)
+    Ok(())
+}
+
+/// rustc writes its temporaries (`<stem>.<crate>.<hash>-cgu.0.rcgu.o` and the like) beside
+/// `-o output`, named from the output's stem: a link planted under such a name, leading
+/// out of the project, would be followed (#954). Refuses one.
+fn rustc_temps_stay_in_project(root: &Path, output: &str) -> Result<()> {
+    let clean = safe_rel(output)?;
+    let mut prefix = clean.file_stem().unwrap_or_default().to_os_string();
+    prefix.push(".");
+    let dir = clean.parent().unwrap_or(Path::new(""));
+    let wanted = |name: &std::ffi::OsStr| {
+        name.as_encoded_bytes()
+            .starts_with(prefix.as_encoded_bytes())
+    };
+    check_links_below(root, dir, false, LinkRule::Out(&wanted))
+}
+
+/// Entries [`check_links_below`] reads before it refuses: a cargo `target` of a
+/// large workspace holds some 10^5.
+const MAX_WALK_ENTRIES: usize = 1_000_000;
+
+/// Which links [`check_links_below`] refuses.
+enum LinkRule<'a> {
+    /// Links, among the entries whose name the filter accepts, that lead out of the
+    /// project (through any number of hops), dangling or not.
+    Out(&'a dyn Fn(&std::ffi::OsStr) -> bool),
+    /// Every link (or junction), wherever it leads, but cargo's own: an uplifted
+    /// `<name>.dSYM` directory on macOS, a link to `<relative path>` that stays in the
+    /// project. Following in-project links would leave what lies behind them unwalked
+    /// (#954).
+    AnyButCargos,
+}
+
+/// Refuses when a link below `dir` (relative to `root`; itself checked as an output path)
+/// breaks `rule`: a tool writing below `dir` would follow it (#954). Walked without
+/// following links, into subdirectories when `recursive`. Fails closed: a directory or
+/// entry that cannot be read is refused, as a link could hide behind it; a missing `dir`
+/// passes.
+fn check_links_below(root: &Path, dir: &Path, recursive: bool, rule: LinkRule) -> Result<()> {
+    check_beneath(root, dir)
+        .with_context(|| format!("`{}` leads outside the project", dir.display()))?;
+    if matches!(rule, LinkRule::AnyButCargos) {
+        match root.join(dir).symlink_metadata() {
+            Ok(m) if m.file_type().is_symlink() => bail!(
+                "`{}` is a link; Petard builds only into a real directory there (#954)",
+                dir.display()
+            ),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => bail!("cannot check `{}` for links: {e}", dir.display()),
+        }
+    }
+    let unreadable = |rel: &Path, e: std::io::Error| {
+        anyhow!(
+            "cannot read `{}` to check it for links out of the project: {e}; fix its \
+             permissions or remove it, and build again",
+            rel.display()
+        )
+    };
+    let mut todo = vec![dir.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(rel) = todo.pop() {
+        let entries = match std::fs::read_dir(root.join(&rel)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(unreadable(&rel, e)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| unreadable(&rel, e))?;
+            seen += 1;
+            if seen > MAX_WALK_ENTRIES {
+                bail!(
+                    "`{}` holds more than {MAX_WALK_ENTRIES} entries, too many to check \
+                     for links out of the project; clean it and build again",
+                    dir.display()
+                );
+            }
+            let name = entry.file_name();
+            let child = rel.join(&name);
+            let ft = entry.file_type().map_err(|e| unreadable(&child, e))?;
+            if ft.is_symlink() {
+                match &rule {
+                    LinkRule::Out(wanted) => {
+                        if wanted(&name) {
+                            check_beneath(root, &child).with_context(|| {
+                                format!("the link {} leads outside the project", child.display())
+                            })?;
+                        }
+                    }
+                    LinkRule::AnyButCargos => {
+                        if !is_cargo_dsym_link(root, &child) {
+                            bail!(
+                                "the link {} is in cargo's target directory, where cargo \
+                                 makes none (but a macOS `.dSYM`): remove it and build again",
+                                child.display()
+                            );
+                        }
+                    }
+                }
+            } else if recursive && ft.is_dir() {
+                todo.push(child);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The link cargo makes when it uplifts a directory (`cargo_util::paths::link_or_copy`,
+/// in practice macOS's `<bin>.dSYM`): named `*.dSYM`, its text a relative path down from
+/// the link's directory (`deps/<bin>-<hash>.dSYM`), and resolved inside the project.
+/// Not walked through: what it names lies below `target`, which is walked itself.
+fn is_cargo_dsym_link(root: &Path, rel: &Path) -> bool {
+    let named = rel
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("dSYM"));
+    let down = std::fs::read_link(root.join(rel)).is_ok_and(|t| {
+        t.components().count() > 0 && t.components().all(|c| matches!(c, Component::Normal(_)))
+    });
+    named && down && check_beneath(root, rel).is_ok()
+}
+
+/// `start` joined with `rel` the way the OS resolves it: `..` climbs from where the walk
+/// is, and each component that exists as a link is replaced by its target, whether or not
+/// the target exists. Components that do not exist are kept as given.
+fn expand_links(start: &Path, rel: &Path) -> Result<PathBuf> {
+    let mut at = start.to_path_buf();
+    let mut todo: Vec<std::ffi::OsString> = rel
+        .components()
+        .rev()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    let mut hops = 0u32;
+    while let Some(name) = todo.pop() {
+        match Path::new(&name).components().next() {
+            Some(Component::CurDir) | None => continue,
+            Some(Component::ParentDir) => {
+                at.pop();
+                continue;
+            }
+            _ => {}
+        }
+        let next = at.join(&name);
+        let is_link = next
+            .symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        if !is_link {
+            at = next;
+            continue;
+        }
+        hops += 1;
+        if hops > MAX_LINK_HOPS {
+            bail!("path escapes project workspace (too many symlinks)");
+        }
+        let target = std::fs::read_link(&next)
+            .with_context(|| format!("read symlink {}", next.display()))?;
+        let mut comps = target.components().peekable();
+        if target.has_root() {
+            // An absolute target (or `\x` on Windows) starts the walk over from its root.
+            at = PathBuf::new();
+            while let Some(c @ (Component::Prefix(_) | Component::RootDir)) = comps.peek() {
+                at.push(c.as_os_str());
+                comps.next();
+            }
+        } else if matches!(comps.peek(), Some(Component::Prefix(_))) {
+            // `C:x` is relative to a drive's current directory: no meaning in a project.
+            bail!("path escapes project workspace (drive-relative symlink)");
+        }
+        let rest: Vec<_> = comps.map(|c| c.as_os_str().to_os_string()).collect();
+        todo.extend(rest.into_iter().rev());
+    }
+    Ok(at)
 }
 
 fn floor_char_boundary(s: &str, i: usize) -> usize {
@@ -404,28 +592,73 @@ fn build_fingerprint(
     Ok(format!("{:016x}", h.finish()))
 }
 
-fn cache_file(project_root: &Path) -> PathBuf {
-    project_root.join(".petard").join("build-cache.json")
+fn cache_file(project_root: &Path) -> Result<PathBuf> {
+    resolve_in_project(project_root, ".petard/build-cache.json")
+}
+
+/// Writes a file of Petard's own: into a new file beside it (`O_EXCL`, which a planted
+/// link fails), then renamed over it, so a symlink or a hard link at `path` is replaced,
+/// never written through ([`resolve_in_project`] has checked the directories) (#954).
+fn write_own_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("no file name"))?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let tmp = path.with_file_name(tmp_name);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(bytes))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 fn load_build_cache(project_root: &Path) -> Option<Value> {
-    let path = cache_file(project_root);
+    let path = cache_file(project_root).ok()?;
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
 fn save_build_cache(project_root: &Path, value: &Value) {
-    let path = cache_file(project_root);
+    let Ok(path) = cache_file(project_root) else {
+        return;
+    };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(raw) = serde_json::to_string_pretty(value) {
-        let _ = std::fs::write(path, raw);
+        let _ = write_own_file(&path, raw.as_bytes());
     }
 }
 
 fn obj_stem(rel: &str) -> String {
     rel.replace('\\', "/").replace(['/', '.'], "_")
+}
+
+/// The file gcc writes for `-o output`, checked against links out of the project. gcc on
+/// Windows (MinGW) writes `ab.exe` for `-o ab`: name that file, so the cache finds it and
+/// `binary` points at it (#790), and check it, not only `ab` (#954).
+fn c_output_path(project_root: &Path, output: &str) -> Result<PathBuf> {
+    let out = resolve_in_project(project_root, output)?;
+    #[cfg(windows)]
+    if out.extension().is_none() {
+        return resolve_in_project(project_root, &format!("{output}.exe"));
+    }
+    Ok(out)
 }
 
 pub async fn exec_build(
@@ -480,15 +713,7 @@ async fn build_c(project_root: &Path, args: &Value) -> Result<Value> {
         }
         resolved.push(path);
     }
-    let out = resolve_in_project(project_root, output)?;
-    // gcc on Windows (MinGW) writes `ab.exe` for `-o ab`: name the file it writes, so the
-    // cache finds it and `binary` points at it (#790).
-    #[cfg(windows)]
-    let out = if out.extension().is_none() {
-        out.with_extension("exe")
-    } else {
-        out
-    };
+    let out = c_output_path(project_root, output)?;
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).ok();
     }
@@ -530,7 +755,7 @@ async fn build_c(project_root: &Path, args: &Value) -> Result<Value> {
     }
 
     // Per-TU object cache under .petard/obj/
-    let obj_dir = project_root.join(".petard").join("obj");
+    let obj_dir = resolve_in_project(project_root, ".petard/obj")?;
     std::fs::create_dir_all(&obj_dir).context("create .petard/obj")?;
     let mut objects: Vec<PathBuf> = Vec::new();
     let mut objects_rebuilt: u32 = 0;
@@ -540,8 +765,8 @@ async fn build_c(project_root: &Path, args: &Value) -> Result<Value> {
     for (src_rel, src_path) in sources.iter().zip(resolved.iter()) {
         let dig = file_digest(src_path)?;
         let stem = obj_stem(src_rel);
-        let obj_path = obj_dir.join(format!("{stem}.o"));
-        let meta_path = obj_dir.join(format!("{stem}.o.meta"));
+        let obj_path = resolve_in_project(project_root, &format!(".petard/obj/{stem}.o"))?;
+        let meta_path = resolve_in_project(project_root, &format!(".petard/obj/{stem}.o.meta"))?;
         let reuse = !force
             && obj_path.is_file()
             && std::fs::read_to_string(&meta_path).ok().as_deref() == Some(dig.as_str());
@@ -575,7 +800,7 @@ async fn build_c(project_root: &Path, args: &Value) -> Result<Value> {
                     "fingerprint": fingerprint,
                 }));
             }
-            let _ = std::fs::write(&meta_path, &dig);
+            let _ = write_own_file(&meta_path, dig.as_bytes());
             objects_rebuilt = objects_rebuilt.saturating_add(1);
         }
         objects.push(obj_path);
@@ -834,6 +1059,13 @@ async fn build_rust(project_root: &Path, args: &Value) -> Result<Value> {
         .unwrap_or("main");
     let src = resolve_in_project(project_root, source)?;
     let out = resolve_in_project(project_root, output)?;
+    rustc_temps_stay_in_project(project_root, output)?;
+    // rustc for MSVC also writes the debug info next to the binary, as `<stem>.pdb`.
+    #[cfg(windows)]
+    resolve_in_project(
+        project_root,
+        &safe_rel(output)?.with_extension("pdb").to_string_lossy(),
+    )?;
     if !src.is_file() {
         bail!("source not found: {source}");
     }
@@ -1127,6 +1359,16 @@ pub(crate) fn in_other_cargo_workspace(project_root: &Path, cwd: &Path) -> bool 
 /// dangling. Any other manifest cargo itself
 /// refuses is left to cargo, whose error names it.
 fn ensure_cargo_workspace_in_project(project_root: &Path) -> Result<()> {
+    // Cargo writes everywhere below `target` (CARGO_BUILD_TARGET_DIR): a link there, at
+    // any depth, leading out of the project, dangling or not, would put the build
+    // outside (#954).
+    check_links_below(
+        project_root,
+        Path::new("target"),
+        true,
+        LinkRule::AnyButCargos,
+    )
+    .context("cargo's target directory")?;
     let Ok(root) = canonical(project_root) else {
         return Ok(());
     };
@@ -1143,6 +1385,15 @@ fn ensure_cargo_workspace_in_project(project_root: &Path) -> Result<()> {
             root = root.display(),
             ws = ws.display(),
         ),
+        // Cargo writes the workspace's `Cargo.lock` too.
+        Ok(ws) => {
+            let lock = ws
+                .strip_prefix(&root)
+                .unwrap_or(Path::new(""))
+                .join("Cargo.lock");
+            check_beneath(project_root, &lock)
+                .with_context(|| format!("`{}` leads outside the project", lock.display()))
+        }
         Err(WorkspaceLookupError::Dangling {
             pointer,
             key,
@@ -1724,7 +1975,15 @@ async fn rust_single_file_test(
     if !src.is_file() {
         bail!("source not found: {source} (and the project has no Cargo.toml)");
     }
-    let out_dir = project_root.join(".petard").join("exec-test");
+    let out_dir = resolve_in_project(project_root, ".petard/exec-test")?;
+    // Petard's own directory, where rustc writes its outputs and temporaries: no link in
+    // it may lead out (#954).
+    check_links_below(
+        project_root,
+        Path::new(".petard/exec-test"),
+        false,
+        LinkRule::Out(&|_| true),
+    )?;
     let stem = obj_stem(&source);
     let edition = || ["--edition".to_string(), "2021".to_string()];
     match req.kind {
@@ -1747,6 +2006,7 @@ async fn rust_single_file_test(
         }
         TestKind::Check => {
             std::fs::create_dir_all(&out_dir).context("create .petard/exec-test")?;
+            resolve_in_project(project_root, &format!(".petard/exec-test/{stem}.rmeta"))?;
             let mut argv = vec!["rustc".to_string()];
             argv.extend(edition());
             argv.extend([
@@ -1769,6 +2029,9 @@ async fn rust_single_file_test(
             std::fs::create_dir_all(&out_dir).context("create .petard/exec-test")?;
             let t0 = Instant::now();
             let bin_rel = format!(".petard/exec-test/{stem}-tests");
+            resolve_in_project(project_root, &bin_rel)?;
+            #[cfg(windows)]
+            resolve_in_project(project_root, &format!("{bin_rel}.pdb"))?;
             let mut build = vec!["rustc".to_string()];
             build.extend(edition());
             build.extend([
@@ -3624,5 +3887,378 @@ mod tests {
         let b = build_fingerprint("c-gnu", C_FLAGS, &["x.c".into()], "out", &root).unwrap();
         assert_ne!(a, b);
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+/// Links in a project that would carry an output outside it, dangling or not (#954).
+#[cfg(test)]
+mod output_links {
+    use super::*;
+    use std::fs;
+
+    /// `<tmp>/<unique>/{real,outside}`: the project root and a directory beside it.
+    fn layout(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "petard-954-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let root = base.join("real");
+        let outside = base.join("outside");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("a.c"), "").unwrap();
+        (base, root, outside)
+    }
+
+    fn escapes(root: &Path, rel: &str) {
+        let err = resolve_in_project(root, rel).expect_err(rel);
+        assert!(
+            format!("{err:#}").contains("escapes project workspace"),
+            "{rel}: {err:#}"
+        );
+    }
+
+    fn stays(root: &Path, rel: &str) {
+        let got = resolve_in_project(root, rel).unwrap_or_else(|e| panic!("{rel}: {e:#}"));
+        assert_eq!(got, root.join(safe_rel(rel).unwrap()), "{rel}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_links_out_of_the_project_are_refused() {
+        use std::os::unix::fs::symlink;
+        let (base, root, outside) = layout("dangling");
+        // Final component: an output written to `dang` would create outside/newfile.
+        symlink(outside.join("newfile"), root.join("dang")).unwrap();
+        symlink("../outside/relfile", root.join("dang_rel")).unwrap();
+        // Intermediate directory: `dangdir/x` would be created in outside/newdir.
+        symlink(outside.join("newdir"), root.join("dangdir")).unwrap();
+        // A link inside the project to a link out.
+        symlink("dang", root.join("hop")).unwrap();
+        symlink(outside.join("deep/er"), root.join("sub").join("down")).unwrap();
+        for rel in [
+            "dang",
+            "dang_rel",
+            "dangdir",
+            "dangdir/x",
+            "dangdir/m/n/x",
+            "hop",
+            "sub/down/x",
+        ] {
+            escapes(&root, rel);
+        }
+        // The same through a project root that is itself a link.
+        symlink(&root, base.join("rootlink")).unwrap();
+        escapes(&base.join("rootlink"), "dang");
+        escapes(&base.join("rootlink"), "dangdir/x");
+        // Cargo's target directory.
+        symlink(outside.join("tgt"), root.join("target")).unwrap();
+        let err = ensure_cargo_workspace_in_project(&root).unwrap_err();
+        assert!(format!("{err:#}").contains("`target`"), "{err:#}");
+        // Petard's own files under `.petard`: nothing is written outside.
+        symlink(outside.join("pet"), root.join(".petard")).unwrap();
+        assert!(cache_file(&root).is_err());
+        save_build_cache(&root, &json!({"fingerprint": "x"}));
+        assert!(!outside.join("pet").exists());
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_that_stay_in_the_project_are_accepted() {
+        use std::os::unix::fs::symlink;
+        let (base, root, _outside) = layout("inside");
+        symlink(root.join("sub"), root.join("abs_in")).unwrap();
+        symlink("sub", root.join("rel_in")).unwrap();
+        symlink(root.join("notyet"), root.join("dang_in")).unwrap();
+        symlink("../notyet_dir", root.join("sub").join("dangdir_in")).unwrap();
+        symlink("..", root.join("sub").join("up")).unwrap();
+        symlink("rel_in", root.join("hop_in")).unwrap();
+        for rel in [
+            "a.c",
+            "missing.c",
+            "abs_in/x",
+            "abs_in/m/x",
+            "rel_in/x",
+            "dang_in",
+            "sub/dangdir_in/x",
+            "sub/up/a.c",
+            "sub/up/sub/up/x",
+            "hop_in/x",
+            "./sub/./a.c",
+        ] {
+            stays(&root, rel);
+        }
+        symlink(&root, base.join("rootlink")).unwrap();
+        stays(&base.join("rootlink"), "abs_in/x");
+        stays(&base.join("rootlink"), "dang_in");
+        ensure_cargo_workspace_in_project(&root).unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_loops_are_refused() {
+        use std::os::unix::fs::symlink;
+        let (base, root, _outside) = layout("loop");
+        symlink("b", root.join("a")).unwrap();
+        symlink("a", root.join("b")).unwrap();
+        assert!(resolve_in_project(&root, "a/x").is_err());
+        assert!(resolve_in_project(&root, "a").is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn own_files_are_not_written_through_a_link() {
+        use std::os::unix::fs::symlink;
+        let (base, root, outside) = layout("own");
+        symlink(outside.join("victim"), root.join("f")).unwrap();
+        write_own_file(&root.join("f"), b"x").unwrap();
+        assert!(!outside.join("victim").exists());
+        assert!(!root.join("f").symlink_metadata().unwrap().is_symlink());
+        assert_eq!(fs::read(root.join("f")).unwrap(), b"x");
+        write_own_file(&root.join("g"), b"y").unwrap();
+        assert_eq!(fs::read(root.join("g")).unwrap(), b"y");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 4, "no temp file left");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A hard link to a file outside is replaced, not written through.
+    #[test]
+    fn own_files_are_not_written_through_a_hard_link() {
+        let (base, root, outside) = layout("hard");
+        fs::write(outside.join("orig"), "orig").unwrap();
+        fs::hard_link(outside.join("orig"), root.join("h")).unwrap();
+        write_own_file(&root.join("h"), b"new").unwrap();
+        assert_eq!(fs::read(outside.join("orig")).unwrap(), b"orig");
+        assert_eq!(fs::read(root.join("h")).unwrap(), b"new");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    fn cargo_package(root: &Path) {
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "").unwrap();
+    }
+
+    /// Cargo writes everywhere below `target` and to `Cargo.lock`: a link out at any
+    /// depth there is refused before cargo runs, and so is any other link there.
+    #[cfg(unix)]
+    #[test]
+    fn links_out_below_target_and_the_lock_are_refused() {
+        use std::os::unix::fs::symlink;
+        for (i, rel) in [
+            "target/debug",
+            "target/debug/deps",
+            "target/release",
+            "target/debug/.fingerprint",
+            "target/debug/build/p-1234/out",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (base, root, outside) = layout(&format!("target{i}"));
+            cargo_package(&root);
+            fs::create_dir_all(outside.join("dbg")).unwrap();
+            let link = root.join(rel);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(outside.join("dbg"), &link).unwrap();
+            ensure_cargo_workspace_in_project(&root).unwrap_err();
+            // Dangling: the same.
+            fs::remove_dir_all(outside.join("dbg")).unwrap();
+            ensure_cargo_workspace_in_project(&root).unwrap_err();
+            // A link that stays in the project is refused too: what lies behind it is
+            // not walked. Here a link out does: `elsewhere/deps` (#954 round 3).
+            fs::remove_file(&link).unwrap();
+            fs::create_dir_all(root.join("elsewhere")).unwrap();
+            symlink(outside.join("x"), root.join("elsewhere").join("deps")).unwrap();
+            symlink(root.join("elsewhere"), &link).unwrap();
+            let err = ensure_cargo_workspace_in_project(&root).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("cargo's target"),
+                "{rel}: {err:#}"
+            );
+            fs::remove_file(&link).unwrap();
+            ensure_cargo_workspace_in_project(&root).unwrap();
+            let _ = fs::remove_dir_all(&base);
+        }
+        // `target` itself a link, even one that stays in the project.
+        let (base, root, _outside) = layout("targetlink");
+        cargo_package(&root);
+        fs::create_dir_all(root.join("tgt")).unwrap();
+        symlink("tgt", root.join("target")).unwrap();
+        ensure_cargo_workspace_in_project(&root).unwrap_err();
+        let _ = fs::remove_dir_all(&base);
+        let (base, root, outside) = layout("lock");
+        cargo_package(&root);
+        ensure_cargo_workspace_in_project(&root).unwrap();
+        symlink(outside.join("Cargo.lock"), root.join("Cargo.lock")).unwrap();
+        let err = ensure_cargo_workspace_in_project(&root).unwrap_err();
+        assert!(format!("{err:#}").contains("Cargo.lock"), "{err:#}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Cargo's one link: macOS's uplifted `<bin>.dSYM`, relative and down into `deps`.
+    /// Anything else named `.dSYM` is refused.
+    #[cfg(unix)]
+    #[test]
+    fn only_cargos_dsym_link_is_accepted_under_target() {
+        use std::os::unix::fs::symlink;
+        let (base, root, outside) = layout("dsym");
+        cargo_package(&root);
+        let debug = root.join("target/debug");
+        fs::create_dir_all(debug.join("deps/p-0123abcd.dSYM/Contents")).unwrap();
+        symlink("deps/p-0123abcd.dSYM", debug.join("p.dSYM")).unwrap();
+        ensure_cargo_workspace_in_project(&root).unwrap();
+        for (name, to) in [
+            ("q.dSYM", outside.join("q.dSYM")),
+            ("r.dSYM", PathBuf::from("../../elsewhere")),
+            ("s.dSYM", debug.join("deps/p-0123abcd.dSYM")),
+            ("t.dSYMx", PathBuf::from("deps/p-0123abcd.dSYM")),
+        ] {
+            symlink(&to, debug.join(name)).unwrap();
+            ensure_cargo_workspace_in_project(&root).unwrap_err();
+            fs::remove_file(debug.join(name)).unwrap();
+        }
+        // Behind the accepted link, `deps` is walked as itself.
+        symlink(
+            outside.join("o"),
+            debug.join("deps/p-0123abcd.dSYM/Contents/x"),
+        )
+        .unwrap();
+        ensure_cargo_workspace_in_project(&root).unwrap_err();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A directory under `target` that cannot be read could hide a link: refused, not
+    /// skipped (#954 round 3). Root with CAP_DAC_OVERRIDE reads it anyway: skipped then.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_under_target_is_refused() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        for (i, (link, locked)) in [
+            ("target/debug/deps", "target/debug"),
+            ("target/debug", "target"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (base, root, outside) = layout(&format!("unread{i}"));
+            cargo_package(&root);
+            fs::create_dir_all(root.join(link).parent().unwrap()).unwrap();
+            symlink(outside.join("x"), root.join(link)).unwrap();
+            let locked = root.join(locked);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o311)).unwrap();
+            if fs::read_dir(&locked).is_ok() {
+                eprintln!("{} still readable (privileged): skipped", locked.display());
+            } else {
+                let err = ensure_cargo_workspace_in_project(&root).unwrap_err();
+                assert!(format!("{err:#}").contains("cannot read"), "{err:#}");
+            }
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    /// rustc writes temporaries named from the output's stem beside it, and its outputs
+    /// for `exec_test` into `.petard/exec-test`: a link out there is refused.
+    #[cfg(unix)]
+    #[test]
+    fn links_out_where_rustc_writes_temporaries_are_refused() {
+        use std::os::unix::fs::symlink;
+        let (base, root, outside) = layout("rustc");
+        // Unrelated links out do not stop a build.
+        symlink(&outside, root.join("lnk_out")).unwrap();
+        rustc_temps_stay_in_project(&root, "main").unwrap();
+        symlink(
+            outside.join("o"),
+            root.join("main.main.1a2b3c4d5e6f7a8b-cgu.0.rcgu.o"),
+        )
+        .unwrap();
+        rustc_temps_stay_in_project(&root, "main").unwrap_err();
+        rustc_temps_stay_in_project(&root, "other").unwrap();
+        symlink(
+            outside.join("o2"),
+            root.join("sub").join("app.app.x-cgu.0.rcgu.o"),
+        )
+        .unwrap();
+        rustc_temps_stay_in_project(&root, "sub/app").unwrap_err();
+        rustc_temps_stay_in_project(&root, "sub/app2").unwrap();
+        fs::create_dir_all(root.join(".petard/exec-test")).unwrap();
+        let exec_test = Path::new(".petard/exec-test");
+        check_links_below(&root, exec_test, false, LinkRule::Out(&|_| true)).unwrap();
+        symlink(outside.join("t"), root.join(".petard/exec-test/x-tests")).unwrap();
+        check_links_below(&root, exec_test, false, LinkRule::Out(&|_| true)).unwrap_err();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A directory junction: Windows creates one without the symlink privilege, and the
+    /// check treats it as a link, as the OS follows it.
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "mklink /J {}", link.display());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dangling_junctions_and_the_exe_name_are_checked() {
+        let (base, root, outside) = layout("win");
+        junction(&root.join("dangdir"), &outside.join("newdir"));
+        escapes(&root, "dangdir");
+        escapes(&root, "dangdir/x");
+        escapes(&root, "dangdir\\m\\x");
+        // gcc writes `ab.exe` for `-o ab`: that is the name checked.
+        junction(&root.join("ab.exe"), &outside.join("ab"));
+        stays(&root, "ab");
+        assert!(c_output_path(&root, "ab").is_err());
+        let cd = c_output_path(&root, "cd").unwrap();
+        assert_eq!(cd, root.join("cd.exe"));
+        assert_eq!(c_output_path(&root, "e.bin").unwrap(), root.join("e.bin"));
+        // Junctions within the project stay usable, dangling or not.
+        junction(&root.join("jin"), &root.join("sub"));
+        junction(&root.join("jdang_in"), &root.join("later"));
+        stays(&root, "jin\\x");
+        // Cargo's target, at depth (#954).
+        fs::create_dir_all(root.join("target")).unwrap();
+        junction(&root.join("target").join("debug"), &outside.join("dbg"));
+        ensure_cargo_workspace_in_project(&root).unwrap_err();
+        // An in-project hop, then a junction out behind it (round 3).
+        fs::remove_dir(root.join("target").join("debug")).unwrap();
+        fs::create_dir_all(root.join("elsewhere")).unwrap();
+        junction(&root.join("elsewhere").join("deps"), &outside.join("x"));
+        junction(&root.join("target").join("debug"), &root.join("elsewhere"));
+        ensure_cargo_workspace_in_project(&root).unwrap_err();
+        fs::remove_dir(root.join("target").join("debug")).unwrap();
+        ensure_cargo_workspace_in_project(&root).unwrap();
+        stays(&root, "jdang_in\\x");
+        // A file symlink needs the privilege (CI runners have it; a desktop may not).
+        if std::os::windows::fs::symlink_file(outside.join("ef.exe"), root.join("ef.exe")).is_ok() {
+            stays(&root, "ef");
+            assert!(c_output_path(&root, "ef").is_err());
+            write_own_file(&root.join("ef.exe"), b"x").unwrap();
+            assert!(!outside.join("ef.exe").exists());
+        } else {
+            eprintln!("no symlink privilege: file-symlink case skipped");
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 }
