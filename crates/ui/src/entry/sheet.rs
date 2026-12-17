@@ -8,7 +8,7 @@ use crate::shell::{self, SegmentOption, TextInputOptions};
 use crate::shortcuts;
 use crate::theme::Tokens;
 use eframe::egui::{
-    self, Align, Align2, Id, Key, Layout, Modifiers, Rect, Response, RichText, Sense, Ui, Vec2,
+    self, Align, Align2, Id, Key, Layout, Modifiers, Response, RichText, Sense, Ui, Vec2,
 };
 use std::hash::Hash;
 
@@ -173,11 +173,16 @@ pub fn show<R>(
                     let (inner, close) =
                         shell::modal_chrome(ui, t, id, title, width, !busy, |ui| {
                             let content_w = ui.max_rect().width();
-                            let slot = FooterSlot::begin(ctx, id);
+                            let had_footer = FooterSlot::begin(ctx, id);
                             let body_max = max_h
                                 - shell::MODAL_HEADER_H
                                 - 44.0
-                                - slot.map_or(0.0, |_| FOOTER_H);
+                                - if had_footer { FOOTER_H } else { 0.0 };
+                            // The Area lays its content out in last pass's size: let the
+                            // body grow to its cap this pass, so a taller body is not clipped
+                            // for a pass with the footer over it.
+                            let used = ui.cursor().top() - ui.max_rect().top();
+                            ui.set_max_height(used + body_max.max(80.0) + FOOTER_H);
                             let inner = egui::ScrollArea::vertical()
                                 .id_salt(id.with("body"))
                                 .auto_shrink([false, true])
@@ -187,7 +192,7 @@ pub fn show<R>(
                                     add(ui)
                                 })
                                 .inner;
-                            FooterSlot::end(ui, id, slot, content_w);
+                            FooterSlot::end(ui, t, id, content_w);
                             inner
                         });
                     dismiss = close;
@@ -250,13 +255,24 @@ pub fn field_label(ui: &mut Ui, t: &Tokens, text: &str) {
 const FOOTER_H: f32 = 12.0 + shell::CONTROL_HEIGHT;
 
 /// The sheet's footer row, pinned below its scrolling body so the primary action never
-/// scrolls out of a short window (#993 m4). A flow draws its footer inside the body as
-/// before; while a sheet body runs, [`footer_buttons`] paints into the slot the sheet
-/// reserved under the scroll area on the previous pass.
+/// scrolls out of a short window (#993 m4). A flow calls [`footer_buttons`] inside the body
+/// as before; in a sheet that only records the row, and the sheet paints it under the scroll
+/// area once the body is laid out, in the same pass (#993: no extra layout pass, so the row
+/// is never drawn one frame in the wrong place). The clicks `footer_buttons` returns are this
+/// pass's, read from the buttons' ids: egui decides interaction at the start of a pass from
+/// the previous pass's widget rects, before the buttons are painted again.
 #[derive(Clone, Copy)]
 struct FooterSlot {
     sheet: Id,
-    rect: Option<Rect>,
+}
+
+/// The footer row a flow asked for this pass.
+#[derive(Clone)]
+struct FooterRequest {
+    primary: String,
+    primary_enabled: bool,
+    secondary: String,
+    secondary_enabled: bool,
 }
 
 impl FooterSlot {
@@ -264,37 +280,56 @@ impl FooterSlot {
         Id::new("flow_sheet_footer_slot")
     }
 
-    /// Opens the slot for this pass; `Some` when the sheet had a footer last pass.
-    fn begin(ctx: &egui::Context, sheet: Id) -> Option<Rect> {
-        let rect = ctx.data(|d| d.get_temp::<Rect>(sheet.with("footer_rect")));
+    /// Opens the slot for this pass; returns whether the sheet had a footer last pass (or
+    /// is new: most sheets have one).
+    fn begin(ctx: &egui::Context, sheet: Id) -> bool {
         ctx.data_mut(|d| {
-            d.insert_temp(Self::active_id(), FooterSlot { sheet, rect });
-            d.insert_temp(sheet.with("footer_used"), false);
-        });
-        rect
+            d.insert_temp(Self::active_id(), FooterSlot { sheet });
+            d.remove::<FooterRequest>(sheet.with("footer_request"));
+            d.get_temp::<bool>(sheet.with("had_footer")).unwrap_or(true)
+        })
     }
 
-    /// Closes the slot and reserves the footer row under the body when one was drawn.
-    fn end(ui: &mut Ui, sheet: Id, prev: Option<Rect>, width: f32) {
+    /// Closes the slot and paints the requested footer row under the body.
+    fn end(ui: &mut Ui, t: &Tokens, sheet: Id, width: f32) {
         let ctx = ui.ctx().clone();
-        let used = ctx.data_mut(|d| {
+        let request = ctx.data_mut(|d| {
             d.remove::<FooterSlot>(Self::active_id());
-            d.get_temp::<bool>(sheet.with("footer_used"))
-                .unwrap_or(false)
+            d.get_temp::<FooterRequest>(sheet.with("footer_request"))
         });
-        let rect = used.then(|| {
-            ui.allocate_exact_size(Vec2::new(width, FOOTER_H), Sense::hover())
-                .0
-        });
-        if rect != prev {
-            ctx.data_mut(|d| match rect {
-                Some(r) => d.insert_temp(sheet.with("footer_rect"), r),
-                None => d.remove::<Rect>(sheet.with("footer_rect")),
-            });
-            // The footer moved or appeared: lay the sheet out again before showing it.
-            ctx.request_discard("sheet footer slot");
-        }
+        ctx.data_mut(|d| d.insert_temp(sheet.with("had_footer"), request.is_some()));
+        let Some(req) = request else {
+            ctx.data_mut(|d| d.remove::<FooterIds>(sheet.with("footer_ids")));
+            return;
+        };
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, FOOTER_H), Sense::hover());
+        let mut row = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(sheet.with("footer_row"))
+                .max_rect(rect)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        let (primary, secondary) = footer_row_responses(
+            &mut row,
+            t,
+            &req.primary,
+            req.primary_enabled,
+            &req.secondary,
+            req.secondary_enabled,
+        );
+        let ids = FooterIds {
+            primary: primary.map(|r| r.id),
+            secondary: secondary.id,
+        };
+        ctx.data_mut(|d| d.insert_temp(sheet.with("footer_ids"), ids));
     }
+}
+
+/// The ids of the footer buttons the sheet painted last pass.
+#[derive(Clone, Copy)]
+struct FooterIds {
+    primary: Option<Id>,
+    secondary: Id,
 }
 
 /// Kit primary and secondary buttons, right-aligned; returns `(primary, secondary)`. An empty
@@ -308,29 +343,30 @@ pub fn footer_buttons(
     secondary: &str,
     secondary_enabled: bool,
 ) -> (bool, bool) {
-    let slot = ui
-        .ctx()
-        .data(|d| d.get_temp::<FooterSlot>(FooterSlot::active_id()));
+    let ctx = ui.ctx().clone();
+    let slot = ctx.data(|d| d.get_temp::<FooterSlot>(FooterSlot::active_id()));
     if let Some(slot) = slot {
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(slot.sheet.with("footer_used"), true));
-        if let Some(rect) = slot.rect {
-            let mut pinned = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(rect)
-                    .layout(Layout::top_down(Align::Min)),
-            );
-            // The slot sits outside the body's scroll clip, on purpose.
-            pinned.set_clip_rect(rect.intersect(ui.ctx().screen_rect()));
-            return footer_row(
-                &mut pinned,
-                t,
-                primary,
-                primary_enabled,
-                secondary,
-                secondary_enabled,
-            );
-        }
+        let request = FooterRequest {
+            primary: primary.to_string(),
+            primary_enabled,
+            secondary: secondary.to_string(),
+            secondary_enabled,
+        };
+        let ids = ctx.data_mut(|d| {
+            d.insert_temp(slot.sheet.with("footer_request"), request);
+            d.get_temp::<FooterIds>(slot.sheet.with("footer_ids"))
+        });
+        let clicked = |id: Option<Id>| {
+            id.and_then(|id| ctx.read_response(id))
+                .is_some_and(|r| r.clicked())
+        };
+        return match ids {
+            Some(ids) => (
+                !primary.is_empty() && primary_enabled && clicked(ids.primary),
+                secondary_enabled && clicked(Some(ids.secondary)),
+            ),
+            None => (false, false),
+        };
     }
     footer_row(
         ui,
@@ -350,18 +386,36 @@ fn footer_row(
     secondary: &str,
     secondary_enabled: bool,
 ) -> (bool, bool) {
-    let mut out = (false, false);
+    let (p, s) = footer_row_responses(
+        ui,
+        t,
+        primary,
+        primary_enabled,
+        secondary,
+        secondary_enabled,
+    );
+    (p.is_some_and(|r| r.clicked()), s.clicked())
+}
+
+fn footer_row_responses(
+    ui: &mut Ui,
+    t: &Tokens,
+    primary: &str,
+    primary_enabled: bool,
+    secondary: &str,
+    secondary_enabled: bool,
+) -> (Option<Response>, Response) {
     ui.add_space(12.0);
     // A bare right-to-left layout in the vertical body claims all remaining height and stretches
     // the sheet; keep the buttons in one row.
     let row = Vec2::new(ui.available_width(), shell::CONTROL_HEIGHT);
     ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
-        if !primary.is_empty() {
-            out.0 = shell::themed_primary_button(ui, t, primary, primary_enabled).clicked();
-        }
-        out.1 = shell::themed_secondary_button(ui, t, secondary, secondary_enabled).clicked();
-    });
-    out
+        let p = (!primary.is_empty())
+            .then(|| shell::themed_primary_button(ui, t, primary, primary_enabled));
+        let s = shell::themed_secondary_button(ui, t, secondary, secondary_enabled);
+        (p, s)
+    })
+    .inner
 }
 
 /// Every filled or stroked rect in a frame's output, flattened (test helper).
@@ -448,7 +502,8 @@ mod tests {
             )
         };
         let mut out = None;
-        for _ in 0..4 {
+        // Past the sheet's first-show sizing and fade-in.
+        for _ in 0..12 {
             out = Some(frame(Vec::new(), &mut clicked));
         }
         let out = out.unwrap();
@@ -494,6 +549,51 @@ mod tests {
             frame(events, &mut clicked);
         }
         assert!(clicked, "the pinned primary button takes the click");
+    }
+
+    #[test]
+    fn the_pinned_footer_sits_under_the_body_in_the_same_pass_the_body_changes() {
+        // #993 batch 2: the slot was placed from the previous pass and fixed by a discarded
+        // extra pass, so a body that changed height could show its footer one frame off.
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(1).unwrap());
+        let t = Tokens::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 640.0));
+        let marker = egui::Color32::from_rgb(1, 2, 3);
+        let heights = std::iter::repeat_n(120.0, 12).chain([200.0, 200.0, 90.0, 300.0, 300.0]);
+        for (pass, body_h) in heights.enumerate() {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    show(ctx, &t, "grows", "Grows", false, |ui| {
+                        let (r, _) =
+                            ui.allocate_exact_size(Vec2::new(40.0, body_h), Sense::hover());
+                        ui.painter().rect_filled(r, 0.0, marker);
+                        footer_buttons(ui, &t, "Create", true, "Cancel", true)
+                    });
+                },
+            );
+            if pass < 11 {
+                continue; // the sheet's first-show sizing and fade-in
+            }
+            let rects = rect_shapes(&out.shapes);
+            let body = rects.iter().find(|r| r.fill == marker).expect("body").rect;
+            let primary = rects
+                .iter()
+                .find(|r| {
+                    r.fill == shell::ACCENT && (r.rect.height() - shell::CONTROL_HEIGHT).abs() < 0.5
+                })
+                .expect("primary button")
+                .rect;
+            let gap = primary.top() - body.bottom();
+            assert!(
+                (10.0..=24.0).contains(&gap),
+                "pass {pass}, body {body_h}: footer {gap} pt below the body"
+            );
+        }
     }
 
     #[test]

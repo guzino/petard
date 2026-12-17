@@ -431,7 +431,7 @@ pub fn themed_search_input(
             .max_rect(edit_rect)
             .layout(Layout::left_to_right(Align::Center)),
     );
-    edit_ui.set_clip_rect(edit_rect);
+    edit_ui.set_clip_rect(edit_rect.intersect(ui.clip_rect()));
     let text_response = edit_ui.add_sized(
         edit_rect.size(),
         egui::TextEdit::singleline(query)
@@ -447,6 +447,7 @@ pub fn themed_search_input(
                     .color(t.muted.gamma_multiply(0.85)),
             ),
     );
+    crate::widgets::name_text_edit(ui.ctx(), edit_id, placeholder);
 
     let mut cleared = false;
     let mut clear_rect = None;

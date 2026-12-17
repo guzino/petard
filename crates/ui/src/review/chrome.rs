@@ -466,11 +466,58 @@ pub fn draw_accountability_strip(
         draw_tests_summary_toggle(ui, t, view, state);
         ui.label(RichText::new("·").size(11.0).color(t.border));
         draw_snapshots_controls(ui, t, view, state, live_target_attached);
+        if let Some((text, tip, warn)) = skipped_note(view) {
+            ui.label(RichText::new("·").size(11.0).color(t.border));
+            let color = if warn { t.amber } else { t.muted };
+            icons::status_dot(ui, color);
+            ui.label(RichText::new(text).size(11.0).color(color))
+                .on_hover_text(tip);
+        }
     });
 
     if state.tests_open && !view.tests.is_empty() {
         draw_tests_detail_list(ui, t, view, state);
     }
+}
+
+/// The accountability strip's note on paths the review left out under build-output
+/// names (#987): `(text, hover tip, warn)`. `warn` when the working tree has changes
+/// there the review does not show, so the evidence was built with unreviewed changes.
+pub fn skipped_note(view: &ProjectionViewDto) -> Option<(String, String, bool)> {
+    let skipped = &view.skipped;
+    if skipped.is_empty() {
+        return None;
+    }
+    let n = skipped.count;
+    let plural = if n == 1 { "" } else { "s" };
+    let (text, lead) = if skipped.unreviewed_changes {
+        (
+            format!("Built with unreviewed changes: {n} untracked file{plural} skipped"),
+            "Untracked files under build-output folders (build/, target/, node_modules/, ...) \
+are not in this review, and a build or test may have read them. Add them to .gitignore if \
+they are build output, or to git if they are source:",
+        )
+    } else if skipped.dirs {
+        (
+            format!("Skipped {n} build folder{plural}"),
+            "This project has no git repository, so build-output folders (build/, target/, \
+node_modules/, ...) are left out of the review whole:",
+        )
+    } else {
+        (
+            format!("Skipped {n} untracked path{plural}"),
+            "Untracked paths under build-output folders are left out of the review:",
+        )
+    };
+    let mut tip = String::from(lead);
+    for path in &skipped.sample {
+        tip.push_str("\n  ");
+        tip.push_str(path);
+    }
+    if n > skipped.sample.len() {
+        tip.push_str(&format!("\n  ... and {} more", n - skipped.sample.len()));
+    }
+    Some((text, tip, skipped.unreviewed_changes))
 }
 
 fn draw_tests_summary_toggle(
@@ -739,8 +786,52 @@ fn truncate_chars(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::review::feed::SkippedPathsDto;
 
     const REV3_JSON: &str = include_str!("../../../../fixtures/review/projection-rev3.json");
+
+    /// #987: the strip names what the review left out under build-output names, and
+    /// warns when the evidence was built with unreviewed changes there.
+    #[test]
+    fn skipped_build_output_paths_are_noted() {
+        let mut view: ProjectionViewDto = serde_json::from_str(REV3_JSON).unwrap();
+        assert_eq!(skipped_note(&view), None);
+
+        let git: ProjectionViewDto = serde_json::from_value(serde_json::json!({
+            "project_id": "p1",
+            "skipped": {
+                "count": 2,
+                "sample": ["sub/build/gen.c"],
+                "unreviewed_changes": true,
+            },
+        }))
+        .unwrap();
+        view.skipped = git.skipped;
+        let (text, tip, warn) = skipped_note(&view).unwrap();
+        assert_eq!(
+            text,
+            "Built with unreviewed changes: 2 untracked files skipped"
+        );
+        assert!(warn);
+        assert!(
+            tip.contains("sub/build/gen.c") && tip.contains("and 1 more"),
+            "{tip}"
+        );
+
+        view.skipped = SkippedPathsDto {
+            count: 1,
+            sample: vec!["target".into()],
+            dirs: true,
+            unreviewed_changes: false,
+        };
+        let (text, tip, warn) = skipped_note(&view).unwrap();
+        assert_eq!(text, "Skipped 1 build folder");
+        assert!(!warn);
+        assert!(
+            tip.contains("no git repository") && tip.ends_with("\n  target"),
+            "{tip}"
+        );
+    }
 
     #[test]
     fn verification_badge_derives_all_four_states_from_evidence() {
