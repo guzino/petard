@@ -240,8 +240,18 @@ impl Task {
     }
 
     fn holds_nothing_besides_held(&self) -> bool {
+        self.deliver.is_none() && self.holds_nothing_besides_held_and_delivery()
+    }
+
+    /// `holds_nothing_for_resume`, but a signal to deliver (`deliver`) is allowed: the
+    /// resume delivers it, and the kernel restarts an interrupted call unless a handler
+    /// runs (#901).
+    pub fn holds_nothing_for_resume_but_a_delivery(&self) -> bool {
+        self.held.is_none() && self.holds_nothing_besides_held_and_delivery()
+    }
+
+    fn holds_nothing_besides_held_and_delivery(&self) -> bool {
         self.stopped
-            && self.deliver.is_none()
             && self.withheld.is_none()
             && self.program_trap.is_none()
             && self.owed_program_trap.is_none()

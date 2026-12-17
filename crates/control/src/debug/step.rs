@@ -7,10 +7,24 @@
 use super::*;
 
 impl DebugSession {
-    pub fn step(&mut self) -> Result<serde_json::Value> {
+    /// `step {timeout_ms}`: the step's wait for its thread is bounded (#722). A step that
+    /// runs a system call that blocks (a read of an empty pipe, a long sleep) would wait
+    /// for as long as the call does; past `timeout`, Petard stops the thread with a
+    /// SIGSTOP and reports a `timeout` stop. The call restarts when the thread resumes.
+    pub fn step_with(&mut self, timeout: Option<Duration>) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?.as_raw();
         self.memory.resumed(pid);
-        let out = self.step_inner().map(|reason| {
+        let started = Instant::now();
+        let out = self.step_inner(timeout).map(|mut reason| {
+            if reason.kind == "timeout" {
+                reason.timeout_ms = timeout.map(|t| t.as_millis() as u64);
+                reason.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+                reason.thread_summary = self.thread_summary();
+                (reason.idle, reason.wakes_by_itself) = reason
+                    .thread_summary
+                    .as_ref()
+                    .map_or((None, None), Self::idle_of);
+            }
             // One maps read per step: the stop's annotation and its instruction share
             // it (#685).
             let (reason, regions) = self.annotate_stop_in(reason, pid);
@@ -54,7 +68,7 @@ impl DebugSession {
     }
 
     /// The stop a step ends at, before `annotate_stop`.
-    fn step_inner(&mut self) -> Result<StopReason> {
+    fn step_inner(&mut self, timeout: Option<Duration>) -> Result<StopReason> {
         let pid = self.require_live_pid()?;
         // A kill since the last stop (#582): its exit stops and deaths come first.
         if let Some(reason) = self.settle_reports()? {
@@ -127,6 +141,23 @@ impl DebugSession {
         if let Some(status) = held {
             return self.report_task_stop(tid, status);
         }
+        // A call this step restarts onto a breakpoint site (a bounded step's, a
+        // timeout's) is no hit (#901): entered from the original byte, or run under RF.
+        if let Some(reason) = self.step_into_restarted_call_of(tid)? {
+            return Ok(reason);
+        }
+        // A signal that came first was held for reporting (a program signal with
+        // `stop: true`, #901): report it as above, without resuming; the int3 is back
+        // and the call not restarted yet.
+        let held = self
+            .active_slot_mut()?
+            .tasks
+            .get_mut(tid)
+            .and_then(|t| t.held.take());
+        if let Some(status) = held {
+            return self.report_task_stop(tid, status);
+        }
+        self.pass_restarted_hw_sites(&[tid]);
         self.apply_breakpoints_except_rip(Pid::from_raw(tid))
             .map_err(|e| self.escalate_gone(e))?;
         // The system call instruction this step runs, if it runs one: the one at RIP, or
@@ -139,7 +170,23 @@ impl DebugSession {
         } else {
             rip.filter(|&r| self.syscall_insn_at(r))
         };
-        let end = self.single_step_task(tid)?;
+        // Bounded (#722): only a system call can keep a single step from ending.
+        self.step_deadline = timeout.map(|t| Instant::now() + t);
+        self.step_timed_out = None;
+        let end = self.single_step_task(tid);
+        self.step_deadline = None;
+        let end = end?;
+        if let Some(stopped) = self.step_timed_out.take() {
+            let mut reason = self.timeout_reason(stopped);
+            reason.note = Some(format!(
+                "the step did not end within timeout_ms: thread {stopped} is blocked in a \
+                 system call (thread_summary), so Petard stopped it with SIGSTOP. The call \
+                 is made again when the thread resumes (its pc is on or just past the \
+                 system call instruction), without an EINTR the program would see: step or \
+                 continue again (with a longer timeout_ms) to let it run"
+            ));
+            return Ok(reason);
+        }
         let end = match syscall_insn {
             Some(insn) => self.absorb_syscall_step_trap(end, insn)?,
             None => end,
@@ -527,6 +574,9 @@ impl DebugSession {
             restore_siginfo(tid, sig, si);
             Some(sig)
         });
+        // A handler's frame must not carry RF set for a restart onto a hardware
+        // breakpoint (#901).
+        self.drop_restart_rf_for_handler(tid, deliver);
         self.ptrace_step(tid, deliver, how)?;
         self.step_loop(tid, how, None)
     }
@@ -537,10 +587,20 @@ impl DebugSession {
     fn step_loop(&mut self, tid: i32, how: StepHow, mut first: Option<StepEnd>) -> Result<StepEnd> {
         let leader = self.active_slot()?.pid.as_raw();
         let mut tid = tid;
+        // The SIGSTOP Petard sent at the step's bound (#722): its stop ends the step.
+        let mut bound_stop_sent = false;
         loop {
-            let got = match first.take() {
-                Some(end) => end,
-                None => self.wait_step(tid)?,
+            let got = match (first.take(), self.step_deadline) {
+                (Some(end), _) => end,
+                (None, None) => self.wait_step(tid)?,
+                (None, Some(deadline)) => match self.wait_step_until(tid, Some(deadline))? {
+                    Some(end) => end,
+                    None => {
+                        self.stop_timed_out_step(tid)?;
+                        bound_stop_sent = true;
+                        self.wait_step(tid)?
+                    }
+                },
             };
             let status = match got {
                 StepEnd::Stopped(_, status) => status,
@@ -586,6 +646,10 @@ impl DebugSession {
                     if let Some(x) = self.active_slot_mut()?.tasks.get_mut(tid) {
                         x.sigstop_pending = false;
                     }
+                    if std::mem::take(&mut bound_stop_sent) {
+                        self.step_timed_out = Some(tid);
+                        return Ok(StepEnd::Stopped(tid, status));
+                    }
                     // Someone else's SIGSTOP that ours merged into (#614) ends the step.
                     if self.merged_sigstop_is_foreign(tid)? {
                         return Ok(StepEnd::Stopped(tid, status));
@@ -593,10 +657,69 @@ impl DebugSession {
                 }
                 WaitStatus::Stopped(_, Signal::SIGSTOP)
                     if self.gate.on_stop(leader, true) == StopDisposition::Stale => {}
+                // The bound's SIGSTOP interrupted the call (#722): the step's trap, taken
+                // at the call's return to user mode, comes before it (a synchronous
+                // signal is dequeued first), with the call's restart still to be made
+                // (rax -ERESTART*). The SIGSTOP stays queued, for the next resume.
+                WaitStatus::Stopped(_, Signal::SIGTRAP)
+                    if bound_stop_sent
+                        && (call_awaits_restart(tid) || self.eintr_as_restart(tid)) =>
+                {
+                    self.step_timed_out = Some(tid);
+                    return Ok(StepEnd::Stopped(tid, status));
+                }
                 other => return Ok(StepEnd::Stopped(tid, other)),
             }
             self.ptrace_step(tid, None, how)?;
         }
+    }
+
+    /// The step of `tid` passed its bound (`step_deadline`, #722): stop the thread with a
+    /// SIGSTOP of Petard's, sent to it alone and noted as Petard's (`sigstop_pending`).
+    /// The step's wait goes on: that SIGSTOP's stop ends the step as a timeout
+    /// (`step_timed_out`); a stop that comes first (the step's trap, an exit, another
+    /// signal) is the step's own, the SIGSTOP left for the next resume to absorb.
+    fn stop_timed_out_step(&mut self, tid: i32) -> Result<()> {
+        self.step_deadline = None;
+        let tgid = self.active_slot()?.pid.as_raw();
+        // Where it waits, for `thread_summary`, as for a timed-out `continue`.
+        let wchan = read_wchan(tgid, tid);
+        // SAFETY: tgkill takes plain integers.
+        let sent = unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, libc::SIGSTOP) } == 0;
+        if let Some(task) = self.active_slot_mut()?.tasks.get_mut(tid) {
+            task.sigstop_pending |= sent;
+            task.wchan_before_stop = wchan;
+        }
+        Ok(())
+    }
+
+    /// Thread `tid`, stopped after a call that a signal of Petard's ended with `-EINTR`
+    /// (#722, #907): a call the kernel does not restart after any signal, even a stop
+    /// (`epoll_wait`, `epoll_pwait`, `sigtimedwait`, ...), which the program would not
+    /// have seen fail without Petard. Its RAX becomes `-ERESTARTNOHAND`, RIP and
+    /// `orig_rax` untouched, and the kernel decides at the resume exactly as for a call
+    /// it restarts itself: with no handler to run the call is made anew (RIP back onto
+    /// the instruction, RAX its number); a handler of a signal the program gets meanwhile
+    /// runs and the call returns EINTR, as it would natively. True when it was set.
+    ///
+    /// A call made anew waits its whole timeout again (an `epoll_wait` of 1000 ms waits
+    /// 1000 ms more).
+    pub(super) fn eintr_as_restart(&self, tid: i32) -> bool {
+        let tp = Pid::from_raw(tid);
+        let Ok(mut regs) = read_user_regs(tp) else {
+            return false;
+        };
+        if regs.rax as i64 != -(libc::EINTR as i64) || (regs.orig_rax as i64) < 0 {
+            return false;
+        }
+        let Some(insn) = regs.rip.checked_sub(SYSCALL_INSN_LEN) else {
+            return false;
+        };
+        if !self.syscall_insn_at(insn) {
+            return false;
+        }
+        regs.rax = ERESTARTNOHAND as u64;
+        write_user_regs(tp, &regs).is_ok()
     }
 
     /// PTRACE_SINGLESTEP (PTRACE_SYSCALL for `StepHow::ToSyscallEntry`). A task killed
@@ -689,6 +812,18 @@ pub(crate) static SYSCALL_STEP_TRAP_TIMEOUT_FOR: std::sync::Mutex<Option<i32>> =
 
 /// Length of every system call instruction (`syscall`, `sysenter`, `int 0x80`).
 pub(super) const SYSCALL_INSN_LEN: u64 = 2;
+
+/// Thread `tid`'s system call was interrupted by a signal and is to restart once the
+/// signal is dealt with: rax holds one of the kernel's internal restart codes
+/// (`-ERESTARTSYS`, `-ERESTARTNOINTR`, `-ERESTARTNOHAND`, `-ERESTART_RESTARTBLOCK`),
+/// which a finished call never returns.
+fn call_awaits_restart(tid: i32) -> bool {
+    read_user_regs(Pid::from_raw(tid))
+        .is_ok_and(|r| matches!(r.rax as i64, -516 | -514 | -513 | -512))
+}
+
+/// The kernel's restart code for a call made anew unless a handler runs.
+const ERESTARTNOHAND: i64 = -514;
 
 /// `signo` is pending on thread `tid` itself (`SigPnd` in /proc, not the process's).
 fn thread_signal_pending(tid: i32, signo: i32) -> bool {
