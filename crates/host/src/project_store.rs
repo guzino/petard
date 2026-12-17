@@ -184,15 +184,87 @@ pub(crate) fn read_store_file(path: &Path) -> std::io::Result<String> {
     Ok(raw)
 }
 
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+/// Writes `value` as JSON to `path` through a fresh temporary file beside it, then renames
+/// it over `path`.
+///
+/// The agent can write every directory these files live in (#973). So the temporary file
+/// gets a name it cannot know in advance, and it is created only as a new regular file:
+/// `O_CREAT | O_EXCL` (a FIFO, symlink or anything else already at that name is never
+/// opened), `O_NOFOLLOW` and `O_NONBLOCK`. Nothing at `path` itself is ever opened: the
+/// rename replaces a FIFO or symlink planted there. Callers such as
+/// `HostState::persist_active_chat` hold the host-state lock, so a write that could block
+/// on a planted FIFO would stall every route.
+pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
     }
-    let tmp = path.with_extension("json.tmp");
     let raw = serde_json::to_string_pretty(value)?;
-    fs::write(&tmp, format!("{raw}\n")).with_context(|| format!("write {}", tmp.display()))?;
-    fs::rename(&tmp, path)
-        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))
+    let (tmp, mut file) = create_fresh_tmp(path)?;
+    let written = file
+        .write_all(format!("{raw}\n").as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write {}", tmp.display()));
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        anyhow!("rename {} -> {}: {e}", tmp.display(), path.display())
+    })
+}
+
+/// A new, empty regular file beside `path` under a name no one can predict, created
+/// without following or opening anything already there.
+fn create_fresh_tmp(path: &Path) -> Result<(PathBuf, fs::File)> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut last = None;
+    for _ in 0..8 {
+        let nonce = fresh_nonce(SEQ.fetch_add(1, Ordering::Relaxed));
+        let tmp = parent.join(format!(".{name}.{nonce:016x}.tmp"));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+        }
+        match options.open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            // Something already has the name (planted or left by a crash): take another.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e).with_context(|| format!("create {}", tmp.display())),
+        }
+    }
+    Err(anyhow!(
+        "no free temporary name beside {}: {}",
+        path.display(),
+        last.map(|e| e.to_string()).unwrap_or_default()
+    ))
+}
+
+/// 64 bits the agent cannot guess: the standard library's randomly keyed hasher over the
+/// process id, a counter and the clock.
+fn fresh_nonce(seq: u64) -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    h.write_u64(seq);
+    h.write_u128(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
+    h.finish()
 }
 
 pub fn save_project_meta(project_dir: &Path, meta: &ProjectMeta) -> Result<()> {
