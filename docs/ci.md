@@ -72,6 +72,61 @@ The Rust version is the same `RUST_VERSION` as in `ci.yml` and the `Dockerfile`,
 
 **Cache.** Each OS has its own cargo cache entry, keyed like the sandbox job's: the OS, the Rust version and a hash of `Cargo.lock` and the `Cargo.toml` files. It has no fallback key. Workspace crates are pruned before the save, and the entry is saved only when it was missing and both test steps passed.
 
+## UI scenarios (e2e)
+
+`cargo test -p petard-ui --test e2e` runs the desktop app's end-to-end scenarios (#980). `cargo test -p petard-ui` runs them too, after the unit tests, so the desktop workflow above runs them on every OS. They drive the real `PetardApp` headless with [egui_kittest](https://crates.io/crates/egui_kittest), a dev-dependency only. Each scenario does three things:
+
+- it finds widgets through the AccessKit tree, by label or role;
+- it clicks, scrolls and presses keys, and steps frames;
+- it checks the app's state and the visible text.
+
+The coverage inventory, with each surface and action mapped to its scenario, is [docs/e2e-coverage.md](e2e-coverage.md).
+
+**Layout.**
+
+- `crates/ui/tests/e2e/main.rs` lists the scenarios. Each scenario is one file, `sNN_<name>.rs`.
+- `crates/ui/tests/e2e/support/` holds the shared harness: window sizes, frame stepping, AccessKit lookups, wheel and key input, the overlap check and snapshots. It also holds the fake host (`fake_host.rs`) and its fixed responses (`fixtures.rs`).
+- The app side of the seam is `crates/ui/src/e2e_support.rs`. It builds the app with in-memory settings: recents are not loaded or saved, the OS key store is not used, and the surface URL is the fake host's. It also has read-only accessors for state that AccessKit does not carry.
+
+**Fake host.** Each scenario starts a fake petard-control on an ephemeral `127.0.0.1` port, inside the test process.
+
+- It answers `GET` routes from a fixed table, with no clocks and no randomness.
+- It completes the `/ws` WebSocket handshake and then sends nothing.
+- Any other request gets `404 {}`. The fake host records every request.
+- The app reaches it through its Connection settings, the same seam a person uses. A scenario never reaches a real stack on `127.0.0.1:7410`.
+
+Scenarios run one at a time, because the endpoint switch is process-wide.
+
+**Window sizes.** Every scenario runs at 1024×640, 1440×900, and 2560×1440 at scale 2.0 (1280×720 points). Each size is its own `#[test]`.
+
+**Snapshots.**
+
+- Snapshots are rendered with kittest's wgpu renderer. They are stored as `crates/ui/tests/snapshots/<name>-<size>-<os>.png`, one set per OS, because software rasterizers differ.
+- A snapshot passes when at most 0.05% of its pixels differ. dify's per-pixel threshold already ignores anti-aliasing noise.
+- When there is no wgpu adapter, or no image for this OS yet, the step prints `[e2e] SNAPSHOT SKIPPED <name>: <reason>` and the rest of the scenario still runs. The test log's first e2e line names the adapter: `[e2e] wgpu adapter: …` or `[e2e] wgpu: no adapter (…)`. `PETARD_E2E_NO_WGPU=1` turns the renderer off.
+- **Windows:** WARP, "Microsoft Basic Render Driver" (DX12, CPU), is built into Windows. Snapshots are checked in for it.
+- **Linux sandbox image and the test VM:** no Vulkan ICD and no Mesa (lavapipe or llvmpipe) are installed, so snapshot steps are skipped there.
+
+**Updating snapshots.** Run `UPDATE_SNAPSHOTS=1 cargo test -p petard-ui --test e2e` on the OS whose images changed, look at every changed PNG, and commit the images with the change that caused them.
+
+- kittest leaves `<name>.new.png` (the last render) and, on a mismatch, `<name>.diff.png` next to each image. Both are git-ignored.
+- On a mismatch the failure message names the diff image. Open it before you update anything.
+
+**Adding a scenario.**
+
+1. Add `crates/ui/tests/e2e/sNN_<what>.rs` and list it in `main.rs`.
+2. Start a `FakeHost`, add the routes the scenario needs (put shared bodies in `fixtures.rs`), and build the app with `support::app_at(size, &host.url())`. Wait with `support::step_until`, never with a fixed sleep.
+3. Act through AccessKit (`get_by_label(..).click()`, `support::bounds_of`, `support::button_bounds`) or through input (`support::wheel`, `support::key_at`, `press_key_modifiers`). Use the `E2eApp` accessors only to check state, never to act.
+4. Write one `#[test]` per window size. Take `support::serial()` first.
+5. Add the scenario's rows to docs/e2e-coverage.md.
+
+**A scenario that finds a bug.** If the bug is not fixed in the same PR, mark the failing test `#[ignore = "bug: <what is wrong>"]` and set the row in docs/e2e-coverage.md to `bug`. The fix PR removes the `ignore`. `cargo test -p petard-ui --test e2e -- --ignored` runs only the bug tests.
+
+**Limits.**
+
+- kittest 0.31 does not call `eframe::App::raw_input_hook`, where the app takes Ctrl+Tab for page cycling. A scenario cannot test that shortcut yet.
+- Many of the app's own widgets are painted without AccessKit names. A scenario can find those only by position. The coverage doc lists them as `bug` rows where it matters.
+
 ## Release archives
 
 When a `v*` tag is pushed and the test matrix passes, the `release-create` job checks the tag the way `release-image.yml` does: `vX.Y.Z` or `vX.Y.Z-suffix`, with at most 64 characters after the `v`. Any other tag fails that job, and nothing is published. It then creates the GitHub Release for the tag, once, if it is missing. A tag with a suffix (`v1.2.0-rc.1`) makes a pre-release.

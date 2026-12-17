@@ -1,0 +1,4 @@
+# kittest writes these next to each snapshot; only the plain .png is checked in.
+*.new.png
+*.diff.png
+*.old.png
