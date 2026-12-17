@@ -46,10 +46,22 @@ pub fn check_read_token(raw: &str) -> Result<TransientToken, String> {
              {HOW_TO_CREATE}"
         ));
     }
-    if trimmed.len() > 512 || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    // `github_pat_` and then letters, digits and `_` only, at least one (#1000 review).
+    let rest = &trimmed[READ_TOKEN_PREFIX.len()..];
+    if trimmed.len() > 512
+        || rest.is_empty()
+        || !rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
         return Err("The token has spaces or characters a GitHub token cannot have.".into());
     }
     Ok(TransientToken::new(trimmed.to_string()))
+}
+
+/// A classic, OAuth, user-to-server, installation or refresh token: one that can write.
+/// Refused in any clone URL, whatever its host (#1000 review).
+pub fn is_write_capable_token(token: &str) -> bool {
+    let token = token.trim();
+    REFUSED_PREFIXES.iter().any(|p| token.starts_with(p))
 }
 
 /// True for a token petard-host may receive for github.com: fine-grained only.
@@ -354,6 +366,18 @@ mod tests {
 
     fn fine_grained() -> String {
         format!("{READ_TOKEN_PREFIX}{}", "11AAAAAAA0fixture0only")
+    }
+
+    /// #1000 review: `github_pat_` with nothing after it, or with a character a GitHub
+    /// token cannot have, is refused.
+    #[test]
+    fn a_malformed_fine_grained_token_is_refused() {
+        for rest in ["", "a-b", "a.b", "a/b", "a:b", "a%20b", "\u{e4}"] {
+            let token = format!("{READ_TOKEN_PREFIX}{rest}");
+            assert!(check_read_token(&token).is_err(), "{token:?}");
+            assert!(!is_read_token(&token), "{token:?}");
+        }
+        assert!(check_read_token(&format!("{READ_TOKEN_PREFIX}11A_b9")).is_ok());
     }
 
     #[test]

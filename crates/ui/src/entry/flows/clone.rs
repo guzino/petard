@@ -85,9 +85,9 @@ fn split_url(raw: &str) -> Result<(&str, &str, &str), String> {
     Ok((userinfo, host, path))
 }
 
-/// Whether `host` is GitHub in any spelling git still reaches it by: any case, a trailing
-/// dot, a port, `www.` or another subdomain of `github.com`. Matches petard-host's rule, so
-/// the read-token check covers every spelling (#1000 review).
+/// Whether `host` is GitHub's git host (`github.com` or `www.github.com`) in any spelling
+/// git still reaches it by: any case, a trailing dot, a port. Matches petard-host's rule,
+/// so the read-token check covers every spelling (#1000 review).
 pub fn is_github_host(host: &str) -> bool {
     let mut h = host.trim().to_ascii_lowercase();
     if h.starts_with('[') {
@@ -99,7 +99,7 @@ pub fn is_github_host(host: &str) -> bool {
         }
     }
     let h = h.trim_end_matches('.');
-    h == "github.com" || h.ends_with(".github.com")
+    h == "github.com" || h == "www.github.com"
 }
 
 /// Checks a clone URL the way the sandbox does, so most mistakes show before the request.
@@ -351,6 +351,21 @@ impl CloneFlow {
             return None;
         }
         let checked = parse_clone_url(&self.url).and_then(|url| {
+            // A token that can write is refused whatever the host (#1000 review): a
+            // percent-encoded or raw-IP spelling can still reach GitHub.
+            if self
+                .auth
+                .as_ref()
+                .is_some_and(|a| crate::github_session::is_write_capable_token(a.token.as_str()))
+            {
+                self.auth = None;
+                return Err(format!(
+                    "The token in the URL was removed: it is a classic, OAuth or app GitHub \
+                     token, which can write. Petard takes only a fine-grained read token ({}...). {}",
+                    crate::github_session::READ_TOKEN_PREFIX,
+                    crate::github_session::HOW_TO_CREATE
+                ));
+            }
             if url.github {
                 if let Some(auth) = &self.auth {
                     if !crate::github_session::is_read_token(auth.token.as_str()) {
@@ -658,6 +673,34 @@ mod tests {
         ] {
             assert!(!parse_clone_url(raw).unwrap().github, "{raw}");
         }
+    }
+
+    /// #1000 review: a token that can write is refused whatever the host, since a
+    /// raw-IP or other spelling can still reach GitHub; `*.github.com` other than `www`
+    /// is not GitHub's git host, so the stored read token is not its rule.
+    #[test]
+    fn a_token_that_can_write_is_refused_for_every_host() {
+        for host in [
+            "gitlab.com",
+            "140.82.112.3",
+            "gist.github.com",
+            "codeberg.org",
+        ] {
+            for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+                let token = format!("{prefix}{}", "x".repeat(20));
+                let mut f = CloneFlow::new();
+                f.set_url(&format!("https://{token}@{host}/o/r"));
+                assert!(f.submit().is_none(), "{host} {prefix}");
+                assert!(f.take_auth().is_none(), "{host} {prefix}: token kept");
+            }
+        }
+        for host in ["gist.github.com", "api.github.com", "codeload.github.com"] {
+            assert!(!is_github_host(host), "{host}");
+        }
+        let theirs = format!("glpat-{}", "x".repeat(20));
+        let mut f = CloneFlow::new();
+        f.set_url(&format!("https://{theirs}@gitlab.com/o/r"));
+        assert!(f.submit().is_some());
     }
 
     #[test]

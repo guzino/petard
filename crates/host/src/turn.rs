@@ -5433,10 +5433,12 @@ pub fn exec_test_args_summary(args: &Value) -> String {
     parts.join(", ")
 }
 
-/// The GitHub read token for one direct git read of a GitHub repository (#979): `fetch`,
+/// The GitHub read token for one direct git read in a GitHub project (#979): `fetch`,
 /// `pull`, `clone`, `ls-remote` or `submodule`. It is the person's fine-grained read-only
 /// token or nothing; no other token, and no write scope, exists. A push never gets one:
-/// see [`terminal_git_credential`].
+/// see [`terminal_git_credential`]. Which host gets it is not decided here, from the
+/// project: git offers it to `https://github.com` and `https://www.github.com` only,
+/// whatever URL the command reaches (`crate::terminal`, #1014).
 fn terminal_git_auth(
     store: &crate::github_auth::ReadTokenStore,
     source: Option<&str>,
@@ -7141,6 +7143,209 @@ mod git_credential_tests {
             "{out}"
         );
         assert!(!out.to_string().contains("push_979"), "{out}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// #1014 / #1000 review (tester aebb's probe): the read token is offered by git to
+/// `https://github.com` only. A terminal git read of any other URL, in a project cloned from
+/// GitHub, reaches a server that answers 401 Basic and never gets an Authorization header:
+/// typed URLs, a remote URL from `-c`, `pull`, `clone`, an `insteadOf` rewrite of a GitHub
+/// URL (in the repository config or on the command line), a redirect, a submodule URL and
+/// `sh -c`.
+#[cfg(all(test, unix))]
+mod terminal_token_scope_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::{Arc as SArc, Mutex as SMutex};
+
+    /// One request: its first line and the Authorization header, if any.
+    type Seen = SArc<SMutex<Vec<(String, Option<String>)>>>;
+
+    /// A local HTTP server that answers every request with `reply` and records it.
+    fn server(reply: String) -> (u16, Seen) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Seen = SArc::default();
+        let log = SArc::clone(&seen);
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut c) = conn else { continue };
+                let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf).to_string();
+                let first = text.lines().next().unwrap_or("").to_string();
+                let auth = text
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .map(str::to_string);
+                log.lock().unwrap().push((first, auth));
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+        (port, seen)
+    }
+
+    fn unauthorized() -> (u16, Seen) {
+        server(
+            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+                .into(),
+        )
+    }
+
+    fn git(root: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn the_read_token_reaches_no_host_but_github() {
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("petard-1014-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("work");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        let (port, seen) = unauthorized();
+        // Nothing here reaches a host outside the machine: origin is the local server, and
+        // the GitHub remote is fetched only once the repository rewrites it there.
+        let origin = format!("http://127.0.0.1:{port}/origin");
+        git(&root, &["remote", "add", "origin", &origin]);
+        git(
+            &root,
+            &["remote", "add", "gh", "https://github.com/guzino/petard"],
+        );
+        // A redirect, as a GitHub-looking URL rewritten to it would meet.
+        let (redirect, redirected) = server(format!(
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: http://127.0.0.1:{port}/moved/info/refs?service=git-upload-pack\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        ));
+        // A submodule whose URL is the server.
+        std::fs::write(
+            root.join(".gitmodules"),
+            format!("[submodule \"sub\"]\n\tpath = sub\n\turl = http://127.0.0.1:{port}/sub\n"),
+        )
+        .unwrap();
+        git(&root, &["add", ".gitmodules"]);
+        git(
+            &root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{},sub", "1".repeat(40)),
+            ],
+        );
+        git(
+            &root,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "sub",
+            ],
+        );
+        let token = format!("github_pat_{}{}", "11SCOPE0", "a".repeat(60));
+        let state = crate::tests::test_state("http://127.0.0.1:1");
+        {
+            let mut st = state.lock().await;
+            let mut project = crate::tests::project("p1014", &root);
+            project.source = Some("https://github.com/guzino/petard".into());
+            st.project = Some(project);
+            st.github_read_token.set(&token, "guzino");
+        }
+        let url = format!("http://127.0.0.1:{port}/o/r");
+        let to_redirect = format!("http://127.0.0.1:{redirect}/");
+        let commands = [
+            format!("git ls-remote {url}"),
+            format!("git fetch {url}"),
+            format!("git clone {url} cl"),
+            format!("git pull {url} main"),
+            format!("git submodule update --init"),
+            "git fetch origin".to_string(),
+            format!("git -c url.{url}/.insteadOf=https://github.com/ ls-remote https://github.com/o/r"),
+            format!("git -c url.{to_redirect}.insteadOf=https://github.com/ ls-remote https://github.com/o/r"),
+            format!("git ls-remote {to_redirect}o/r"),
+            format!("sh -c 'git ls-remote {url}'"),
+            // The repository's own rewrite of every GitHub URL.
+            format!("git config url.{url}/.insteadOf https://github.com/"),
+            "git fetch gh".to_string(),
+            "git ls-remote https://github.com/guzino/petard".to_string(),
+        ];
+        let mut report = Vec::new();
+        for command in &commands {
+            let before = seen.lock().unwrap().len();
+            let out = run_host_local_tool(
+                &state,
+                "terminal",
+                &json!({ "command": command, "timeout_secs": 30 }),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let reached = seen.lock().unwrap()[before..].to_vec();
+            assert!(!out.to_string().contains(&token), "{command}: {out}");
+            report.push(format!(
+                "{command}: {} request(s), {reached:?}",
+                reached.len()
+            ));
+            if !command.starts_with("git config") {
+                assert!(
+                    !reached.is_empty(),
+                    "{command} did not reach the server: {out}"
+                );
+            }
+            assert!(
+                reached.iter().all(|(_, auth)| auth.is_none()),
+                "{command}: an Authorization header reached a host that is not GitHub: \
+                 {reached:?}\n{}",
+                report.join("\n")
+            );
+        }
+        let all = seen.lock().unwrap().clone();
+        let carried: Vec<_> = all.iter().filter(|(_, auth)| auth.is_some()).collect();
+        assert!(
+            carried.is_empty(),
+            "an Authorization header reached a host that is not GitHub: {carried:?}\n{}",
+            report.join("\n")
+        );
+        assert!(
+            !redirected.lock().unwrap().is_empty(),
+            "the redirect was not exercised"
+        );
+        assert!(
+            redirected
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, auth)| auth.is_none()),
+            "the redirect server got an Authorization header"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

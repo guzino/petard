@@ -6,13 +6,18 @@
 //! The command string is passed to the platform shell with no allowlist. The tool can be
 //! left unassigned in Facts; this module does not add a mutation gate.
 //!
-//! A single PATH `git fetch`, `pull`, `clone`, `ls-remote`, or `submodule` invocation of a
-//! GitHub repository is exec'd directly with a fresh ephemeral askpass that hands it the
-//! person's read-only GitHub token (#979). A path to another git, `--exec-path`, a shell
-//! line that only mentions those words, or a chained command does not receive it. A
-//! direct `git push` is refused before it runs (petard-host's `terminal` dispatch): Petard
-//! holds no write credential. The process clears fsmonitor
-//! and the hooks path, and ends with an empty credential helper. Every child gets
+//! A single PATH `git fetch`, `pull`, `clone`, `ls-remote`, or `submodule` invocation in a
+//! GitHub project is exec'd directly with a one-command credential helper that git asks
+//! only for `https://github.com` and `https://www.github.com` (#979, #1014): the person's
+//! read-only GitHub token goes to GitHub and nowhere else, whatever URL, remote name,
+//! `insteadOf` rewrite, submodule URL or redirect the command reaches. The helper checks the
+//! host git passes it again and refuses while a TLS or proxy setting is in effect (see
+//! [`crate::mount::ScopedCredential`]). There is no askpass, and the token is in no
+//! environment variable or argument. A path to another git, `--exec-path`, a shell line
+//! that only mentions those words, or a chained command (`sh -c`, `;`, `&&`) does not get
+//! the helper. A direct `git push` is refused before it runs (petard-host's `terminal`
+//! dispatch): Petard holds no write credential. The process clears fsmonitor and the hooks
+//! path, and resets the credential helper list after every other `-c`. Every child gets
 //! only the environment [`crate::sandbox_env`] allows (toolchain variables, no secret,
 //! no Petard configuration: #772), and tool output is scrubbed.
 
@@ -93,11 +98,26 @@ async fn run_tool_with_env(
     let cwd = resolve_cwd(project_root, args.get("cwd").and_then(Value::as_str))?;
     let limit = timeout_from(args)?;
     let network = git_network_invocation(command);
+    // Scoped to GitHub at the git level (#1014): git offers it to no other host.
+    let credential = match (network.as_ref(), auth) {
+        (Some(_), Some(auth)) => Some(
+            crate::mount::ScopedCredential::start(auth, "https", &GITHUB_CREDENTIAL_HOSTS)
+                .inspect_err(|_| tracing::warn!("git credential helper was not created"))?,
+        ),
+        _ => None,
+    };
 
     let mut cmd = match network.as_ref() {
         Some(git) => {
-            let mut cmd = Command::new(&git.argv[0]);
-            cmd.args(&git.argv[1..]);
+            let mut argv = git.argv.clone();
+            if let Some(credential) = &credential {
+                // After the lockdown, so after every `-c` the command gave.
+                argv.splice(git.config_end..git.config_end, credential.config_args());
+            }
+            let mut cmd = Command::new(&argv[0]);
+            cmd.args(&argv[1..])
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GCM_INTERACTIVE", "Never");
             cmd
         }
         None => shell(command),
@@ -155,23 +175,8 @@ async fn run_tool_with_env(
     } else {
         crate::toolchain::pin_cargo_target_dir(&mut cmd, project_root);
     }
-    let ask = if network.is_some() {
-        match auth {
-            Some(auth) => match crate::mount::GitAskPass::start(auth) {
-                Ok(ask) => {
-                    ask.apply(&mut cmd, &auth.username);
-                    Some(ask)
-                }
-                Err(err) => {
-                    tracing::warn!("git askpass script was not created");
-                    return Err(err);
-                }
-            },
-            None => None,
-        }
-    } else {
-        None
-    };
+    // The environment set above is the sandbox's: no GIT_ASKPASS, GIT_CONFIG_* or token.
+    let ask = credential;
     if let Some(dir) = crate::toolchain::tool_tmpdir(project_root) {
         if std::fs::create_dir_all(&dir).is_ok() {
             cmd.env("TMPDIR", &dir);
@@ -430,7 +435,13 @@ pub(crate) fn kill_process_group(_group: Option<u32>) {}
 pub(crate) struct GitNetwork {
     pub argv: Vec<String>,
     pub subcommand: String,
+    /// Where `argv`'s global options end (after the lockdown `-c`s, before the
+    /// subcommand): a credential helper goes here, after every other `-c`.
+    pub config_end: usize,
 }
+
+/// The hosts the read token is offered to: GitHub's own git host only (#1014).
+pub(crate) const GITHUB_CREDENTIAL_HOSTS: [&str; 2] = ["github.com", "www.github.com"];
 
 /// `Some` only when `command` is a single PATH `git` of fetch, pull, push,
 /// clone, ls-remote, or submodule. A different program path, `--exec-path`,
@@ -495,8 +506,13 @@ pub(crate) fn git_network_invocation(command: &str) -> Option<GitNetwork> {
     let at = subcommand_at?;
     let mut locked = Vec::new();
     push_lockdown(&mut locked);
+    let config_end = at + locked.len();
     argv.splice(at..at, locked);
-    Some(GitNetwork { argv, subcommand })
+    Some(GitNetwork {
+        argv,
+        subcommand,
+        config_end,
+    })
 }
 
 fn is_path_git(program: &str) -> bool {
@@ -1743,9 +1759,9 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(fetched["exit_code"], 0, "fake git should exit 0");
-        assert_pass(&log_text(&log_path), secret, true);
+        assert_pass(&log_text(&log_path), secret, false);
         assert_github_env_absent(&log_text(&log_path));
-        assert_askpass_attached(&log_text(&log_path));
+        assert_helper_scoped(&log_text(&log_path), secret);
         assert_no_helper(&log_text(&log_path));
         assert_result_clean(&fetched, secret, sentinel);
 
@@ -1759,9 +1775,9 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(stored["exit_code"], 0, "fake git should exit 0");
-        assert_pass(&log_text(&log_path), secret, true);
+        assert_pass(&log_text(&log_path), secret, false);
         assert_github_env_absent(&log_text(&log_path));
-        assert_askpass_attached(&log_text(&log_path));
+        assert_helper_scoped(&log_text(&log_path), secret);
         assert_no_helper(&log_text(&log_path));
         assert_result_clean(&stored, secret, sentinel);
 
@@ -1778,6 +1794,10 @@ mod tests {
             let log = log_text(&log_path);
             assert_marker_empty(&log, "GH");
             assert_marker_empty(&log, "ASK");
+            assert!(
+                !log.contains("credential.https://github.com.helper"),
+                "{log}"
+            );
             assert_result_clean(&out, secret, sentinel);
         }
 
@@ -1801,7 +1821,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(watched["exit_code"], 0, "fake git should exit 0");
-        assert_pass(&log_text(&log_path), secret, true);
+        assert_pass(&log_text(&log_path), secret, false);
+        assert_helper_scoped(&log_text(&log_path), secret);
         assert_no_helper(&log_text(&log_path));
         assert_result_clean(&watched, secret, sentinel);
 
@@ -1825,6 +1846,10 @@ mod tests {
             );
             assert_pass(&log, secret, false);
             assert_marker_empty(&log, "ASK");
+            assert!(
+                !log.contains("credential.https://github.com.helper"),
+                "{log}"
+            );
             assert_result_clean(&out, secret, sentinel);
         }
 
@@ -1897,7 +1922,11 @@ fn main() {
         let present = log.lines().any(|line| line == expected);
         assert_eq!(
             present, expect_present,
-            "askpass attachment did not match the git invocation"
+            "token environment did not match the git invocation"
+        );
+        assert!(
+            !log.contains(secret),
+            "the token reached git's arguments or environment"
         );
     }
 
@@ -1908,11 +1937,30 @@ fn main() {
         );
     }
 
-    fn assert_askpass_attached(log: &str) {
-        let attached = log
+    /// The git process got no askpass, and a credential helper scoped to GitHub's hosts
+    /// after every other `-c` (#1014).
+    fn assert_helper_scoped(log: &str, secret: &str) {
+        assert_marker_empty(log, "ASK");
+        let line = log
             .lines()
-            .any(|line| line.starts_with("ASK=") && line.len() > "ASK=".len());
-        assert!(attached, "git child did not receive GIT_ASKPASS");
+            .find(|line| line.starts_with("ARGS="))
+            .unwrap_or("");
+        assert!(!line.contains(secret), "token on the command line");
+        let scoped = line
+            .find("credential.https://github.com.helper=!")
+            .expect(line);
+        assert!(
+            line.contains("credential.https://www.github.com.helper=!"),
+            "{line}"
+        );
+        let reset = line.rfind("credential.helper= ").expect(line);
+        assert!(reset < scoped, "the helper must follow the reset: {line}");
+        for other in ["include.path", "helper=store", "fsm.sh"] {
+            assert!(
+                !line[reset..].contains(other),
+                "{other} after the reset: {line}"
+            );
+        }
     }
 
     fn assert_marker_empty(log: &str, key: &str) {

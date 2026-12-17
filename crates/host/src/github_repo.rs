@@ -45,7 +45,9 @@ pub fn is_github_host(host: &str) -> bool {
         }
     }
     let h = h.trim_end_matches('.');
-    h == "github.com" || h.ends_with(".github.com")
+    // GitHub's git host only: the stored read token goes to no other `*.github.com`
+    // (#1000 review).
+    h == "github.com" || h == "www.github.com"
 }
 
 /// The host of a clone URL or remote: `scheme://[user@]host[:port]/...`, or the scp form
@@ -107,11 +109,14 @@ mod tests {
             "github.com.",
             "github.com.:443",
             "x-access-token:t@GitHub.com",
-            "gist.github.com",
+            "WWW.GitHub.com.:443",
         ] {
             assert!(super::is_github_host(host), "{host}");
         }
         for host in [
+            "gist.github.com",
+            "api.github.com",
+            "codeload.github.com",
             "gitlab.com",
             "github.com.evil.example",
             "notgithub.com",
