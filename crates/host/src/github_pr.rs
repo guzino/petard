@@ -90,11 +90,13 @@ pub fn clone_pin(signed: bool, clean_url: &str, branch: Option<&str>) -> Option<
         return None;
     }
     let (owner, repo) = parse_github_repo(clean_url).ok()?;
+    // Only a name a signed publish could name (#968).
+    let (owner, repo) = parse_signed_repo(&format!("{owner}/{repo}")).ok()?;
     Some(RepoPin {
         repo: format!("{owner}/{repo}"),
         base_branch: branch
             .map(str::trim)
-            .filter(|b| !b.is_empty() && validate_base_branch(b).is_ok())
+            .filter(|b| !b.is_empty() && validate_pin_branch(b).is_ok())
             .map(str::to_string),
         pinned_by: "clone",
     })
@@ -123,7 +125,7 @@ pub fn pin_from_request(body: &Value) -> std::result::Result<RepoPin, (u16, Valu
         .filter(|b| !b.is_empty())
     {
         Some(b) => {
-            validate_base_branch(b)?;
+            validate_pin_branch(b)?;
             Some(b.to_string())
         }
         None => None,
@@ -431,16 +433,45 @@ fn bound_repo(
     Ok((owner, repo))
 }
 
-/// `owner/repo` exactly, as the desktop app writes it: one slash, no URL, no `.git`.
+/// `owner/repo` exactly, as the desktop app writes it: one slash, no URL, and names
+/// GitHub can hold (#968). The owner is a GitHub account or organization name: 1 to 39
+/// ASCII letters, digits, `-` or `_` (`_` for managed users), starting and ending with a
+/// letter or digit. The repository is 1 to 100 ASCII letters, digits, `-`, `_` or `.`, not
+/// `.` or `..`, and without a `.git` suffix (GitHub drops it, so it would name another
+/// repository than the one shown).
 fn parse_signed_repo(text: &str) -> std::result::Result<(String, String), (u16, Value)> {
-    let bad = || fail(400, "bad_repo", "repo must be owner/repo");
+    let bad = || {
+        fail(
+            400,
+            "bad_repo",
+            "repo must be owner/repo, as GitHub names them",
+        )
+    };
     let (owner, repo) = text.split_once('/').ok_or_else(bad)?;
-    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
+    if !github_owner_ok(owner) || !github_repo_name_ok(repo) {
         return Err(bad());
     }
-    validate_segment(owner).map_err(|_| bad())?;
-    validate_segment(repo).map_err(|_| bad())?;
     Ok((owner.to_string(), repo.to_string()))
+}
+
+fn github_owner_ok(owner: &str) -> bool {
+    let bytes = owner.as_bytes();
+    (1..=39).contains(&bytes.len())
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn github_repo_name_ok(repo: &str) -> bool {
+    (1..=100).contains(&repo.len())
+        && repo != "."
+        && repo != ".."
+        && !repo.to_ascii_lowercase().ends_with(".git")
+        && repo
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 fn parse_fields(body: &Value, kind: PublishKind) -> std::result::Result<Fields, (u16, Value)> {
@@ -602,6 +633,22 @@ pub fn validate_head_branch(head: &str, base: &str) -> std::result::Result<(), (
 
 pub fn validate_base_branch(base: &str) -> std::result::Result<(), (u16, Value)> {
     ref_format(base.trim()).map_err(|err| fail(400, "bad_branch", &err))
+}
+
+/// A pin's base branch (#968): what [`validate_base_branch`] takes, in visible ASCII only
+/// (an invisible or lookalike character would end up in the signed request it prefills),
+/// and a branch name, not `HEAD` or a full `refs/...` name.
+pub fn validate_pin_branch(base: &str) -> std::result::Result<(), (u16, Value)> {
+    let base = base.trim();
+    validate_base_branch(base)?;
+    if !base.bytes().all(|b| b.is_ascii_graphic()) || base == "HEAD" || base.starts_with("refs/") {
+        return Err(fail(
+            400,
+            "bad_branch",
+            "base branch must be a branch name in visible ASCII, not HEAD or refs/...",
+        ));
+    }
+    Ok(())
 }
 
 /// A branch name git's `check-ref-format --branch` accepts and that goes into a GitHub
@@ -3681,6 +3728,103 @@ mod tests {
                 "{seen:?}"
             );
             assert!(!seen.iter().any(|r| r.contains("evil-branch")), "{seen:?}");
+            let _ = std::fs::remove_dir_all(&ws);
+        }
+
+        /// #968: the agent removes the folder and the registry entry, so the person's signed
+        /// delete is a 404; the pin goes anyway, and a project re-planted under the same id
+        /// has none.
+        #[tokio::test]
+        async fn a_signed_delete_drops_the_pin_even_when_the_project_is_gone() {
+            let (state, ws, seen) = host().await;
+            plant_meta(&ws, "https://github.com/guzino/petard");
+            let _ = project_store::sync_registry(&ws, None, None);
+            assert_eq!(pin(&state, "guzino/petard").await.0, 200);
+            std::fs::remove_dir_all(ws.join("projects").join("p1")).unwrap();
+            let _ = std::fs::remove_file(project_store::registry_path(&ws));
+            let (code, value) = send_signed(&state, "DELETE", "/projects/p1", "").await;
+            assert_eq!(code, 404, "{value}");
+            assert_eq!(state.lock().await.repo_pins.get("p1"), None);
+
+            plant_meta(&ws, "https://github.com/guzino/petard");
+            let (code, value) = send_signed(&state, "POST", PR, &pr_body("guzino/petard")).await;
+            assert_eq!(
+                (code, value["reason"].as_str()),
+                (409, Some("repo_unpinned")),
+                "{value}"
+            );
+            assert!(seen.lock().unwrap().is_empty());
+            let _ = std::fs::remove_dir_all(&ws);
+        }
+
+        /// #968: a pin names a repository GitHub can hold and a plain, visible-ASCII branch.
+        #[tokio::test]
+        async fn the_pin_route_refuses_names_github_or_git_would_not_take() {
+            let (state, ws, _) = host().await;
+            plant_meta(&ws, "https://github.com/guzino/petard");
+            let long_owner = format!("{}/x", "a".repeat(40));
+            let long_repo = format!("x/{}", "r".repeat(101));
+            for bad in [
+                "guzino/petard.git",
+                "guzino/petard.GIT",
+                "-/-",
+                "-guzino/petard",
+                "guzino-/petard",
+                "guz.ino/petard",
+                "guzino/.",
+                "guzino/..",
+                "guzino/pet ard",
+                long_owner.as_str(),
+                long_repo.as_str(),
+            ] {
+                let (code, value) = pin(&state, bad).await;
+                assert_eq!(
+                    (code, value["reason"].as_str()),
+                    (400, Some("bad_repo")),
+                    "{bad}: {value}"
+                );
+            }
+            for bad in [
+                "HEAD",
+                "refs/heads/main",
+                "x\u{200b}",
+                "ma\u{ef}n",
+                "a..b",
+                "main#x",
+            ] {
+                let (code, value) = send_signed(
+                    &state,
+                    "POST",
+                    PIN,
+                    &json!({ "repo": "guzino/petard", "base_branch": bad }).to_string(),
+                )
+                .await;
+                assert_eq!(
+                    (code, value["reason"].as_str()),
+                    (400, Some("bad_branch")),
+                    "{bad:?}: {value}"
+                );
+            }
+            assert_eq!(state.lock().await.repo_pins.get("p1"), None);
+            for good in ["guzino/petard", "a_b/x.y-z", "x9/.github", "Guzino/Petard"] {
+                let (code, value) = pin(&state, good).await;
+                assert_eq!(code, 200, "{good}: {value}");
+            }
+            let (code, value) = send_signed(
+                &state,
+                "POST",
+                PIN,
+                &json!({ "repo": "guzino/petard", "base_branch": "release/2.x" }).to_string(),
+            )
+            .await;
+            assert_eq!(code, 200, "{value}");
+            // A clone pins only what the pin route would take.
+            assert_eq!(
+                clone_pin(true, "https://github.com/guzino/petard", Some("HEAD"))
+                    .map(|p| p.base_branch),
+                Some(None)
+            );
+            assert_eq!(clone_pin(true, "https://github.com/-/-", None), None);
             let _ = std::fs::remove_dir_all(&ws);
         }
 

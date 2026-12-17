@@ -4703,11 +4703,13 @@ async fn handle_project_delete(state: &Arc<Mutex<HostState>>, raw_id: &str) -> (
         }
         st.workspace.clone()
     };
-    match project_store::delete_project(&workspace, &id) {
-        Ok(true) => {
-            state.lock().await.repo_pins.remove(&id);
-            (200, json!({ "ok": true, "deleted_project_id": id }))
-        }
+    let deleted = project_store::delete_project(&workspace, &id);
+    // The person asked for the project to go: its pin goes with it whatever the delete
+    // found (#968). The agent can remove the folder and registry entry first, making this
+    // a 404; a pin left behind would then follow a project re-planted under the same id.
+    state.lock().await.repo_pins.remove(&id);
+    match deleted {
+        Ok(true) => (200, json!({ "ok": true, "deleted_project_id": id })),
         Ok(false) => (
             404,
             json!({ "ok": false, "error": "not_found", "project_id": id }),
