@@ -532,6 +532,8 @@ impl DebugSession {
             }
             let pid = self.require_live_pid()?;
             if !self.group_ending() {
+                // Calls Petard's own SIGSTOPs ended with EINTR are made anew (#907).
+                self.own_stop_eintrs_as_restarts();
                 self.apply_all_breakpoints()
                     .map_err(|e| self.escalate_gone(e))?;
                 // A call the resume restarts onto a breakpoint site is entered first, so

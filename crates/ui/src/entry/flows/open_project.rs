@@ -890,12 +890,17 @@ mod tests {
         assert!(f.job.busy());
 
         let mut f = OpenProjectFlow::new(OpenTab::Sandbox);
-        f.choose_path(PathBuf::from("D:\\desk\\app"));
+        // A dropped folder, as this OS spells it.
+        #[cfg(windows)]
+        const APP: &str = "D:\\desk\\app";
+        #[cfg(not(windows))]
+        const APP: &str = "/desk/app";
+        f.choose_path(PathBuf::from(APP));
         assert_eq!(f.tab, OpenTab::Local, "a dropped folder switches tabs");
         f.set_class(
-            "D:\\desk\\app",
+            APP,
             LocalClass::Import {
-                path: PathBuf::from("D:\\desk\\app"),
+                path: PathBuf::from(APP),
                 files: 3,
                 raw_bytes: 10,
             },
@@ -905,7 +910,7 @@ mod tests {
             f.submit_local(),
             Some(ProjectSpec::Import {
                 name: "app".into(),
-                path: PathBuf::from("D:\\desk\\app"),
+                path: PathBuf::from(APP),
                 toolchain: "python3".into()
             })
         );

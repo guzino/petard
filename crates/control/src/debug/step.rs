@@ -150,6 +150,8 @@ impl DebugSession {
         if let Some(status) = held {
             return self.report_task_stop(tid, status);
         }
+        // A call Petard's own SIGSTOP ended with EINTR is restarted by this step (#907).
+        self.own_stop_eintr_as_restart(tid);
         // A call this step restarts onto a breakpoint site (a bounded step's, a
         // timeout's) is no hit (#901): entered from the original byte, or run under RF.
         if let Some(reason) = self.step_into_restarted_call_of(tid)? {
@@ -583,6 +585,9 @@ impl DebugSession {
             restore_siginfo(tid, sig, si);
             Some(sig)
         });
+        // A handler's frame must not carry RF set for a restart onto a hardware
+        // breakpoint (#901).
+        self.drop_restart_rf_for_handler(tid, deliver);
         self.ptrace_step(tid, deliver, how)?;
         self.step_loop(tid, how, None)
     }
@@ -709,8 +714,10 @@ impl DebugSession {
     /// runs and the call returns EINTR, as it would natively. True when it was set.
     ///
     /// A call made anew waits its whole timeout again (an `epoll_wait` of 1000 ms waits
-    /// 1000 ms more).
-    pub(super) fn eintr_as_restart(&self, tid: i32) -> bool {
+    /// 1000 ms more). So a call with a timeout is noted (`Task::petard_restart`, #907),
+    /// with when Petard first stopped the thread in it: the resume ends it as timed out
+    /// once that timeout has passed (`finish_petard_restart`).
+    pub(super) fn eintr_as_restart(&mut self, tid: i32) -> bool {
         let tp = Pid::from_raw(tid);
         let Ok(mut regs) = read_user_regs(tp) else {
             return false;
@@ -724,8 +731,175 @@ impl DebugSession {
         if !self.syscall_insn_at(insn) {
             return false;
         }
+        let timeout = self.call_timeout(tid, &regs);
         regs.rax = ERESTARTNOHAND as u64;
-        write_user_regs(tp, &regs).is_ok()
+        if write_user_regs(tp, &regs).is_err() {
+            return false;
+        }
+        let call = (
+            regs.rip,
+            regs.orig_rax,
+            regs.rsp,
+            [regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9],
+        );
+        let now = Instant::now();
+        if let Some(t) = self
+            .active_slot_mut()
+            .ok()
+            .and_then(|s| s.tasks.get_mut(tid))
+        {
+            t.petard_restart = timeout.map(|(timeout, timed_out)| {
+                // The same call when it was resumed into its restart less than its
+                // timeout ago: it cannot have timed out and been made again since.
+                let same = t.petard_restart.filter(|r| {
+                    r.call == call && r.resumed.is_some_and(|at| now.duration_since(at) < timeout)
+                });
+                threads::PetardRestart {
+                    call,
+                    timeout,
+                    timed_out,
+                    first_stop: same.map_or(now, |r| r.first_stop),
+                    resumed: None,
+                }
+            });
+        }
+        true
+    }
+
+    /// The timeout of the call thread `tid` (registers `regs`) is blocked in, and what it
+    /// returns when that passes, for a call the kernel starts its timeout again when it is
+    /// made anew (#907): `epoll_wait`, `epoll_pwait` (milliseconds), and on x86_64
+    /// `epoll_pwait2`, `rt_sigtimedwait`, `semtimedop` (a timespec). `None` for no
+    /// timeout (-1, NULL), an unreadable one, or any other call.
+    fn call_timeout(&self, tid: i32, regs: &libc::user_regs_struct) -> Option<(Duration, i64)> {
+        let shadow = self.breakpoint_shadow();
+        let call = interrupted_syscall_of(tid, regs, None, &shadow)?.call;
+        let ms = |v: u64| u64::try_from(v as i32).ok().map(Duration::from_millis);
+        let x86_64 = call.abi == syscalls::Abi::X86_64;
+        let eagain = -i64::from(libc::EAGAIN);
+        match call.name()? {
+            "epoll_wait" | "epoll_pwait" => Some((ms(call.args[3])?, 0)),
+            "epoll_pwait2" if x86_64 => Some((self.timespec_at(call.args[3])?, 0)),
+            "semtimedop" if x86_64 => Some((self.timespec_at(call.args[3])?, eagain)),
+            "rt_sigtimedwait" if x86_64 => Some((self.timespec_at(call.args[2])?, eagain)),
+            _ => None,
+        }
+    }
+
+    /// The 64-bit `struct timespec` at `addr` in the target, `None` for NULL, an
+    /// unreadable or an invalid one.
+    fn timespec_at(&self, addr: u64) -> Option<Duration> {
+        if addr == 0 {
+            return None;
+        }
+        let via = self.active_slot().ok()?.mem_task();
+        let mut ts = [0u8; 16];
+        read_proc_mem(via, addr, &mut ts).ok()?;
+        let secs = u64::try_from(i64::from_le_bytes(ts[..8].try_into().ok()?)).ok()?;
+        let nsec = u32::try_from(i64::from_le_bytes(ts[8..].try_into().ok()?)).ok()?;
+        (nsec < 1_000_000_000).then(|| Duration::new(secs, nsec))
+    }
+
+    /// Before thread `tid` is resumed (#907): a call Petard is restarting
+    /// (`Task::petard_restart`) whose own timeout has passed since Petard first stopped
+    /// the thread in it is ended as timed out instead (rax 0, or `-EAGAIN`; no restart),
+    /// a result the call could have had; otherwise the resume is noted. Repeated
+    /// timeouts then never keep such a call from returning.
+    fn finish_petard_restart(&mut self, tid: i32) {
+        let Some(r) = self
+            .active_slot()
+            .ok()
+            .and_then(|s| s.tasks.get(tid))
+            .filter(|t| t.stopped)
+            .and_then(|t| t.petard_restart)
+        else {
+            return;
+        };
+        let tp = Pid::from_raw(tid);
+        let Ok(mut regs) = read_user_regs(tp) else {
+            return;
+        };
+        let call = (
+            regs.rip,
+            regs.orig_rax,
+            regs.rsp,
+            [regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9],
+        );
+        if regs.rax as i64 != ERESTARTNOHAND || call != r.call {
+            return;
+        }
+        let now = Instant::now();
+        let done = now.duration_since(r.first_stop) >= r.timeout;
+        if done {
+            regs.rax = r.timed_out as u64;
+            if write_user_regs(tp, &regs).is_err() {
+                return;
+            }
+            tracing::debug!(
+                tid,
+                "call past its own timeout under Petard's stops: timed out"
+            );
+        }
+        if let Some(t) = self
+            .active_slot_mut()
+            .ok()
+            .and_then(|s| s.tasks.get_mut(tid))
+        {
+            t.petard_restart = (!done).then_some(threads::PetardRestart {
+                resumed: Some(now),
+                ..r
+            });
+        }
+    }
+
+    /// Before thread `tid` is resumed (#907): when it sits in the stop of Petard's own
+    /// SIGSTOP (a timed-out `continue`'s, or the all-stop's for another thread's stop)
+    /// with nothing of the program's to deliver, and that SIGSTOP ended its call with
+    /// `-EINTR` (`epoll_wait`, `epoll_pwait`, ...), the call gets `-ERESTARTNOHAND`
+    /// (`eintr_as_restart`): the resume makes it anew unless a handler of the program's
+    /// runs first. True when it was set.
+    pub(super) fn own_stop_eintr_as_restart(&mut self, tid: i32) -> bool {
+        let set = self.own_stop_eintr_set(tid);
+        self.finish_petard_restart(tid);
+        set
+    }
+
+    fn own_stop_eintr_set(&mut self, tid: i32) -> bool {
+        let Ok(slot) = self.active_slot() else {
+            return false;
+        };
+        let petard_pid = slot.tasks.petard_pid;
+        if !slot
+            .tasks
+            .get(tid)
+            .is_some_and(|t| t.stopped && t.holds_nothing_for_resume())
+        {
+            return false;
+        }
+        let own_stop = ptrace::getsiginfo(Pid::from_raw(tid))
+            .ok()
+            .map(SigInfo::from)
+            .is_some_and(|si| {
+                si.signo() == libc::SIGSTOP && !threads::is_foreign_sigstop(Some(si), petard_pid)
+            });
+        if !own_stop {
+            return false;
+        }
+        let set = self.eintr_as_restart(tid);
+        if set {
+            tracing::debug!(tid, "call ended with EINTR by Petard's SIGSTOP: restarts");
+        }
+        set
+    }
+
+    /// `own_stop_eintr_as_restart` for every thread of the active target, before a resume.
+    pub(super) fn own_stop_eintrs_as_restarts(&mut self) {
+        let Ok(slot) = self.active_slot() else {
+            return;
+        };
+        for tid in slot.tasks.tids() {
+            self.own_stop_eintr_as_restart(tid);
+        }
     }
 
     /// PTRACE_SINGLESTEP (PTRACE_SYSCALL for `StepHow::ToSyscallEntry`). A task killed

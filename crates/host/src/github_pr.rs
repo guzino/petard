@@ -1991,7 +1991,7 @@ mod tests {
             ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let installs = Arc::new(InstallationStore::new(dir.join("github_installation.json")));
+            let installs = Arc::new(InstallationStore::new());
             let record = crate::github_auth::connect_record(&json!({
                 "installation_id": 42,
                 "login": "guzino",
@@ -2804,7 +2804,7 @@ mod tests {
                 surface: base.clone(),
                 api_base: base,
                 session: Arc::new(DesktopSessionStore::new()),
-                installs: Arc::new(InstallationStore::new(dir.join("github_installation.json"))),
+                installs: Arc::new(InstallationStore::new()),
                 project_dir: dir.clone(),
                 kind: PublishKind::Commit,
                 human: trusted(),

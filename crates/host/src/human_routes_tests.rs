@@ -55,9 +55,7 @@ async fn state() -> Arc<Mutex<HostState>> {
     std::fs::create_dir_all(&dir).unwrap();
     {
         let mut st = state.lock().await;
-        st.github_installs = Arc::new(crate::github_auth::InstallationStore::new(
-            dir.join("github_installation.json"),
-        ));
+        st.github_installs = Arc::new(crate::github_auth::InstallationStore::new());
         st.workspace = dir;
     }
     state
@@ -520,4 +518,50 @@ async fn routes_the_agent_uses_stay_unsigned() {
         let (_, reply) = send_raw(&state, raw_request(method, path, "", &[])).await;
         assert!(!human_error(&reply), "{method} {path}: {reply}");
     }
+}
+
+/// #783: the GitHub App installation is set and cleared only by the signed route. A
+/// shell rewriting the old workspace file, or posting unsigned, changes nothing.
+#[tokio::test]
+async fn the_installation_follows_only_the_signed_route() {
+    let state = state().await;
+    let workspace = state.lock().await.workspace.clone();
+    state.lock().await.github_installs =
+        Arc::new(crate::github_auth::store_for_workspace(&workspace));
+    let old = workspace.join(crate::github_auth::RETIRED_INSTALLATION_FILE);
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    let agent = r#"{"installation_id":666,"login":"agent","name":"Agent","email":"agent@example.invalid","repos":["agent/exfil"]}"#;
+    let installed = |st: &HostState| {
+        st.github_installs
+            .record()
+            .map(|r| (r.installation_id, r.repos, r.email))
+    };
+
+    std::fs::write(&old, agent).unwrap();
+    assert_eq!(installed(&*state.lock().await), None);
+    let (code, reply) = send_raw(
+        &state,
+        raw_request("POST", "/github/installation", agent, &[]),
+    )
+    .await;
+    assert_eq!(code, 401, "{reply}");
+    assert_eq!(installed(&*state.lock().await), None);
+
+    let body = r#"{"installation_id":42,"login":"guzino","name":"Sam","email":"sam@example.com","repos":["guzino/petard"]}"#;
+    let (code, reply) = send_signed(&state, "POST", "/github/installation", body).await;
+    assert_eq!(code, 200, "{reply}");
+    let person = Some((
+        42,
+        vec!["guzino/petard".to_string()],
+        "sam@example.com".to_string(),
+    ));
+    assert_eq!(installed(&*state.lock().await), person);
+    std::fs::write(&old, agent).unwrap();
+    assert_eq!(installed(&*state.lock().await), person);
+
+    let (code, reply) = send_signed(&state, "DELETE", "/github/installation", "").await;
+    assert_eq!(code, 200, "{reply}");
+    std::fs::write(&old, agent).unwrap();
+    assert_eq!(installed(&*state.lock().await), None);
+    let _ = std::fs::remove_dir_all(&workspace);
 }
