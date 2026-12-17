@@ -458,7 +458,8 @@ fn github_owner_ok(owner: &str) -> bool {
     let bytes = owner.as_bytes();
     (1..=39).contains(&bytes.len())
         && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        // A trailing `-` is refused for new accounts, but older ones have it and can still
+        // own repositories (#970); a leading `-` never was allowed.
         && bytes
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
@@ -500,7 +501,9 @@ fn parse_fields(body: &Value, kind: PublishKind) -> std::result::Result<Fields, 
         .get("head_branch")
         .and_then(Value::as_str)
         .ok_or_else(|| fail(400, "bad_request", "head_branch is required"))?;
-    validate_base_branch(&base_branch)?;
+    // The same rules as a pin's base (#970): the publish goes to a branch name in visible
+    // ASCII, not `HEAD`, a full `refs/...` name or a lookalike of a real branch.
+    validate_pin_branch(&base_branch)?;
     validate_head_branch(head_branch, &base_branch)?;
     let (commit_message, title, pr_body, draft) = match kind {
         PublishKind::Commit => (
@@ -1621,7 +1624,14 @@ fn split_owner_repo(path: &str) -> Option<(String, String)> {
     let path = path.trim().trim_matches('/');
     let mut parts = path.split('/');
     let owner = parts.next()?.trim();
-    let repo = parts.next()?.trim().trim_end_matches(".git");
+    let repo = parts.next()?.trim();
+    // `.git`, `.GIT` and other spellings name the same clone (#970).
+    let repo = match repo.len().checked_sub(4) {
+        Some(cut) if repo.is_char_boundary(cut) && repo[cut..].eq_ignore_ascii_case(".git") => {
+            &repo[..cut]
+        }
+        _ => repo,
+    };
     if parts.next().is_some() || owner.is_empty() || repo.is_empty() {
         return None;
     }
@@ -3197,6 +3207,33 @@ mod tests {
         }
     }
 
+    /// #970: the publish base takes the pin's rules, so `HEAD`, a full `refs/...` name and
+    /// a base with a non-ASCII or invisible character are refused before anything is sent.
+    #[test]
+    fn the_publish_base_takes_the_pin_rules() {
+        for bad in [
+            "HEAD",
+            "refs/heads/main",
+            "main\u{200b}",
+            "feature/\u{fc}-1",
+            "ma\u{0456}n",
+        ] {
+            let body = json!({ "revision": 1, "worktree_hash": "5fbd6dc6aa6b", "base_branch": bad, "head_branch": "petard/rev-1", "commit_message": "Fix" });
+            let err = parse_fields(&body, PublishKind::Commit)
+                .err()
+                .unwrap_or_else(|| panic!("{bad:?}"));
+            assert_eq!(
+                (err.0, err.1["reason"].as_str()),
+                (400, Some("bad_branch")),
+                "{bad:?}"
+            );
+        }
+        for good in ["main", "release/2.x", "fix-123_a", "heads/main"] {
+            let body = json!({ "revision": 1, "worktree_hash": "5fbd6dc6aa6b", "base_branch": good, "head_branch": "petard/rev-1", "commit_message": "Fix" });
+            assert!(parse_fields(&body, PublishKind::Commit).is_ok(), "{good}");
+        }
+    }
+
     /// Tester probe 786d: the agent committed C' locally before the first proposal, so
     /// the approved revision's base is C', which carries changes never shown. Commit is
     /// refused unless GitHub says the base is `main`'s head (`identical`) or an ancestor
@@ -3757,6 +3794,57 @@ mod tests {
             let _ = std::fs::remove_dir_all(&ws);
         }
 
+        /// #970: a pin racing the person's delete never outlives the project. The pin is held
+        /// after its lookup found the project; the delete started then must wait for the pin
+        /// (both take the one lock), and drops it after.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_pin_racing_a_delete_never_outlives_the_project() {
+            let (state, ws, _) = host().await;
+            plant_meta(&ws, "https://github.com/guzino/petard");
+            let _ = project_store::sync_registry(&ws, None, None);
+            let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+            state.lock().await.pin_gate = Some(Arc::clone(&gate));
+            let body = json!({ "repo": "guzino/petard", "base_branch": "main" });
+            let s1 = Arc::clone(&state);
+            let pin = tokio::spawn(async move { crate::handle_github_pin(&s1, "p1", &body).await });
+            gate.0.notified().await;
+            let s2 = Arc::clone(&state);
+            let delete = tokio::spawn(async move { crate::handle_project_delete(&s2, "p1").await });
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert!(
+                !delete.is_finished(),
+                "the delete ran between the pin's lookup and the pin"
+            );
+            assert!(ws.join("projects").join("p1").exists());
+            gate.1.notify_one();
+            let pinned = pin.await.unwrap();
+            let deleted = delete.await.unwrap();
+            assert_eq!(pinned.0, 200, "{}", pinned.1);
+            assert_eq!(deleted.0, 200, "{}", deleted.1);
+            assert_eq!(state.lock().await.repo_pins.get("p1"), None);
+            let _ = std::fs::remove_dir_all(&ws);
+        }
+
+        /// #970: `DELETE /api/projects/:id`, the alias petard-control's proxy would also
+        /// reach, is the same signed delete: unsigned it is refused, signed it drops the pin.
+        #[tokio::test]
+        async fn the_api_alias_delete_is_signed_and_drops_the_pin() {
+            let (state, ws, _) = host().await;
+            plant_meta(&ws, "https://github.com/guzino/petard");
+            let _ = project_store::sync_registry(&ws, None, None);
+            assert_eq!(pin(&state, "guzino/petard").await.0, 200);
+            let (code, _) =
+                send_raw(&state, raw_request("DELETE", "/api/projects/p1", "", &[])).await;
+            assert_eq!(code, 401, "unsigned alias delete");
+            assert!(state.lock().await.repo_pins.get("p1").is_some());
+            let (code, value) = send_signed(&state, "DELETE", "/api/projects/p1", "").await;
+            assert_eq!(code, 200, "{value}");
+            assert_eq!(value["deleted_project_id"].as_str(), Some("p1"));
+            assert_eq!(state.lock().await.repo_pins.get("p1"), None);
+            assert!(!ws.join("projects").join("p1").exists());
+            let _ = std::fs::remove_dir_all(&ws);
+        }
+
         /// #968: a pin names a repository GitHub can hold and a plain, visible-ASCII branch.
         #[tokio::test]
         async fn the_pin_route_refuses_names_github_or_git_would_not_take() {
@@ -3769,7 +3857,7 @@ mod tests {
                 "guzino/petard.GIT",
                 "-/-",
                 "-guzino/petard",
-                "guzino-/petard",
+                "-x-/petard",
                 "guz.ino/petard",
                 "guzino/.",
                 "guzino/..",
@@ -3806,7 +3894,15 @@ mod tests {
                 );
             }
             assert_eq!(state.lock().await.repo_pins.get("p1"), None);
-            for good in ["guzino/petard", "a_b/x.y-z", "x9/.github", "Guzino/Petard"] {
+            // A legacy owner ending in `-` (#970) is taken; a leading `-` never is.
+            for good in [
+                "guzino/petard",
+                "a_b/x.y-z",
+                "x9/.github",
+                "Guzino/Petard",
+                "guzino-/petard",
+                "x-/y",
+            ] {
                 let (code, value) = pin(&state, good).await;
                 assert_eq!(code, 200, "{good}: {value}");
             }
@@ -3826,6 +3922,38 @@ mod tests {
             );
             assert_eq!(clone_pin(true, "https://github.com/-/-", None), None);
             let _ = std::fs::remove_dir_all(&ws);
+        }
+
+        /// #970: a clone URL's `.git` is dropped whatever its case, so `.GIT` pins the
+        /// repository rather than nothing; the pin route itself still wants the bare name.
+        #[test]
+        fn a_clone_url_ending_in_any_case_of_git_pins_the_repository() {
+            for url in [
+                "https://github.com/guzino/petard.GIT",
+                "https://github.com/guzino/petard.Git",
+                "https://github.com/guzino/petard.git",
+                "git@github.com:guzino/petard.GIT",
+                "ssh://git@github.com/guzino/petard.gIt/",
+            ] {
+                assert_eq!(
+                    clone_pin(true, url, None).map(|p| p.repo),
+                    Some("guzino/petard".to_string()),
+                    "{url}"
+                );
+            }
+            assert_eq!(
+                clone_pin(true, "https://github.com/guzino-/petard.GIT", None).map(|p| p.repo),
+                Some("guzino-/petard".to_string())
+            );
+            // Only one suffix goes: `x.git.GIT` leaves `x.git`, which no pin takes.
+            assert_eq!(
+                clone_pin(true, "https://github.com/guzino/petard.git.GIT", None),
+                None
+            );
+            assert_eq!(
+                clone_pin(true, "https://github.com/guzino/.GIT", None),
+                None
+            );
         }
 
         #[tokio::test]

@@ -497,6 +497,11 @@ struct HostState {
     github_installs: Arc<github_auth::InstallationStore>,
     /// Publish destinations a person pinned, by project id (#965). RAM only.
     repo_pins: Arc<github_pr::PinStore>,
+    /// Tests only: holds a pin request between its project lookup and the pin (#970), so a
+    /// test can run a delete in that gap. The first `Notify` says the lookup is done; the
+    /// pin goes on when the second is notified.
+    #[cfg(test)]
+    pin_gate: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
     /// User lookup and installation mint base. Production is `https://api.github.com`.
     github_api_base: String,
     /// Multi-agent Coordinator registry (active workers, single-debugger lease, single-writer lock).
@@ -684,6 +689,8 @@ impl HostState {
             github_session: Arc::new(github_auth::DesktopSessionStore::new()),
             github_installs: Arc::new(github_auth::InstallationStore::new()),
             repo_pins: Arc::new(github_pr::PinStore::default()),
+            #[cfg(test)]
+            pin_gate: None,
             github_api_base: "https://api.github.com".to_string(),
             multiagent: Arc::new(std::sync::Mutex::new(
                 multiagent::MultiAgentRegistry::default(),
@@ -3156,6 +3163,16 @@ fn github_install_route(path: &str) -> bool {
 /// - git: `POST /projects/:id/github/commit`, `/github/pr` and `/github/pin` (#965);
 /// - GitHub session and installation hand-off (any method but `GET`);
 /// - starting or stopping an external MCP server: `POST /facts/mcp/servers/{name}`.
+/// `DELETE /projects/:id`, or its `/api/projects/:id` alias (#970), as the pin and publish
+/// routes take both: the project id it names.
+fn route_project_delete<'a>(method: &str, path: &'a str) -> Option<&'a str> {
+    if method != "DELETE" {
+        return None;
+    }
+    path.strip_prefix("/projects/")
+        .or_else(|| path.strip_prefix("/api/projects/"))
+}
+
 fn human_route(method: &str, path: &str) -> bool {
     (method == "POST"
         && matches!(
@@ -3176,7 +3193,7 @@ fn human_route(method: &str, path: &str) -> bool {
                 // The person's answer to the agent's `ask_user` question.
                 | "/chat/answer"
         ))
-        || (method == "DELETE" && path.starts_with("/projects/"))
+        || route_project_delete(method, path).is_some()
         || github_pr::route_publish(method, path).is_some()
         || github_pr::route_pin(method, path).is_some()
         || (method != "GET" && (github_human_route(path).is_some() || github_install_route(path)))
@@ -4623,8 +4640,10 @@ async fn handle_github_pin(
         Ok(pin) => pin,
         Err(reply) => return reply,
     };
-    let workspace = state.lock().await.workspace.clone();
-    match project_store::find_project(&workspace, &id) {
+    // One lock from the lookup to the pin (#970): a signed delete takes the same lock to
+    // drop the pin, so it cannot fall between them and leave a pin for a project it removed.
+    let mut st = state.lock().await;
+    match project_store::find_project(&st.workspace, &id) {
         Ok(Some(_)) => {}
         Ok(None) => {
             return (
@@ -4646,7 +4665,11 @@ async fn handle_github_pin(
         base_branch = pin.base_branch.as_deref().unwrap_or(""),
         "publish destination pinned by the person"
     );
-    let mut st = state.lock().await;
+    #[cfg(test)]
+    if let Some(gate) = st.pin_gate.clone() {
+        gate.0.notify_one();
+        gate.1.notified().await;
+    }
     st.repo_pins.set(&id, pin.clone());
     if st.project.as_ref().is_some_and(|p| p.id == id) {
         st.bump_project_rev();
@@ -4875,8 +4898,8 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 .trim_end_matches("/cancel");
             handle_project_job_cancel(&state, id).await
         }
-        ("DELETE", p) if p.starts_with("/projects/") => {
-            let id = p.trim_start_matches("/projects/");
+        (method, p) if route_project_delete(method, p).is_some() => {
+            let id = route_project_delete(method, p).expect("route");
             handle_project_delete(&state, id).await
         }
         ("GET", "/chat/attachment") => handle_chat_attachment(&state, &query).await,
