@@ -566,6 +566,26 @@ impl ElfInfo {
             (Some(e), Some(n)) => Some(format!("{n}; debug info present but unreadable: {e}")),
             (None, n) => n,
         };
+        // A file stamped in the future (#913) settles by Petard's clock: say so.
+        let ahead = std::iter::once(self.path.as_str())
+            .chain(self.debug_file.as_deref())
+            .find_map(|p| stamp_ahead(p).map(|a| (p, a)));
+        let note = match (ahead, note) {
+            (Some((p, (which, d))), n) => {
+                let future = format!(
+                    "{p} has a {which} {}s ahead of this host's clock: type lookups take its \
+                     bytes as settled once its size, mtime and ctime have stayed the same \
+                     for {}s by Petard's clock, counted from the first lookup after every \
+                     stamp not in the future has settled (until then each lookup reads it \
+                     afresh, reusing a type index for up to {}s after it was built)",
+                    d.as_secs(),
+                    SETTLE_WHOLE_SECONDS.as_secs(),
+                    UNSETTLED_INDEX_TTL.as_secs()
+                );
+                Some(n.map_or(future.clone(), |n| format!("{n}; {future}")))
+            }
+            (None, n) => n,
+        };
         // dwz (#873): what it moved to the shared file is not loaded, so say so.
         let note = match (&dwz_alt, note) {
             (Some(alt), n) => {
@@ -1597,6 +1617,9 @@ fn with_identified_dwarf<T>(
         bail!("{e}");
     }
     let (data, unchanged) = read_unchanged(&mut handle, path, &meta, started)?;
+    // Bytes read whole from a file that has not settled yet (#913): their stamps name
+    // them for a while, so a lookup repeated meanwhile reuses their type index.
+    let same = unchanged || read_whole(&handle, &meta, data.len());
     let file = object::File::parse(&*data).context("parse ELF")?;
     if file.section_by_name(".debug_info").is_none() {
         let known = unchanged.then_some(&meta);
@@ -1615,18 +1638,42 @@ fn with_identified_dwarf<T>(
         if let Some(e) = DWARF_FAILURES.lock().unwrap().get(&key).cloned() {
             bail!("{e}");
         }
-        let id = (unchanged && debug.unchanged).then(|| {
-            DwarfFileId::new(
-                &debug.path,
-                &debug.meta,
-                debug_file.build_id().ok().flatten(),
-            )
+        let debug_id = DwarfFileId::new(
+            &debug.path,
+            &debug.meta,
+            debug_file.build_id().ok().flatten(),
+        );
+        let settled = unchanged && debug.unchanged;
+        let debug_same = debug.unchanged
+            || fs::File::open(&debug.path)
+                .is_ok_and(|h| read_whole(&h, &debug.meta, debug.data.len()));
+        let unsettled = (!settled && same && debug_same).then(|| Unsettled {
+            file: debug_id.clone(),
+            only_future: (unchanged || only_future_unsettled(&meta, started))
+                && (debug.unchanged || only_future_unsettled(&debug.meta, started)),
+            read_past_tick: read_past_tick(&meta, started) && read_past_tick(&debug.meta, started),
         });
+        let id = settled.then_some(debug_id);
         let shown = format!("{path} (debug file {})", debug.path);
-        return dwarf_lookup(&shown, key, &debug_file, id, find);
+        return dwarf_lookup(&shown, key, &debug_file, id, unsettled, find);
     }
-    let id = unchanged.then(|| DwarfFileId::new(path, &meta, file.build_id().ok().flatten()));
-    dwarf_lookup(path, key, &file, id, find)
+    let file_id = DwarfFileId::new(path, &meta, file.build_id().ok().flatten());
+    let unsettled = (!unchanged && same).then(|| Unsettled {
+        file: file_id.clone(),
+        only_future: only_future_unsettled(&meta, started),
+        read_past_tick: read_past_tick(&meta, started),
+    });
+    let id = unchanged.then_some(file_id);
+    dwarf_lookup(path, key, &file, id, unsettled, find)
+}
+
+/// Whether `handle` still has the stamps and size of `meta`, and `len` bytes were read
+/// from it: the bytes are the ones `meta` describes, unless a write kept every stamp.
+fn read_whole(handle: &fs::File, meta: &fs::Metadata, len: usize) -> bool {
+    handle.metadata().is_ok_and(|after| {
+        DwarfFileId::new("", &after, None) == DwarfFileId::new("", meta, None)
+            && after.len() == len as u64
+    })
 }
 
 /// The whole of `handle` (at `path`, whose metadata before the read is `meta`), and
@@ -1645,7 +1692,7 @@ fn read_unchanged(
     let unchanged = handle.metadata().ok().is_some_and(|after| {
         DwarfFileId::new(path, &after, None) == DwarfFileId::new(path, meta, None)
             && after.len() == data.len() as u64
-            && settled(meta, started)
+            && (settled(meta, started) || future_stamps_settled(meta, started))
     });
     Ok((data, unchanged))
 }
@@ -1657,6 +1704,7 @@ fn dwarf_lookup<T>(
     key: (String, Stamp),
     file: &object::File<'_>,
     id: Option<DwarfFileId>,
+    unsettled: Option<Unsettled>,
     find: impl FnOnce(&gimli::Dwarf<Reader<'_>>, Option<&DwarfFileId>) -> Result<Option<T>>,
 ) -> Result<Option<T>> {
     let sections = match open_dwarf(path, file) {
@@ -1669,6 +1717,7 @@ fn dwarf_lookup<T>(
     let dwarf = borrow_dwarf(&sections, file.is_little_endian());
     let found = {
         let _open = OpenDwarf::enter(&dwarf, id.as_ref(), dwz_alt_link(file));
+        OpenDwarf::set_unsettled(&dwarf, unsettled);
         find(&dwarf, id.as_ref())
     };
     if !matches!(found, Ok(Some(_))) {
@@ -1733,6 +1782,119 @@ fn settled(meta: &fs::Metadata, started: SystemTime) -> bool {
     ]
     .into_iter()
     .all(|(secs, nsec)| stamp_settled(secs, nsec, started))
+}
+
+/// A file stamped in the future (#913: clock skew, an extracted tarball) never settles by
+/// [`settled`]. Its stamps count as settled once its size, mtime and ctime have stayed
+/// the same for [`SETTLE_WHOLE_SECONDS`] by Petard's own clock, from the first read that
+/// saw them, while every stamp not in the future is settled. Each read calls this, so
+/// the first one only starts the wait.
+fn future_stamps_settled(meta: &fs::Metadata, started: SystemTime) -> bool {
+    if !only_future_unsettled(meta, started) {
+        return false;
+    }
+    let seen_now = FutureStamps {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        mtime: (meta.mtime(), meta.mtime_nsec()),
+        ctime: (meta.ctime(), meta.ctime_nsec()),
+    };
+    let now = std::time::Instant::now();
+    let mut seen = lock(&FUTURE_STAMPS);
+    if let Some(i) = seen
+        .iter()
+        .position(|(s, _)| (s.dev, s.ino) == (seen_now.dev, seen_now.ino))
+    {
+        if seen[i].0 == seen_now {
+            return now.duration_since(seen[i].1) >= SETTLE_WHOLE_SECONDS;
+        }
+        seen.remove(i);
+    }
+    while seen.len() >= MAX_FUTURE_STAMPS {
+        seen.remove(0);
+    }
+    seen.push((seen_now, now));
+    false
+}
+
+/// The identity of bytes read whole from a file that had not settled (#913).
+#[derive(Debug, Clone)]
+struct Unsettled {
+    file: DwarfFileId,
+    /// Only a stamp in the future kept the file from settling.
+    only_future: bool,
+    /// The read began at least a clock tick after every stamp not in the future, so no
+    /// write after it could have kept them ([`read_past_tick`]).
+    read_past_tick: bool,
+}
+
+/// Whether a read that began at `started` began a whole clock tick (10 ms; 2 s for a
+/// whole-second stamp) after each stamp of `meta` that is not in the future: a write
+/// after that read changes the stamps, so once they are seen settled with the same
+/// identity, those bytes are the settled ones.
+fn read_past_tick(meta: &fs::Metadata, started: SystemTime) -> bool {
+    [
+        (meta.mtime(), meta.mtime_nsec()),
+        (meta.ctime(), meta.ctime_nsec()),
+    ]
+    .into_iter()
+    .all(|(s, n)| {
+        let tick = if n == 0 {
+            SETTLE_WHOLE_SECONDS
+        } else {
+            std::time::Duration::from_millis(10)
+        };
+        stamp_time(s, n).is_some_and(|t| t > started || t + tick <= started)
+    })
+}
+
+/// Whether `meta` (read at `started`) is unsettled only because a stamp is in the future:
+/// every other stamp is settled.
+fn only_future_unsettled(meta: &fs::Metadata, started: SystemTime) -> bool {
+    let stamps = [
+        (meta.mtime(), meta.mtime_nsec()),
+        (meta.ctime(), meta.ctime_nsec()),
+    ];
+    stamps
+        .iter()
+        .any(|&(s, n)| stamp_time(s, n).is_some_and(|t| t > started))
+        && stamps.iter().all(|&(s, n)| {
+            stamp_settled(s, n, started) || stamp_time(s, n).is_some_and(|t| t > started)
+        })
+}
+
+/// The stamps of a file stamped in the future, first seen at the paired instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FutureStamps {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+static FUTURE_STAMPS: Mutex<Vec<(FutureStamps, std::time::Instant)>> = Mutex::new(Vec::new());
+/// Most files stamped in the future watched at once; the oldest goes first.
+const MAX_FUTURE_STAMPS: usize = 64;
+
+/// Which of `path`'s stamps (`mtime`, then `ctime`) is ahead of this host's clock, and
+/// by how much, for `debug_info_status` (#913).
+fn stamp_ahead(path: &str) -> Option<(&'static str, std::time::Duration)> {
+    let meta = fs::metadata(path).ok()?;
+    let now = SystemTime::now();
+    [
+        ("mtime", meta.mtime(), meta.mtime_nsec()),
+        ("ctime", meta.ctime(), meta.ctime_nsec()),
+    ]
+    .into_iter()
+    .find_map(|(which, s, n)| Some((which, stamp_time(s, n)?.duration_since(now).ok()?)))
+}
+
+/// A stamp (`secs`, `nsec`) as a time.
+fn stamp_time(secs: i64, nsec: i64) -> Option<SystemTime> {
+    let (s, n) = u64::try_from(secs).ok().zip(u32::try_from(nsec).ok())?;
+    SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::new(s, n))
 }
 
 /// Whether one timestamp (`secs`, `nsec`) is far enough before `started`. Each stamp gets
@@ -8062,14 +8224,16 @@ int other() { return b2.t + o2.n.c[0] + n2.v + (int)an2.m.a + (int)m2.size(); }
         let shared = format!(
             "typedef struct {{ int k; }} K;\nstruct S {{ {chain} p; }};\n\
              struct Outer {{ struct Node {{ char c[7]; }}; Node n; }};\n\
-             struct Node {{ int v; Node *next; }};\n"
+             struct Node {{ int v; Node *next; }};\n\
+             namespace ns {{ struct A {{ struct In {{ short s[3]; }}; In in; long l; }}; }}\n"
         );
         let u1 = format!(
-            "{shared}S s1; Outer o1; Node n1; int other();\n\
-             int main() {{ return o1.n.c[0] + n1.v + other(); }}\n"
+            "{shared}S s1; Outer o1; Node n1; ns::A a1; int other();\n\
+             int main() {{ return o1.n.c[0] + n1.v + a1.in.s[0] + other(); }}\n"
         );
         let u2 = format!(
-            "{shared}S s2; Outer o2; Node n2;\nint other() {{ return o2.n.c[0] + n2.v; }}\n"
+            "{shared}S s2; Outer o2; Node n2; ns::A a2;\n\
+             int other() {{ return o2.n.c[0] + n2.v + a2.in.s[1]; }}\n"
         );
         let types4: &[&str] = &["-gdwarf-4", "-fdebug-types-section"];
         let types5: &[&str] = &["-gdwarf-5", "-fdebug-types-section"];
@@ -8093,7 +8257,9 @@ int other() { return b2.t + o2.n.c[0] + n2.v + (int)an2.m.a + (int)m2.size(); }
             let dwarf = borrow_dwarf(&sections, file.is_little_endian());
             let id = DwarfFileId::new(&path, &fs::metadata(&path).unwrap(), None);
 
-            for head in ["S", "K", "Outer", "Node"] {
+            // g++'s DWARF 4 type units define `ns::A` outside `ns`; its nested `In` is
+            // `ns::A::In` to the walk as to the index (#913).
+            for head in ["S", "K", "Outer", "Node", "A", "In"] {
                 let walked = named_type_visits(&dwarf, head);
                 let indexed = {
                     let _open = OpenDwarf::enter(&dwarf, Some(&id), None);
@@ -8102,20 +8268,29 @@ int other() { return b2.t + o2.n.c[0] + n2.v + (int)an2.m.a + (int)m2.size(); }
                 assert_eq!(walked, indexed, "{ctx}: {head}");
             }
             let answers = |known: bool| -> Vec<String> {
-                ["S", "::S", "Outer::Node", "::Node", "Node", "K"]
-                    .iter()
-                    .map(|asked| {
-                        let _open = OpenDwarf::enter(&dwarf, known.then_some(&id), None);
-                        match find_type_layout(&dwarf, asked, 0, None) {
-                            Ok(Some(Ok((name, size, members)))) => {
-                                format!("{asked}: {name} {size:?} {}", members.len())
-                            }
-                            Ok(Some(Err(e))) => format!("{asked}: {e}"),
-                            Ok(None) => format!("{asked}: none"),
-                            Err(e) => format!("{asked}: {e:#}"),
+                [
+                    "S",
+                    "::S",
+                    "Outer::Node",
+                    "::Node",
+                    "Node",
+                    "K",
+                    "ns::A::In",
+                    "A::In",
+                ]
+                .iter()
+                .map(|asked| {
+                    let _open = OpenDwarf::enter(&dwarf, known.then_some(&id), None);
+                    match find_type_layout(&dwarf, asked, 0, None) {
+                        Ok(Some(Ok((name, size, members)))) => {
+                            format!("{asked}: {name} {size:?} {}", members.len())
                         }
-                    })
-                    .collect()
+                        Ok(Some(Err(e))) => format!("{asked}: {e}"),
+                        Ok(None) => format!("{asked}: none"),
+                        Err(e) => format!("{asked}: {e:#}"),
+                    }
+                })
+                .collect()
             };
             let settled = answers(true);
             if flags.contains(&"-fdebug-types-section") {
@@ -8124,9 +8299,59 @@ int other() { return b2.t + o2.n.c[0] + n2.v + (int)an2.m.a + (int)m2.size(); }
                     "{ctx}: {settled:?}"
                 );
             }
+            assert!(
+                settled[6].starts_with("ns::A::In: In Some(6) 1"),
+                "{ctx}: {settled:?}"
+            );
             for known in [false, true, false, false] {
                 assert_eq!(answers(known), settled, "{ctx}: identity known: {known}");
             }
+        }
+    }
+
+    /// Needs g++ (clang++ too when installed). A scoped request reads only the DIEs of its
+    /// scoped name (#913): `big::S150::In` among 200 classes named `In`, each in its own
+    /// type unit with clang's `-fdebug-types-section`, reads that one, not all 200.
+    #[test]
+    fn a_scoped_request_reads_only_its_scoped_name() {
+        let n = 200;
+        let mut src = String::from("namespace big {\n");
+        for i in 0..n {
+            src.push_str(&format!(
+                "struct S{i} {{ int a; struct In {{ char c[{}]; }} in; }};\n",
+                i % 7 + 1
+            ));
+        }
+        src.push_str("}\n");
+        for i in 0..n {
+            src.push_str(&format!("big::S{i} g{i};\n"));
+        }
+        src.push_str("int main() { return g0.a; }\n");
+        let types4: &[&str] = &["-gdwarf-4", "-fdebug-types-section"];
+        for (cc, flags) in cxx_runs(&[types4, &["-gdwarf-5"]]) {
+            let ctx = format!("{cc} {flags:?}");
+            let dir = crate::review::test_support::scratch("913-scoped");
+            fs::write(dir.join("big.cpp"), &src).unwrap();
+            let mut args = vec!["-O0", "-g"];
+            args.extend(flags.iter().copied());
+            args.extend(["big.cpp", "-o", "big"]);
+            compile(&dir, cc, &args);
+            let path = dir.join("big").display().to_string();
+            wait_settled(Path::new(&path));
+            for (asked, size) in [("big::S150::In", 150 % 7 + 1), ("big::S7::In", 1)] {
+                let reads = || NAMED_TYPE_READS.with(std::cell::Cell::get);
+                let before = reads();
+                let (name, got, _) = type_layout(&path, asked, 0).unwrap();
+                assert_eq!((name.as_str(), got), ("In", Some(size)), "{ctx}: {asked}");
+                // Once to gather the definitions, once to lay the chosen one out; g++'s
+                // type units add a stub of the same name. Not one per `In`.
+                let read = reads() - before;
+                assert!((2..=4).contains(&read), "{ctx}: {asked}: {read} DIEs read");
+            }
+            // An unscoped name still reads every `In`, and is refused as ambiguous.
+            let err = type_layout(&path, "In", 0).unwrap_err().to_string();
+            assert!(err.contains("different types"), "{ctx}: {err}");
+            assert!(type_layout(&path, "big::S9999::In", 0).is_err(), "{ctx}");
         }
     }
 
@@ -9253,6 +9478,15 @@ fn definition_tier(found: &[Definition]) -> Vec<&Definition> {
     }
 }
 
+/// The one scoped name a `type_layout` request (`asked`, without its leading `::`) can
+/// take a definition by, when there is one: a scoped request without template arguments
+/// matches only a DIE whose scoped name it is ([`named_definitions`]), so the others
+/// need not be read (#913). A request with template arguments also takes names that
+/// read alike.
+fn only_scoped_name(asked: &str, scoped: bool) -> Option<&str> {
+    (scoped && !asked.contains('<')).then_some(asked)
+}
+
 /// Every struct, class or union definition the type name `name` may mean (see
 /// [`find_type_layout`]), in walk order.
 fn named_definitions(
@@ -9290,6 +9524,7 @@ fn named_definitions(
         &head,
         &own_name,
         scoped,
+        only_scoped_name(asked, scoped),
         &mut |spelled, full, origin, u, offset| {
             seq += 1;
             let Ok(die) = u.entry(offset) else {
@@ -9842,6 +10077,7 @@ fn instance_constants(
             &head,
             &own_name,
             scoped,
+            None,
             &mut |spelled, _, _, u, offset| {
                 let Some((_, args)) = template_split(spelled) else {
                     return true;
@@ -10015,6 +10251,7 @@ fn find_type_layout<'a>(
         &head,
         &own_name,
         scoped,
+        only_scoped_name(asked, scoped),
         &mut |spelled, _, _, u, offset| {
             seq += 1;
             if seq != chosen {
@@ -10131,15 +10368,17 @@ type DefinitionVisit<'v, 'a> = dyn FnMut(&str, &str, &gimli::Unit<Reader<'a>>, &
 /// `head` (before any `<`, spaces dropped) and passes `own`, in the order of
 /// [`for_each_named_type`]. `visit` gets the DIE's name (scoped, `n1::L`, with
 /// `scoped`), its scoped name, the unit holding that DIE, and the definition's unit and
-/// offset, and returns `false` to stop.
+/// offset, and returns `false` to stop. With `only`, just the DIEs of that scoped name
+/// ([`only_scoped_name`]).
 fn for_each_named_definition<'a>(
     dwarf: &gimli::Dwarf<Reader<'a>>,
     head: &str,
     own: &dyn Fn(&str) -> bool,
     scoped: bool,
+    only: Option<&str>,
     visit: &mut DefinitionVisit<'_, 'a>,
 ) -> Result<()> {
-    for_each_named_type(dwarf, head, &mut |name, full, unit, at| {
+    for_each_named_type_as(dwarf, head, only, &mut |name, full, unit, at| {
         if !own(name) {
             return true;
         }
@@ -10186,9 +10425,27 @@ fn for_each_named_type<'a>(
     head: &str,
     visit: &mut NamedTypeVisit<'_, 'a>,
 ) -> Result<()> {
+    for_each_named_type_as(dwarf, head, None, visit)
+}
+
+/// [`for_each_named_type`] for the DIEs whose scoped name is `scoped` alone, when given:
+/// the index skips the others before reading their unit (#913: `big::S15000::In` among
+/// 30000 classes named `In`, each in its own type unit).
+fn for_each_named_type_as<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    head: &str,
+    scoped: Option<&str>,
+    visit: &mut NamedTypeVisit<'_, 'a>,
+) -> Result<()> {
     if let Some(index) = OpenDwarf::type_names(dwarf).filter(|i| i.complete) {
         let mut units: Vec<((bool, usize), gimli::Unit<Reader<'a>>)> = Vec::new();
         for at in index.named(head) {
+            let full = index.full_name(at.step);
+            if scoped.is_some_and(|s| full.as_deref() != Some(s)) {
+                continue;
+            }
+            #[cfg(test)]
+            NAMED_TYPE_READS.with(|n| n.set(n.get() + 1));
             let key = (at.in_types, at.unit);
             let i = match units.iter().position(|(k, _)| *k == key) {
                 Some(i) => i,
@@ -10207,7 +10464,6 @@ fn for_each_named_type<'a>(
             let Some(name) = die_name(dwarf, unit, &e) else {
                 continue;
             };
-            let full = index.full_name(at.step);
             if !visit(&name, full.as_deref(), unit, at.die) {
                 return Ok(());
             }
@@ -10216,7 +10472,27 @@ fn for_each_named_type<'a>(
     }
     let mut each = |unit: gimli::Unit<Reader<'a>>| {
         let mut go = true;
+        // The scoped names of the definitions outside their scope (gcc's DWARF 4 type
+        // units) that the current DIE is in or is, by depth: they and the classes they
+        // hold are named after the declaration's scope, as the index names them (#913).
+        let mut moved: Vec<(usize, String)> = Vec::new();
         walk_scopes(dwarf, &unit, |e, path| {
+            let depth = path.len().saturating_sub(1);
+            moved.retain(|(d, _)| *d < depth);
+            let classy = matches!(
+                e.tag(),
+                gimli::DW_TAG_structure_type
+                    | gimli::DW_TAG_class_type
+                    | gimli::DW_TAG_union_type
+                    | gimli::DW_TAG_typedef
+                    | gimli::DW_TAG_enumeration_type
+            );
+            if classy && e.attr_value(gimli::DW_AT_specification).is_some() {
+                if let Some(q) = qualified_name(dwarf, &unit, e.offset()) {
+                    let q = q.strip_prefix("::").map(str::to_string).unwrap_or(q);
+                    moved.push((depth, q));
+                }
+            }
             // A nameless stub is named after its class for the scopes inside it only.
             if !is_named_type(e) || e.attr_value(gimli::DW_AT_name).is_none() {
                 return true;
@@ -10225,13 +10501,14 @@ fn for_each_named_type<'a>(
                 Some((_, n)) if !n.is_empty() && name_head(n) == head => n.clone(),
                 _ => return true,
             };
-            // A definition outside its scope (gcc's DWARF 4 type units) takes its
-            // declaration's.
-            let full = match e.attr_value(gimli::DW_AT_specification) {
-                Some(_) => qualified_name(dwarf, &unit, e.offset())
-                    .map(|n| n.strip_prefix("::").map(str::to_string).unwrap_or(n)),
+            let full = match moved.last() {
+                Some((d, q)) if *d == depth => Some(q.clone()),
+                Some((d, q)) => path_name(&path[d + 1..]).map(|rest| format!("{q}::{rest}")),
                 None => path_name(path),
             };
+            if scoped.is_some_and(|s| full.as_deref() != Some(s)) {
+                return true;
+            }
             go = visit(&name, full.as_deref(), &unit, e.offset());
             go
         });
@@ -10336,6 +10613,12 @@ thread_local! {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// DIEs [`for_each_named_type_as`] read through the index on this thread (#913).
+    pub(crate) static NAMED_TYPE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 fn note_name_index_build() {
     NAME_INDEX_BUILDS.with(|n| n.set(n.get() + 1));
 }
@@ -10384,6 +10667,81 @@ const MAX_INDEXED_NAMED_TYPES: usize = 1 << 22;
 
 static TYPE_NAME_INDEXES: FileCache<TypeNameIndex> = FileCache::new();
 
+/// A [`TypeNameIndex`] of bytes read from a file that had not settled (#913), by their
+/// identity: reused for [`UNSETTLED_INDEX_TTL`] after it was built, so lookups repeated
+/// while the file settles (or forever, for a stamp in the future) do not each build one.
+struct UnsettledIndex {
+    file: DwarfFileId,
+    built_at: std::time::Instant,
+    /// Only a stamp in the future kept the file from settling (also when a later lookup
+    /// found so and the read was past every other stamp's tick): once it settles the
+    /// index is the kept one, whatever its age.
+    only_future: bool,
+    read_past_tick: bool,
+    index: Arc<TypeNameIndex>,
+}
+
+static UNSETTLED_TYPE_NAMES: Mutex<Vec<UnsettledIndex>> = Mutex::new(Vec::new());
+/// How long an index of unsettled bytes is reused. A write that keeps every stamp (the
+/// same size, in the same clock tick) within it goes unseen for that long.
+const UNSETTLED_INDEX_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+/// Most unsettled indexes kept at once; the oldest goes first.
+const MAX_UNSETTLED_INDEXES: usize = 4;
+
+/// Whether an unsettled index of `path` is held, so a test can tell an eviction.
+#[cfg(test)]
+fn unsettled_index_held(path: &str) -> bool {
+    lock(&UNSETTLED_TYPE_NAMES)
+        .iter()
+        .any(|u| u.file.path == path)
+}
+
+/// The index of the unsettled bytes `unsettled`, built by `build` unless one built less
+/// than [`UNSETTLED_INDEX_TTL`] ago is kept. An entry of a file that only a future stamp
+/// keeps unsettled is kept past that, for [`promote_unsettled_type_names`].
+fn unsettled_type_names(
+    unsettled: &Unsettled,
+    build: impl FnOnce() -> TypeNameIndex,
+) -> Arc<TypeNameIndex> {
+    let file = &unsettled.file;
+    {
+        let mut kept = lock(&UNSETTLED_TYPE_NAMES);
+        let fresh = |u: &UnsettledIndex| u.built_at.elapsed() < UNSETTLED_INDEX_TTL;
+        kept.retain(|u| fresh(u) || u.only_future);
+        if let Some(u) = kept.iter_mut().find(|u| u.file == *file && fresh(u)) {
+            // The other stamps have settled since; the bytes read are the same ones.
+            u.only_future |= unsettled.only_future && u.read_past_tick;
+            return u.index.clone();
+        }
+    }
+    let index = Arc::new(build());
+    let mut kept = lock(&UNSETTLED_TYPE_NAMES);
+    kept.retain(|u| u.file.path != file.path);
+    while kept.len() >= MAX_UNSETTLED_INDEXES {
+        kept.remove(0);
+    }
+    kept.push(UnsettledIndex {
+        file: file.clone(),
+        built_at: std::time::Instant::now(),
+        only_future: unsettled.only_future,
+        read_past_tick: unsettled.read_past_tick,
+        index: index.clone(),
+    });
+    index
+}
+
+/// The unsettled index of the now settled `file`, kept from here on, when only a stamp
+/// in the future held it back, whatever its age: its identity is the settled one.
+fn promote_unsettled_type_names(file: &DwarfFileId) -> Option<Arc<TypeNameIndex>> {
+    let index = {
+        let mut kept = lock(&UNSETTLED_TYPE_NAMES);
+        let i = kept.iter().position(|u| u.file == *file && u.only_future)?;
+        kept.remove(i).index
+    };
+    TYPE_NAME_INDEXES.adopt(file, index.clone());
+    Some(index)
+}
+
 /// Files whose path ends so have a [`TypeNameIndex`] that takes this much longer to build, so a test can stand in
 /// for a binary whose index takes seconds (#852), and the thread each build ran on.
 #[cfg(test)]
@@ -10391,6 +10749,23 @@ pub(crate) static TEST_SLOW_INDEX: Mutex<Option<(String, std::time::Duration)>> 
 #[cfg(test)]
 pub(crate) static TEST_INDEX_BUILT_ON: Mutex<Vec<(String, Option<String>)>> =
     Mutex::new(Vec::new());
+
+/// Files whose path holds this have an unsettled [`TypeNameIndex`] that takes this much
+/// longer to build (#913): a build slower than [`UNSETTLED_INDEX_TTL`].
+#[cfg(test)]
+pub(crate) static TEST_SLOW_UNSETTLED_INDEX: Mutex<Option<(String, std::time::Duration)>> =
+    Mutex::new(None);
+
+#[cfg(test)]
+fn test_slow_unsettled_build(path: &str) {
+    let delay = lock(&TEST_SLOW_UNSETTLED_INDEX)
+        .as_ref()
+        .filter(|(part, _)| path.contains(part.as_str()))
+        .map(|(_, d)| *d);
+    if let Some(d) = delay {
+        std::thread::sleep(d);
+    }
+}
 
 #[cfg(test)]
 fn test_slow_index_build(path: &str) {
@@ -14555,14 +14930,19 @@ impl<T> FileCache<T> {
             }
         };
         let built = Arc::new(build());
+        self.adopt(file, built.clone());
+        built
+    }
+
+    /// Keeps `built` for `file`, in place of anything kept for its path.
+    fn adopt(&self, file: &DwarfFileId, built: Arc<T>) {
         let mut entries = lock(&self.entries);
         entries.retain(|(f, _)| f.path != file.path);
         while entries.len() >= self.capacity {
             entries.remove(0);
             self.evictions.fetch_add(1, Ordering::Relaxed);
         }
-        entries.push((file.clone(), built.clone()));
-        built
+        entries.push((file.clone(), built));
     }
 
     /// Whether something is kept for `file`.
@@ -14677,6 +15057,9 @@ struct OpenDwarf {
     type_names: Option<Arc<TypeNameIndex>>,
     /// The dwz alt file the DWARF names (`.gnu_debugaltlink`), if any.
     alt_link: Option<String>,
+    /// When `file` is `None`: the identity of bytes read whole from a file that has not
+    /// settled (#913).
+    unsettled: Option<Unsettled>,
 }
 
 /// The dwz alt file `file` names in `.gnu_debugaltlink` (#873): its path, NUL, then
@@ -14736,9 +15119,20 @@ impl OpenDwarf {
                 type_units: None,
                 type_names: None,
                 alt_link,
+                unsettled: None,
             });
         });
         OpenDwarfGuard
+    }
+
+    /// Notes the identity of the unsettled bytes of the lookup over `dwarf` (#913).
+    fn set_unsettled(dwarf: &gimli::Dwarf<Reader<'_>>, unsettled: Option<Unsettled>) {
+        let at = Self::address(dwarf);
+        OPEN_DWARF.with_borrow_mut(|open| {
+            if let Some(o) = open.iter_mut().rev().find(|o| o.at == at) {
+                o.unsettled = unsettled;
+            }
+        });
     }
 
     /// The dwz alt file of `dwarf` when a lookup over it is running on this thread.
@@ -14757,25 +15151,37 @@ impl OpenDwarf {
     /// The [`TypeNameIndex`] of `dwarf` when a lookup over it is running on this thread:
     /// the file's cached one, built on first use. Bytes whose identity is unknown (a file
     /// just written, or changing while read) get an index of their own that is not kept,
-    /// so a lookup reads the same whether or not the file has settled (#808). `None`
-    /// outside a lookup.
+    /// so a lookup reads the same whether or not the file has settled (#808). That index
+    /// is reused for [`UNSETTLED_INDEX_TTL`] by lookups over bytes with the same identity,
+    /// and becomes the kept one when the file settles with only a future stamp having
+    /// held it back (#913). `None` outside a lookup.
     fn type_names(dwarf: &gimli::Dwarf<Reader<'_>>) -> Option<Arc<TypeNameIndex>> {
         let at = Self::address(dwarf);
         let known = OPEN_DWARF.with_borrow(|open| {
             let o = open.iter().rev().find(|o| o.at == at)?;
             Some(match &o.type_names {
                 Some(index) => Ok(index.clone()),
-                None => Err(o.file.clone()),
+                None => Err((o.file.clone(), o.unsettled.clone())),
             })
         })?;
         let index = match known {
             Ok(index) => return Some(index),
-            Err(Some(file)) => TYPE_NAME_INDEXES.get_or_build(&file, || {
+            Err((Some(file), _)) => TYPE_NAME_INDEXES
+                .kept(&file)
+                .or_else(|| promote_unsettled_type_names(&file))
+                .unwrap_or_else(|| {
+                    TYPE_NAME_INDEXES.get_or_build(&file, || {
+                        #[cfg(test)]
+                        test_slow_index_build(&file.path);
+                        TypeNameIndex::build(dwarf)
+                    })
+                }),
+            Err((None, Some(unsettled))) => unsettled_type_names(&unsettled, || {
                 #[cfg(test)]
-                test_slow_index_build(&file.path);
+                test_slow_unsettled_build(&unsettled.file.path);
                 TypeNameIndex::build(dwarf)
             }),
-            Err(None) => Arc::new(TypeNameIndex::build(dwarf)),
+            Err((None, None)) => Arc::new(TypeNameIndex::build(dwarf)),
         };
         OPEN_DWARF.with_borrow_mut(|open| {
             if let Some(o) = open.iter_mut().rev().find(|o| o.at == at) {
