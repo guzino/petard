@@ -140,7 +140,7 @@ The first build of the app takes several minutes. The app is developed and teste
 1. **Trust the app's signing key.**
    - Open **Settings > Connection > Human signing key** and copy the `PETARD_HUMAN_PUBKEY=...` line into `.env`.
    - Restart the stack with `docker compose up -d`.
-   - Human-only actions (approve, reject, restore, commit, model settings) are refused until the stack trusts this key. See [isolation.md](isolation.md#human-only-routes-are-signed-by-the-desktop-app-778).
+   - Human-only actions (approve, reject, restore, export, model settings) are refused until the stack trusts this key. See [isolation.md](isolation.md#human-only-routes-are-signed-by-the-desktop-app-778).
 2. **Add a model.** Add a model key under **Settings > Run** (see [Real model provider](../README.md#real-model-provider)). Without one, the offline `stub` model runs a fixed scripted turn, which shows the flow but fixes nothing.
 3. **Attach and debug.**
    - Open **Agents**, click **Attach**, then **New chat project**.
@@ -149,6 +149,19 @@ The first build of the app takes several minutes. The app is developed and teste
 4. **Review.** The fix appears in **Human Review** as a Proposed revision, with the debugger ops behind it. Approve it, or reject it with a note.
 
 Step 4 was not run for this guide's measurements, which were taken on a machine without a display; see [Measured](#measured).
+
+An approved revision leaves the sandbox only through your Export. Petard holds no GitHub write credential and cannot push.
+
+## GitHub read token
+
+Public repositories need no token. To clone and fetch private ones, and let `github_read` read their issues, give Petard a read-only token:
+
+1. On GitHub, open **Settings > Developer settings > Personal access tokens > Fine-grained tokens** and generate a new token.
+2. Under **Repository access**, choose only the repositories Petard should read.
+3. Under **Repository permissions**, set **Contents** to **Read-only** (and **Issues** to **Read-only** for `github_read`). Give it no write permission.
+4. In the app, paste it (`github_pat_…`) into **Settings > Connection > GitHub read token**.
+
+The app keeps the token in the OS keystore and sends it to the sandbox, which holds it in memory only. Classic and OAuth tokens (`ghp_…`, `gho_…`) are refused. Petard cannot see whether a fine-grained token has write permissions, so leave them off: agent code can read the token while a `git fetch` runs ([isolation.md](isolation.md#no-vcs-write-credential-979)).
 
 ## Stop and clean up
 
