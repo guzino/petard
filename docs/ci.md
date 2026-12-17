@@ -129,6 +129,36 @@ Scenarios run one at a time, because the endpoint switch is process-wide.
 - kittest 0.31 does not call `eframe::App::raw_input_hook`, where the app takes Ctrl+Tab for page cycling. A scenario cannot test that shortcut yet.
 - Many of the app's own widgets are painted without AccessKit names. A scenario can find those only by position. The coverage doc lists them as `bug` rows where it matters.
 
+## UI scenarios against a real stack (Layer 2)
+
+`cargo test -p petard-ui --test e2e_stack` drives the same real app against a real Petard stack (#983), with the scripted provider standing in for the model. Every scenario is `#[ignore]`, so a plain `cargo test` skips them: they need docker and a sandbox image. They run on the test VM, outside the test container, since each one starts its own container:
+
+```sh
+cargo build -p petard-control -p petard-host            # in the sandbox image, this tree
+PETARD_E2E_STACK_IMAGE=petard-control:<tag> \
+PETARD_E2E_STACK_BIN=<target>/debug \
+PETARD_E2E_NO_WGPU=1 \
+  cargo test -p petard-ui --test e2e_stack -- --ignored --test-threads=1
+```
+
+- **`PETARD_E2E_STACK_IMAGE`** (required): the sandbox image.
+- **`PETARD_E2E_STACK_BIN`** (required): a folder with Linux `petard-control` and `petard-host` built from this tree. They and this tree's `scripts/entrypoint.sh` are mounted over the image's, so the stack under test is the branch's, whatever the image was built from.
+- **`PETARD_E2E_DOCKER`** (optional): the docker program, `docker` by default.
+
+A missing required variable fails the scenario with a message; nothing falls back to a default stack. Each scenario does the following (`crates/ui/tests/e2e_stack/stack.rs`):
+
+- It creates the app's signing key in a temporary folder (`e2e_support::stack_signing_key`) and gives its public key to the container as `PETARD_HUMAN_PUBKEY`. Approvals made in the app are signed as in production.
+- It runs the image with `--rm --init`, the compose file's capabilities and seccomp profile, `PETARD_SCRIPTED_PROVIDER=1` and a random `PETARD_HOST_TOKEN`, passed through the environment, not the command line. The surface is mapped to a free loopback port, never 7410 or 7420.
+- The app is built with `E2eApp::for_stack(url)`. It accepts exactly that address, on a loopback IP literal and off 7410 and 7420, so a scenario cannot reach a stack the developer runs.
+- It loads the model's steps through `/api/host/test/script` with the token, and reads what the model was sent from `/api/host/test/script/inputs`.
+- Dropping the stack, a failed scenario included, moves the app's pollers to the parking surface and then kills the container.
+
+The scenarios:
+
+1. **New project:** New Project > Create on the start screen creates a chat project on the stack and opens it.
+2. **Scripted chat:** a message typed in the composer starts a turn whose `workspace_write` call runs in the sandbox. The reply shows in the chat, and the model's inputs hold the message and the tool result.
+3. **Approval:** the agent proposes revision 1, and it shows in Review. Approve rev 1 in the app signs the approval. The revision is approved and signed, and the agent's barrier on the review decision is released, so the script is used up and the turn ends.
+
 ## Release archives
 
 When a `v*` tag is pushed and the test matrix passes, the `release-create` job checks the tag the way `release-image.yml` does: `vX.Y.Z` or `vX.Y.Z-suffix`, with at most 64 characters after the `v`. Any other tag fails that job, and nothing is published. It then creates the GitHub Release for the tag, once, if it is missing. A tag with a suffix (`v1.2.0-rc.1`) makes a pre-release.

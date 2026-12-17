@@ -105,6 +105,22 @@ fn isolate_process() {
     crate::github::set_gh_program(Some(missing.into_os_string()));
 }
 
+/// Loads or creates the app's signing key in `dir` (a temporary folder of the test) and
+/// returns its public key, for the stack's `PETARD_HUMAN_PUBKEY`. The key is process-wide
+/// and set once: a second call with another folder changes nothing and returns the first
+/// key's public half. Never point `dir` at the user's config folder.
+pub fn stack_signing_key(dir: &std::path::Path) -> Result<String, String> {
+    crate::human_key::init(Some(dir));
+    crate::human_key::status().public_key
+}
+
+/// Moves the app's pollers off `surface` (to the parking surface) when they point at it:
+/// the stack behind it is about to go away. Same as [`unregister_fake_host`] for a stack,
+/// which was never registered.
+pub fn release_surface(surface: &str) {
+    unregister_fake_host(surface);
+}
+
 /// The app under test.
 pub struct E2eApp {
     app: PetardApp,
@@ -122,6 +138,26 @@ impl E2eApp {
         if let Err(why) = check_surface(surface, &fake_hosts) {
             panic!("refusing e2e surface: {why}");
         }
+        Self::build(cc, surface)
+    }
+
+    /// The app talking to a real stack the test started (`e2e_stack`, Layer 2): a sandbox
+    /// container whose surface is mapped to `surface` (`http://127.0.0.1:<port>`). Only that
+    /// one address is accepted, on a loopback IP literal and never on 7410 or 7420, so a
+    /// scenario can never reach the developer's own stack. Human-only actions are signed with
+    /// the key [`stack_signing_key`] set up, whose public key the container was given.
+    ///
+    /// # Panics
+    /// As [`E2eApp::new`], for any other surface.
+    pub fn for_stack(cc: &eframe::CreationContext<'_>, surface: &str) -> Self {
+        let only = [surface.trim_end_matches('/').to_string()];
+        if let Err(why) = check_surface(surface, &only) {
+            panic!("refusing e2e stack surface: {why}");
+        }
+        Self::build(cc, surface)
+    }
+
+    fn build(cc: &eframe::CreationContext<'_>, surface: &str) -> Self {
         isolate_process();
         let wanted = Endpoints::new(surface, None);
         let (mut settings, notice) = SettingsStore::open(None);
@@ -268,6 +304,21 @@ mod tests {
         // The real stack's ports stay refused even if someone registers them.
         let bad = vec!["http://127.0.0.1:7410".to_string()];
         assert!(check_surface("http://127.0.0.1:7410", &bad).is_err());
+    }
+
+    /// A stack surface is accepted only as itself: on loopback, off 7410 and 7420.
+    #[test]
+    fn a_stack_surface_is_checked_as_the_only_registered_one() {
+        let only = |s: &str| vec![s.trim_end_matches('/').to_string()];
+        assert!(check_surface("http://127.0.0.1:51300", &only("http://127.0.0.1:51300")).is_ok());
+        for refused in [
+            "http://127.0.0.1:7410",
+            "http://127.0.0.1:7420",
+            "http://localhost:51300",
+            "http://10.0.0.5:51300",
+        ] {
+            assert!(check_surface(refused, &only(refused)).is_err(), "{refused}");
+        }
     }
 
     #[test]
