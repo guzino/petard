@@ -475,8 +475,15 @@ async fn get_export_files(rev: u32, query: &str, state: &Arc<Mutex<AppState>>) -
     else {
         return Reply::bad("worktree_hash required");
     };
+    // Export (#978) asks for the base commit's side of each path too (`with_base=1`).
+    let with_base = params.get("with_base").map(String::as_str) == Some("1");
     match with_app(state, move |app| {
-        app.review.export_files(&project_id, rev, &worktree_hash)
+        if with_base {
+            app.review
+                .export_files_with_base(&project_id, rev, &worktree_hash)
+        } else {
+            app.review.export_files(&project_id, rev, &worktree_hash)
+        }
     })
     .await
     {

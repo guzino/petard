@@ -314,6 +314,7 @@ pub const STEER_FORCE_W: f32 = 128.0;
 pub const STEER_APPROVE_W: f32 = 156.0;
 pub const STEER_COMMIT_W: f32 = 84.0;
 pub const STEER_PR_W: f32 = 200.0;
+pub const STEER_EXPORT_W: f32 = 84.0;
 
 /// GitHub Commit and Commit and Create PR are drawn only while the host will accept them
 /// (an approved revision on a GitHub-backed project). Git actions are the only way an
@@ -328,11 +329,12 @@ const FORM_BUTTON_GAP: f32 = 8.0;
 /// How many lines the action row needs so every label stays intact at `inner_w`.
 pub fn steer_action_row_count(inner_w: f32, approved: bool, show_github: bool) -> u32 {
     let lead = [STEER_REJECT_W, STEER_CONSTRAINT_W];
+    // Export (#978) is offered for every signed approved revision, GitHub-backed or not.
     let decision: &[f32] = if approved {
         if show_github {
-            &[STEER_COMMIT_W, STEER_PR_W]
+            &[STEER_EXPORT_W, STEER_COMMIT_W, STEER_PR_W]
         } else {
-            &[]
+            &[STEER_EXPORT_W]
         }
     } else {
         &[STEER_FORCE_W, STEER_APPROVE_W]
@@ -422,20 +424,10 @@ pub fn draw_steer_action_row(
                 draw_reject_button(ui, t, view, state, busy, is_approved);
                 draw_constraint_button(ui, t, state, busy);
             });
-            if !is_approved || show_github {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(STEER_ROW_GAP, STEER_ROW_GAP);
-                    draw_decision_cluster_reading_order(
-                        ui,
-                        t,
-                        view,
-                        state,
-                        actions,
-                        busy,
-                        is_approved,
-                    );
-                });
-            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(STEER_ROW_GAP, STEER_ROW_GAP);
+                draw_decision_cluster_reading_order(ui, t, view, state, actions, busy, is_approved);
+            });
         });
     }
 }
@@ -484,6 +476,7 @@ fn draw_decision_cluster(
     if is_approved {
         draw_pr_button(ui, t, view, state, busy);
         draw_commit_button(ui, t, view, state, busy);
+        draw_export_button(ui, t, view, state, actions, busy);
     } else {
         draw_approve_button(ui, t, view, state, actions, busy);
         draw_force_button(ui, t, view, state, actions, busy);
@@ -501,6 +494,7 @@ fn draw_decision_cluster_reading_order(
     is_approved: bool,
 ) {
     if is_approved {
+        draw_export_button(ui, t, view, state, actions, busy);
         draw_commit_button(ui, t, view, state, busy);
         draw_pr_button(ui, t, view, state, busy);
     } else {
@@ -1151,6 +1145,59 @@ fn draw_commit_button(
     }
 }
 
+/// Whether Export (#978) can run for `view`: an approved revision whose approval is
+/// signed, frozen and clean, with a verified base commit to make the patch against.
+pub fn export_enabled(view: &ProjectionViewDto, busy: bool) -> bool {
+    !busy
+        && view.status == ProjectionStatus::Approved
+        && !approval_unsigned(view)
+        && view.revision > 0
+        && !view.working_tree_dirty
+        && !view.tree_tampered
+        && !view.base_unverified
+        && !view.git_unavailable
+        && view.base_commit.is_some()
+}
+
+const EXPORT_TIP: &str = "Write the approved revision into a new folder you choose: a .patch for \
+     `git am` onto the base commit, a .diff for `git apply`, the changed files and signed \
+     evidence. Nothing is sent anywhere.";
+
+fn draw_export_button(
+    ui: &mut Ui,
+    t: &Tokens,
+    view: &ProjectionViewDto,
+    state: &mut ReviewViewState,
+    actions: &mut Vec<ReviewAction>,
+    busy: bool,
+) {
+    let enabled = export_enabled(view, busy);
+    let resp = shell::themed_secondary_button(ui, t, "Export", enabled);
+    if resp.clicked() {
+        state.export_result = None;
+        actions.push(ReviewAction::Export {
+            project_id: view.project_id.clone(),
+            revision: view.revision,
+            worktree_hash: view.tree_hash.clone(),
+        });
+    }
+    resp.on_hover_text(if enabled {
+        EXPORT_TIP
+    } else if busy {
+        "Action in flight"
+    } else if view.tree_tampered {
+        TAMPERED_TIP
+    } else if view.git_unavailable {
+        GIT_UNAVAILABLE_TIP
+    } else if view.base_unverified {
+        BASE_UNVERIFIED_TIP
+    } else if view.base_commit.is_none() {
+        "No base commit: there is nothing a patch could apply onto"
+    } else {
+        "Export needs the approved revision, frozen and unchanged"
+    });
+}
+
 fn draw_pr_button(
     ui: &mut Ui,
     t: &Tokens,
@@ -1182,6 +1229,7 @@ pub fn draw_publish_modal(
     state: &mut ReviewViewState,
     actions: &mut Vec<ReviewAction>,
 ) {
+    draw_export_result_modal(ctx, t, state);
     if !state.commit_open && !state.pr_open {
         return;
     }
@@ -1428,6 +1476,117 @@ pub fn draw_publish_modal(
 
     if close_requested || modal_resp.should_close() {
         state.close_inline_forms();
+    }
+}
+
+/// "Exported to …" (#978): where the export went, Open folder, and the commands that
+/// apply it. Built from the same modal kit as the publish sheet.
+pub fn draw_export_result_modal(ctx: &egui::Context, t: &Tokens, state: &mut ReviewViewState) {
+    let Some(result) = state.export_result.clone() else {
+        return;
+    };
+    let screen = ctx.screen_rect();
+    let modal_w = (screen.width() - 48.0).clamp(PUBLISH_MODAL_MIN_W, PUBLISH_MODAL_MAX_W);
+    let content_w = ((modal_w - SHELL_GUTTER_X * 2.0).max(240.0) - 32.0).max(200.0);
+    let id = Id::new("review_export_result_modal");
+    let mut close = false;
+    let mut open = false;
+    let resp = Modal::new(id)
+        .area(crate::shell::movable_modal_area(ctx, id))
+        .backdrop_color(crate::shell::MODAL_BACKDROP)
+        .frame(crate::shell::modal_shell_frame())
+        .show(ctx, |ui| {
+            ui.set_width(modal_w);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                let hdr =
+                    crate::shell::modal_header(ui, t, id, "Exported", modal_w, true, true);
+                close |= hdr.close_clicked;
+                let bezel = SHELL_GUTTER_X as i8;
+                Frame::NONE
+                    .inner_margin(Margin {
+                        left: bezel,
+                        right: bezel,
+                        top: 0,
+                        bottom: bezel,
+                    })
+                    .show(ui, |ui| {
+                        shell::island_frame(t, Margin::same(16)).show(ui, |ui| {
+                            ui.set_width(content_w);
+                            draw_field_label(ui, t, "Exported to");
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(result.dir.display().to_string())
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(t.ink),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(12.0);
+                            draw_field_label(ui, t, "Apply onto the base commit, in its checkout");
+                            ui.add_space(4.0);
+                            for cmd in crate::review::export::commands(&result.name) {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(cmd).monospace().size(11.5).color(t.ink),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(2.0);
+                            }
+                            if !result.not_written.is_empty() {
+                                ui.add_space(10.0);
+                                let names: Vec<&str> =
+                                    result.not_written.iter().map(|(p, _)| p.as_str()).collect();
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "Not in files/ (names Windows cannot hold; the .patch and .diff carry them): {}",
+                                            names.join(", ")
+                                        ))
+                                        .size(11.5)
+                                        .color(t.danger),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            if let Some(err) = &result.open_error {
+                                ui.add_space(8.0);
+                                ui.label(RichText::new(err).size(11.5).color(t.danger));
+                            }
+                            ui.add_space(14.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(content_w, CONTROL_HEIGHT),
+                                Layout::right_to_left(Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    if shell::themed_primary_button(ui, t, "Open folder", true)
+                                        .clicked()
+                                    {
+                                        open = true;
+                                    }
+                                    if shell::themed_secondary_button(ui, t, "Close", true)
+                                        .clicked()
+                                    {
+                                        close = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+            });
+        });
+    if open {
+        if let Err(e) = crate::review::export::open_folder(&result.dir) {
+            if let Some(r) = state.export_result.as_mut() {
+                r.open_error = Some(format!("Could not open the folder: {e}"));
+            }
+        }
+    }
+    if close || resp.should_close() {
+        state.export_result = None;
     }
 }
 
