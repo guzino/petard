@@ -16,7 +16,7 @@ use eframe::egui::{
     self, text::LayoutJob, Align, Color32, CursorIcon, FontId, Layout, RichText, Sense, TextFormat,
     Ui, Vec2,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -25,6 +25,10 @@ use std::time::{Duration, Instant};
 /// Session list refresh while the tab shows; the rail dot needs it while hidden too.
 const LIST_VISIBLE: Duration = Duration::from_millis(1000);
 const LIST_HIDDEN: Duration = Duration::from_millis(2500);
+/// List polls that must fail in a row before the tabs are cleared: one blip keeps them.
+const LIST_FAILURES_TO_CLEAR: u32 = 3;
+/// Closed terminal tabs per project, next to `settings.json`.
+pub const CLOSED_FILE_NAME: &str = "terminal-closed.json";
 /// Output refresh for the selected running session.
 const DETAIL: Duration = Duration::from_millis(400);
 /// Output kept per session in the view.
@@ -536,6 +540,54 @@ pub struct TerminalTabState {
     /// Height the answer area under the output took last frame, so the output leaves it
     /// room (0 until it is first drawn).
     answer_h: f32,
+    /// List polls failed in a row since the last good one.
+    list_failures: u32,
+    /// The last output-fetch error posted to the bottom bar (posted once until a fetch works).
+    detail_error: Option<String>,
+    /// Where closed tabs are kept across restarts (`terminal-closed.json`), if anywhere.
+    closed_store: Option<std::path::PathBuf>,
+    /// The selected sub-tab should scroll into view on the next frame.
+    reveal_tab: bool,
+}
+
+/// `terminal-closed.json`: each project's closed tabs as `(session id, started_unix_ms)`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ClosedFile {
+    #[serde(default)]
+    projects: std::collections::BTreeMap<String, Vec<(String, u64)>>,
+}
+
+fn read_closed_file(path: &std::path::Path) -> ClosedFile {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Rewrites `project`'s entry in the closed-tabs file (removed when empty), through a
+/// temporary file and a rename so a crash never leaves it half written.
+fn write_closed_file(
+    path: &std::path::Path,
+    project: &str,
+    closed: &std::collections::HashSet<(String, u64)>,
+) -> std::io::Result<()> {
+    let mut file = read_closed_file(path);
+    if closed.is_empty() {
+        file.projects.remove(project);
+    } else {
+        let mut list: Vec<(String, u64)> = closed.iter().cloned().collect();
+        list.sort();
+        file.projects.insert(project.to_string(), list);
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let text = serde_json::to_string_pretty(&file).map_err(std::io::Error::other)?;
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 fn spawn<T: Send + 'static>(
@@ -700,6 +752,7 @@ impl TerminalTabState {
             self.list_inflight = false;
             match res {
                 Ok((list, policy_set)) => {
+                    self.list_failures = 0;
                     self.apply_list(list);
                     self.error = None;
                     if self.wants_restore(policy_set) {
@@ -707,8 +760,12 @@ impl TerminalTabState {
                     }
                 }
                 Err(e) => {
-                    // Without a project there are no sessions to show.
-                    self.sessions.clear();
+                    // One failed poll keeps the tabs and the selection; a host that stays
+                    // unreachable (or no project) clears them.
+                    self.list_failures += 1;
+                    if self.list_failures >= LIST_FAILURES_TO_CLEAR {
+                        self.sessions.clear();
+                    }
                     self.error = Some(e);
                 }
             }
@@ -716,8 +773,18 @@ impl TerminalTabState {
         if let Some((id, res)) = self.detail_slot.lock().ok().and_then(|mut g| g.take()) {
             self.detail_inflight = false;
             match res {
-                Ok(detail) => self.apply_detail(&id, detail),
-                Err(e) => self.error = Some(e),
+                Ok(detail) => {
+                    self.detail_error = None;
+                    self.apply_detail(&id, detail);
+                }
+                Err(e) => {
+                    // The tab's own error line only shows with no sessions: say it in the
+                    // bottom bar, once until a fetch works again.
+                    if self.detail_error.as_deref() != Some(e.as_str()) {
+                        crate::activity::error(ctx, detail_failure(&e));
+                        self.detail_error = Some(e);
+                    }
+                }
             }
         }
         // A failed send or stop is an action's result: the bottom bar shows it, even while a
@@ -761,6 +828,15 @@ impl TerminalTabState {
     /// Takes the host's session list: closed tabs stay closed, and a transcript built for
     /// an earlier session with the same id (a host restart reuses ids) is dropped.
     fn apply_list(&mut self, list: Vec<SessionSummary>) {
+        // Forget closes for sessions the host no longer keeps, so the store stays small.
+        let before = self.closed.len();
+        self.closed.retain(|(id, started)| {
+            list.iter()
+                .any(|s| &s.id == id && s.started_unix_ms == *started)
+        });
+        if self.closed.len() != before {
+            self.save_closed();
+        }
         self.sessions = list;
         self.sessions
             .retain(|s| !self.closed.contains(&(s.id.clone(), s.started_unix_ms)));
@@ -843,6 +919,7 @@ impl TerminalTabState {
         let s = self.sessions.remove(at);
         self.transcripts.remove(&s.id);
         self.closed.insert((s.id, s.started_unix_ms));
+        self.save_closed();
         if self.selected.as_deref() == Some(id) {
             self.selected = None;
         }
@@ -856,6 +933,7 @@ impl TerminalTabState {
             self.selected = Some(id.to_string());
             self.input.clear();
             self.detailed_at = None;
+            self.reveal_tab = true;
         }
     }
 
@@ -913,10 +991,41 @@ impl TerminalTabState {
         if self.project.as_deref() != Some(id) {
             *self = Self {
                 project: Some(id.to_string()),
+                closed_store: self.closed_store.take(),
                 ..Self::default()
             };
+            self.load_closed();
         }
         self.stored = stored;
+    }
+
+    /// Keeps closed tabs in `path` (per project), so they stay closed after a restart.
+    pub fn set_closed_store(&mut self, path: Option<std::path::PathBuf>) {
+        self.closed_store = path;
+        self.load_closed();
+    }
+
+    /// Reads this project's closed tabs from the store.
+    fn load_closed(&mut self) {
+        let (Some(path), Some(project)) = (&self.closed_store, &self.project) else {
+            return;
+        };
+        if let Some(list) = read_closed_file(path).projects.remove(project) {
+            self.closed.extend(list);
+        }
+    }
+
+    /// Writes this project's closed tabs to the store.
+    fn save_closed(&self) {
+        let (Some(path), Some(project)) = (&self.closed_store, &self.project) else {
+            return;
+        };
+        if let Err(e) = write_closed_file(path, project, &self.closed) {
+            log::warn!(
+                "could not save closed terminal tabs to {}: {e}",
+                path.display()
+            );
+        }
     }
 
     /// A policy a person saved since the last call, for the app to keep.
@@ -1023,6 +1132,16 @@ impl TerminalTabState {
         spawn(ctx, &self.send_slot, move || {
             post(&format!("/{id}/stop"), json!({}))
         });
+    }
+}
+
+/// Bottom-bar text for a terminal output fetch that failed.
+fn detail_failure(err: &str) -> String {
+    let err = err.trim();
+    if err.is_empty() {
+        "Terminal: could not load the output".to_string()
+    } else {
+        format!("Terminal: could not load the output: {err}")
     }
 }
 
@@ -1161,6 +1280,94 @@ fn tab_label(s: &SessionSummary) -> String {
     }
 }
 
+/// Width of the close icon slot after a finished session's sub-tab.
+const TAB_CLOSE_W: f32 = 18.0;
+
+/// The session sub-tabs in a horizontal scroll: status dot, label, and for a finished
+/// session a close icon on hover (as the agent tabs have). Middle-click also closes.
+fn sub_tabs(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
+    let mut pick = None;
+    let mut close = None;
+    let reveal = std::mem::take(&mut state.reveal_tab);
+    egui::ScrollArea::horizontal()
+        .id_salt("terminal_sub_tabs")
+        .max_width(ui.available_width())
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for s in state.sessions.iter().rev() {
+                    let selected = state.selected.as_deref() == Some(s.id.as_str());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        dot(ui, s.status().color());
+                        let hint = if s.running {
+                            "Stop it to close its tab"
+                        } else {
+                            "Middle-click or the close icon closes it"
+                        };
+                        let resp =
+                            widgets::themed_selectable(ui, t, selected, &tab_label(s), false)
+                                .on_hover_text(format!(
+                                    "{}\n{}. {hint}",
+                                    s.command,
+                                    s.status().label()
+                                ));
+                        if selected && reveal {
+                            resp.scroll_to_me(None);
+                        }
+                        if resp.middle_clicked() {
+                            close = Some(s.id.clone());
+                        } else if resp.clicked() {
+                            pick = Some(s.id.clone());
+                        }
+                        if !s.running {
+                            // A local close icon like the agent tabs' (chat header): shown while
+                            // the tab is hovered or selected, kit tokens and a vector glyph.
+                            let (rect, cresp) = ui.allocate_exact_size(
+                                Vec2::new(TAB_CLOSE_W, shell::CONTROL_HEIGHT - 1.0),
+                                Sense::click(),
+                            );
+                            cresp.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    true,
+                                    "Close tab",
+                                )
+                            });
+                            let show = selected || ui.rect_contains_pointer(resp.rect.union(rect));
+                            if show && ui.is_rect_visible(rect) {
+                                let p = ui.painter();
+                                if cresp.hovered() {
+                                    p.circle_filled(rect.center(), 7.0, palette::SURFACE_3);
+                                }
+                                let ink = if cresp.hovered() {
+                                    palette::TEXT_HEADING
+                                } else {
+                                    palette::TEXT_MUTED
+                                };
+                                palette::paint_glyph_icon(
+                                    p,
+                                    rect.center(),
+                                    palette::GlyphIcon::Close,
+                                    ink,
+                                );
+                            }
+                            if cresp.on_hover_text("Close tab").clicked() {
+                                close = Some(s.id.clone());
+                            }
+                        }
+                    });
+                }
+            });
+        });
+    if let Some(id) = close {
+        state.close(&id);
+    } else if let Some(id) = pick {
+        state.select(&id);
+    }
+}
+
 pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
     if state.sessions.is_empty() {
         ui.add_space(8.0);
@@ -1192,41 +1399,19 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
         return;
     }
 
-    // Sub-tabs, newest first.
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-        let mut pick = None;
-        let mut close = None;
-        for s in state.sessions.iter().rev() {
-            let selected = state.selected.as_deref() == Some(s.id.as_str());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                dot(ui, s.status().color());
-                let hint = if s.running {
-                    "Stop it to close its tab"
-                } else {
-                    "Middle-click to close"
-                };
-                let resp = widgets::themed_selectable(ui, t, selected, &tab_label(s), false)
-                    .on_hover_text(format!("{}\n{}. {hint}", s.command, s.status().label()));
-                if resp.middle_clicked() {
-                    close = Some(s.id.clone());
-                } else if resp.clicked() {
-                    pick = Some(s.id.clone());
-                }
-            });
-        }
-        if let Some(id) = close {
-            state.close(&id);
-        } else if let Some(id) = pick {
-            state.select(&id);
-        }
+    // Sub-tabs, newest first, on one row that scrolls sideways (the host keeps up to 20
+    // finished sessions); Policy stays at the right end.
+    let row = Vec2::new(ui.available_width(), shell::CONTROL_HEIGHT);
+    ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
         if widgets::themed_ghost_button(ui, t, "Policy", true)
             .on_hover_text("Which prompts the agent must leave to you, for this project")
             .clicked()
         {
             state.toggle_policy(&ui.ctx().clone());
         }
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            sub_tabs(ui, t, state);
+        });
     });
     policy_panel(ui, t, state);
     ui.add_space(8.0);
@@ -1352,7 +1537,11 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
                 .color(t.muted),
         );
     }
-    let out_h = (ui.available_height() - input_h).max(80.0);
+    // The answer block is pinned to the bottom first; the output takes what is left.
+    let avail = ui.available_rect_before_wrap();
+    let answer_top = (avail.bottom() - input_h).max(avail.top());
+    let answer_rect = egui::Rect::from_min_max(egui::pos2(avail.left(), answer_top), avail.max);
+    let out_h = (answer_top - avail.top()).max(0.0);
     let lines = transcript.visible();
     let row_h = ui.fonts(|f| f.row_height(&FontId::monospace(12.0)));
     let stick = !state.autoscrolling;
@@ -1369,7 +1558,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
             }
             let out = egui::ScrollArea::both()
                 .id_salt(("terminal_output", &session.id))
-                .max_height(out_h - 12.0)
+                .max_height((out_h - 12.0).max(0.0))
                 .auto_shrink([false, false])
                 // Middle-click autoscroll moves the offset itself: sticking would snap it back.
                 .stick_to_bottom(stick)
@@ -1390,6 +1579,20 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
     if !session.running {
         return;
     }
+    let answer = egui::UiBuilder::new().max_rect(answer_rect);
+    ui.scope_builder(answer, |ui| answer_block(ui, t, state, &session, status));
+}
+
+/// The prompt, the answer input with Enter and Send, and quick answers, under the output of
+/// a running session. Records its height for the next frame's layout.
+fn answer_block(
+    ui: &mut Ui,
+    t: &Tokens,
+    state: &mut TerminalTabState,
+    session: &SessionSummary,
+    status: Status,
+) {
+    let ctx = ui.ctx().clone();
     let answer_top = ui.cursor().top();
     ui.add_space(10.0);
     // The prompt and how to answer it.
@@ -1509,6 +1712,83 @@ mod tests {
             send_failure("  "),
             "Terminal: the host did not take the input"
         );
+    }
+
+    /// #984: one failed list poll keeps the tabs and the selection.
+    #[test]
+    fn a_failed_list_poll_keeps_the_last_sessions() {
+        let ctx = egui::Context::default();
+        let mut tab = TerminalTabState {
+            listed_at: Some(Instant::now()), // no list fetch in a unit test
+            ..TerminalTabState::default()
+        };
+        let mut a = summary(false, false, None);
+        a.id = "t1".into();
+        let mut b = summary(true, false, None);
+        b.id = "t2".into();
+        *tab.list_slot.lock().unwrap() = Some(Ok((vec![a.clone(), b.clone()], true)));
+        tab.poll(&ctx, false);
+        tab.select("t1");
+        assert_eq!(tab.sessions.len(), 2);
+        *tab.list_slot.lock().unwrap() = Some(Err("connection reset".into()));
+        tab.poll(&ctx, false);
+        assert_eq!(tab.sessions, vec![a, b], "the last list stays");
+        assert_eq!(tab.selected.as_deref(), Some("t1"), "the selection stays");
+    }
+
+    /// #984: a failed output fetch is posted to the bottom bar, not dropped.
+    #[test]
+    fn a_failed_detail_fetch_goes_to_the_bottom_bar() {
+        let ctx = egui::Context::default();
+        let mut tab = TerminalTabState {
+            listed_at: Some(Instant::now()),
+            sessions: vec![summary(true, false, None)],
+            selected: Some("t1".into()),
+            ..TerminalTabState::default()
+        };
+        *tab.detail_slot.lock().unwrap() = Some(("t1".into(), Err("host unreachable".into())));
+        tab.poll(&ctx, false);
+        let feed = crate::activity::recent(&ctx);
+        assert!(
+            feed.iter()
+                .any(|a| a.kind == crate::activity::ActivityKind::Error
+                    && a.text.contains("host unreachable")),
+            "{feed:?}"
+        );
+    }
+
+    /// #984: a closed tab stays closed after the app restarts, per project.
+    #[test]
+    fn closed_tabs_stay_closed_after_a_restart() {
+        let path = std::env::temp_dir().join(format!(
+            "petard-terminal-closed-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut done = summary(false, false, None);
+        done.started_unix_ms = 7;
+        let mut live = summary(true, false, None);
+        live.id = "t2".into();
+        live.started_unix_ms = 8;
+        let open = |project: &str| {
+            let mut s = TerminalTabState::default();
+            s.set_closed_store(Some(path.clone()));
+            s.set_project(Some(project), None);
+            s.apply_list(vec![done.clone(), live.clone()]);
+            s
+        };
+        let mut first = open("proj-a");
+        assert!(first.close("t1"));
+        drop(first);
+        let again = open("proj-a");
+        assert_eq!(
+            again.sessions,
+            vec![live.clone()],
+            "closed before the restart"
+        );
+        let other = open("proj-b");
+        assert_eq!(other.sessions.len(), 2, "another project keeps its tabs");
+        let _ = std::fs::remove_file(&path);
     }
 
     fn summary(running: bool, waiting: bool, human: Option<&str>) -> SessionSummary {

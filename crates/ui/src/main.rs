@@ -520,6 +520,9 @@ impl PetardApp {
         ir_graph::spawn_ir_poller(Arc::clone(&ir_feed));
         review::spawn_review_poller(Arc::clone(&review_feed), Arc::clone(&review_dirty));
         let mut review_view = ReviewViewState::default();
+        review_view.terminal.set_closed_store(
+            settings_path().map(|p| p.with_file_name(terminal_tab::CLOSED_FILE_NAME)),
+        );
         if prefs.layout.remember_review_layout {
             if let Some(storage) = cc.storage {
                 review_view.load_from_storage(storage);

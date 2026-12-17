@@ -450,17 +450,17 @@ fn show_submenu(
     action: &mut Option<AppMenuAction>,
 ) -> Rect {
     let entries = recent_entries(recents);
+    let n = entries.len();
+    let screen = ctx.screen_rect();
+    let (pos, list_h) = submenu_place(anchor, screen, n);
     egui::Area::new(popup_id().with("recent"))
         .order(Order::Foreground)
-        .fixed_pos(anchor.right_top() + Vec2::new(8.0, -4.0))
+        .constrain_to(screen)
+        .fixed_pos(pos)
         .show(ctx, |ui| {
             crate::shell::popover_frame(Margin::same(4)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                let n = entries.len();
-                for i in 0..=n {
-                    if i == n {
-                        separator(ui, t);
-                    }
+                let mut row = |ui: &mut Ui, i: usize, action: &mut Option<AppMenuAction>| {
                     let (label, icon) = match entries.get(i) {
                         Some(r) if r.pinned => (r.name.as_str(), Some(ICON_PUSH_PIN)),
                         Some(r) => (r.name.as_str(), None),
@@ -480,16 +480,56 @@ fn show_submenu(
                     );
                     if resp.hovered() && pointer_moved {
                         state.sub_active = Some(i);
+                    } else if state.sub_active == Some(i) && !pointer_moved && i < n {
+                        // Keyboard moves keep the active project in view.
+                        resp.scroll_to_me(None);
                     }
                     if resp.clicked() {
                         *action = Some(submenu_action(recents, i));
                         state.close(ui.ctx());
                     }
-                }
+                };
+                // Projects scroll; "Clear recent list" stays pinned below them.
+                egui::ScrollArea::vertical()
+                    .id_salt(popup_id().with("recent_scroll"))
+                    .max_height(list_h)
+                    .auto_shrink([true, true])
+                    .show(ui, |ui| {
+                        for i in 0..n {
+                            row(ui, i, action);
+                        }
+                    });
+                separator(ui, t);
+                row(ui, n, action);
             });
         })
         .response
         .rect
+}
+
+/// Height of the separator and the trailing "Clear recent list" under the project rows,
+/// plus the popover's inner margin.
+const SUBMENU_FOOTER_H: f32 = 9.0 + ROW_H + 8.0;
+/// Project rows the Open Recent submenu shows before it scrolls.
+const SUBMENU_MAX_ROWS: usize = 14;
+/// Space kept between a menu and the screen edge.
+const SCREEN_EDGE: f32 = 8.0;
+
+/// Where the Open Recent submenu opens beside `anchor` (the Open Recent row) and how tall
+/// its project list may be: at most [`SUBMENU_MAX_ROWS`] rows, never past the screen, moved
+/// up (and left of the menu) when it would run off. Returns `(top-left, list height)`.
+fn submenu_place(anchor: Rect, screen: Rect, rows: usize) -> (Pos2, f32) {
+    let room = (screen.height() - 2.0 * SCREEN_EDGE - SUBMENU_FOOTER_H).max(ROW_H);
+    let list_h = (rows.min(SUBMENU_MAX_ROWS) as f32 * ROW_H).min(room);
+    let h = list_h + SUBMENU_FOOTER_H;
+    let y = (anchor.top() - 4.0)
+        .min(screen.bottom() - SCREEN_EDGE - h)
+        .max(screen.top() + SCREEN_EDGE);
+    let mut x = anchor.right() + 8.0;
+    if x + MENU_W > screen.right() - SCREEN_EDGE {
+        x = (anchor.left() - 8.0 - MENU_W).max(screen.left() + SCREEN_EDGE);
+    }
+    (Pos2::new(x, y), list_h)
 }
 
 fn separator(ui: &mut Ui, t: &Tokens) {
@@ -573,11 +613,20 @@ fn paint_line(ui: &mut Ui, t: &Tokens, spec: LineSpec<'_>) -> Response {
         Some(RowIcon::Gear) => icons::paint_settings_gear(p, icon_c, icon_color),
         None => {}
     }
+    let font = FontId::proportional(13.0);
+    let trail = if spec.chevron || !spec.shortcut.is_empty() {
+        28.0
+    } else {
+        10.0
+    };
+    let fitted =
+        crate::widgets::fit_single_line(ui, spec.label, &font, rect.width() - 32.0 - trail);
+    let elided = fitted != spec.label;
     p.text(
         Pos2::new(rect.left() + 32.0, cy),
         Align2::LEFT_CENTER,
-        spec.label,
-        FontId::proportional(13.0),
+        fitted,
+        font,
         ink,
     );
     if spec.chevron {
@@ -597,7 +646,11 @@ fn paint_line(ui: &mut Ui, t: &Tokens, spec: LineSpec<'_>) -> Response {
             t.muted,
         );
     }
-    resp
+    if elided {
+        resp.on_hover_text(spec.label)
+    } else {
+        resp
+    }
 }
 
 #[cfg(test)]
@@ -816,6 +869,109 @@ mod tests {
         frame(&ctx, vec![key(Key::Enter)], |ctx| {
             got = handle_keys(ctx, &mut state, &r, &recents);
         });
+        assert_eq!(got, Some(AppMenuAction::ClearRecents));
+    }
+
+    /// #984: thirty pinned projects on a 600 pt-high window. The submenu stays on the screen,
+    /// long names are cut inside it, and "Clear recent list" can be reached and clicked.
+    #[test]
+    fn open_recent_submenu_with_thirty_pins_stays_on_a_short_screen() {
+        use crate::widgets::overlay_test;
+        let recents: Vec<RecentMenuEntry> = (0..30)
+            .map(|i| RecentMenuEntry {
+                id: format!("p{i}"),
+                name: if i == 3 {
+                    format!("project {i} {}", "with a very long name ".repeat(6))
+                } else {
+                    format!("project {i}")
+                },
+                pinned: true,
+            })
+            .collect();
+        let r = rows(&MenuGates {
+            has_recents: true,
+            ..gates(true)
+        });
+        let t = Tokens::default();
+        let trigger = Rect::from_min_size(Pos2::new(8.0, 6.0), Vec2::splat(28.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 600.0));
+        let ctx = overlay_test::context();
+        ctx.enable_accesskit();
+        let mut state = AppMenuState::default();
+        let mut got = None;
+        let run = |events: Vec<egui::Event>,
+                   state: &mut AppMenuState,
+                   got: &mut Option<AppMenuAction>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    if let Some(a) = handle_keys(ctx, state, &r, &recents) {
+                        *got = Some(a);
+                    }
+                    if let Some(a) = show(ctx, &t, state, trigger, &r, &recents) {
+                        *got = Some(a);
+                    }
+                },
+            )
+        };
+        run(vec![], &mut state, &mut got);
+        state.open(&ctx, &r, true);
+        run(vec![key(Key::R)], &mut state, &mut got);
+        assert!(state.submenu);
+        run(vec![], &mut state, &mut got);
+        let out = run(vec![], &mut state, &mut got);
+        let panels: Vec<Rect> = overlay_test::shapes(&out)
+            .into_iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(rs) if rs.fill == crate::shell::SHELL_BG => Some(rs.rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(panels.len(), 2, "menu and submenu: {panels:?}");
+        for p in &panels {
+            assert!(
+                screen.expand(0.5).contains_rect(*p),
+                "{p:?} leaves the 600 pt screen"
+            );
+        }
+        let sub = panels[1];
+        for (rect, clip, text) in overlay_test::clipped_texts(&out) {
+            if text.starts_with("project 3 ") {
+                assert!(text.ends_with("..."), "long names are cut: {text:?}");
+                assert!(
+                    rect.right() <= sub.right() + 0.5,
+                    "{text:?} runs past {sub:?}"
+                );
+                assert!(clip.intersects(rect));
+            }
+        }
+        let clear = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .and_then(|u| {
+                u.nodes.iter().find_map(|(_, n)| {
+                    (n.label() == Some("Clear recent list"))
+                        .then(|| n.bounds())
+                        .flatten()
+                })
+            })
+            .map(|b| {
+                Rect::from_min_max(
+                    Pos2::new(b.x0 as f32, b.y0 as f32),
+                    Pos2::new(b.x1 as f32, b.y1 as f32),
+                )
+            })
+            .expect("Clear recent list is in the submenu");
+        assert!(
+            sub.expand(0.5).contains_rect(clear),
+            "Clear recent list {clear:?} is outside the submenu {sub:?}"
+        );
+        run(overlay_test::click(clear.center()), &mut state, &mut got);
         assert_eq!(got, Some(AppMenuAction::ClearRecents));
     }
 
