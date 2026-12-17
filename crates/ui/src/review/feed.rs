@@ -349,6 +349,31 @@ pub struct BaseCommitDto {
     pub subject: String,
 }
 
+/// What control's live scan left out under build-output names (`target/`, `build/`,
+/// `node_modules/`, ...) (#987).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedPathsDto {
+    /// Files in a git project (untracked, unignored); directories without git.
+    #[serde(default)]
+    pub count: usize,
+    /// The first of them in path order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample: Vec<String>,
+    /// They are directories (a project without git).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dirs: bool,
+    /// The working tree has changes there the review does not show: the evidence was
+    /// built with unreviewed changes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreviewed_changes: bool,
+}
+
+impl SkippedPathsDto {
+    pub fn is_empty(&self) -> bool {
+        self.count == 0 && !self.unreviewed_changes
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionViewDto {
     pub project_id: String,
@@ -386,6 +411,9 @@ pub struct ProjectionViewDto {
     /// The commit Commit and Create PR put this change set onto (#782).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_commit: Option<BaseCommitDto>,
+    /// Paths the review left out under build-output names (#987).
+    #[serde(default, skip_serializing_if = "SkippedPathsDto::is_empty")]
+    pub skipped: SkippedPathsDto,
     #[serde(default)]
     pub working_tree_dirty: bool,
     #[serde(default)]

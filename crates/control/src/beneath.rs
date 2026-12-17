@@ -636,12 +636,13 @@ fn list(dir: &OwnedFd) -> io::Result<Vec<(Vec<u8>, libc::mode_t)>> {
 }
 
 /// Walks the tree under `base` through directory handles: `visit` gets each regular
-/// file (repo-relative path, lossy UTF-8) opened; directories `skip_dir` names are not
-/// entered, and symlinks and special files are left out. An error comes with the path
+/// file (repo-relative path, lossy UTF-8) opened; directories for which `skip_dir`
+/// (given the name and the repo-relative path) answers `true` are not entered, and
+/// symlinks and special files are left out. An error comes with the path
 /// it concerns. A base that does not exist is a [`BaseMissing`] error, not an empty tree.
 pub fn walk(
     base: Base,
-    skip_dir: &dyn Fn(&str) -> bool,
+    skip_dir: &dyn Fn(&str, &str) -> bool,
     visit: &mut dyn FnMut(&str, File, Metadata) -> io::Result<()>,
 ) -> Result<(), (String, io::Error)> {
     let dir = open_dir(&base).map_err(|e| (".".to_string(), e))?;
@@ -651,7 +652,7 @@ pub fn walk(
 fn walk_dir(
     dir: &OwnedFd,
     prefix: &str,
-    skip_dir: &dyn Fn(&str) -> bool,
+    skip_dir: &dyn Fn(&str, &str) -> bool,
     visit: &mut dyn FnMut(&str, File, Metadata) -> io::Result<()>,
 ) -> Result<(), (String, io::Error)> {
     let shown = if prefix.is_empty() { "." } else { prefix };
@@ -665,7 +666,7 @@ fn walk_dir(
         };
         match kind {
             libc::S_IFDIR => {
-                if skip_dir(&text) {
+                if skip_dir(&text, &rel) {
                     continue;
                 }
                 let sub = match openat(
