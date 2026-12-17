@@ -25,6 +25,12 @@ const ROUTES: &[(&str, &str, &str)] = &[
         r#"{"revision":1,"reason":"no"}"#,
     ),
     ("POST", "/api/review/revisions/last", "{}"),
+    // Writes the project's files (#986).
+    (
+        "POST",
+        "/api/review/hunks/discard",
+        r#"{"project_id":"p1","revision":1,"hunk_ids":["0123456789ab"]}"#,
+    ),
     // Records the constraint as human-authored, so only the person may add one this way.
     (
         "POST",
@@ -254,6 +260,12 @@ async fn checking_host() -> (String, tokio::sync::mpsc::UnboundedReceiver<(u16, 
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
             let (head, body) = read_request(&mut sock).await;
+            // A discard first asks whether an agent turn is running (#986): none is.
+            if head.starts_with("GET /status ") {
+                let idle = r#"{"status":"idle","project":{"id":"p1"},"run":{"state":"idle"}}"#;
+                reply_json(&mut sock, 200, idle).await;
+                continue;
+            }
             let headers: std::collections::HashMap<String, String> = head
                 .lines()
                 .skip(1)
@@ -449,6 +461,43 @@ async fn signed_decisions_reach_the_host_and_pass_its_check() {
     let (status, fb) = seen.recv().await.unwrap();
     assert_eq!((status, fb["revision"].as_u64()), (200, Some(rev)));
     commit_check(&state, rev as u32).await;
+
+    // A discard (#986): the person drops b.c's change and keeps a.c's; control writes the
+    // tree, freezes the rest as the next revision and the host accepts the feedback.
+    std::fs::write(root.join("src/a.c"), "int a = 4;\n").unwrap();
+    std::fs::write(root.join("src/b.c"), "int b;\n").unwrap();
+    let rev = propose(&state, "four").await;
+    let (_, view) = send(&addr, "GET", &format!("/api/review?rev={rev}"), "", &[]).await;
+    let b_id = view["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "src/b.c")
+        .and_then(|f| f["file_id"].as_str())
+        .unwrap()
+        .to_string();
+    let body = format!(r#"{{"project_id":"p1","revision":{rev},"hunk_ids":["{b_id}"]}}"#);
+    let (code, reply) = signed_post(&addr, "/api/review/hunks/discard", &body).await;
+    assert_eq!(code, 200, "{reply}");
+    assert_eq!(
+        (reply["revision"].as_u64(), reply["from_rev"].as_u64()),
+        (Some(rev + 1), Some(rev))
+    );
+    assert_eq!(reply["host_feedback"]["delivered"], true, "{reply}");
+    let (status, fb) = seen.recv().await.unwrap();
+    assert_eq!((status, fb["decision"].as_str()), (200, Some("discard")));
+    assert!(!root.join("src/b.c").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/a.c")).unwrap(),
+        "int a = 4;\n"
+    );
+    // The same request again: rev is no longer the latest.
+    let (code, reply) = signed_post(&addr, "/api/review/hunks/discard", &body).await;
+    assert_eq!(
+        (code, reply["reason"].as_str()),
+        (409, Some("stale")),
+        "{reply}"
+    );
 
     // A force-approve must name the revision the person saw.
     let (code, reply) = signed_post(&addr, "/api/review/force-approve", r#"{"note":"x"}"#).await;

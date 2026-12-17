@@ -304,6 +304,10 @@ async fn discard_feedback_must_be_the_discard_the_person_signed() {
         ("revision not the next one", body("discard", 6, 4)),
         ("from_rev not the signed one", body("discard", 5, 3)),
         ("decision flipped to approve", body("approve", 5, 4)),
+        (
+            "other hunks",
+            body("discard", 5, 4).replace("[\"a1b2c3d4e5f6\"]", "[\"0f0f0f0f0f0f\"]"),
+        ),
     ] {
         let h = sign(&human, "POST", target, signed, human_sig::now_secs());
         let r = send_raw(
