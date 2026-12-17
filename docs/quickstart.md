@@ -187,6 +187,6 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-The `release-image` workflow (`.github/workflows/release-image.yml`) runs only for tags that start with `v`, and refuses any that is not `vX.Y.Z` or `vX.Y.Z-suffix`. It builds the Dockerfile's default target for linux/amd64 and pushes `ghcr.io/guzino/petard-control:X.Y.Z` and `:latest`, signed in with the workflow's own `GITHUB_TOKEN`; no other secret is used.
+The `release-image` workflow (`.github/workflows/release-image.yml`) runs only for tags that start with `v`, and refuses any that is not `vX.Y.Z` or `vX.Y.Z-suffix`. It builds the Dockerfile's default target for linux/amd64 and pushes `ghcr.io/guzino/petard-control:X.Y.Z` and `:latest`. A pre-release tag (`v1.2.0-rc.1`) pushes only its own tag (`:1.2.0-rc.1`) and leaves `:latest` on the last plain release. It signs in with the workflow's own `GITHUB_TOKEN`; no other secret is used.
 
 On the first publish, the package is private. Open the package's settings on GitHub (the repository's **Packages** > `petard-control` > **Package settings**) and set its visibility to **Public**, so `docker compose pull` works without signing in.

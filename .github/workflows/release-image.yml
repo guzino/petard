@@ -3,7 +3,8 @@
 #
 # Publishes the sandbox image (#791) when a release tag is pushed: `vX.Y.Z` builds the
 # Dockerfile's default (final) target for linux/amd64 and pushes
-# ghcr.io/guzino/petard-control:X.Y.Z and :latest. Tags only: no pull request or branch
+# ghcr.io/guzino/petard-control:X.Y.Z and :latest; a pre-release (`vX.Y.Z-rc.1`) pushes
+# only its own tag and leaves :latest on the last release. Tags only: no pull request or branch
 # runs it. The only credential is the workflow's own GITHUB_TOKEN (packages: write).
 # Plain docker CLI steps, no third-party actions; actions/checkout is pinned to a full
 # commit SHA, as in ci.yml. See docs/quickstart.md#publishing-a-release.
@@ -45,13 +46,20 @@ jobs:
           TAG: ${{ github.ref_name }}
         # vX.Y.Z, optionally with a pre-release suffix (v1.2.0-rc.1). Anything else is
         # refused before a build, so a stray `v*` tag cannot publish an odd image tag.
+        # Only a plain vX.Y.Z moves :latest (latest=true); a pre-release does not.
         run: |
           version="${TAG#v}"
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+          if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            latest=true
+          elif [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.]+$ ]]; then
+            latest=false
+          else
             echo "::error::tag '$TAG' is not vX.Y.Z or vX.Y.Z-suffix; nothing is published"
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "publishing $version (latest: $latest)"
 
       - name: Log in to ghcr.io
         env:
@@ -62,19 +70,27 @@ jobs:
       - name: Build the default target (linux/amd64)
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          LATEST: ${{ steps.version.outputs.latest }}
           REVISION: ${{ github.sha }}
         run: |
+          tags=(-t "$IMAGE:$VERSION")
+          if [[ "$LATEST" == true ]]; then
+            tags+=(-t "$IMAGE:latest")
+          fi
           docker build --platform linux/amd64 \
             --label "org.opencontainers.image.version=$VERSION" \
             --label "org.opencontainers.image.revision=$REVISION" \
-            -t "$IMAGE:$VERSION" -t "$IMAGE:latest" .
+            "${tags[@]}" .
 
       - name: Push
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          LATEST: ${{ steps.version.outputs.latest }}
         run: |
           docker push "$IMAGE:$VERSION"
-          docker push "$IMAGE:latest"
+          if [[ "$LATEST" == true ]]; then
+            docker push "$IMAGE:latest"
+          fi
 
       - name: Log out
         if: always()
