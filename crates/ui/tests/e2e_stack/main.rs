@@ -244,6 +244,24 @@ fn l2_03_a_proposal_approved_in_review_reaches_the_agent() {
         );
     }
     click(&mut h, "Approve rev 1", "Approve rev 1");
+    // The approval first, on its own short wait: a refused or unsigned approve fails here,
+    // with the review and the screen, not as a turn that never ends.
+    let start = std::time::Instant::now();
+    loop {
+        h.step();
+        let view = stack
+            .get("/api/review")
+            .unwrap_or_else(|e| json!({ "error": e }));
+        if view["status"] == "approved" {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "Approve rev 1 did not approve the revision: {view}\nscreen: {:?}",
+            ui::labels(&h)
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let end = wait_stepping(&stack, &mut h, "the turn to end", turn_over);
     assert!(
         end["status"] == "idle" && end["last_error"].is_null(),
@@ -284,4 +302,25 @@ fn l2_03_a_proposal_approved_in_review_reaches_the_agent() {
         rounds[2]["messages"].to_string().contains("p1"),
         "the project result reached the model"
     );
+}
+
+/// The sweep's owner check: a container is removed only when the test process its label
+/// names is gone, by pid and start time, so a reused pid does not keep it.
+#[test]
+fn a_stack_container_is_swept_only_when_its_test_process_is_gone() {
+    let started = |pid: u32| (pid == 4242).then(|| "777".to_string());
+    assert!(!stack::owner_gone("4242:777", started));
+    // The pid was reused by a process started later.
+    assert!(stack::owner_gone("4242:776", started));
+    // No such process.
+    assert!(stack::owner_gone("4343:777", started));
+    // Malformed or empty labels name no live process.
+    for label in ["", "4242", "x:777", "4242:", ":777"] {
+        assert!(stack::owner_gone(label, started), "{label:?}");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let me = stack::owner();
+        assert!(!stack::owner_gone(&me, stack::start_time), "{me}");
+    }
 }

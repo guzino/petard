@@ -5,7 +5,9 @@
 //! `petard-control`, `petard-host` and entrypoint, the scripted provider opted in, a random
 //! host token and the test's signing key. Its surface is mapped to a free loopback port,
 //! never 7410 or 7420, and the container is killed when the [`Stack`] is dropped, a failed
-//! scenario included.
+//! scenario included. It runs with `--rm` and an owner label (this process's pid and start
+//! time), so one left by a run killed before Drop is removed by the next run's
+//! [`sweep_stale`].
 //!
 //! Configuration (all required, so nothing runs against a stack by accident):
 //! - `PETARD_E2E_STACK_IMAGE`: the sandbox image (`petard-control:<tag>`).
@@ -16,20 +18,83 @@
 use serde_json::{json, Value};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// The ports of a real stack the developer may be running; never mapped here.
 const REAL_STACK_PORTS: [u16; 2] = [7410, 7420];
+
+/// The label naming the test process that owns a stack container: `<pid>:<start time>`.
+pub const OWNER_LABEL: &str = "petard.e2e-stack.owner";
 
 pub struct Stack {
     name: String,
     docker: String,
     url: String,
     token: String,
-    /// Holds the signing key's folder for the life of the stack.
+    /// `docker run`, attached: it streams the container's output to `log` from its first
+    /// line, so the output outlives `--rm`.
+    client: Mutex<Child>,
+    log: PathBuf,
+    /// Holds the signing key's and the log's folder for the life of the stack.
     _key_dir: TempDir,
+    _log_dir: TempDir,
+}
+
+/// When the process `pid` started (`/proc/<pid>/stat` field 22), or `None` when there is
+/// no such process. With the pid it names one process: a reused pid has another.
+pub fn start_time(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name, in parentheses, may hold spaces: count from its end.
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(19).map(str::to_string)
+}
+
+/// This process's owner label value.
+pub fn owner() -> String {
+    let pid = std::process::id();
+    format!("{pid}:{}", start_time(pid).unwrap_or_default())
+}
+
+/// Whether the owner label value `owner` names a process that is gone, by `start_of`
+/// ([`start_time`]). A value that names no process (malformed) counts as gone.
+pub fn owner_gone(owner: &str, start_of: impl Fn(u32) -> Option<String>) -> bool {
+    let Some((pid, start)) = owner.split_once(':') else {
+        return true;
+    };
+    match pid.parse::<u32>() {
+        Ok(pid) => start_of(pid).as_deref() != Some(start) || start.is_empty(),
+        Err(_) => true,
+    }
+}
+
+/// Removes the stack containers whose test process is gone: ones a run killed before its
+/// Drop (SIGKILL, a timeout, Ctrl-C) left running, with their port and token.
+pub fn sweep_stale(docker: &str) {
+    let Ok(out) = Command::new(docker)
+        .args(["ps", "-a", "--filter", &format!("label={OWNER_LABEL}")])
+        .args([
+            "--format",
+            &format!("{{{{.ID}}}}\t{{{{.Label \"{OWNER_LABEL}\"}}}}"),
+        ])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return;
+    };
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let (id, owner) = line.split_once('\t').unwrap_or((line, ""));
+        if !id.is_empty() && owner_gone(owner, start_time) {
+            eprintln!("e2e_stack: removing container {id} left by a run that is gone ({owner})");
+            let _ = Command::new(docker)
+                .args(["rm", "-f", id])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
 }
 
 /// A folder removed when dropped.
@@ -114,7 +179,10 @@ impl Stack {
             );
         }
         let docker = std::env::var("PETARD_E2E_DOCKER").unwrap_or_else(|_| "docker".into());
+        sweep_stale(&docker);
         let key_dir = TempDir::new("key");
+        let log_dir = TempDir::new("log");
+        let log = log_dir.path().join("container.log");
         let pubkey = petard_ui::e2e_support::stack_signing_key(key_dir.path())
             .expect("the test signing key");
         let port = free_port();
@@ -125,7 +193,9 @@ impl Stack {
         let seccomp = root.join("seccomp/ptrace.json");
         let bin = bin.canonicalize().expect("PETARD_E2E_STACK_BIN");
         let mut cmd = Command::new(&docker);
-        cmd.args(["run", "--init", "-d", "--name", &name])
+        // Attached, not `-d`: the client streams the output to the log file.
+        cmd.args(["run", "--rm", "--init", "--name", &name])
+            .args(["--label", &format!("{OWNER_LABEL}={}", owner())])
             .args(["-p", &format!("127.0.0.1:{port}:7410")])
             .args(["--memory=2g", "--memory-swap=2g", "--cap-drop", "ALL"])
             .args(["--cap-add", "SYS_PTRACE", "--cap-add", "KILL"])
@@ -152,21 +222,28 @@ impl Stack {
                  && exec /bin/bash /opt/petard-entrypoint.sh",
             ])
             .stdin(Stdio::null());
-        let out = cmd.output().expect("run docker");
+        let file = std::fs::File::create(&log).expect("the container log");
+        cmd.stdout(file.try_clone().expect("the container log"))
+            .stderr(file);
+        let client = cmd.spawn().expect("run docker");
         let stack = Self {
             name,
             docker,
             url: format!("http://127.0.0.1:{port}"),
             token,
+            client: Mutex::new(client),
+            log,
             _key_dir: key_dir,
+            _log_dir: log_dir,
         };
-        assert!(
-            out.status.success(),
-            "docker run failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
         stack.wait_ready(Duration::from_secs(60));
         stack
+    }
+
+    /// `docker run`'s exit status once it has ended (the container is gone).
+    fn client_exited(&self) -> Option<std::process::ExitStatus> {
+        let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        client.try_wait().ok().flatten()
     }
 
     pub fn url(&self) -> String {
@@ -177,6 +254,12 @@ impl Stack {
         let start = Instant::now();
         let mut last = String::new();
         while start.elapsed() < limit {
+            if let Some(status) = self.client_exited() {
+                panic!(
+                    "the stack's container ended before it came up ({status})\n{}",
+                    self.logs()
+                );
+            }
             match self.get("/api/host/status") {
                 Ok(v) if v.get("status").is_some() => match self.script_get("/test/script") {
                     Ok(_) => return,
@@ -193,19 +276,13 @@ impl Stack {
         );
     }
 
-    /// The container's output, for failure messages.
+    /// The last 80 lines of the container's output (and docker's), for failure messages.
     pub fn logs(&self) -> String {
-        Command::new(&self.docker)
-            .args(["logs", "--tail", "80", &self.name])
-            .output()
-            .map(|o| {
-                format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr)
-                )
-            })
-            .unwrap_or_default()
+        let text = std::fs::read(&self.log)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        lines[lines.len().saturating_sub(80)..].join("\n")
     }
 
     fn call(&self, req: ureq::Request, body: Option<&Value>) -> Result<Value, String> {
@@ -280,15 +357,25 @@ impl Stack {
 
 impl Drop for Stack {
     /// The app's pollers leave the surface first, then the container goes, whatever the
-    /// scenario's outcome.
+    /// scenario's outcome. Its output is already in the log file. A run killed before this
+    /// (SIGKILL, a timeout) leaves the container to the next run's [`sweep_stale`].
     fn drop(&mut self) {
         petard_ui::e2e_support::release_surface(&self.url);
-        // `rm -f` kills it and removes it; not `--rm`, so a container that exits on its own
-        // keeps its logs for the failure message until then.
         let _ = Command::new(&self.docker)
             .args(["rm", "-f", &self.name])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+        // The attached client ends with the container; it is not left running.
+        let start = Instant::now();
+        while self.client_exited().is_none() {
+            if start.elapsed() > Duration::from_secs(10) {
+                let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = client.kill();
+                let _ = client.wait();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }

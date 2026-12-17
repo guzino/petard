@@ -131,13 +131,24 @@ Scenarios run one at a time, because the endpoint switch is process-wide.
 
 ## UI scenarios against a real stack (Layer 2)
 
-`cargo test -p petard-ui --test e2e_stack` drives the same real app against a real Petard stack (#983), with the scripted provider standing in for the model. Every scenario is `#[ignore]`, so a plain `cargo test` skips them: they need docker and a sandbox image. They run on the test VM, outside the test container, since each one starts its own container:
+`cargo test -p petard-ui --test e2e_stack` drives the same real app against a real Petard stack (#983), with the scripted provider standing in for the model. Every scenario is `#[ignore]`, so a plain `cargo test` skips them: they need docker and a sandbox image. The test binary runs on a host with docker, outside any container, since each scenario starts its own container.
+
+On a host with docker and no Rust toolchain (the test VM), use the script, from a checkout of the branch:
 
 ```sh
-cargo build -p petard-control -p petard-host            # in the sandbox image, this tree
-PETARD_E2E_STACK_IMAGE=petard-control:<tag> \
-PETARD_E2E_STACK_BIN=<target>/debug \
-PETARD_E2E_NO_WGPU=1 \
+PETARD_E2E_STACK_IMAGE=petard-control:<tag> scripts/e2e-stack.sh
+```
+
+It does the following:
+1. It builds `petard-control`, `petard-host` and the `e2e_stack` test binary from this tree inside the image. Cargo's home and target dir live in a named volume (`PETARD_E2E_STACK_CACHE`, default `petard-e2e-stack-cache`). `PETARD_E2E_STACK_TARGET` and `PETARD_E2E_STACK_CARGO_HOME` place them inside it, for example in a target slot of a shared cache volume.
+2. It copies the three binaries out with `docker cp` into `PETARD_E2E_STACK_OUT` (default `target/e2e-stack`).
+3. It runs the copied test binary on the host with `--ignored --test-threads=1`. `CARGO_MANIFEST_DIR` is set to this tree's `crates/ui`, so the stack mounts this tree's entrypoint and seccomp profile. Extra arguments go to the test binary, for example a scenario's name.
+
+With cargo on a Linux host, the same is:
+
+```sh
+cargo build -p petard-control -p petard-host
+PETARD_E2E_STACK_IMAGE=petard-control:<tag> PETARD_E2E_STACK_BIN=target/debug \
   cargo test -p petard-ui --test e2e_stack -- --ignored --test-threads=1
 ```
 
@@ -151,7 +162,10 @@ A missing required variable fails the scenario with a message; nothing falls bac
 - It runs the image with `--init`, the compose file's capabilities and seccomp profile, `PETARD_SCRIPTED_PROVIDER=1` and a random `PETARD_HOST_TOKEN`, passed through the environment, not the command line. The surface is mapped to a free loopback port, never 7410 or 7420.
 - The app is built with `E2eApp::for_stack(url)`. It accepts exactly that address, on a loopback IP literal and off 7410 and 7420, so a scenario cannot reach a stack the developer runs.
 - It loads the model's steps through `/api/host/test/script` with the token, and reads what the model was sent from `/api/host/test/script/inputs`.
-- Dropping the stack, a failed scenario included, moves the app's pollers to the parking surface and then kills and removes the container (`docker rm -f`). The container is not run with `--rm`, so one that exits by itself keeps its logs for the failure message.
+- Dropping the stack, a failed scenario included, moves the app's pollers to the parking surface and then kills the container (`docker rm -f`).
+- The container runs with `--rm` and the label `petard.e2e-stack.owner=<pid>:<start time>` of the test process. `docker run` stays attached and writes the container's output to a log file, so failure messages keep the output after `--rm` removes the container.
+- A run killed before Drop (SIGKILL, a timeout, Ctrl-C) leaves its container up, with its port and token. Each stack's start removes every labelled container whose test process is gone, checked by pid and start time, so a reused pid does not keep one.
+  - Manual check: start a scenario, `kill -KILL` the test binary once the container is up, and see `docker ps --filter label=petard.e2e-stack.owner` list it. Run a scenario again: the line "removing container … left by a run that is gone" appears, and no container is left.
 
 The scenarios:
 
