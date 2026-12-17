@@ -10,14 +10,23 @@
 //! `manifest.json` (changed files, links, deletions, and any file not written), and
 //! `evidence.json` with `evidence.json.sig`, signed with the person's key.
 //!
+//! The app does not take petard-host's word for what it writes: before anything is signed
+//! or created it hashes the change set itself and checks that the person's stored approval,
+//! under the person's own public key, signs that hash for this project and revision, and
+//! that the patch and diff are the ones the evidence names.
+//!
 //! Every path is checked before anything is created: none may leave the folder (`..`,
-//! absolute, drive or UNC paths, backslashes, `.git`), and a link whose target leaves the
-//! tree refuses the export. Links are listed, never created, and nothing is ever read
-//! through one. Names Windows cannot hold (reserved device names, `<>:"|?*`, a trailing dot
-//! or space) are not written to `files/`; the manifest and the result say which, and the
-//! patch and diff still carry them. The folder must not exist; each file is written to a
-//! new temporary file and renamed, and nothing existing is overwritten or followed.
+//! absolute or UNC paths, backslashes, `.git`), and a link whose target leaves the tree
+//! refuses the export. A tree path is never a host path, so `d:notes` is an ordinary name.
+//! Links are listed, never created, and nothing is ever read through one. Names Windows
+//! cannot hold (reserved device names, `<>:"|?*`, a trailing dot or space) are not written
+//! to `files/`; the manifest and the result say which, and the patch and diff still carry
+//! them. Everything is written into a new temporary folder next to the final one, which is
+//! renamed into place only when complete; a failure removes that temporary folder and
+//! nothing else. The final folder must not exist; nothing existing is overwritten or
+//! followed.
 
+use crate::human_sig;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write as _;
@@ -33,23 +42,29 @@ pub struct Written {
     pub not_written: Vec<(String, String)>,
 }
 
+/// Whom the export must be approved by, and for what.
+pub struct Expect<'a> {
+    pub project_id: &'a str,
+    pub revision: u32,
+    /// The person's public key (hex): the app's own signing key.
+    pub public_key: &'a str,
+}
+
 struct Item {
     path: String,
     mode: String,
     bytes: Vec<u8>,
 }
 
-/// A path relative to the tree that cannot leave it: `Err` says why not.
+/// A path relative to the tree that cannot leave it: `Err` says why not. A tree path is
+/// a git path, never a host path: `d:notes` is a name (Windows cannot hold it, so
+/// [`windows_problem`] keeps it out of `files/`), not a drive.
 pub fn escape_problem(path: &str) -> Result<(), String> {
-    let b = path.as_bytes();
     if path.is_empty() {
         return Err("an empty path".into());
     }
     if path.starts_with('/') || path.contains('\\') {
         return Err(format!("{path:?} is absolute or uses a backslash"));
-    }
-    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-        return Err(format!("{path:?} names a drive"));
     }
     if path.contains('\0') {
         return Err(format!("{path:?} holds a NUL"));
@@ -127,13 +142,13 @@ pub fn link_stays_inside(path: &str, target: &[u8]) -> bool {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    crate::human_sig::to_hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
+    human_sig::to_hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
 }
 
 fn b64(value: &Value, what: &str) -> Result<Vec<u8>, String> {
     value
         .as_str()
-        .and_then(crate::human_sig::decode_base64_canonical)
+        .and_then(human_sig::decode_base64_canonical)
         .ok_or_else(|| format!("the export's {what} is not valid base64"))
 }
 
@@ -149,12 +164,102 @@ fn plain_name(text: &str, what: &str) -> Result<String, String> {
     Ok(text.to_string())
 }
 
+/// Checks petard-host's answer against the person's approval: the change set (`items`,
+/// `deleted`, the evidence's base commit), hashed here, must be the evidence's
+/// `tree_sha256` and the hash the stored approval signs with `expect.public_key` for
+/// `expect`'s project and revision; the evidence must list exactly these files and
+/// deletions, and name the patch and diff by their SHA-256. Returns the hash.
+fn verify_answer(
+    evidence: &Value,
+    expect: &Expect<'_>,
+    items: &[Item],
+    deleted: &[String],
+    patch: &[u8],
+    diff: &[u8],
+) -> Result<String, String> {
+    let refused = |why: String| format!("Export refused: {why}");
+    if evidence["project_id"].as_str() != Some(expect.project_id)
+        || evidence["revision"].as_u64() != Some(u64::from(expect.revision))
+    {
+        return Err(refused(format!(
+            "petard-host answered for project {} revision {}, not {} revision {}",
+            evidence["project_id"], evidence["revision"], expect.project_id, expect.revision
+        )));
+    }
+    let base = evidence["base_commit"]["sha"].as_str().unwrap_or("");
+    let mut entries: Vec<human_sig::ChangeEntry> = items
+        .iter()
+        .map(|i| human_sig::ChangeEntry {
+            path: i.path.clone(),
+            file: Some((i.mode.clone(), sha256_hex(&i.bytes))),
+        })
+        .collect();
+    entries.extend(deleted.iter().map(|d| human_sig::ChangeEntry {
+        path: d.clone(),
+        file: None,
+    }));
+    let hash = human_sig::approval_tree_hash(base, &entries).map_err(refused)?;
+    if evidence["tree_sha256"].as_str() != Some(hash.as_str()) {
+        return Err(refused(
+            "the files do not hash to the tree the evidence names".into(),
+        ));
+    }
+    human_sig::Verifier::new(Some(expect.public_key))
+        .verify_stored_approval(
+            &evidence["approval"],
+            expect.project_id,
+            expect.revision,
+            &hash,
+        )
+        .map_err(|r| refused(format!("{} ({})", r.detail, r.error)))?;
+    let mut listed: Vec<(String, String, String)> = Vec::new();
+    for f in evidence["files"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+    {
+        let field = |k: &str| f[k].as_str().unwrap_or("").to_string();
+        listed.push((field("path"), field("mode"), field("sha256")));
+    }
+    let mut have: Vec<(String, String, String)> = items
+        .iter()
+        .map(|i| (i.path.clone(), i.mode.clone(), sha256_hex(&i.bytes)))
+        .collect();
+    listed.sort();
+    have.sort();
+    let mut gone: Vec<String> = evidence["deleted"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .map(|d| d.as_str().unwrap_or("").to_string())
+        .collect();
+    gone.sort();
+    let mut want_gone = deleted.to_vec();
+    want_gone.sort();
+    if listed != have || gone != want_gone {
+        return Err(refused(
+            "the evidence does not list the files and deletions exported".into(),
+        ));
+    }
+    if evidence["patch_sha256"].as_str() != Some(sha256_hex(patch).as_str())
+        || evidence["diff_sha256"].as_str() != Some(sha256_hex(diff).as_str())
+    {
+        return Err(refused(
+            "the patch or diff is not the one the evidence names".into(),
+        ));
+    }
+    Ok(hash)
+}
+
 /// Writes `export` (petard-host's answer) into a new folder under `parent`. `sign` signs
 /// the evidence bytes (the person's key in the app). Nothing is created unless every path
-/// passed its checks and the evidence was signed.
+/// passed its checks, the answer matches the person's approval ([`verify_answer`]) and the
+/// evidence was signed.
 pub fn write_export(
     parent: &Path,
     export: &Value,
+    expect: &Expect<'_>,
     sign: impl Fn(&[u8]) -> Result<Value, String>,
     app_version: &str,
     exported_at: &str,
@@ -232,6 +337,11 @@ pub fn write_export(
             not_written.push((item.path.clone(), why));
         }
     }
+    let mut evidence = export["evidence"].clone();
+    if !evidence.is_object() {
+        return Err("the export carries no evidence".into());
+    }
+    verify_answer(&evidence, expect, &items, &deleted, &patch, &diff)?;
     let manifest = json!({
         "changed": changed,
         "links": links,
@@ -240,10 +350,6 @@ pub fn write_export(
     });
     let manifest_bytes = pretty(&manifest);
 
-    let mut evidence = export["evidence"].clone();
-    if !evidence.is_object() {
-        return Err("the export carries no evidence".into());
-    }
     evidence["exported_at"] = json!(exported_at);
     evidence["app_version"] = json!(app_version);
     evidence["manifest_sha256"] = json!(sha256_hex(&manifest_bytes));
@@ -254,29 +360,55 @@ pub fn write_export(
     let sig_bytes = pretty(&sig);
 
     let dir = parent.join(&folder);
-    // `create_dir` refuses a name that exists, a link included: nothing is reused.
-    fs::create_dir(&dir).map_err(|e| match e.kind() {
-        std::io::ErrorKind::AlreadyExists => {
-            format!("{} already exists; Export never overwrites", dir.display())
-        }
-        _ => format!("could not create {}: {e}", dir.display()),
-    })?;
+    let exists = |p: &Path| fs::symlink_metadata(p).is_ok();
+    if exists(&dir) {
+        return Err(format!(
+            "{} already exists; Export never overwrites",
+            dir.display()
+        ));
+    }
+    // Everything goes into a new temporary folder next to the final one first. `create_dir`
+    // refuses a name that exists, a link included: nothing is reused.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(
+        ".{folder}.petard-export-{}-{stamp}",
+        std::process::id()
+    ));
+    fs::create_dir(&tmp).map_err(|e| format!("could not create {}: {e}", tmp.display()))?;
     let write_all = || -> Result<(), String> {
-        write_new(&dir, &format!("{name}.patch"), &patch)?;
-        write_new(&dir, &format!("{name}.diff"), &diff)?;
-        fs::create_dir(dir.join("files")).map_err(|e| format!("files/: {e}"))?;
+        write_new(&tmp, &format!("{name}.patch"), &patch)?;
+        write_new(&tmp, &format!("{name}.diff"), &diff)?;
+        fs::create_dir(tmp.join("files")).map_err(|e| format!("files/: {e}"))?;
         for item in &items {
             if item.mode == "120000" || windows_problem(&item.path).is_some() {
                 continue;
             }
-            write_new(&dir, &format!("files/{}", item.path), &item.bytes)?;
+            write_new(&tmp, &format!("files/{}", item.path), &item.bytes)?;
         }
-        write_new(&dir, "manifest.json", &manifest_bytes)?;
-        write_new(&dir, "evidence.json", &evidence_bytes)?;
-        write_new(&dir, "evidence.json.sig", &sig_bytes)?;
-        Ok(())
+        write_new(&tmp, "manifest.json", &manifest_bytes)?;
+        write_new(&tmp, "evidence.json", &evidence_bytes)?;
+        write_new(&tmp, "evidence.json.sig", &sig_bytes)?;
+        // Checked again right before the rename: on Unix a rename would replace an empty
+        // folder or a link that appeared meanwhile (never write through it).
+        if exists(&dir) {
+            return Err(format!(
+                "{} appeared meanwhile; Export never overwrites",
+                dir.display()
+            ));
+        }
+        fs::rename(&tmp, &dir).map_err(|e| format!("could not rename into place: {e}"))
     };
-    write_all().map_err(|e| format!("Export stopped in {}: {e}", dir.display()))?;
+    if let Err(e) = write_all() {
+        // Only the temporary folder this call created; `remove_dir_all` follows no link.
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(format!(
+            "Export stopped; nothing was left in {}: {e}",
+            parent.display()
+        ));
+    }
     Ok(Written {
         dir,
         name,
@@ -296,6 +428,17 @@ fn pretty(value: &Value) -> Vec<u8> {
 fn write_new(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
     let parts: Vec<&str> = rel.split('/').collect();
     let (file, dirs) = parts.split_last().ok_or("empty path")?;
+    // Each part must be one plain name here too (`c:x` is a drive prefix on Windows, so a
+    // join would leave `root`): the callers skip such names before writing.
+    if parts.iter().any(|p| {
+        let mut c = Path::new(p).components();
+        !matches!(
+            (c.next(), c.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        )
+    }) {
+        return Err(format!("{rel}: not a plain relative path here"));
+    }
     let mut dir = root.to_path_buf();
     for part in dirs {
         dir.push(part);
@@ -353,6 +496,16 @@ pub fn pick_parent() -> Result<Option<PathBuf>, String> {
     }
 }
 
+/// Where the folder came from when no folder was picked: off Windows there is no picker
+/// and every export goes to `~/Petard exports`, so the result sheet says so.
+pub fn destination_note() -> Option<&'static str> {
+    if cfg!(windows) {
+        None
+    } else {
+        Some("No folder picker on this system: exports always go to ~/Petard exports.")
+    }
+}
+
 /// Opens `dir` in the system file manager.
 pub fn open_folder(dir: &Path) -> std::io::Result<()> {
     if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
@@ -389,17 +542,77 @@ mod tests {
         })
     }
 
+    const PATCH: &[u8] = b"From 0 Mon Sep 17 00:00:00 2001\n";
+    const DIFF: &[u8] = b"diff --git a/x b/x\n";
+    const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// The person's signed approve of `tree` for p1 rev 2, as control stores it.
+    fn approval(
+        key: &ring::signature::Ed25519KeyPair,
+        project: &str,
+        rev: u32,
+        tree: &str,
+    ) -> Value {
+        let body = human_sig::approval_body(project, rev, tree, Value::Null).to_string();
+        let h = human_sig::sign(
+            key,
+            "POST",
+            human_sig::APPROVE_TARGET,
+            body.as_bytes(),
+            human_sig::now_secs(),
+        );
+        human_sig::stored_approval("POST", human_sig::APPROVE_TARGET, &body, |name| {
+            h.pairs()
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| v.to_string())
+        })
+    }
+
+    /// An answer as petard-host builds it, approved by the person's (test) key.
     fn export(files: Vec<Value>, deleted: Vec<&str>) -> Value {
-        json!({
+        let mut e = json!({
             "ok": true,
             "folder": "p1-rev2-0123456789ab",
             "name": "p1-rev2",
-            "patch_base64": human_sig::encode_base64(b"From 0 Mon Sep 17 00:00:00 2001\n"),
-            "diff_base64": human_sig::encode_base64(b"diff --git a/x b/x\n"),
+            "patch_base64": human_sig::encode_base64(PATCH),
+            "diff_base64": human_sig::encode_base64(DIFF),
             "files": files,
             "deleted": deleted,
-            "evidence": { "project_id": "p1", "revision": 2, "tree_sha256": "ab" },
-        })
+        });
+        seal(&mut e, &test_keys::human());
+        e
+    }
+
+    /// Recomputes the evidence for `e`'s files and signs its approval with `key`.
+    fn seal(e: &mut Value, key: &ring::signature::Ed25519KeyPair) {
+        let snapshot = json!({ "base_sha": BASE, "files": e["files"], "deleted": e["deleted"] });
+        let tree = human_sig::export_tree_hash(&snapshot).unwrap_or_default();
+        let listed: Vec<Value> = e["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| json!({ "path": f["path"], "mode": f["mode"], "sha256": f["sha256"] }))
+            .collect();
+        e["evidence"] = json!({
+            "project_id": "p1",
+            "revision": 2,
+            "tree_sha256": tree,
+            "base_commit": { "sha": BASE, "subject": "base" },
+            "approval": approval(key, "p1", 2, &tree),
+            "files": listed,
+            "deleted": e["deleted"],
+            "patch_sha256": sha256_hex(PATCH),
+            "diff_sha256": sha256_hex(DIFF),
+        });
+    }
+
+    fn expect(public_key: &str) -> Expect<'_> {
+        Expect {
+            project_id: "p1",
+            revision: 2,
+            public_key,
+        }
     }
 
     fn sign(bytes: &[u8]) -> Result<Value, String> {
@@ -414,7 +627,15 @@ mod tests {
     }
 
     fn write(parent: &Path, e: &Value) -> Result<Written, String> {
-        write_export(parent, e, sign, "9.9.9", "2026-12-17T00:00:00Z")
+        let public = human_sig::public_key_hex(&test_keys::human());
+        write_export(
+            parent,
+            e,
+            &expect(&public),
+            sign,
+            "9.9.9",
+            "2026-12-17T00:00:00Z",
+        )
     }
 
     /// #978: everything lands in a new folder; the evidence signature verifies against the
@@ -460,13 +681,14 @@ mod tests {
         assert!(human_sig::verify_evidence(&sig, &changed, None).is_err());
         let parsed: Value = serde_json::from_slice(&evidence).unwrap();
         assert_eq!(parsed["app_version"], "9.9.9");
-        assert_eq!(parsed["tree_sha256"], "ab");
-        // No temporary file is left behind.
+        assert_eq!(parsed["tree_sha256"], e["evidence"]["tree_sha256"]);
+        // No temporary file or folder is left behind.
         assert!(fs::read_dir(w.dir.join("files/src")).unwrap().all(|e| !e
             .unwrap()
             .file_name()
             .to_string_lossy()
             .contains("tmp")));
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
         // Never twice into the same folder.
         let again = write(&parent, &e).unwrap_err();
         assert!(again.contains("already exists"), "{again}");
@@ -483,8 +705,6 @@ mod tests {
             file("../evil", "100644", b"x"),
             file("a/../../evil", "100644", b"x"),
             file("/etc/evil", "100644", b"x"),
-            file("C:/Windows/evil", "100644", b"x"),
-            file("c:evil", "100644", b"x"),
             file("\\\\server\\share\\evil", "100644", b"x"),
             file("a\\..\\..\\evil", "100644", b"x"),
             file(".git/hooks/pre-commit", "100755", b"x"),
@@ -503,7 +723,7 @@ mod tests {
             assert!(write(&parent, &e).is_err(), "{bad}");
             assert_eq!(fs::read_dir(&parent).unwrap().count(), 0, "{bad}");
         }
-        for bad in ["../gone", "/abs", "C:/x"] {
+        for bad in ["../gone", "/abs", "a\\b"] {
             let e = export(vec![], vec![bad]);
             assert!(write(&parent, &e).is_err(), "{bad}");
         }
@@ -514,6 +734,7 @@ mod tests {
         }
         let mut lying = export(vec![file("a", "100644", b"x")], vec![]);
         lying["files"][0]["sha256"] = json!("00");
+        seal(&mut lying, &test_keys::human());
         assert!(write(&parent, &lying).is_err());
         let twice = export(
             vec![file("A.txt", "100644", b"1"), file("a.txt", "100644", b"2")],
@@ -550,12 +771,16 @@ mod tests {
                 file("ok.c", "100644", b"ok\n"),
                 file("src/aux.c", "100644", b"x\n"),
                 file("trail.", "100644", b"y\n"),
+                // A tree name, not a drive (#978 review): listed, never a refusal.
+                file("d:notes", "100644", b"n\n"),
+                file("C:/Windows/x", "100644", b"w\n"),
             ],
-            vec![],
+            vec!["e:gone"],
         );
         let w = write(&parent, &e).expect("written");
         let skipped: Vec<&str> = w.not_written.iter().map(|(p, _)| p.as_str()).collect();
-        assert_eq!(skipped, ["src/aux.c", "trail."]);
+        assert_eq!(skipped, ["src/aux.c", "trail.", "d:notes", "C:/Windows/x"]);
+        assert!(!parent.join("notes").exists() && !Path::new("C:/Windows/x").is_file());
         assert!(w.dir.join("files/ok.c").is_file());
         assert!(w.dir.join("p1-rev2.patch").is_file() && w.dir.join("evidence.json.sig").is_file());
         let manifest: Value =
@@ -578,5 +803,93 @@ mod tests {
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
         let _ = fs::remove_dir_all(parent);
         let _ = fs::remove_dir_all(outside);
+    }
+
+    /// #978 review: the app does not trust petard-host. A forged answer (files that are
+    /// not the approved tree, another key's approval, another project or revision, a
+    /// tampered evidence list, patch or diff) is refused before anything is signed or
+    /// created.
+    #[test]
+    fn a_forged_host_answer_is_refused_before_anything_is_written() {
+        let parent = temp("forged");
+        let signed = std::cell::Cell::new(0);
+        let counting = |b: &[u8]| {
+            signed.set(signed.get() + 1);
+            sign(b)
+        };
+        let public = human_sig::public_key_hex(&test_keys::human());
+        let good = export(vec![file("a.c", "100644", b"ok\n")], vec!["old.c"]);
+        let mut forged = Vec::new();
+        // Different bytes, evidence recomputed, but the approval is for the old tree.
+        let mut swapped = good.clone();
+        swapped["files"][0] = file("a.c", "100644", b"evil\n");
+        let mut ev = good["evidence"].clone();
+        let mut fake = swapped.clone();
+        seal(&mut fake, &test_keys::human());
+        ev["tree_sha256"] = fake["evidence"]["tree_sha256"].clone();
+        ev["files"] = fake["evidence"]["files"].clone();
+        swapped["evidence"] = ev;
+        forged.push(("other bytes", swapped));
+        // Sealed with another key.
+        let mut other = good.clone();
+        seal(&mut other, &test_keys::other());
+        forged.push(("another key", other));
+        // Another project or revision.
+        let mut project = good.clone();
+        project["evidence"]["project_id"] = json!("p2");
+        forged.push(("another project", project));
+        let mut rev = good.clone();
+        rev["evidence"]["revision"] = json!(3);
+        forged.push(("another revision", rev));
+        // A deletion dropped from the answer.
+        let mut kept = good.clone();
+        kept["deleted"] = json!([]);
+        forged.push(("deletion dropped", kept));
+        // No approval at all.
+        let mut none = good.clone();
+        none["evidence"]["approval"] = Value::Null;
+        forged.push(("no approval", none));
+        // Patch or diff not the ones named.
+        let mut patch = good.clone();
+        patch["patch_base64"] = json!(human_sig::encode_base64(b"From x\n"));
+        forged.push(("patch", patch));
+        let mut diff = good.clone();
+        diff["diff_base64"] = json!(human_sig::encode_base64(b"diff x\n"));
+        forged.push(("diff", diff));
+        // The evidence lists a file the answer does not carry.
+        let mut listed = good.clone();
+        listed["evidence"]["files"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "path": "z", "mode": "100644", "sha256": "00" }));
+        forged.push(("evidence list", listed));
+        for (what, e) in forged {
+            let err = write_export(&parent, &e, &expect(&public), counting, "9", "t").unwrap_err();
+            assert!(err.starts_with("Export refused"), "{what}: {err}");
+            assert_eq!(fs::read_dir(&parent).unwrap().count(), 0, "{what}");
+        }
+        assert_eq!(signed.get(), 0, "nothing was signed");
+        // The genuine answer under another person's key is refused too.
+        let theirs = human_sig::public_key_hex(&test_keys::other());
+        assert!(write_export(&parent, &good, &expect(&theirs), sign, "9", "t").is_err());
+        assert!(write(&parent, &good).is_ok());
+        let _ = fs::remove_dir_all(parent);
+    }
+
+    /// #978 review: a write that fails half way leaves no partial folder: everything goes
+    /// into a temporary sibling, which is removed, and the final name never appears.
+    #[test]
+    fn a_failed_write_leaves_no_partial_folder() {
+        let parent = temp("partial");
+        // The patch, diff and `a.c` are written; then a name too long for any file system.
+        let long = "x".repeat(300);
+        let e = export(
+            vec![file("a.c", "100644", b"1"), file(&long, "100644", b"2")],
+            vec![],
+        );
+        let err = write(&parent, &e).unwrap_err();
+        assert!(err.contains("nothing was left"), "{err}");
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(parent);
     }
 }

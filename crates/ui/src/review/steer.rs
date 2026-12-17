@@ -1525,6 +1525,15 @@ pub fn draw_export_result_modal(ctx: &egui::Context, t: &Tokens, state: &mut Rev
                                 )
                                 .wrap(),
                             );
+                            if let Some(note) = crate::review::export::destination_note() {
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(note).size(11.5).color(t.muted),
+                                    )
+                                    .wrap(),
+                                );
+                            }
                             ui.add_space(12.0);
                             draw_field_label(ui, t, "Apply onto the base commit, in its checkout");
                             ui.add_space(4.0);

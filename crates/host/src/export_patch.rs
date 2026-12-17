@@ -513,9 +513,26 @@ fn header_text(text: &str) -> String {
 
 /// The body lines after the subject, with every line `git am` would read as the end of
 /// the message (`---`, `diff -`, `Index: `) or an mbox separator (`From `) indented.
+///
+/// The summary is the agent's text, so nothing in it may reach `git am` as mail data:
+/// - the first line is indented when `git mailinfo` could take it as an in-body header
+///   (`From:`, `Subject:`, `Date:`, or any `Key:` line, `[PATCH] `, `>From `), which would
+///   set the commit's author, subject or date. Only the first body line can start one, and
+///   an indented line never does;
+/// - every scissors mark (`>8`, `8<`, `>%`, `%<`) gets a space inside, so no line is a
+///   scissors line under `git am --scissors` (which drops what came before and reads
+///   in-body headers again after it).
 fn mail_body(summary: &str) -> String {
+    // Control characters go first, so a line of them cannot turn blank after the checks
+    // below (a blank line keeps `git mailinfo` looking for in-body headers).
+    let clean = |l: &str| -> String {
+        l.chars()
+            .filter(|c| *c == '\t' || !c.is_control())
+            .collect()
+    };
     let mut rest = summary
         .lines()
+        .map(clean)
         .skip_while(|l| l.trim().is_empty())
         .skip(1)
         .collect::<Vec<_>>();
@@ -526,17 +543,16 @@ fn mail_body(summary: &str) -> String {
         rest.pop();
     }
     rest.iter()
-        .map(|l| {
-            let l: String = l
-                .chars()
-                .filter(|c| *c == '\t' || !c.is_control())
-                .collect();
+        .enumerate()
+        .map(|(i, l)| {
+            let l = break_scissors(l);
             let t = l.trim_start();
             if t.starts_with("---")
                 || t.starts_with("diff -")
                 || t.starts_with("Index: ")
                 || t.starts_with("From ")
                 || t.starts_with(">From ")
+                || (i == 0 && header_like(&l))
             {
                 format!("  {l}")
             } else {
@@ -545,6 +561,29 @@ fn mail_body(summary: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Whether `git mailinfo` could read `line`, at the start of the body, as an in-body
+/// header: a `Name:` start (it knows `From`, `Subject` and `Date`; any name is refused
+/// here), `[PATCH]` or `>From`.
+fn header_like(line: &str) -> bool {
+    if line.starts_with("[PATCH]") || line.starts_with(">From") {
+        return true;
+    }
+    match line.split_once(':') {
+        Some((name, _)) => {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic() && b != b':')
+        }
+        None => false,
+    }
+}
+
+/// `>8`, `8<`, `>%` and `%<` with a space inside, so no line is a `git am --scissors` mark.
+fn break_scissors(line: &str) -> String {
+    line.replace(">8", "> 8")
+        .replace("8<", "8 <")
+        .replace(">%", "> %")
+        .replace("%<", "% <")
 }
 
 /// `Thu, 01 Jan 1970 00:00:00 +0000`.

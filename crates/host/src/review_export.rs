@@ -141,12 +141,13 @@ pub fn build(
         });
     }
     let summary = view_summary(view, revision);
+    // The same line `mail_body` takes as the subject: control characters dropped first.
     let subject = summary
         .lines()
-        .map(str::trim)
+        .map(|l| l.chars().filter(|c| !c.is_control()).collect::<String>())
+        .map(|l| l.trim().to_string())
         .find(|l| !l.is_empty())
-        .unwrap_or("")
-        .to_string();
+        .unwrap_or_default();
     let subject = if subject.is_empty() {
         format!("Petard revision {revision}")
     } else {
@@ -355,10 +356,8 @@ pub fn export_path_ok(path: &str) -> bool {
     if path.is_empty() || path.contains('\\') || path.contains('\0') || path.starts_with('/') {
         return false;
     }
-    let b = path.as_bytes();
-    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-        return false;
-    }
+    // A tree path is a git path, never a host path: `d:notes` is a name, not a drive. The
+    // app keeps names Windows cannot hold out of `files/` and lists them.
     if path
         .split('/')
         .any(|part| part.is_empty() || part == "." || part == "..")
@@ -698,6 +697,73 @@ mod tests {
         }
     }
 
+    /// #978 review: the agent writes the summary, so nothing in it may set the commit's
+    /// author, date or subject under `git am` (in-body `From:` / `Subject:` / `Date:`
+    /// headers, `[PATCH]`, a line of control characters before them, scissors lines with
+    /// `--scissors`). The author stays Petard's and the subject the summary's first line.
+    #[cfg(unix)]
+    #[test]
+    fn the_summary_cannot_set_the_author_or_subject_under_git_am() {
+        let evil = "From: Mallory <m@evil.example>\nSubject: other subject\nDate: Mon, 1 Jan 2001 00:00:00 +0000";
+        let variants = [
+            format!("Fix\n\n{evil}\n\nbody"),
+            format!("Fix\n{evil}\n\nbody"),
+            format!("Fix\n\n\u{1}\n{evil}\n\nbody"),
+            format!("\u{1}\nFix\n\n{evil}"),
+            "Fix\n\nfrom: Mallory <m@evil.example>\n\nbody".to_string(),
+            "Fix\n\n[PATCH] other subject\n\nbody".to_string(),
+            format!("Fix\n\nbody\n-- >8 --\n{evil}\n\nafter"),
+            format!("Fix\n\n------------------ 8< ---------------\n{evil}"),
+            format!("Fix\n\n>From x\n{evil}"),
+        ];
+        for (i, summary) in variants.iter().enumerate() {
+            for scissors in [false, true] {
+                let dir = temp_repo(&format!("inj-{i}-{scissors}"), "sha1");
+                write_tree(&dir, &base_tree());
+                git(&dir, &["add", "-A"]);
+                git(&dir, &["commit", "-q", "-m", "base"]);
+                let base = git_text(&dir, &["rev-parse", "HEAD"]);
+                let snap = snapshot(&base);
+                let mut v = view("approved");
+                v["history"][0]["summary"] = json!(summary);
+                let out = build(&env(), &v, &snap, 1, "w1").expect("export");
+                let patch =
+                    human_sig::decode_base64_canonical(out["patch_base64"].as_str().unwrap())
+                        .unwrap();
+                let file = dir.join("..").join(format!(
+                    "inj978-{i}-{scissors}-{}.patch",
+                    std::process::id()
+                ));
+                std::fs::write(&file, &patch).unwrap();
+                let mut args = vec!["am", "-q"];
+                if scissors {
+                    args.push("--scissors");
+                }
+                args.push(file.to_str().unwrap());
+                git(&dir, &args);
+                let who = git_text(
+                    &dir,
+                    &["log", "-1", "--format=%an <%ae>|%s|%ad", "--date=unix"],
+                );
+                let parts: Vec<&str> = who.split('|').collect();
+                assert_eq!(parts[0], PATCH_AUTHOR, "{i} {scissors}: {who}");
+                assert_eq!(parts[1], "Fix", "{i} {scissors}: {who}");
+                assert_eq!(
+                    parts[2],
+                    env().now_secs.to_string(),
+                    "{i} {scissors}: {who}"
+                );
+                let msg = git_text(&dir, &["log", "-1", "--format=%B"]);
+                assert!(
+                    msg.contains("Petard-Tree-Sha256: "),
+                    "{i} {scissors}: {msg}"
+                );
+                let _ = std::fs::remove_file(file);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
     /// #978: Export refuses as Commit does: an unapproved revision, a hash that is not the
     /// frozen tree, a tree that is not the signed one, no signature, another key's.
     #[test]
@@ -773,8 +839,6 @@ mod tests {
             "a/../../x",
             "/etc/passwd",
             "\\\\server\\share\\x",
-            "C:/Windows/x",
-            "c:x",
             "a\\..\\x",
             "./x",
             "a//b",
@@ -795,7 +859,15 @@ mod tests {
                 "{bad:?}"
             );
         }
-        for ok in ["a/b c.txt", "dir/\u{fc}.txt", "CON", "ab:c", "x. "] {
+        for ok in [
+            "a/b c.txt",
+            "dir/\u{fc}.txt",
+            "CON",
+            "ab:c",
+            "x. ",
+            "d:notes",
+            "C:/Windows/x",
+        ] {
             assert!(export_path_ok(ok), "{ok:?}");
         }
     }

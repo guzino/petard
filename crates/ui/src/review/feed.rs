@@ -931,6 +931,15 @@ fn export_outcome(project_id: &str, revision: u32, worktree_hash: &str) -> Revie
         Ok(None) => return ReviewMutationOutcome::ToastOk("Export cancelled".into()),
         Err(err) => return ReviewMutationOutcome::ToastErr(format!("Export failed: {err}")),
     };
+    // The app checks petard-host's answer against its own key before signing anything.
+    let public_key = match crate::human_key::status().public_key {
+        Ok(key) => key,
+        Err(err) => {
+            return ReviewMutationOutcome::ToastErr(format!(
+                "Export failed: the signing key is not usable: {err}"
+            ))
+        }
+    };
     let payload = serde_json::json!({ "revision": revision, "worktree_hash": worktree_hash });
     let export = match post_github(project_id, "export", payload) {
         Ok(value) => value,
@@ -943,6 +952,11 @@ fn export_outcome(project_id: &str, revision: u32, worktree_hash: &str) -> Revie
     match crate::review::export::write_export(
         &parent,
         &export,
+        &crate::review::export::Expect {
+            project_id,
+            revision,
+            public_key: &public_key,
+        },
         crate::human_key::sign_evidence,
         env!("CARGO_PKG_VERSION"),
         &rfc3339(now),
