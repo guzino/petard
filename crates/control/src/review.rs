@@ -2048,8 +2048,8 @@ impl ReviewStore {
             git_old.as_ref(),
         );
         let wanted: BTreeSet<String> = ids.iter().cloned().collect();
-        // Each file to change: (path, bytes now, what to put, refs of what goes).
-        let mut plan: Vec<(String, Option<Vec<u8>>, Option<(Vec<u8>, bool)>)> = Vec::new();
+        // Each file to change: (path, bytes now, what to put).
+        let mut plan: Vec<DiscardStep> = Vec::new();
         let mut refs = Vec::new();
         let mut found = BTreeSet::new();
         let mut ambiguous = Vec::new();
@@ -3395,6 +3395,10 @@ fn clean_hunk_ids(ids: &[String], required: bool) -> ReviewResult<Vec<String>> {
 
 /// The base commit's files at `paths`, read from git and verified, as the view's old side
 /// (#782); `None` without a base commit (the baseline copy is the old side then).
+/// One file a discard changes: its path, its bytes now (`None`: absent), and what goes
+/// there (`None`: nothing; else the bytes and whether it is executable).
+type DiscardStep = (String, Option<Vec<u8>>, Option<(Vec<u8>, bool)>);
+
 fn verified_base(
     session: &Session,
     paths: &[String],
@@ -3434,24 +3438,22 @@ fn flagged_hunks(session: &Session, n: u32, ids: &[String]) -> ReviewResult<Vec<
             )
         }
     };
-    let delta = session
-        .revs
-        .contains_key(&(n.wrapping_sub(1)))
-        .then(|| {
-            let manifest = &session.revs[&n].manifest;
-            diff_trees(
-                session,
-                None,
-                TreeRef::Rev(n - 1),
-                TreeRef::Rev(n),
-                manifest,
-                None,
-                None,
-            )
-        })
-        .unwrap_or_default();
+    let delta = if session.revs.contains_key(&(n.wrapping_sub(1))) {
+        let manifest = &session.revs[&n].manifest;
+        diff_trees(
+            session,
+            None,
+            TreeRef::Rev(n - 1),
+            TreeRef::Rev(n),
+            manifest,
+            None,
+            None,
+        )
+    } else {
+        Vec::new()
+    };
     let mut out = Vec::new();
-    let mut unknown = Vec::new();
+    let mut unknown: Vec<String> = Vec::new();
     for id in ids {
         let found = cumulative.iter().chain(&delta).find_map(|f| {
             if f.file_id == *id {
