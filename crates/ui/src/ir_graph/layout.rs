@@ -821,29 +821,39 @@ pub fn initial_view(graph: &LaidGraph, canvas: Rect) -> ViewTransform {
         return center_world_point(bounds.center(), canvas, fit.min(1.0));
     }
 
-    // The highest zoom, from readable down to a little smaller, whose view leaves the
-    // bottom edge clear of cards; else the readable one.
-    let mut fallback = None;
+    // The highest zoom, from readable down to a little smaller, whose view cuts no card at
+    // its bottom edge (over the status chip) or its right edge; else the highest that keeps
+    // the bottom clear; else the readable one.
+    let mut views = Vec::new();
     let mut z = NEIGHBOURHOOD_ZOOM;
     while z >= MIN_NEIGHBOURHOOD_ZOOM - 1e-4 {
-        let (xf, bottom_clear) = neighbourhood_view(graph, bounds, canvas, z, pad);
-        if bottom_clear {
-            return xf;
-        }
-        fallback.get_or_insert(xf);
+        views.push(neighbourhood_view(graph, bounds, canvas, z, pad));
         z -= 0.01;
     }
-    fallback.unwrap_or_default()
+    views
+        .iter()
+        .find(|v| v.bottom_clear && v.right_clear)
+        .or_else(|| views.iter().find(|v| v.bottom_clear))
+        .or(views.first())
+        .map(|v| v.xf)
+        .unwrap_or_default()
 }
 
-/// The neighbourhood view at `zoom`, and whether its bottom edge cuts no card.
+/// A candidate initial view, and which of its far edges cut no card.
+struct NeighbourhoodView {
+    xf: ViewTransform,
+    bottom_clear: bool,
+    right_clear: bool,
+}
+
+/// The neighbourhood view at `zoom`.
 fn neighbourhood_view(
     graph: &LaidGraph,
     bounds: Rect,
     canvas: Rect,
     zoom: f32,
     pad: f32,
-) -> (ViewTransform, bool) {
+) -> NeighbourhoodView {
     let view = canvas.size() / zoom;
     let focus_id = graph.focus_card_id.as_deref();
     let focus = focus_id
@@ -945,11 +955,19 @@ fn neighbourhood_view(
     let bottom_clear = !chip_zone
         .iter()
         .any(|&(lo, hi)| lo < bottom - 0.5 && bottom + 0.5 < hi);
+    let right = left + view.x;
+    let right_clear = !spans_in(top, top + view.y, false)
+        .iter()
+        .any(|&(lo, hi)| lo < right - 0.5 && right + 0.5 < hi);
     let xf = ViewTransform {
         zoom,
         pan: Vec2::new(canvas.left() - left * zoom, canvas.top() - top * zoom),
     };
-    (xf, bottom_clear)
+    NeighbourhoodView {
+        xf,
+        bottom_clear,
+        right_clear,
+    }
 }
 
 /// Moves a view's `start` on one axis, as little as it can, so neither edge cuts a card

@@ -214,6 +214,48 @@ pub(crate) fn name_text_edit(ctx: &egui::Context, edit_id: Id, name: &str) {
     });
 }
 
+/// Width of the fade [`paint_scroll_edge_fades`] paints at a clipped edge.
+pub const SCROLL_EDGE_FADE_W: f32 = 28.0;
+
+/// For a sideways [`egui::ScrollArea`] whose content is wider than its view, paints a fade
+/// into `bg` over each edge that has more content past it, so a half-visible item reads as
+/// "scroll for more" rather than as cut off. Pass the area's output. Nothing is painted when
+/// everything fits.
+pub fn paint_scroll_edge_fades<R>(
+    ui: &Ui,
+    out: &egui::scroll_area::ScrollAreaOutput<R>,
+    bg: Color32,
+) {
+    use egui::epaint::{Mesh, Vertex, WHITE_UV};
+    let view = out.inner_rect;
+    let hidden_right = out.content_size.x - view.width() - out.state.offset.x;
+    let edges = [
+        (out.state.offset.x > 0.5, view.left(), 1.0_f32),
+        (hidden_right > 0.5, view.right(), -1.0),
+    ];
+    let painter = ui.painter().with_clip_rect(view);
+    for (show, edge, dir) in edges {
+        if !show {
+            continue;
+        }
+        let inner = edge + dir * SCROLL_EDGE_FADE_W.min(view.width() * 0.5);
+        let (x0, x1, c0, c1) = (edge, inner, bg, Color32::TRANSPARENT);
+        let mut mesh = Mesh::default();
+        for (x, c) in [(x0, c0), (x1, c1)] {
+            for y in [view.top(), view.bottom()] {
+                mesh.vertices.push(Vertex {
+                    pos: Pos2::new(x, y),
+                    uv: WHITE_UV,
+                    color: c,
+                });
+            }
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(1, 2, 3);
+        painter.add(Shape::mesh(mesh));
+    }
+}
+
 /// Islands-themed switch with checkbox semantics (`checked` toggles on click or Space/Enter).
 pub fn themed_toggle(
     ui: &mut Ui,
