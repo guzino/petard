@@ -5621,16 +5621,18 @@ mod tests {
             reason(&store.reject(3, "nope", &[], None).unwrap_err()),
             "stale"
         );
+        let hunk = rev_ids(&mut store, &ir)["src/a.c"].1[0].clone();
         let fb = store
             .reject(
                 1,
                 "Add NULL guard",
-                &["13a2674d9b2e".into()],
+                std::slice::from_ref(&hunk),
                 Some("contract:null-guard"),
             )
             .unwrap();
         assert_eq!(fb["constraint_id"], "contract:null-guard");
-        assert_eq!(fb["hunk_ids"], json!(["13a2674d9b2e"]));
+        assert_eq!(fb["hunk_ids"], json!([hunk]));
+        assert_eq!(fb["hunks"][0]["path"], "src/a.c");
         let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
         assert_eq!(view.status, ProjectionStatus::NeedsRevision);
         assert_eq!(view.history[0].note.as_deref(), Some("Add NULL guard"));
