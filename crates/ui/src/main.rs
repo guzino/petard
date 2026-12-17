@@ -101,6 +101,14 @@ pub(crate) struct HostProject {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct HostPublishPin {
+    #[serde(default)]
+    pub(crate) repo: String,
+    #[serde(default)]
+    pub(crate) base_branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct HostRunInfo {
     #[serde(default)]
     pub(crate) guard: Option<String>,
@@ -208,6 +216,9 @@ pub(crate) struct HostStatus {
     pub(crate) last_error: Option<String>,
     #[serde(default)]
     pub(crate) project: Option<HostProject>,
+    /// The open project's pinned publish destination (#965); `None` when none is pinned.
+    #[serde(default)]
+    pub(crate) publish_pin: Option<HostPublishPin>,
     #[serde(default)]
     pub(crate) run: Option<HostRunInfo>,
     /// Host `CARGO_PKG_VERSION`; empty on hosts that predate the field.
@@ -2538,14 +2549,34 @@ impl PetardApp {
                     )
                 }));
             let project = snap.host.as_ref().and_then(|host| host.project.as_ref());
-            self.review_view.github_backed = project
+            let pin = snap
+                .host
+                .as_ref()
+                .and_then(|host| host.publish_pin.as_ref())
+                .filter(|pin| review::pr::parse_owner_repo(&pin.repo).is_some());
+            // The project record is agent-writable: it is shown only to be compared with
+            // the pin, never as the destination (#965).
+            self.review_view.record_repo = project
                 .and_then(|project| project.source.as_deref())
-                .is_some_and(review::pr::is_github_source);
+                .and_then(review::pr::github_repo)
+                .unwrap_or_default();
+            self.review_view.github_backed =
+                pin.is_some() || !self.review_view.record_repo.is_empty();
             if !self.review_view.commit_open && !self.review_view.pr_open {
-                self.review_view.default_base_branch = project
-                    .and_then(|project| project.git_branch.clone())
+                // The sheet shows (and the signed request names) the pinned repository as
+                // it was when the sheet opened; a later poll does not change it (#947).
+                self.review_view.github_repo = pin.map(|pin| pin.repo.clone()).unwrap_or_default();
+                // The base branch starts from the pin, never from the record (#965).
+                self.review_view.default_base_branch = pin
+                    .and_then(|pin| pin.base_branch.clone())
                     .filter(|branch| !branch.trim().is_empty())
                     .unwrap_or_else(|| "main".to_string());
+            } else if self.review_view.pr_repo.is_empty() {
+                // The person just pinned from the open sheet: show the pin they made.
+                if let Some(pin) = pin {
+                    self.review_view.github_repo = pin.repo.clone();
+                    self.review_view.pr_repo = pin.repo.clone();
+                }
             }
         }
         let context_visible = self.review_view.dock.is_open()

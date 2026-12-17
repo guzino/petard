@@ -8,6 +8,10 @@
 //! does that and also opens the pull request. Both refuse unless the revision is
 //! approved, the posted hash matches the frozen tree, the live tree is clean, and the
 //! signed base commit is the target branch's head or an ancestor of it (#782).
+//! The destination repository and both branches are the ones the person signed in the
+//! request: the project record is agent-writable and is only compared, never used (#947).
+//! The signed repository must also be the project's pin, which only a person sets (a signed
+//! clone, or `POST /projects/:id/github/pin`) and which petard-host keeps in memory (#965).
 //! The sandbox never receives a token. This process does not check out a
 //! repository, run `git`, or update an existing branch.
 
@@ -23,6 +27,7 @@ use reqwest::header::{ACCEPT, AUTHORIZATION};
 use reqwest::redirect::Policy;
 use reqwest::Url;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,10 +35,119 @@ use std::time::Duration;
 const USER_AGENT: &str = "petard-host/0.1";
 const GITHUB_API_VERSION: &str = "2022-11-28";
 
+/// The repository a person pinned for a project (#965): from their signed clone request, or
+/// from `POST /projects/:id/github/pin`. Kept in petard-host's memory only, like the GitHub
+/// App installation: every file in the container is writable by the agent's uid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoPin {
+    /// `owner/repo`.
+    pub repo: String,
+    /// The base branch the Commit dialog starts from; `None` means the app's default.
+    pub base_branch: Option<String>,
+    /// `clone` or `person`.
+    pub pinned_by: &'static str,
+}
+
+impl RepoPin {
+    pub fn json(&self) -> Value {
+        json!({
+            "repo": self.repo,
+            "base_branch": self.base_branch,
+            "pinned_by": self.pinned_by,
+        })
+    }
+}
+
+/// Pins by project id. Nothing in it is read from or written to disk.
+#[derive(Default)]
+pub struct PinStore {
+    pins: std::sync::Mutex<HashMap<String, RepoPin>>,
+}
+
+impl PinStore {
+    pub fn get(&self, project_id: &str) -> Option<RepoPin> {
+        self.pins.lock().ok()?.get(project_id).cloned()
+    }
+
+    pub fn set(&self, project_id: &str, pin: RepoPin) {
+        if let Ok(mut pins) = self.pins.lock() {
+            pins.insert(project_id.to_string(), pin);
+        }
+    }
+
+    pub fn remove(&self, project_id: &str) {
+        if let Ok(mut pins) = self.pins.lock() {
+            pins.remove(project_id);
+        }
+    }
+}
+
+/// The pin a person's clone sets: only for a request signed by the desktop app, and only
+/// when the cloned URL is a GitHub repository. An unsigned clone (the agent can make one)
+/// pins nothing.
+pub fn clone_pin(signed: bool, clean_url: &str, branch: Option<&str>) -> Option<RepoPin> {
+    if !signed {
+        return None;
+    }
+    let (owner, repo) = parse_github_repo(clean_url).ok()?;
+    Some(RepoPin {
+        repo: format!("{owner}/{repo}"),
+        base_branch: branch
+            .map(str::trim)
+            .filter(|b| !b.is_empty() && validate_base_branch(b).is_ok())
+            .map(str::to_string),
+        pinned_by: "clone",
+    })
+}
+
+/// `POST /projects/:id/github/pin` (human-only): `{repo: "owner/repo", base_branch?}`.
+pub fn route_pin(method: &str, path: &str) -> Option<String> {
+    if method != "POST" {
+        return None;
+    }
+    let rest = path
+        .strip_prefix("/projects/")
+        .or_else(|| path.strip_prefix("/api/projects/"))?;
+    let id = rest.strip_suffix("/github/pin")?;
+    (!id.is_empty() && !id.contains('/')).then(|| id.to_string())
+}
+
+/// The pin a person asked for in a signed pin request.
+pub fn pin_from_request(body: &Value) -> std::result::Result<RepoPin, (u16, Value)> {
+    let repo = body.get("repo").and_then(Value::as_str).unwrap_or("");
+    let (owner, name) = parse_signed_repo(repo)?;
+    let base_branch = match body
+        .get("base_branch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+    {
+        Some(b) => {
+            validate_base_branch(b)?;
+            Some(b.to_string())
+        }
+        None => None,
+    };
+    Ok(RepoPin {
+        repo: format!("{owner}/{name}"),
+        base_branch,
+        pinned_by: "person",
+    })
+}
+
+fn same_repo(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
 pub struct PrEnv {
+    /// The route's project id (validated), never the record's `id`.
     pub project_id: String,
+    /// The project's recorded source (`ProjectMeta.source_display`). It is read from a
+    /// file the agent can write, so it only has to agree with the signed `repo`; the
+    /// publish never goes anywhere else (#947).
     pub source: Option<String>,
-    pub git_branch: Option<String>,
+    /// The project's pin, if a person set one (#965).
+    pub pin: Option<RepoPin>,
     pub surface: String,
     pub api_base: String,
     pub session: Arc<DesktopSessionStore>,
@@ -105,13 +219,19 @@ async fn handle_inner(
     body: &Value,
     mut one_shot: Option<String>,
 ) -> std::result::Result<Value, (u16, Value)> {
-    let fields = parse_fields(body, env.git_branch.as_deref(), env.kind).inspect_err(|_| {
+    let fields = parse_fields(body, env.kind).inspect_err(|_| {
         drop_secret(&mut one_shot);
     })?;
-    let (owner, repo) =
-        parse_github_repo(env.source.as_deref().unwrap_or("")).inspect_err(|_| {
-            drop_secret(&mut one_shot);
-        })?;
+    let (owner, repo) = bound_repo(
+        body,
+        env.source.as_deref(),
+        env.pin.as_ref(),
+        &env.project_id,
+        fields.revision,
+    )
+    .inspect_err(|_| {
+        drop_secret(&mut one_shot);
+    })?;
     if app_bound(&env.installs, &owner, &repo) && one_shot.is_some() {
         drop_secret(&mut one_shot);
         return Err(fail(
@@ -229,30 +349,122 @@ struct Fields {
     create_pull_request: bool,
 }
 
-fn parse_fields(
+/// The destination is the `owner/repo` the person saw in the Commit dialog and signed
+/// with the request (`repo`), and only that (#947). It must also be the repository the
+/// person pinned for this project (#965), which petard-host keeps in memory where the agent
+/// cannot change it. The project record (`source`) comes from `.petard/meta.json` or
+/// `.petard/projects.json`, which the agent can rewrite, so it is only compared: when it
+/// names another GitHub repository than the pin, the publish is refused; when it names
+/// none, the pin alone decides. Owner and name
+/// compare without case, as GitHub does. Checked before a token is resolved or anything is
+/// fetched. Returns the pinned spelling.
+fn bound_repo(
     body: &Value,
-    git_branch: Option<&str>,
-    kind: PublishKind,
-) -> std::result::Result<Fields, (u16, Value)> {
+    recorded: Option<&str>,
+    pin: Option<&RepoPin>,
+    project_id: &str,
+    revision: u32,
+) -> std::result::Result<(String, String), (u16, Value)> {
+    let signed = body
+        .get("repo")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            fail(
+                409,
+                "repo_unsigned",
+                "the signed request does not name the destination repository (owner/repo)",
+            )
+        })?;
+    let (owner, repo) = parse_signed_repo(signed)?;
+    let signed_full = format!("{owner}/{repo}");
+    let Some(pin) = pin else {
+        tracing::warn!(
+            target: "petard_host::audit",
+            project_id,
+            revision,
+            signed_repo = %signed_full,
+            "publish refused: no repository is pinned for this project"
+        );
+        let mut body = fail(
+            409,
+            "repo_unpinned",
+            "no repository is pinned for this project: pin this project's repository first",
+        );
+        body.1["signed_repo"] = json!(signed_full);
+        return Err(body);
+    };
+    let recorded_full = recorded
+        .and_then(|source| parse_github_repo(source).ok())
+        .map(|(o, r)| format!("{o}/{r}"));
+    // The pin is the trusted value; the record only adds a near-miss check. A record that
+    // names no GitHub repository (a local or uploaded project, or one the agent deleted)
+    // does not block a pinned publish: refusing would only let the agent stop publishes.
+    let record_agrees = recorded_full
+        .as_deref()
+        .is_none_or(|r| same_repo(r, &pin.repo));
+    if !same_repo(&signed_full, &pin.repo) || !record_agrees {
+        tracing::warn!(
+            target: "petard_host::audit",
+            project_id,
+            revision,
+            signed_repo = %signed_full,
+            pinned_repo = %pin.repo,
+            recorded = recorded.unwrap_or(""),
+            "publish refused: the signed repository, the pin and the project record do not agree"
+        );
+        let mut body = fail(
+            409,
+            "repo_unpinned_mismatch",
+            "the signed repository and the project record must both be the pinned repository",
+        );
+        body.1["signed_repo"] = json!(signed_full);
+        body.1["pinned_repo"] = json!(pin.repo);
+        body.1["recorded_repo"] = json!(recorded_full);
+        return Err(body);
+    }
+    let (owner, repo) = pin
+        .repo
+        .split_once('/')
+        .map(|(o, r)| (o.to_string(), r.to_string()))
+        .unwrap_or((owner, repo));
+    Ok((owner, repo))
+}
+
+/// `owner/repo` exactly, as the desktop app writes it: one slash, no URL, no `.git`.
+fn parse_signed_repo(text: &str) -> std::result::Result<(String, String), (u16, Value)> {
+    let bad = || fail(400, "bad_repo", "repo must be owner/repo");
+    let (owner, repo) = text.split_once('/').ok_or_else(bad)?;
+    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
+        return Err(bad());
+    }
+    validate_segment(owner).map_err(|_| bad())?;
+    validate_segment(repo).map_err(|_| bad())?;
+    Ok((owner.to_string(), repo.to_string()))
+}
+
+fn parse_fields(body: &Value, kind: PublishKind) -> std::result::Result<Fields, (u16, Value)> {
     let revision = body
         .get("revision")
         .and_then(Value::as_u64)
         .filter(|n| *n > 0 && *n <= u32::MAX as u64)
         .ok_or_else(|| fail(400, "bad_request", "revision is required"))? as u32;
     let worktree_hash = hash_field(body)?;
+    // The base branch is the signed one, never the project's recorded `git_branch` (which
+    // the agent can rewrite) and never a default (#947).
     let base_branch = body
         .get("base_branch")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| {
-            git_branch
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| "main".to_string());
+        .ok_or_else(|| {
+            fail(
+                409,
+                "base_unsigned",
+                "the signed request does not name the base branch",
+            )
+        })?;
     let head_branch = body
         .get("head_branch")
         .and_then(Value::as_str)
@@ -388,7 +600,7 @@ pub fn validate_head_branch(head: &str, base: &str) -> std::result::Result<(), (
     Ok(())
 }
 
-fn validate_base_branch(base: &str) -> std::result::Result<(), (u16, Value)> {
+pub fn validate_base_branch(base: &str) -> std::result::Result<(), (u16, Value)> {
     ref_format(base.trim()).map_err(|err| fail(400, "bad_branch", &err))
 }
 
@@ -504,18 +716,20 @@ fn control_error(err: &anyhow::Error) -> (u16, Value) {
     fail(502, "control", "could not reach the review surface")
 }
 
+/// GitHub names compare without case (#965): a clone spelled `Guzino/Petard` is the
+/// installation's `guzino/petard`.
 fn app_bound(installs: &InstallationStore, owner: &str, repo: &str) -> bool {
     let Some(record) = installs.record() else {
         return false;
     };
     let full = format!("{owner}/{repo}");
-    record.repos.iter().any(|item| item == &full)
+    record.repos.iter().any(|item| same_repo(item, &full))
 }
 
 fn attribution(installs: &InstallationStore, owner: &str, repo: &str) -> Option<(String, String)> {
     let record = installs.record()?;
     let full = format!("{owner}/{repo}");
-    if !record.repos.iter().any(|item| item == &full) {
+    if !record.repos.iter().any(|item| same_repo(item, &full)) {
         return None;
     }
     let name = one_line(&record.name)?;
@@ -1586,21 +1800,22 @@ mod tests {
         assert_eq!(secret, "ghp_request_must_not_remain");
         assert!(body.get("token").unwrap().is_null());
         assert!(!String::from_utf8_lossy(&raw).contains("ghp_request_must_not_remain"));
-        let fields = parse_fields(&body, None, PublishKind::PullRequest).unwrap();
+        let fields = parse_fields(&body, PublishKind::PullRequest).unwrap();
         assert_eq!(fields.title, "Human title");
         assert_eq!(fields.body, "Human body\n\nCloses #160\n");
         assert!(fields.create_pull_request);
         let commit_only = json!({
             "revision": 4,
             "worktree_hash": "5fbd6dc6aa6b",
+            "base_branch": "main",
             "head_branch": "petard/rev-4-fix",
             "commit_message": "Fix the gate",
         });
-        let commit = parse_fields(&commit_only, Some("main"), PublishKind::Commit).unwrap();
+        let commit = parse_fields(&commit_only, PublishKind::Commit).unwrap();
         assert!(!commit.create_pull_request);
         assert_eq!(commit.commit_message, "Fix the gate");
         assert_eq!(commit.head_branch, "petard/rev-4-fix");
-        assert!(parse_fields(&commit_only, Some("main"), PublishKind::PullRequest).is_err());
+        assert!(parse_fields(&commit_only, PublishKind::PullRequest).is_err());
         drop_secret(&mut Some(secret));
     }
 
@@ -1997,13 +2212,16 @@ mod tests {
                 "login": "guzino",
                 "name": "Sam",
                 "email": "sam@example.com",
-                "repos": ["guzino/petard"],
+                // GitHub's spelling differs in case from the signed one: still the
+                // installation's repository, so the one-shot token is refused (#965).
+                "repos": ["Guzino/Petard"],
             }))
             .unwrap();
             installs.save(&record).unwrap();
             let mut body = json!({
                 "revision": 4,
                 "worktree_hash": "5fbd6dc6aa6b",
+                "repo": "guzino/petard",
                 "base_branch": "main",
                 "head_branch": "petard/rev-4-fix",
                 "commit_message": "Fix the gate",
@@ -2017,7 +2235,7 @@ mod tests {
                 PrEnv {
                     project_id: "p1".into(),
                     source: Some("https://github.com/guzino/petard".into()),
-                    git_branch: Some("main".into()),
+                    pin: Some(pinned("guzino/petard")),
                     surface: "http://127.0.0.1:9".into(),
                     api_base: "http://127.0.0.1:9".into(),
                     session: Arc::new(DesktopSessionStore::new()),
@@ -2767,6 +2985,11 @@ mod tests {
                         "201 Created",
                         r#"{"ref":"refs/heads/petard/rev-4-fix","object":{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}}"#.into(),
                     )
+                } else if path.ends_with("/pulls") {
+                    (
+                        "201 Created",
+                        r#"{"number":161,"html_url":"https://github.com/guzino/petard/pull/161","draft":false}"#.into(),
+                    )
                 } else {
                     ("404 Not Found", r#"{"message":"unexpected"}"#.into())
                 };
@@ -2781,6 +3004,31 @@ mod tests {
     }
 
     async fn commit_through(snapshot: Value) -> (u16, Value, Vec<String>) {
+        commit_to(
+            snapshot,
+            "https://github.com/guzino/petard",
+            "guzino/petard",
+            Some("guzino/petard"),
+        )
+        .await
+    }
+
+    fn pinned(repo: &str) -> RepoPin {
+        RepoPin {
+            repo: repo.into(),
+            base_branch: Some("main".into()),
+            pinned_by: "person",
+        }
+    }
+
+    /// Commit through `handle` with the project record saying `source`, the signed request
+    /// naming `signed_repo`, and `pin` pinned by the person (or none).
+    async fn commit_to(
+        snapshot: Value,
+        source: &str,
+        signed_repo: &str,
+        pin: Option<&str>,
+    ) -> (u16, Value, Vec<String>) {
         let (base, seen) = spawn_surface_and_github(snapshot).await;
         static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2790,6 +3038,7 @@ mod tests {
         let mut body = json!({
             "revision": 4,
             "worktree_hash": "5fbd6dc6aa6b",
+            "repo": signed_repo,
             "base_branch": "main",
             "head_branch": "petard/rev-4-fix",
             "commit_message": "Fix the gate",
@@ -2799,8 +3048,8 @@ mod tests {
         let (code, value) = handle(
             PrEnv {
                 project_id: "p1".into(),
-                source: Some("https://github.com/guzino/petard".into()),
-                git_branch: Some("main".into()),
+                source: Some(source.into()),
+                pin: pin.map(pinned),
                 surface: base.clone(),
                 api_base: base,
                 session: Arc::new(DesktopSessionStore::new()),
@@ -2886,8 +3135,8 @@ mod tests {
             "a:b",
         ] {
             assert!(validate_base_branch(bad).is_err(), "{bad}");
-            let body = json!({ "revision": 1, "worktree_hash": "5fbd6dc6aa6b", "head_branch": "petard/rev-1", "commit_message": "Fix" });
-            let err = parse_fields(&body, Some(bad), PublishKind::Commit)
+            let body = json!({ "revision": 1, "worktree_hash": "5fbd6dc6aa6b", "base_branch": bad, "head_branch": "petard/rev-1", "commit_message": "Fix" });
+            let err = parse_fields(&body, PublishKind::Commit)
                 .err()
                 .unwrap_or_else(|| panic!("{bad}"));
             assert_eq!(
@@ -3012,6 +3261,535 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// The repository every GitHub call of a publish names, or `None` when there was none.
+    fn repos_called(seen: &[String]) -> Vec<String> {
+        github_calls(seen)
+            .iter()
+            .filter_map(|r| {
+                let path = r.split_whitespace().nth(1)?;
+                let rest = path.strip_prefix("/repos/")?;
+                let mut parts = rest.split('/');
+                Some(format!("{}/{}", parts.next()?, parts.next()?))
+            })
+            .collect()
+    }
+
+    /// #947 / #965: the destination is the `repo` the person signed, and it must be the
+    /// repository the person pinned. A project record (agent-writable) that is not the pin,
+    /// or no pin at all, refuses the publish before anything is fetched; it never redirects it.
+    #[tokio::test]
+    async fn the_publish_goes_to_the_pinned_signed_repo_or_is_refused() {
+        let (snap, _) = approved_export();
+        let good = "https://github.com/guzino/petard";
+
+        let (code, value, seen) =
+            commit_to(snap.clone(), good, "guzino/petard", Some("guzino/petard")).await;
+        assert_eq!(code, 200, "{value}");
+        let repos = repos_called(&seen);
+        assert!(!repos.is_empty(), "{seen:?}");
+        assert!(repos.iter().all(|r| r == "guzino/petard"), "{repos:?}");
+
+        // Case variants of the same repository, in the record, the request or the pin:
+        // accepted, and every call uses the pinned spelling.
+        for (record, signed, pin) in [
+            (
+                "git@github.com:Guzino/Petard.git",
+                "guzino/petard",
+                "guzino/petard",
+            ),
+            (good, "GUZINO/petard", "guzino/petard"),
+            (good, "guzino/petard", "Guzino/Petard"),
+        ] {
+            let (code, value, seen) = commit_to(snap.clone(), record, signed, Some(pin)).await;
+            assert_eq!(code, 200, "{record} {signed} {pin}: {value}");
+            assert!(
+                repos_called(&seen).iter().all(|r| r == pin),
+                "{pin}: {seen:?}"
+            );
+        }
+
+        // The agent rewrote the record, near misses included: refused, and nothing is
+        // fetched from control or GitHub.
+        for planted in [
+            "https://github.com/guzlno/petard",
+            "https://github.com/guzino/petard-",
+            "https://github.com/guzino/petrad",
+            "https://github.com/evil/other",
+            "git@github.com:evil/other.git",
+        ] {
+            let (code, value, seen) = commit_to(
+                snap.clone(),
+                planted,
+                "guzino/petard",
+                Some("guzino/petard"),
+            )
+            .await;
+            assert_eq!(
+                (code, value["reason"].as_str()),
+                (409, Some("repo_unpinned_mismatch")),
+                "{planted}: {value}"
+            );
+            assert_eq!(value["pinned_repo"], "guzino/petard");
+            assert!(seen.is_empty(), "{planted}: {seen:?}");
+        }
+
+        // A record that names no GitHub repository (local, uploaded, or deleted by the
+        // agent) does not block a pinned publish: the pin decides, and it is used.
+        for none in ["", "upload (12 bytes)", "https://example.com/guzino/petard"] {
+            let (code, value, seen) =
+                commit_to(snap.clone(), none, "guzino/petard", Some("guzino/petard")).await;
+            assert_eq!(code, 200, "{none:?}: {value}");
+            let repos = repos_called(&seen);
+            assert!(!repos.is_empty(), "{seen:?}");
+            assert!(repos.iter().all(|r| r == "guzino/petard"), "{repos:?}");
+            // Without a pin the same record is still refused.
+            let (code, value, _) = commit_to(snap.clone(), none, "guzino/petard", None).await;
+            assert_eq!(
+                (code, value["reason"].as_str()),
+                (409, Some("repo_unpinned"))
+            );
+        }
+
+        // The person was shown (and signed) a near miss that is not the pin: refused.
+        let (code, value, seen) = commit_to(
+            snap.clone(),
+            "https://github.com/guzlno/petard",
+            "guzlno/petard",
+            Some("guzino/petard"),
+        )
+        .await;
+        assert_eq!(
+            (code, value["reason"].as_str()),
+            (409, Some("repo_unpinned_mismatch")),
+            "{value}"
+        );
+        assert!(seen.is_empty(), "{seen:?}");
+
+        // No pin (a project from before #965, or after a restart): refused, whatever the
+        // record and the request agree on.
+        let (code, value, seen) = commit_to(snap.clone(), good, "guzino/petard", None).await;
+        assert_eq!(
+            (code, value["reason"].as_str()),
+            (409, Some("repo_unpinned")),
+            "{value}"
+        );
+        assert!(seen.is_empty(), "{seen:?}");
+
+        // No signed destination: refused, whatever the record says.
+        let (code, value, seen) = commit_to(snap.clone(), good, "", Some("guzino/petard")).await;
+        assert_eq!(
+            (code, value["reason"].as_str()),
+            (409, Some("repo_unsigned")),
+            "{value}"
+        );
+        assert!(seen.is_empty(), "{seen:?}");
+
+        // Only `owner/repo` is a destination: no URL, no third segment, no path tricks.
+        for bad in [
+            "https://github.com/guzino/petard",
+            "guzino/petard/x",
+            "guzino",
+            "../petard",
+            "guzino/..",
+            "guzino/pet ard",
+            "guzino/petard?x",
+        ] {
+            let (code, value, seen) =
+                commit_to(snap.clone(), good, bad, Some("guzino/petard")).await;
+            assert_eq!(
+                (code, value["reason"].as_str()),
+                (400, Some("bad_repo")),
+                "{bad}: {value}"
+            );
+            assert!(seen.is_empty(), "{bad}: {seen:?}");
+        }
+    }
+
+    /// #965: installation coverage and attribution compare without case.
+    #[test]
+    fn installation_repos_compare_without_case() {
+        let installs = InstallationStore::new();
+        let record = crate::github_auth::connect_record(&json!({
+            "installation_id": 42,
+            "login": "guzino",
+            "name": "Sam",
+            "email": "sam@example.com",
+            "repos": ["Guzino/Petard"],
+        }))
+        .unwrap();
+        installs.save(&record).unwrap();
+        for (owner, repo) in [
+            ("guzino", "petard"),
+            ("GUZINO", "PETARD"),
+            ("Guzino", "Petard"),
+        ] {
+            assert!(app_bound(&installs, owner, repo), "{owner}/{repo}");
+            assert_eq!(
+                attribution(&installs, owner, repo),
+                Some(("Sam".into(), "sam@example.com".into())),
+                "{owner}/{repo}"
+            );
+        }
+        assert!(!app_bound(&installs, "guzlno", "petard"));
+        assert_eq!(attribution(&installs, "guzino", "petard-"), None);
+    }
+
+    /// #965: only a clone the desktop app signed pins, and only a GitHub repository.
+    #[test]
+    fn a_signed_github_clone_pins_and_nothing_else_does() {
+        assert_eq!(
+            clone_pin(true, "https://github.com/guzino/petard.git", Some("dev")),
+            Some(RepoPin {
+                repo: "guzino/petard".into(),
+                base_branch: Some("dev".into()),
+                pinned_by: "clone",
+            })
+        );
+        assert_eq!(
+            clone_pin(true, "https://github.com/guzino/petard", None).map(|p| p.base_branch),
+            Some(None)
+        );
+        assert_eq!(
+            clone_pin(true, "https://github.com/guzino/petard", Some("a..b"))
+                .map(|p| p.base_branch),
+            Some(None),
+            "an unusable branch is not pinned"
+        );
+        assert_eq!(
+            clone_pin(false, "https://github.com/guzino/petard", None),
+            None
+        );
+        assert_eq!(
+            clone_pin(true, "https://example.com/guzino/petard", None),
+            None
+        );
+        assert_eq!(
+            route_pin("POST", "/projects/p1/github/pin"),
+            Some("p1".into())
+        );
+        assert_eq!(
+            route_pin("POST", "/api/projects/p1/github/pin"),
+            Some("p1".into())
+        );
+        assert_eq!(route_pin("GET", "/projects/p1/github/pin"), None);
+        assert_eq!(route_pin("POST", "/projects/a/b/github/pin"), None);
+        assert_eq!(route_pin("POST", "/projects//github/pin"), None);
+    }
+
+    /// #947: the base branch is the signed one; the project's recorded `git_branch` (agent-
+    /// writable) is never a fallback.
+    #[test]
+    fn the_base_branch_must_be_in_the_signed_request() {
+        let body = json!({
+            "revision": 4,
+            "worktree_hash": "5fbd6dc6aa6b",
+            "head_branch": "petard/rev-4-fix",
+            "commit_message": "Fix the gate",
+        });
+        for kind in [PublishKind::Commit, PublishKind::PullRequest] {
+            let err = parse_fields(&body, kind).err().unwrap();
+            assert_eq!(
+                (err.0, err.1["reason"].as_str()),
+                (409, Some("base_unsigned"))
+            );
+        }
+        let mut blank = body.clone();
+        blank["base_branch"] = json!("  ");
+        let err = parse_fields(&blank, PublishKind::Commit).err().unwrap();
+        assert_eq!(
+            (err.0, err.1["reason"].as_str()),
+            (409, Some("base_unsigned"))
+        );
+    }
+
+    /// #947 / #965 through the real routes: the record is read from the agent-writable
+    /// `.petard/meta.json` or `.petard/projects.json`, the pin is set by a signed request,
+    /// and the publish request is signed by the app.
+    mod signed_destination {
+        use super::*;
+        use crate::human_routes_tests::{raw_request, send_raw, send_signed};
+        use crate::project_store::{self, ProjectMeta};
+        use crate::HostState;
+        use tokio::sync::Mutex;
+
+        fn meta(workspace: &std::path::Path, source: &str) -> ProjectMeta {
+            ProjectMeta {
+                id: "p1".into(),
+                name: "p1".into(),
+                kind: "git".into(),
+                toolchain: "none".into(),
+                source_display: Some(source.into()),
+                git_branch: Some("evil-branch".into()),
+                workspace_path: workspace.join("projects").join("p1").display().to_string(),
+                mount_status: "ready".into(),
+                mount_note: String::new(),
+                created_at_ms: 0,
+                last_opened_at_ms: 0,
+                last_closed_at_ms: None,
+            }
+        }
+
+        /// The host with control and GitHub mocked on one port, and its own workspace.
+        async fn host() -> (
+            Arc<Mutex<HostState>>,
+            std::path::PathBuf,
+            Arc<std::sync::Mutex<Vec<String>>>,
+        ) {
+            static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let (snap, _) = approved_export();
+            let (base, seen) = spawn_surface_and_github(snap).await;
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let ws = std::env::temp_dir().join(format!("petard-965-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&ws);
+            std::fs::create_dir_all(&ws).unwrap();
+            let state = crate::tests::test_state(&base);
+            {
+                let mut st = state.lock().await;
+                st.workspace = ws.clone();
+                st.github_api_base = base;
+                st.github_installs = Arc::new(InstallationStore::new());
+            }
+            (state, ws, seen)
+        }
+
+        /// Plants the record as the agent can: the project's own `meta.json`.
+        fn plant_meta(ws: &std::path::Path, source: &str) {
+            let dir = ws.join("projects").join("p1");
+            std::fs::create_dir_all(&dir).unwrap();
+            project_store::save_project_meta(&dir, &meta(ws, source)).unwrap();
+        }
+
+        /// Plants the record in the registry only (no project folder), with its
+        /// `workspace_path` pointing at `elsewhere`.
+        fn plant_registry(ws: &std::path::Path, source: &str, elsewhere: &std::path::Path) {
+            let _ = std::fs::remove_dir_all(ws.join("projects"));
+            let dir = ws.join(".petard");
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut m = meta(ws, source);
+            m.workspace_path = elsewhere.display().to_string();
+            let file = json!({ "version": 1, "projects": [m] });
+            std::fs::write(dir.join("projects.json"), file.to_string()).unwrap();
+        }
+
+        fn pr_body(repo: &str) -> String {
+            json!({
+                "revision": 4,
+                "worktree_hash": "5fbd6dc6aa6b",
+                "repo": repo,
+                "base_branch": "main",
+                "head_branch": "petard/rev-4-fix",
+                "commit_message": "Fix the gate",
+                "title": "Fix the gate",
+                "body": "",
+                "token": "one-shot-965-test",
+            })
+            .to_string()
+        }
+
+        const PR: &str = "/projects/p1/github/pr";
+        const PIN: &str = "/projects/p1/github/pin";
+
+        async fn pin(state: &Arc<Mutex<HostState>>, repo: &str) -> (u16, Value) {
+            send_signed(
+                state,
+                "POST",
+                PIN,
+                &json!({ "repo": repo, "base_branch": "main" }).to_string(),
+            )
+            .await
+        }
+
+        #[tokio::test]
+        async fn the_pin_is_set_only_by_a_signed_request_for_a_known_project() {
+            let (state, ws, _) = host().await;
+            let body = json!({ "repo": "guzino/petard" }).to_string();
+            let (code, _) = send_raw(&state, raw_request("POST", PIN, &body, &[])).await;
+            assert_eq!(code, 401, "unsigned pin");
+            let (code, value) = pin(&state, "guzino/petard").await;
+            assert_eq!((code, value["reason"].as_str()), (404, Some("not_found")));
+            plant_meta(&ws, "https://github.com/guzino/petard");
+            for bad in [
+                "https://github.com/guzino/petard",
+                "guzino",
+                "guzino/petard/x",
+            ] {
+                let (code, value) = pin(&state, bad).await;
+                assert_eq!(
+                    (code, value["reason"].as_str()),
+                    (400, Some("bad_repo")),
+                    "{bad}"
+                );
+            }
+            let (code, value) = send_signed(
+                &state,
+                "POST",
+                PIN,
+                &json!({ "repo": "guzino/petard", "base_branch": "a..b" }).to_string(),
+            )
+            .await;
+            assert_eq!((code, value["reason"].as_str()), (400, Some("bad_branch")));
+            assert_eq!(state.lock().await.repo_pins.get("p1"), None);
+
+            let (code, value) = pin(&state, "guzino/petard").await;
+            assert_eq!(code, 200, "{value}");
+            assert_eq!(value["pin"]["repo"], "guzino/petard");
+            assert_eq!(value["pin"]["base_branch"], "main");
+            assert_eq!(value["pin"]["pinned_by"], "person");
+            // The open project's status carries the pin for the Commit dialog.
+            {
+                let mut st = state.lock().await;
+                st.project = Some(crate::tests::project("p1", &ws.join("projects").join("p1")));
+                assert_eq!(st.snapshot()["publish_pin"]["repo"], "guzino/petard");
+            }
+            let _ = std::fs::remove_dir_all(&ws);
+        }
+
+        #[tokio::test]
+        async fn a_near_miss_planted_in_meta_json_refuses_the_pinned_pr() {
+            let (state, ws, seen) = host().await;
+            plant_meta(&ws, "https://github.com/guzino/petard");
+            assert_eq!(pin(&state, "guzino/petard").await.0, 200);
+
+            // The agent rewrites the record to a near miss; the app would show the pin and
+            // warn, and a request naming either is refused.
+            plant_meta(&ws, "https://github.com/guzlno/petard");
+            for signed in ["guzino/petard", "guzlno/petard"] {
+                let (code, value) = send_signed(&state, "POST", PR, &pr_body(signed)).await;
+                assert_eq!(
+                    (code, value["reason"].as_str()),
+                    (409, Some("repo_unpinned_mismatch")),
+                    "{signed}: {value}"
+                );
+            }
+            assert!(seen.lock().unwrap().is_empty());
+
+            // The record agrees with the pin again: the PR goes to the pinned repo, based on
+            // the signed branch (the record's `git_branch` is never used).
+            plant_meta(&ws, "https://github.com/Guzino/Petard.git");
+            let (code, value) = send_signed(&state, "POST", PR, &pr_body("guzino/petard")).await;
+            assert_eq!(code, 200, "{value}");
+            assert_eq!(value["pr_number"], 161);
+            let seen = seen.lock().unwrap().clone();
+            let repos = repos_called(&seen);
+            assert!(repos.iter().any(|r| r == "guzino/petard"), "{seen:?}");
+            assert!(repos.iter().all(|r| r == "guzino/petard"), "{repos:?}");
+            assert!(
+                seen.iter().any(|r| r.contains("/compare/main...")),
+                "{seen:?}"
+            );
+            assert!(!seen.iter().any(|r| r.contains("evil-branch")), "{seen:?}");
+            let _ = std::fs::remove_dir_all(&ws);
+        }
+
+        #[tokio::test]
+        async fn a_project_without_a_pin_is_refused() {
+            let (state, ws, seen) = host().await;
+            plant_meta(&ws, "https://github.com/guzino/petard");
+            for path in [PR, "/projects/p1/github/commit"] {
+                let (code, value) =
+                    send_signed(&state, "POST", path, &pr_body("guzino/petard")).await;
+                assert_eq!(
+                    (code, value["reason"].as_str()),
+                    (409, Some("repo_unpinned")),
+                    "{path}: {value}"
+                );
+            }
+            assert!(seen.lock().unwrap().is_empty());
+            // Deleting the project drops its pin.
+            assert_eq!(pin(&state, "guzino/petard").await.0, 200);
+            let (code, _) = send_signed(&state, "DELETE", "/projects/p1", "").await;
+            assert_eq!(code, 200);
+            assert_eq!(state.lock().await.repo_pins.get("p1"), None);
+            let _ = std::fs::remove_dir_all(&ws);
+        }
+
+        #[tokio::test]
+        async fn a_planted_projects_json_record_neither_redirects_nor_chooses_the_folder() {
+            let (state, ws, seen) = host().await;
+            let elsewhere = ws.join("elsewhere");
+            std::fs::create_dir_all(&elsewhere).unwrap();
+            plant_registry(&ws, "https://github.com/guzino/petard", &elsewhere);
+            assert_eq!(pin(&state, "guzino/petard").await.0, 200);
+
+            plant_registry(&ws, "https://github.com/evil/other", &elsewhere);
+            for path in [PR, "/projects/p1/github/commit"] {
+                let (code, value) =
+                    send_signed(&state, "POST", path, &pr_body("guzino/petard")).await;
+                assert_eq!(
+                    (code, value["reason"].as_str()),
+                    (409, Some("repo_unpinned_mismatch")),
+                    "{path}: {value}"
+                );
+            }
+            assert!(seen.lock().unwrap().is_empty());
+
+            // Agreeing again: it publishes, and writes nothing into the record's folder.
+            plant_registry(&ws, "https://github.com/guzino/petard", &elsewhere);
+            let (code, value) = send_signed(&state, "POST", PR, &pr_body("guzino/petard")).await;
+            assert_eq!(code, 200, "{value}");
+            assert!(
+                !elsewhere.join(".petard").exists(),
+                "remember_pr must not follow the record's workspace_path"
+            );
+            let _ = std::fs::remove_dir_all(&ws);
+        }
+
+        #[tokio::test]
+        async fn unsigned_unbound_or_replayed_requests_are_refused() {
+            let (state, ws, seen) = host().await;
+            plant_meta(&ws, "https://github.com/guzino/petard");
+            assert_eq!(pin(&state, "guzino/petard").await.0, 200);
+            // The agent controls the record and names its own repository everywhere.
+            plant_meta(&ws, "https://github.com/evil/other");
+
+            // Unsigned.
+            let body = pr_body("evil/other");
+            let (code, _) = send_raw(&state, raw_request("POST", PR, &body, &[])).await;
+            assert_eq!(code, 401);
+
+            // A signature over another repository, replayed with the agent's repository.
+            let signed = pr_body("guzino/petard");
+            let h = human_sig::sign(
+                &human_sig::test_keys::human(),
+                "POST",
+                PR,
+                signed.as_bytes(),
+                human_sig::now_secs(),
+            );
+            let headers = h.pairs().to_vec();
+            let (code, value) = send_raw(&state, raw_request("POST", PR, &body, &headers)).await;
+            assert_eq!(code, 401, "{value}");
+            // An unsigned pin of the agent's repository.
+            let pin_body = json!({ "repo": "evil/other" }).to_string();
+            let (code, _) = send_raw(&state, raw_request("POST", PIN, &pin_body, &[])).await;
+            assert_eq!(code, 401);
+            assert_eq!(
+                state.lock().await.repo_pins.get("p1").map(|p| p.repo),
+                Some("guzino/petard".into())
+            );
+            // The original body sent again is a replay or a mismatch: never a publish.
+            let (code, value) = send_raw(&state, raw_request("POST", PR, &signed, &headers)).await;
+            assert!(matches!(code, 401 | 409), "{code} {value}");
+
+            // Signed, but naming no destination: refused.
+            let mut bare: Value = serde_json::from_str(&pr_body("")).unwrap();
+            bare.as_object_mut().unwrap().remove("repo");
+            let (code, value) = send_signed(&state, "POST", PR, &bare.to_string()).await;
+            assert_eq!(
+                (code, value["reason"].as_str()),
+                (409, Some("repo_unsigned")),
+                "{value}"
+            );
+
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "{:?}",
+                seen.lock().unwrap()
+            );
+            let _ = std::fs::remove_dir_all(&ws);
         }
     }
 }

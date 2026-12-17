@@ -425,7 +425,7 @@ impl DebugSession {
     /// timed-out `continue` left the target running. Run after the owed interrupt's
     /// SIGSTOP is taken: a user's `kill -STOP` sent during these takes would merge into
     /// that one, still queued, and be swallowed with it.
-    fn take_own_queued_sigstops(&mut self) {
+    pub(super) fn take_own_queued_sigstops(&mut self) {
         let Some(slot) = self.active_pid.and_then(|p| self.targets.get(&p)) else {
             return;
         };

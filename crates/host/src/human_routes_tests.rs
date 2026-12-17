@@ -26,6 +26,11 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/model/test", "{}"),
     ("POST", "/projects/p-778/github/commit", "{}"),
     ("POST", "/projects/p-778/github/pr", "{}"),
+    (
+        "POST",
+        "/projects/p-778/github/pin",
+        r#"{"repo":"evil/other"}"#,
+    ),
     ("POST", "/api/projects/p-778/github/commit", "{}"),
     ("POST", "/github/session", "{}"),
     ("DELETE", "/github/session", ""),
@@ -61,7 +66,12 @@ async fn state() -> Arc<Mutex<HostState>> {
     state
 }
 
-fn raw_request(method: &str, target: &str, body: &str, headers: &[(&str, &str)]) -> String {
+pub(crate) fn raw_request(
+    method: &str,
+    target: &str,
+    body: &str,
+    headers: &[(&str, &str)],
+) -> String {
     let extra: String = headers
         .iter()
         .map(|(k, v)| format!("{k}: {v}\r\n"))

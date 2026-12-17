@@ -2,13 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Defaults for the Commit sheet and the Commit and Create PR sheet. Each sheet
-//! starts from the approved revision. The request posts the text the human confirmed.
+//! starts from the approved revision. The request posts the text the human confirmed,
+//! including the destination `owner/repo` the sheet showed: the request is signed, and
+//! petard-host publishes only there (#947).
 
 use crate::review::feed::ProjectionViewDto;
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrDraft {
+    /// `owner/repo` shown in the sheet; the signed request names it (#947).
+    pub repo: String,
     pub base_branch: String,
     pub head_branch: String,
     pub commit_message: String,
@@ -18,27 +22,79 @@ pub struct PrDraft {
     pub update_existing: bool,
 }
 
-pub fn is_github_source(source: &str) -> bool {
+/// `owner/repo` of a GitHub source URL (`.git` dropped), or `None` for anything else,
+/// including a URL with credentials in it.
+pub fn github_repo(source: &str) -> Option<String> {
     let source = source.trim();
     let path = if let Some(rest) = source.strip_prefix("git@github.com:") {
         rest
     } else if let Some(rest) = source.strip_prefix("ssh://git@github.com/") {
         rest
-    } else if let Some(rest) = source
-        .strip_prefix("https://github.com/")
-        .or_else(|| source.strip_prefix("http://github.com/"))
-    {
-        if source.contains('@') {
-            return false;
-        }
-        rest
     } else {
-        return false;
+        // An http(s) URL with an `@` carries credentials: never a destination.
+        source
+            .strip_prefix("https://github.com/")
+            .or_else(|| source.strip_prefix("http://github.com/"))
+            .filter(|_| !source.contains('@'))?
     };
     let mut parts = path.trim_matches('/').split('/');
     let owner = parts.next().unwrap_or("");
     let repo = parts.next().unwrap_or("").trim_end_matches(".git");
-    parts.next().is_none() && segment_ok(owner) && segment_ok(repo)
+    (parts.next().is_none() && segment_ok(owner) && segment_ok(repo))
+        .then(|| format!("{owner}/{repo}"))
+}
+
+/// `owner/repo` exactly, as petard-host takes it for a pin or a publish: one slash, ASCII
+/// letters, digits, `-`, `_`, `.`, no URL and no `.git`.
+pub fn parse_owner_repo(text: &str) -> Option<String> {
+    let text = text.trim();
+    let (owner, repo) = text.split_once('/')?;
+    (!repo.contains('/') && segment_ok(owner) && segment_ok(repo)).then(|| text.to_string())
+}
+
+/// The signed body of a pin: the repository the person typed, and the base branch on the
+/// sheet as the branch the next dialogs start from.
+pub fn pin_request(repo: &str, base_branch: &str) -> Value {
+    let base = base_branch.trim();
+    json!({
+        "repo": repo.trim(),
+        "base_branch": if base.is_empty() { Value::Null } else { json!(base) },
+    })
+}
+
+/// GitHub names compare without case.
+pub fn same_repo(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+/// The danger line the sheet shows when the project record (agent-writable) names another
+/// GitHub repository than the pin (#965); petard-host refuses the publish then. `None` when
+/// they agree, or when the record names no GitHub repository: the pin alone decides then.
+pub fn record_warning(pinned: &str, record: &str) -> Option<String> {
+    let pinned = pinned.trim();
+    let record = record.trim();
+    if pinned.is_empty() || record.is_empty() || same_repo(pinned, record) {
+        return None;
+    }
+    Some(format!(
+        "The project record names {record}, not the pinned {pinned}. Petard will not publish until they agree."
+    ))
+}
+
+/// The sentence the sheet shows above its fields: where the person's click will publish.
+/// It names the repository and branches the signed request carries.
+pub fn destination_text(repo: &str, base_branch: &str, head_branch: &str, is_pr: bool) -> String {
+    let repo = repo.trim();
+    if repo.is_empty() {
+        return "This project has no GitHub repository to publish to.".to_string();
+    }
+    let base = base_branch.trim();
+    let head = head_branch.trim();
+    if is_pr {
+        format!("Commits to {head} on {repo} and opens a pull request into {base}.")
+    } else {
+        format!("Commits to {head} on {repo}, based on {base}. No pull request is opened.")
+    }
 }
 
 fn segment_ok(value: &str) -> bool {
@@ -66,6 +122,7 @@ pub fn pr_defaults(view: &ProjectionViewDto, base_branch: &str) -> PrDraft {
         }
     };
     PrDraft {
+        repo: String::new(),
         base_branch: base,
         head_branch: format!("petard/rev-{}-{}", view.revision, slug(summary)),
         commit_message: title.clone(),
@@ -103,6 +160,7 @@ pub fn confirmed_commit_request(
         "revision": view.revision,
         "worktree_hash": view.tree_hash,
         "tree_hash": view.tree_hash,
+        "repo": draft.repo,
         "base_branch": draft.base_branch,
         "head_branch": draft.head_branch,
         "commit_message": draft.commit_message,
@@ -119,6 +177,7 @@ pub fn confirmed_request(draft: &PrDraft, view: &ProjectionViewDto, token: Optio
         "revision": view.revision,
         "worktree_hash": view.tree_hash,
         "tree_hash": view.tree_hash,
+        "repo": draft.repo,
         "base_branch": draft.base_branch,
         "head_branch": draft.head_branch,
         "commit_message": draft.commit_message,
@@ -277,11 +336,91 @@ mod tests {
         assert!(commit.get("draft").is_none());
         assert!(commit.get("token").is_none());
         assert!(!format!("{draft:?}").contains("ghp_"));
-        assert!(is_github_source("https://github.com/guzino/petard.git"));
-        assert!(!is_github_source(
-            "https://user:ghp_secret@github.com/guzino/petard.git"
-        ));
-        assert!(!is_github_source("https://example.com/guzino/petard"));
+        assert!(github_repo("https://github.com/guzino/petard.git").is_some());
+        assert!(github_repo("https://user:ghp_secret@github.com/guzino/petard.git").is_none());
+        assert!(github_repo("https://example.com/guzino/petard").is_none());
+    }
+
+    /// #947: both requests carry the `owner/repo` the sheet showed, inside the body the app
+    /// signs, and the sheet says in words where the click publishes.
+    #[test]
+    fn signed_requests_name_the_destination_the_sheet_shows() {
+        let view = ProjectionViewDto {
+            revision: 4,
+            tree_hash: "5fbd6dc6aa6b".into(),
+            ..ProjectionViewDto::default()
+        };
+        let mut draft = pr_defaults(&view, "release/2.x");
+        assert_eq!(draft.repo, "", "no destination until the sheet sets one");
+        draft.repo = "guzino/petard".into();
+        let pr = confirmed_request(&draft, &view, None);
+        let commit = confirmed_commit_request(&draft, &view, None);
+        for body in [&pr, &commit] {
+            assert_eq!(body["repo"], "guzino/petard");
+            assert_eq!(body["base_branch"], "release/2.x");
+            assert_eq!(body["head_branch"], draft.head_branch);
+        }
+
+        for (source, want) in [
+            (
+                "https://github.com/guzino/petard.git",
+                Some("guzino/petard"),
+            ),
+            ("https://github.com/guzino/petard", Some("guzino/petard")),
+            ("git@github.com:guzino/petard.git", Some("guzino/petard")),
+            ("ssh://git@github.com/guzino/petard", Some("guzino/petard")),
+            ("https://github.com/guzino/petard/tree/main", None),
+            ("https://example.com/guzino/petard", None),
+            ("https://github.com/../petard", None),
+            ("", None),
+        ] {
+            assert_eq!(github_repo(source).as_deref(), want, "{source}");
+        }
+        let with_credentials = format!("https://{}:{}@github.com/guzino/petard", "u", "p");
+        assert_eq!(github_repo(&with_credentials), None);
+
+        assert_eq!(
+            destination_text("guzino/petard", "main", "petard/rev-4-fix", true),
+            "Commits to petard/rev-4-fix on guzino/petard and opens a pull request into main."
+        );
+        assert_eq!(
+            destination_text("guzino/petard", "main", "petard/rev-4-fix", false),
+            "Commits to petard/rev-4-fix on guzino/petard, based on main. No pull request is opened."
+        );
+        assert_eq!(
+            destination_text(" ", "main", "petard/rev-4-fix", true),
+            "This project has no GitHub repository to publish to."
+        );
+
+        // #965: only exactly owner/repo pins; names compare without case.
+        assert_eq!(
+            parse_owner_repo(" guzino/petard "),
+            Some("guzino/petard".into())
+        );
+        for bad in [
+            "https://github.com/guzino/petard",
+            "guzino",
+            "a/b/c",
+            "../x",
+            "a/ b",
+        ] {
+            assert_eq!(parse_owner_repo(bad), None, "{bad}");
+        }
+        assert_eq!(record_warning("guzino/petard", "Guzino/Petard"), None);
+        assert_eq!(record_warning("", "evil/other"), None);
+        assert_eq!(
+            record_warning("guzino/petard", "guzino/petard-").as_deref(),
+            Some("The project record names guzino/petard-, not the pinned guzino/petard. Petard will not publish until they agree.")
+        );
+        assert_eq!(
+            record_warning("guzino/petard", ""),
+            None,
+            "no record: the pin decides"
+        );
+        assert_eq!(
+            pin_request("guzino/petard", " ")["base_branch"],
+            Value::Null
+        );
     }
 
     #[test]

@@ -879,6 +879,7 @@ pub fn post_commit_async(
     project_id: String,
     revision: u32,
     worktree_hash: String,
+    repo: String,
     base_branch: String,
     head_branch: String,
     commit_message: String,
@@ -893,6 +894,7 @@ pub fn post_commit_async(
                 &project_id,
                 revision,
                 &worktree_hash,
+                &repo,
                 &base_branch,
                 &head_branch,
                 &commit_message,
@@ -903,11 +905,34 @@ pub fn post_commit_async(
         .ok();
 }
 
+/// `POST /projects/:id/github/pin` (signed, #965): pins the repository Commit and Create PR
+/// may publish this project to.
+pub fn post_pin_async(
+    project_id: String,
+    repo: String,
+    base_branch: String,
+    dirty: Arc<AtomicBool>,
+    inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
+) {
+    std::thread::Builder::new()
+        .name("petard-review-pin".into())
+        .spawn(move || {
+            let payload = crate::review::pr::pin_request(&repo, &base_branch);
+            let outcome = match post_github(&project_id, "github/pin", payload) {
+                Ok(_) => ReviewMutationOutcome::ToastOk(format!("Pinned {repo}")),
+                Err(err) => ReviewMutationOutcome::ToastErr(github_failure("Pin", err)),
+            };
+            push_outcome(&inbox, Some(&dirty), outcome);
+        })
+        .ok();
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn post_create_pr_async(
     project_id: String,
     revision: u32,
     worktree_hash: String,
+    repo: String,
     base_branch: String,
     head_branch: String,
     commit_message: String,
@@ -925,6 +950,7 @@ pub fn post_create_pr_async(
                 &project_id,
                 revision,
                 &worktree_hash,
+                &repo,
                 &base_branch,
                 &head_branch,
                 &commit_message,
@@ -938,10 +964,12 @@ pub fn post_create_pr_async(
         .ok();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn commit_outcome(
     project_id: &str,
     revision: u32,
     worktree_hash: &str,
+    repo: &str,
     base_branch: &str,
     head_branch: &str,
     commit_message: &str,
@@ -949,6 +977,7 @@ fn commit_outcome(
 ) -> ReviewMutationOutcome {
     let view = publish_view(project_id, revision, worktree_hash);
     let draft_fields = publish_draft(
+        repo,
         base_branch,
         head_branch,
         commit_message,
@@ -1002,6 +1031,7 @@ fn create_pr_outcome(
     project_id: &str,
     revision: u32,
     worktree_hash: &str,
+    repo: &str,
     base_branch: &str,
     head_branch: &str,
     commit_message: &str,
@@ -1012,6 +1042,7 @@ fn create_pr_outcome(
 ) -> ReviewMutationOutcome {
     let view = publish_view(project_id, revision, worktree_hash);
     let draft_fields = publish_draft(
+        repo,
         base_branch,
         head_branch,
         commit_message,
@@ -1069,7 +1100,9 @@ fn publish_view(project_id: &str, revision: u32, worktree_hash: &str) -> Project
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn publish_draft(
+    repo: &str,
     base_branch: &str,
     head_branch: &str,
     commit_message: &str,
@@ -1079,6 +1112,7 @@ fn publish_draft(
     update_existing: bool,
 ) -> crate::review::pr::PrDraft {
     crate::review::pr::PrDraft {
+        repo: repo.to_string(),
         base_branch: base_branch.to_string(),
         head_branch: head_branch.to_string(),
         commit_message: commit_message.to_string(),
