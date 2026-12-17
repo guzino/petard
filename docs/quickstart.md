@@ -146,7 +146,7 @@ The first build of the app takes several minutes. The app is developed and teste
    - Open **Agents**, click **Attach**, then **New chat project**.
    - Ask the agent to debug the sample with a known bug, `targets/bugsum/bugsum.c`. It is also at `/opt/petard/bugsum.c` in the sandbox, and has an off-by-one in its loop.
    - The agent builds it, breaks in the loop, inspects `i` and `sum` live, edits the source and calls `project`.
-4. **Review.** The fix appears in **Human Review** as a Proposed revision, with the debugger ops behind it. Approve it, or reject it with a note.
+4. **Review.** The fix appears in **Human Review** as a Proposed revision, with the debugger ops behind it. Approve it, or reject it with a note. Once approved, **Export** writes it into a new folder you pick: `git am <name>.patch` in a checkout of the base commit (shown under the action row) applies it as a commit, `git apply <name>.diff` as a plain change, `files/` holds the changed files and `evidence.json.sig` is your signature over the evidence. See [host-surface-api.md](host-surface-api.md#export-of-an-approved-revision-978).
 
 Step 4 was not run for this guide's measurements, which were taken on a machine without a display; see [Measured](#measured).
 

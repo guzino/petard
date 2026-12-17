@@ -367,6 +367,20 @@ pub async fn fetch_export_files_response(
     request_json(base, "GET", &path, None, EXPORT_TIMEOUT, None).await
 }
 
+/// Export's snapshot (#978): `fetch_export_files_response` plus the base commit's side of
+/// each changed path (`base_files`, `base_subject`). The request carries no GitHub token.
+pub async fn fetch_export_with_base_response(
+    base: &str,
+    project_id: &str,
+    revision: u32,
+    worktree_hash: &str,
+) -> Result<(u16, Value)> {
+    let path = format!(
+        "/review/revisions/{revision}/export-files?project_id={project_id}&worktree_hash={worktree_hash}&with_base=1"
+    );
+    request_json(base, "GET", &path, None, EXPORT_TIMEOUT, None).await
+}
+
 pub async fn fetch_constraints(base: &str) -> Result<ConstraintSet> {
     let body = expect_ok(
         request_json(base, "GET", "/api/constraints", None, REQUEST_TIMEOUT, None).await?,
