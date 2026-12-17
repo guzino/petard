@@ -39,21 +39,28 @@ pub fn github_repo(source: &str) -> Option<String> {
     };
     let mut parts = path.trim_matches('/').split('/');
     let owner = parts.next().unwrap_or("");
-    let repo = parts.next().unwrap_or("").trim_end_matches(".git");
+    let repo = parts.next().unwrap_or("");
+    // `.git` in any case, as petard-host strips it (#970).
+    let repo = match repo.len().checked_sub(4) {
+        Some(cut) if repo.is_char_boundary(cut) && repo[cut..].eq_ignore_ascii_case(".git") => {
+            &repo[..cut]
+        }
+        _ => repo,
+    };
     (parts.next().is_none() && segment_ok(owner) && segment_ok(repo))
         .then(|| format!("{owner}/{repo}"))
 }
 
 /// `owner/repo` exactly, as petard-host takes it for a pin or a publish (#968): one slash,
 /// no URL, and names GitHub can hold. The owner is 1 to 39 ASCII letters, digits, `-` or
-/// `_`, starting and ending with a letter or digit; the repository is 1 to 100 ASCII
-/// letters, digits, `-`, `_` or `.`, not `.` or `..`, without a `.git` suffix.
+/// `_`, starting with a letter or digit (older accounts may end in `-`, #970); the
+/// repository is 1 to 100 ASCII letters, digits, `-`, `_` or `.`, not `.` or `..`, without
+/// a `.git` suffix.
 pub fn parse_owner_repo(text: &str) -> Option<String> {
     let text = text.trim();
     let (owner, repo) = text.split_once('/')?;
     let owner_ok = (1..=39).contains(&owner.len())
         && owner.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && owner.ends_with(|c: char| c.is_ascii_alphanumeric())
         && owner
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
@@ -379,6 +386,12 @@ mod tests {
             ),
             ("https://github.com/guzino/petard", Some("guzino/petard")),
             ("git@github.com:guzino/petard.git", Some("guzino/petard")),
+            // #970: `.git` in any case.
+            (
+                "https://github.com/guzino/petard.GIT",
+                Some("guzino/petard"),
+            ),
+            ("git@github.com:guzino/petard.Git", Some("guzino/petard")),
             ("ssh://git@github.com/guzino/petard", Some("guzino/petard")),
             ("https://github.com/guzino/petard/tree/main", None),
             ("https://example.com/guzino/petard", None),
@@ -416,10 +429,12 @@ mod tests {
             "a/ b",
             "guzino/petard.git",
             "-/-",
-            "guzino-/x",
+            "-guzino/x",
         ] {
             assert_eq!(parse_owner_repo(bad), None, "{bad}");
         }
+        // #970: a legacy owner ending in `-` pins, as petard-host takes it.
+        assert_eq!(parse_owner_repo("guzino-/x"), Some("guzino-/x".into()));
         assert_eq!(record_warning("guzino/petard", "Guzino/Petard"), None);
         assert_eq!(record_warning("", "evil/other"), None);
         assert_eq!(
