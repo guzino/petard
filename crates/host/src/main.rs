@@ -3156,13 +3156,6 @@ fn github_install_route(path: &str) -> bool {
     matches!(path, "/github/installation" | "/api/github/installation")
 }
 
-/// Human-only routes on this API (#778): they run only with the desktop app's signature.
-/// Each test mirrors the router in `handle_http`, so no spelling of the action skips it.
-/// - model settings: `POST /model` (can point `base_url` anywhere the stored key is then
-///   sent), `/model/key`, `/model/test` (sends the key to the configured endpoint);
-/// - git: `POST /projects/:id/github/commit`, `/github/pr` and `/github/pin` (#965);
-/// - GitHub session and installation hand-off (any method but `GET`);
-/// - starting or stopping an external MCP server: `POST /facts/mcp/servers/{name}`.
 /// `DELETE /projects/:id`, or its `/api/projects/:id` alias (#970), as the pin and publish
 /// routes take both: the project id it names.
 fn route_project_delete<'a>(method: &str, path: &'a str) -> Option<&'a str> {
@@ -3173,6 +3166,14 @@ fn route_project_delete<'a>(method: &str, path: &'a str) -> Option<&'a str> {
         .or_else(|| path.strip_prefix("/api/projects/"))
 }
 
+/// Human-only routes on this API (#778): they run only with the desktop app's signature.
+/// Each test mirrors the router in `handle_http`, so no spelling of the action skips it.
+/// - model settings: `POST /model` (can point `base_url` anywhere the stored key is then
+///   sent), `/model/key`, `/model/test` (sends the key to the configured endpoint);
+/// - git: `POST /projects/:id/github/commit`, `/github/pr` and `/github/pin` (#965);
+/// - GitHub session and installation hand-off (any method but `GET`);
+/// - deleting a project: `DELETE /projects/:id` and its `/api` alias (#970);
+/// - starting or stopping an external MCP server: `POST /facts/mcp/servers/{name}`.
 fn human_route(method: &str, path: &str) -> bool {
     (method == "POST"
         && matches!(
