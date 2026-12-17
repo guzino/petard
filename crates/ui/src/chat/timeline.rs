@@ -96,7 +96,7 @@ fn request_full_output(ctx: &egui::Context, id: &str) {
 
 /// An output id as the host makes them (`out-<boot>-<n>`), so it is safe in a query string.
 pub fn valid_output_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 40 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
