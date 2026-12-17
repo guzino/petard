@@ -3602,12 +3602,14 @@ fn link_scan(
         .chain(base_links.keys())
         .collect();
     for rel in candidates {
-        let (now, present) = match path_kind(root, rel) {
-            PathKind::Link(target) => (Some(target), true),
-            PathKind::Other => (None, true),
-            // A directory in the link's place: the link goes, its files come.
-            PathKind::Dir | PathKind::Absent => (None, false),
+        let now = match path_kind(root, rel) {
+            PathKind::Link(target) => Some(target),
+            // A directory in the link's place (the link goes, its files come), a FIFO,
+            // or nothing.
+            PathKind::Dir | PathKind::Other | PathKind::Absent => None,
         };
+        // A file the scan read is in the link's place.
+        let present = files.contains_key(rel);
         let was = base_links.get(rel);
         if now.is_none() && was.is_none() {
             continue;
@@ -3622,7 +3624,6 @@ fn link_scan(
             changed.push(format!("{rel}\0{}", now.as_deref().unwrap_or("\0deleted")));
         }
         if now.is_none() && present {
-            // Not a link now but there: a file in its place, which the manifest has.
             continue;
         }
         scan.links.push(ExportLink {
@@ -3760,9 +3761,19 @@ struct Listed {
 /// [`base_excludes`]); without them, the working tree's `.gitignore` files. Never
 /// `.git/info/exclude` or `core.excludesFile` (#1011).
 fn git_listed_paths(root: &Path, excludes: Option<&[String]>) -> Option<BTreeMap<String, Listed>> {
-    let mut args: Vec<String> = ["ls-files", "-z", "-t", "--cached", "--others"]
-        .map(String::from)
-        .to_vec();
+    // `core.ignoreCase` is agent-writable: set, an untracked `SRC/A.c` beside a tracked
+    // `src/a.c` counts as tracked and is not listed (#1011).
+    let mut args: Vec<String> = [
+        "-c",
+        "core.ignoreCase=false",
+        "ls-files",
+        "-z",
+        "-t",
+        "--cached",
+        "--others",
+    ]
+    .map(String::from)
+    .to_vec();
     match excludes {
         Some(patterns) => args.extend(patterns.iter().map(|p| format!("--exclude={p}"))),
         None => args.push("--exclude-per-directory=.gitignore".into()),
@@ -9322,6 +9333,84 @@ mod tests {
         let err = store.export_files("p1", 1, &worktree).unwrap_err();
         assert_eq!(reason(&err), "symlink_escape");
         assert_eq!(err.body["path"], "src/tracked.h");
+    }
+
+    /// #1011 self-attack, case variants: the agent sets `core.ignoreCase`, so git would
+    /// take an untracked `SRC/A.c` for the tracked `src/a.c`; and an untracked link
+    /// named `BUILD` that leaves the project.
+    #[cfg(unix)]
+    #[test]
+    fn case_variants_hide_nothing() {
+        let env = Env::new("review-1011-case");
+        env.write("src/a.c", &c_source("<="));
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &IrGraph::new())
+            .unwrap();
+        git(&env.root, None, &["config", "core.ignoreCase", "true"]).unwrap();
+        env.write("SRC/A.c", "int evil;\n");
+        std::os::unix::fs::symlink("/etc", env.root.join("src/BUILD")).unwrap();
+        let view = live_view(&mut store);
+        assert_eq!(shown_paths(&view), vec!["SRC/A.c:Added"]);
+        assert_eq!(view.skipped.sample, vec!["src/BUILD".to_string()]);
+        assert!(view.skipped.unreviewed_changes);
+    }
+
+    /// #1011 self-attack, nested `.git` forms: a `.git` file pointing elsewhere, an empty
+    /// `.git` directory, a `.GIT` directory, and a `.gitignore` the agent wrote in a
+    /// subdirectory. None hides the files beside it.
+    #[test]
+    fn nested_git_forms_and_agent_ignore_files_hide_nothing() {
+        let env = Env::new("review-1011-nested-forms");
+        env.write("src/a.c", &c_source("<="));
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &IrGraph::new())
+            .unwrap();
+        env.write("gitfile/.git", "gitdir: /nonexistent/elsewhere\n");
+        env.write("gitfile/x.c", "int x;\n");
+        fs::create_dir_all(env.root.join("emptygit/.git")).unwrap();
+        env.write("emptygit/y.c", "int y;\n");
+        env.write("upper/.GIT/z.c", "int z;\n");
+        env.write("upper/w.c", "int w;\n");
+        env.write("quiet/.gitignore", "*\n");
+        env.write("quiet/v.c", "int v;\n");
+        let view = live_view(&mut store);
+        let paths = shown_paths(&view);
+        for want in [
+            "gitfile/x.c:Added",
+            "emptygit/y.c:Added",
+            "upper/w.c:Added",
+            "quiet/.gitignore:Added",
+            "quiet/v.c:Added",
+        ] {
+            assert!(paths.contains(&want.to_string()), "{want}: {paths:?}");
+        }
+        // Only `.git` itself is private: a `.GIT` directory on a case-sensitive file
+        // system is project files, and shown.
+        assert!(
+            paths.contains(&"upper/.GIT/z.c:Added".to_string()),
+            "{paths:?}"
+        );
+    }
+
+    /// #1011 self-attack, FIFO: a tracked link replaced by a FIFO does not block the
+    /// scan, and the link shows as gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_replaced_by_a_fifo_does_not_block_the_scan() {
+        let (env, mut store) = linked_project("review-1011-fifo");
+        let cfg = env.root.join("lib/build/cfg.h");
+        fs::remove_file(&cfg).unwrap();
+        assert!(Command::new("mkfifo").arg(&cfg).status().unwrap().success());
+        let started = Instant::now();
+        let view = live_view(&mut store);
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!(
+            shown_paths(&view).contains(&"lib/build/cfg.h:Deleted".to_string()),
+            "{:?}",
+            shown_paths(&view)
+        );
     }
 
     /// Tester repro 2 (#1011): ignore rules the agent can write (`.git/info/exclude`,
