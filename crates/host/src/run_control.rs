@@ -398,6 +398,9 @@ pub struct Applied {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Released {
     Proceed,
+    /// Resumed or stepped from a Mutation Gate: proceed, carrying one approval that the
+    /// call spends when it runs.
+    Approved,
     /// The person denied the held call, with this note.
     Deny(String),
 }
@@ -701,11 +704,20 @@ impl RunControl {
             Action::Stop | Action::Reset => "stopped",
             Action::Deny => "denied",
         };
-        if p.reason == PauseReason::MutationGate && matches!(how, Action::Resume | Action::Step) {
+        let approved =
+            p.reason == PauseReason::MutationGate && matches!(how, Action::Resume | Action::Step);
+        if approved {
             self.approved_intrusive = self.approved_intrusive.saturating_add(1);
         }
         // A Deny overwrites this with its note in `apply`.
-        self.released.insert(p.id, Released::Proceed);
+        self.released.insert(
+            p.id,
+            if approved {
+                Released::Approved
+            } else {
+                Released::Proceed
+            },
+        );
         self.state = RunState::Running;
         match how {
             Action::Step => {
@@ -743,6 +755,27 @@ impl RunControl {
     #[cfg(test)]
     pub(crate) fn release_for_test(&mut self, how: Action, _pause_id: u64) -> Value {
         self.release(how)
+    }
+
+    /// The gate that held pause `id` is gone without taking its decision: its worker was
+    /// cancelled or its task aborted (#1001). Takes the pause off the screen if it is still
+    /// there, so the calls queued behind it can show, and forgets its decision, giving back
+    /// an approval its call never spent. Returns the `run_gate` payload when it was shown.
+    pub fn abandon_pause(&mut self, id: u64) -> Option<Value> {
+        if self.released.remove(&id) == Some(Released::Approved) {
+            self.approved_intrusive = self.approved_intrusive.saturating_sub(1);
+        }
+        if self.pause.as_ref().map(|p| p.id) != Some(id) {
+            return None;
+        }
+        let p = self.pause.take()?;
+        if self.state == RunState::Paused {
+            self.state = RunState::Running;
+        }
+        self.substate = self.resting_substate();
+        let mut gate = self.gate_event(&p, "cancelled");
+        gate["actor"] = json!("system");
+        Some(gate)
     }
 
     /// Review approve while paused: let the turn go so it ends at its next round,
@@ -1411,6 +1444,42 @@ mod tests {
         rc.note_execute(mode, "write_memory");
         rc.note_execute(mode, "set_regs");
         assert_eq!(rc.ungated_intrusive, 1);
+    }
+
+    /// #1001: a held call approved and then abandoned (its worker cancelled before it took
+    /// the decision) gives its approval back, so no later call runs on it.
+    #[test]
+    fn an_abandoned_approval_is_given_back() {
+        let mut rc = RunControl::new("e".into());
+        rc.begin_turn(10, "x");
+        let t = rc.turn_id.clone().unwrap();
+        let mode = Mode::MutationGate;
+        let id = rc.enter_pause(
+            PauseReason::MutationGate,
+            Boundary::Pre,
+            Some("write_memory"),
+            None,
+        );
+        rc.apply(mode, &req("resume", Some(&t), Some(id))).unwrap();
+        assert_eq!(rc.released.get(&id), Some(&Released::Approved));
+        assert_eq!(rc.abandon_pause(id), None, "no longer shown");
+        assert!(rc.released.is_empty());
+        rc.note_execute(mode, "write_memory");
+        assert_eq!(rc.ungated_intrusive, 1, "the approval was given back");
+        // Still shown when abandoned: taken off the screen, the turn runs on.
+        let id = rc.enter_pause(
+            PauseReason::MutationGate,
+            Boundary::Pre,
+            Some("write_memory"),
+            None,
+        );
+        let gate = rc.abandon_pause(id).expect("was shown");
+        assert_eq!(
+            (gate["decision"].as_str(), gate["actor"].as_str()),
+            (Some("cancelled"), Some("system"))
+        );
+        assert!(rc.pause.is_none());
+        assert_eq!(rc.state, RunState::Running);
     }
 
     #[test]

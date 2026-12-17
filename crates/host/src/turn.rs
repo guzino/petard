@@ -382,11 +382,60 @@ async fn gate(
     tool: Option<&str>,
     args: Option<&Value>,
 ) -> Result<GatePass> {
+    gate_with(state, cancel, None, boundary, tool, args).await
+}
+
+/// Clears a gate's pause when the gate goes without taking its decision (#1001): its
+/// worker was cancelled, or the task running it was aborted mid-await. Left on screen,
+/// that pause would hold every other gated call behind it.
+struct PauseGuard {
+    state: Arc<Mutex<HostState>>,
+    pause_id: u64,
+    armed: bool,
+}
+
+impl PauseGuard {
+    fn clear(st: &mut HostState, pause_id: u64) {
+        let gate = st.run.abandon_pause(pause_id);
+        if gate.is_some() {
+            tracing::info!(%pause_id, "held call abandoned; its pause is cleared");
+            publish_run(st, gate);
+        }
+        st.run_notify.notify_waiters();
+    }
+}
+
+impl Drop for PauseGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let pause_id = self.pause_id;
+        if let Ok(mut st) = self.state.try_lock() {
+            Self::clear(&mut st, pause_id);
+        } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let state = Arc::clone(&self.state);
+            rt.spawn(async move { Self::clear(&mut *state.lock().await, pause_id) });
+        }
+    }
+}
+
+/// [`gate`], also given up when `also` (a worker's own cancel flag) is set.
+async fn gate_with(
+    state: &Arc<Mutex<HostState>>,
+    cancel: &AtomicBool,
+    also: Option<&AtomicBool>,
+    boundary: Boundary,
+    tool: Option<&str>,
+    args: Option<&Value>,
+) -> Result<GatePass> {
+    let cancelled =
+        || cancel.load(Ordering::SeqCst) || also.is_some_and(|c| c.load(Ordering::SeqCst));
     let (notify, pause_id, preview_ctx) = loop {
         let notify = Arc::clone(&state.lock().await.run_notify);
         let released = notify.notified();
         let mut st = state.lock().await;
-        if cancel.load(Ordering::SeqCst) {
+        if cancelled() {
             return Err(anyhow!("cancelled"));
         }
         if boundary == Boundary::Pre && st.run.ending {
@@ -430,6 +479,12 @@ async fn gate(
         }
         break (Arc::clone(&st.run_notify), pause_id, preview_ctx);
     };
+    // From here until it takes its decision, this gate owns the pause on screen.
+    let mut guard = PauseGuard {
+        state: Arc::clone(state),
+        pause_id,
+        armed: true,
+    };
     if let Some((surface_url, pid, write_args)) = preview_ctx {
         // Fault-safe lock-free preview outside HostState lock.
         let preview = cancellable(cancel, async {
@@ -437,7 +492,7 @@ async fn gate(
         })
         .await?;
         let mut st = state.lock().await;
-        if cancel.load(Ordering::SeqCst) {
+        if cancelled() {
             return Err(anyhow!("cancelled"));
         }
         st.run.set_pause_memory_preview(pause_id, preview);
@@ -447,7 +502,7 @@ async fn gate(
         let released = notify.notified();
         let (pass, ack) = {
             let mut st = state.lock().await;
-            if cancel.load(Ordering::SeqCst) {
+            if cancelled() {
                 return Err(anyhow!("cancelled"));
             }
             // This gate's own pause decides it, never another's (#1001).
@@ -468,6 +523,7 @@ async fn gate(
                 } else {
                     GatePass::Proceed
                 };
+                guard.armed = false;
                 (Some(pass), st.gate_ack.take())
             }
         };
@@ -3551,7 +3607,15 @@ pub(crate) async fn gate_for_worker(
         }
         publish_run(&mut st, None);
     }
-    let res = gate(state, turn_cancel, Boundary::Pre, Some(tool), Some(args)).await;
+    let res = gate_with(
+        state,
+        turn_cancel,
+        Some(worker_cancel),
+        Boundary::Pre,
+        Some(tool),
+        Some(args),
+    )
+    .await;
     {
         let mut st = state.lock().await;
         if let Ok(mut reg) = st.multiagent.lock() {
@@ -3593,7 +3657,15 @@ pub(crate) async fn gate_post_for_worker(
     if worker_cancel.load(Ordering::SeqCst) || turn_cancel.load(Ordering::SeqCst) {
         return Err(anyhow!("cancelled"));
     }
-    let _ = gate(state, turn_cancel, Boundary::Post, Some(tool), None).await?;
+    let _ = gate_with(
+        state,
+        turn_cancel,
+        Some(worker_cancel),
+        Boundary::Post,
+        Some(tool),
+        None,
+    )
+    .await?;
     Ok(())
 }
 
@@ -6831,6 +6903,64 @@ mod tests {
         let body = json!({ "action": "deny", "request_id": "d2", "turn_id": turn, "pause_id": id2, "note": "no" });
         assert_eq!(crate::handle_run_control(&state, &body).await.0, 200);
         assert_eq!(b.await.unwrap(), GatePass::Deny("no".into()));
+    }
+
+    /// #1001 (round 2): a worker cancelled, or its task aborted, while its call is the one
+    /// shown takes its pause off the screen, so the next held call shows and can be
+    /// decided. Before, every other gated call queued behind the dead pause for good.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_abandoned_held_call_does_not_block_the_next_one() {
+        for abort in [false, true] {
+            let state = gated_turn().await;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let worker_cancel = Arc::new(AtomicBool::new(false));
+            let a = {
+                let (s, c, w) = (
+                    Arc::clone(&state),
+                    Arc::clone(&cancel),
+                    Arc::clone(&worker_cancel),
+                );
+                tokio::spawn(async move {
+                    let args = json!({ "path": "A.c", "content": "x" });
+                    gate_with(
+                        &s,
+                        &c,
+                        Some(&w),
+                        Boundary::Pre,
+                        Some("workspace_write"),
+                        Some(&args),
+                    )
+                    .await
+                })
+            };
+            wait_until(&state, |st| st.run.pause.is_some()).await;
+            let (first, _, _) = shown(&state).await;
+            let b = held_write(&state, &cancel, "B.c");
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            if abort {
+                a.abort();
+                assert!(a.await.unwrap_err().is_cancelled());
+            } else {
+                worker_cancel.store(true, Ordering::SeqCst);
+                state.lock().await.run_notify.notify_waiters();
+                let out = tokio::time::timeout(std::time::Duration::from_secs(5), a)
+                    .await
+                    .expect("A stuck")
+                    .unwrap();
+                assert!(out.is_err(), "the cancelled worker's gate gives up");
+            }
+            wait_until(&state, |st| {
+                st.run.pause.as_ref().is_some_and(|p| p.id != first)
+            })
+            .await;
+            let (second, shown2, turn) = shown(&state).await;
+            assert!(shown2.contains("B.c"), "abort={abort}: {shown2}");
+            let body = json!({ "action": "resume", "request_id": format!("r-{abort}"),
+                               "turn_id": turn, "pause_id": second });
+            assert_eq!(crate::handle_run_control(&state, &body).await.0, 200);
+            assert_eq!(b.await.unwrap(), GatePass::Proceed);
+            assert!(state.lock().await.run.released.is_empty(), "abort={abort}");
+        }
     }
 }
 
