@@ -17,12 +17,31 @@ use nix::sys::ptrace;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+/// A call with a timeout that Petard's own stop ended with EINTR and that Petard has the
+/// kernel restart (#907). The restart starts its whole timeout again, so the call is
+/// ended as timed out once that timeout has passed since Petard first stopped it there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PetardRestart {
+    /// RIP (past the system call instruction), `orig_rax`, RSP and the six arguments.
+    pub call: (u64, u64, u64, [u64; 6]),
+    /// The call's own timeout.
+    pub timeout: std::time::Duration,
+    /// What the call returns when it times out (0 events, or `-EAGAIN`).
+    pub timed_out: i64,
+    /// When Petard first stopped the thread in this call.
+    pub first_stop: std::time::Instant,
+    /// When the thread was last resumed into the restart.
+    pub resumed: Option<std::time::Instant>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Task {
     /// In a ptrace stop: ptrace requests on it are allowed.
     pub stopped: bool,
     /// We sent this task SIGSTOP (to stop it with the others) and it is still queued.
     pub sigstop_pending: bool,
+    /// The call with a timeout Petard is restarting after its own stop (#907).
+    pub petard_restart: Option<PetardRestart>,
     /// New thread (from PTRACE_EVENT_CLONE) whose start-up SIGSTOP has not arrived.
     pub awaiting_initial_stop: bool,
     /// A stop seen while the other tasks were being stopped; reported on the next resume.
