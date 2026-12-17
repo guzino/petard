@@ -215,9 +215,14 @@ const MAX_LINK_HOPS: u32 = 40;
 /// The check is not atomic: a link swapped in after it is followed on use.
 fn resolve_in_project(root: &Path, rel: &str) -> Result<PathBuf> {
     let clean = safe_rel(rel)?;
-    let full = root.join(&clean);
+    check_beneath(root, &clean)?;
+    Ok(root.join(&clean))
+}
+
+/// [`resolve_in_project`]'s check of `clean` (relative, no `..`).
+fn check_beneath(root: &Path, clean: &Path) -> Result<()> {
     let root_c = canonical(root).unwrap_or_else(|_| root.to_path_buf());
-    let resolved = expand_links(&root_c, &clean)?;
+    let resolved = expand_links(&root_c, clean)?;
     // The expanded path's nearest existing ancestor, resolved, for a comparable form: on
     // macOS the temp dir (`/var/...`) resolves to `/private/var/...`, and on Windows to
     // `\\?\` paths (#790).
@@ -225,7 +230,69 @@ fn resolve_in_project(root: &Path, rel: &str) -> Result<PathBuf> {
     if !check.starts_with(&root_c) && check != root_c {
         bail!("path escapes project workspace");
     }
-    Ok(full)
+    Ok(())
+}
+
+/// rustc writes its temporaries (`<stem>.<crate>.<hash>-cgu.0.rcgu.o` and the like) beside
+/// `-o output`, named from the output's stem: a link planted under such a name, leading
+/// out of the project, would be followed (#954). Refuses one.
+fn rustc_temps_stay_in_project(root: &Path, output: &str) -> Result<()> {
+    let clean = safe_rel(output)?;
+    let mut prefix = clean.file_stem().unwrap_or_default().to_os_string();
+    prefix.push(".");
+    let dir = clean.parent().unwrap_or(Path::new(""));
+    links_below_stay_in_project(root, dir, false, &|name| {
+        name.as_encoded_bytes()
+            .starts_with(prefix.as_encoded_bytes())
+    })
+}
+
+/// Entries [`links_below_stay_in_project`] reads before it refuses: a cargo `target` of a
+/// large workspace holds some 10^5.
+const MAX_WALK_ENTRIES: usize = 1_000_000;
+
+/// Refuses when a link below `dir` (relative to `root`; itself checked as an output path)
+/// leads out of the project, dangling or not: a tool writing below `dir` would follow it
+/// (#954). Walked without following links, into subdirectories when `recursive`; only
+/// entries whose name `wanted` accepts are checked. A missing `dir` passes.
+fn links_below_stay_in_project(
+    root: &Path,
+    dir: &Path,
+    recursive: bool,
+    wanted: &dyn Fn(&std::ffi::OsStr) -> bool,
+) -> Result<()> {
+    check_beneath(root, dir)
+        .with_context(|| format!("`{}` leads outside the project", dir.display()))?;
+    let mut todo = vec![dir.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(rel) = todo.pop() {
+        let Ok(entries) = std::fs::read_dir(root.join(&rel)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > MAX_WALK_ENTRIES {
+                bail!(
+                    "`{}` holds more than {MAX_WALK_ENTRIES} entries, too many to check \
+                     for links out of the project; clean it and build again",
+                    dir.display()
+                );
+            }
+            let Ok(ft) = entry.file_type() else { continue };
+            let name = entry.file_name();
+            let child = rel.join(&name);
+            if ft.is_symlink() {
+                if wanted(&name) {
+                    check_beneath(root, &child).with_context(|| {
+                        format!("the link {} leads outside the project", child.display())
+                    })?;
+                }
+            } else if recursive && ft.is_dir() {
+                todo.push(child);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `start` joined with `rel` the way the OS resolves it: `..` climbs from where the walk
@@ -472,27 +539,35 @@ fn cache_file(project_root: &Path) -> Result<PathBuf> {
     resolve_in_project(project_root, ".petard/build-cache.json")
 }
 
-/// Writes a file of Petard's own, refusing to follow a link at its last component
-/// (`O_NOFOLLOW`; [`resolve_in_project`] has checked the rest) (#954).
+/// Writes a file of Petard's own: into a new file beside it (`O_EXCL`, which a planted
+/// link fails), then renamed over it, so a symlink or a hard link at `path` is replaced,
+/// never written through ([`resolve_in_project`] has checked the directories) (#954).
 fn write_own_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(nix::libc::O_NOFOLLOW);
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("no file name"))?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let tmp = path.with_file_name(tmp_name);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(bytes))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    #[cfg(windows)]
-    {
-        if path
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_symlink())
-        {
-            return Err(std::io::Error::other("refusing to write through a symlink"));
-        }
-    }
-    opts.open(path)?.write_all(bytes)
+    written
 }
 
 fn load_build_cache(project_root: &Path) -> Option<Value> {
@@ -927,6 +1002,7 @@ async fn build_rust(project_root: &Path, args: &Value) -> Result<Value> {
         .unwrap_or("main");
     let src = resolve_in_project(project_root, source)?;
     let out = resolve_in_project(project_root, output)?;
+    rustc_temps_stay_in_project(project_root, output)?;
     // rustc for MSVC also writes the debug info next to the binary, as `<stem>.pdb`.
     #[cfg(windows)]
     resolve_in_project(
@@ -1226,10 +1302,11 @@ pub(crate) fn in_other_cargo_workspace(project_root: &Path, cwd: &Path) -> bool 
 /// dangling. Any other manifest cargo itself
 /// refuses is left to cargo, whose error names it.
 fn ensure_cargo_workspace_in_project(project_root: &Path) -> Result<()> {
-    // Cargo writes to `target` (CARGO_BUILD_TARGET_DIR): a link there leading out of the
-    // project, dangling or not, would put the build outside (#954).
-    resolve_in_project(project_root, "target")
-        .context("the project's cargo target directory `target` leads outside the project")?;
+    // Cargo writes everywhere below `target` (CARGO_BUILD_TARGET_DIR): a link there, at
+    // any depth, leading out of the project, dangling or not, would put the build
+    // outside (#954).
+    links_below_stay_in_project(project_root, Path::new("target"), true, &|_| true)
+        .context("cargo's target directory")?;
     let Ok(root) = canonical(project_root) else {
         return Ok(());
     };
@@ -1246,6 +1323,15 @@ fn ensure_cargo_workspace_in_project(project_root: &Path) -> Result<()> {
             root = root.display(),
             ws = ws.display(),
         ),
+        // Cargo writes the workspace's `Cargo.lock` too.
+        Ok(ws) => {
+            let lock = ws
+                .strip_prefix(&root)
+                .unwrap_or(Path::new(""))
+                .join("Cargo.lock");
+            check_beneath(project_root, &lock)
+                .with_context(|| format!("`{}` leads outside the project", lock.display()))
+        }
         Err(WorkspaceLookupError::Dangling {
             pointer,
             key,
@@ -1828,6 +1914,11 @@ async fn rust_single_file_test(
         bail!("source not found: {source} (and the project has no Cargo.toml)");
     }
     let out_dir = resolve_in_project(project_root, ".petard/exec-test")?;
+    // Petard's own directory, where rustc writes its outputs and temporaries: no link in
+    // it may lead out (#954).
+    links_below_stay_in_project(project_root, Path::new(".petard/exec-test"), false, &|_| {
+        true
+    })?;
     let stem = obj_stem(&source);
     let edition = || ["--edition".to_string(), "2021".to_string()];
     match req.kind {
@@ -3863,10 +3954,114 @@ mod output_links {
         use std::os::unix::fs::symlink;
         let (base, root, outside) = layout("own");
         symlink(outside.join("victim"), root.join("f")).unwrap();
-        assert!(write_own_file(&root.join("f"), b"x").is_err());
+        write_own_file(&root.join("f"), b"x").unwrap();
         assert!(!outside.join("victim").exists());
+        assert!(!root.join("f").symlink_metadata().unwrap().is_symlink());
+        assert_eq!(fs::read(root.join("f")).unwrap(), b"x");
         write_own_file(&root.join("g"), b"y").unwrap();
         assert_eq!(fs::read(root.join("g")).unwrap(), b"y");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 4, "no temp file left");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A hard link to a file outside is replaced, not written through.
+    #[test]
+    fn own_files_are_not_written_through_a_hard_link() {
+        let (base, root, outside) = layout("hard");
+        fs::write(outside.join("orig"), "orig").unwrap();
+        fs::hard_link(outside.join("orig"), root.join("h")).unwrap();
+        write_own_file(&root.join("h"), b"new").unwrap();
+        assert_eq!(fs::read(outside.join("orig")).unwrap(), b"orig");
+        assert_eq!(fs::read(root.join("h")).unwrap(), b"new");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    fn cargo_package(root: &Path) {
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "").unwrap();
+    }
+
+    /// Cargo writes everywhere below `target` and to `Cargo.lock`: a link out at any
+    /// depth there is refused before cargo runs; links that stay in are not.
+    #[cfg(unix)]
+    #[test]
+    fn links_out_below_target_and_the_lock_are_refused() {
+        use std::os::unix::fs::symlink;
+        for (i, rel) in [
+            "target/debug",
+            "target/debug/deps",
+            "target/release",
+            "target/debug/.fingerprint",
+            "target/debug/build/p-1234/out",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (base, root, outside) = layout(&format!("target{i}"));
+            cargo_package(&root);
+            fs::create_dir_all(outside.join("dbg")).unwrap();
+            let link = root.join(rel);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(outside.join("dbg"), &link).unwrap();
+            let err = ensure_cargo_workspace_in_project(&root).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("leads outside"),
+                "{rel}: {err:#}"
+            );
+            // Dangling: the same.
+            fs::remove_dir_all(outside.join("dbg")).unwrap();
+            ensure_cargo_workspace_in_project(&root).unwrap_err();
+            // A link that stays in the project is cargo's to follow.
+            fs::remove_file(&link).unwrap();
+            fs::create_dir_all(root.join("elsewhere")).unwrap();
+            symlink(root.join("elsewhere"), &link).unwrap();
+            ensure_cargo_workspace_in_project(&root).unwrap();
+            let _ = fs::remove_dir_all(&base);
+        }
+        let (base, root, outside) = layout("lock");
+        cargo_package(&root);
+        ensure_cargo_workspace_in_project(&root).unwrap();
+        symlink(outside.join("Cargo.lock"), root.join("Cargo.lock")).unwrap();
+        let err = ensure_cargo_workspace_in_project(&root).unwrap_err();
+        assert!(format!("{err:#}").contains("Cargo.lock"), "{err:#}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// rustc writes temporaries named from the output's stem beside it, and its outputs
+    /// for `exec_test` into `.petard/exec-test`: a link out there is refused.
+    #[cfg(unix)]
+    #[test]
+    fn links_out_where_rustc_writes_temporaries_are_refused() {
+        use std::os::unix::fs::symlink;
+        let (base, root, outside) = layout("rustc");
+        // Unrelated links out do not stop a build.
+        symlink(&outside, root.join("lnk_out")).unwrap();
+        rustc_temps_stay_in_project(&root, "main").unwrap();
+        symlink(
+            outside.join("o"),
+            root.join("main.main.1a2b3c4d5e6f7a8b-cgu.0.rcgu.o"),
+        )
+        .unwrap();
+        rustc_temps_stay_in_project(&root, "main").unwrap_err();
+        rustc_temps_stay_in_project(&root, "other").unwrap();
+        symlink(
+            outside.join("o2"),
+            root.join("sub").join("app.app.x-cgu.0.rcgu.o"),
+        )
+        .unwrap();
+        rustc_temps_stay_in_project(&root, "sub/app").unwrap_err();
+        rustc_temps_stay_in_project(&root, "sub/app2").unwrap();
+        fs::create_dir_all(root.join(".petard/exec-test")).unwrap();
+        let exec_test = Path::new(".petard/exec-test");
+        links_below_stay_in_project(&root, exec_test, false, &|_| true).unwrap();
+        symlink(outside.join("t"), root.join(".petard/exec-test/x-tests")).unwrap();
+        links_below_stay_in_project(&root, exec_test, false, &|_| true).unwrap_err();
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -3904,12 +4099,16 @@ mod output_links {
         junction(&root.join("jin"), &root.join("sub"));
         junction(&root.join("jdang_in"), &root.join("later"));
         stays(&root, "jin\\x");
+        // Cargo's target, at depth (#954).
+        fs::create_dir_all(root.join("target")).unwrap();
+        junction(&root.join("target").join("debug"), &outside.join("dbg"));
+        ensure_cargo_workspace_in_project(&root).unwrap_err();
         stays(&root, "jdang_in\\x");
         // A file symlink needs the privilege (CI runners have it; a desktop may not).
         if std::os::windows::fs::symlink_file(outside.join("ef.exe"), root.join("ef.exe")).is_ok() {
             stays(&root, "ef");
             assert!(c_output_path(&root, "ef").is_err());
-            assert!(write_own_file(&root.join("ef.exe"), b"x").is_err());
+            write_own_file(&root.join("ef.exe"), b"x").unwrap();
             assert!(!outside.join("ef.exe").exists());
         } else {
             eprintln!("no symlink privilege: file-symlink case skipped");
