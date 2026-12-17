@@ -1312,6 +1312,7 @@ async fn build_go(project_root: &Path, args: &Value) -> Result<Value> {
             .get("source")
             .and_then(|v| v.as_str())
             .unwrap_or("main.go");
+        no_go_mod_above_project(project_root)?;
         if !resolve_in_project(project_root, source)?.is_file() {
             bail!("source not found: {source} (and no go.mod in the project)");
         }
@@ -1339,13 +1340,43 @@ async fn build_go(project_root: &Path, args: &Value) -> Result<Value> {
     }))
 }
 
+/// Refuses a build of a project with no `go.mod` of its own when a directory above the
+/// project root holds one (#573). Go would build the project as a package of that module,
+/// whose other packages lie outside the project and could be compiled with it. Both the
+/// path as given and the physical one are checked: Go walks up from its working directory,
+/// which it may see either way.
+fn no_go_mod_above_project(project_root: &Path) -> Result<()> {
+    let mut roots = vec![project_root.to_path_buf()];
+    if let Ok(physical) = canonical(project_root) {
+        roots.push(physical);
+    }
+    for root in &roots {
+        for dir in root.ancestors().skip(1) {
+            let found = dir.join("go.mod");
+            // As Go's own lookup: a go.mod that is not a directory.
+            if std::fs::metadata(&found).is_ok_and(|m| !m.is_dir()) {
+                bail!(
+                    "refused: {} is above the project root, so Go would build this project as part \
+                     of that module and could compile code outside the project. Give the project \
+                     its own go.mod (go mod init <name>) or remove the outer one.",
+                    found.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Build and module caches on the workspace volume; never download another toolchain.
 /// The host process's own `GOFLAGS` (`-toolexec=...` would run a program per compile step)
 /// and any `go env -w` file are ignored; the build gets only the flags `go_build_argv` gives.
+/// `GOWORK=off`: no `go.work`, in the project or above it, adds modules from outside the
+/// project to the build (#573).
 fn apply_go_env(cmd: &mut Command, project_root: &Path) {
     let workspace = workspace_dir(project_root);
     cmd.env_remove("GOFLAGS")
         .env("GOENV", "off")
+        .env("GOWORK", "off")
         .env("GOCACHE", workspace.join(".gocache"))
         .env("GOPATH", workspace.join(".go"))
         .env("GOTOOLCHAIN", "local");
@@ -3823,6 +3854,123 @@ mod tests {
             "{envs:?}"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #573: a host `GOWORK` (a go.work outside the project) never reaches the build, and
+    /// go.work discovery is off.
+    #[test]
+    fn go_build_env_turns_workspaces_off() {
+        let root = temp_project();
+        let mut cmd = Command::new("go");
+        cmd.env("GOWORK", "/outside/go.work");
+        apply_go_env(&mut cmd, &root);
+        let envs: Vec<_> = cmd.as_std().get_envs().collect();
+        assert!(
+            envs.contains(&(
+                std::ffi::OsStr::new("GOWORK"),
+                Some(std::ffi::OsStr::new("off"))
+            )),
+            "{envs:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #573: a project with no go.mod below a directory that has one is refused, through a
+    /// symlinked project path too; a project with its own go.mod, or none above it, is not.
+    #[test]
+    fn a_go_mod_above_the_project_is_refused() {
+        let base = temp_project();
+        let root = base.join("projects").join("p1");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("main.go"), "package main\n\nfunc main() {}\n").unwrap();
+        no_go_mod_above_project(&root).expect("nothing above");
+
+        fs::write(base.join("go.mod"), "module example.com/outer\n\ngo 1.22\n").unwrap();
+        let e = no_go_mod_above_project(&root).unwrap_err().to_string();
+        assert!(e.contains("refused") && e.contains("go.mod"), "{e}");
+        assert!(
+            e.contains(&base.join("go.mod").display().to_string()),
+            "{e}"
+        );
+
+        // A directory named go.mod is not a module (as Go sees it).
+        fs::remove_file(base.join("go.mod")).unwrap();
+        fs::create_dir(base.join("go.mod")).unwrap();
+        no_go_mod_above_project(&root).expect("a go.mod directory is not a module");
+        fs::remove_dir(base.join("go.mod")).unwrap();
+
+        // Reached through a symlink: the physical ancestors count too.
+        #[cfg(unix)]
+        {
+            let elsewhere = temp_project();
+            fs::write(elsewhere.join("go.mod"), "module example.com/outer\n").unwrap();
+            let real = elsewhere.join("real");
+            fs::create_dir_all(&real).unwrap();
+            let link = base.join("projects").join("p2");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let e = no_go_mod_above_project(&link).unwrap_err().to_string();
+            assert!(e.contains("refused"), "{e}");
+            let _ = fs::remove_dir_all(&elsewhere);
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// #573, with go installed: an in-project go.work that `use`s a module outside the
+    /// project does not bring it into the build, and a single-file build below an outer
+    /// go.mod is refused before go runs.
+    #[tokio::test]
+    async fn go_builds_ignore_go_work_and_refuse_an_outer_module() {
+        if !ToolchainProfile::GoStable.installed() {
+            eprintln!("skip: go not on PATH");
+            return;
+        }
+        let base = temp_project();
+        let root = base.join("projects").join("p1");
+        let outside = base.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(
+            outside.join("go.mod"),
+            "module example.com/out\n\ngo 1.22\n",
+        )
+        .unwrap();
+        fs::write(
+            outside.join("out.go"),
+            "package out\n\nfunc Hello() string { return \"outside\" }\n",
+        )
+        .unwrap();
+        fs::write(root.join("go.mod"), "module example.com/t\n\ngo 1.22\n").unwrap();
+        fs::write(
+            root.join("main.go"),
+            "package main\n\nimport \"example.com/out\"\n\nfunc main() { println(out.Hello()) }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("go.work"),
+            "go 1.22\n\nuse (\n\t.\n\t../../outside\n)\n",
+        )
+        .unwrap();
+        let built = build_go(&root, &json!({ "output": "app" })).await.unwrap();
+        assert_eq!(built["ok"], false, "the outside module was built: {built}");
+        assert!(!root.join("app").exists());
+
+        // Single file under an outer go.mod.
+        for f in ["go.mod", "go.work"] {
+            fs::remove_file(root.join(f)).unwrap();
+        }
+        fs::write(root.join("main.go"), "package main\n\nfunc main() {}\n").unwrap();
+        fs::write(base.join("go.mod"), "module example.com/outer\n\ngo 1.22\n").unwrap();
+        let e = build_go(&root, &json!({ "output": "single" }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("above the project root"), "{e}");
+        fs::remove_file(base.join("go.mod")).unwrap();
+        let single = build_go(&root, &json!({ "output": "single" }))
+            .await
+            .unwrap();
+        assert_eq!(single["ok"], true, "{single}");
+        let _ = fs::remove_dir_all(&base);
     }
 
     /// #562: with go installed, a `-toolexec` program in an inherited `GOFLAGS` never runs.
