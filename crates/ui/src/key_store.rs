@@ -35,7 +35,7 @@ pub fn os_store() -> Option<Arc<dyn KeyStore>> {
 
 #[cfg(windows)]
 #[cfg_attr(test, allow(dead_code))]
-mod windows {
+pub(crate) mod windows {
     use super::KeyStore;
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND, FILETIME};
     use windows_sys::Win32::Security::Credentials::{
@@ -45,83 +45,115 @@ mod windows {
 
     pub struct CredentialManager;
 
-    fn target(provider: &str) -> Vec<u16> {
+    fn wide(target: &str) -> Vec<u16> {
+        target.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn target(provider: &str) -> String {
         format!("Petard/model-key/{provider}")
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect()
+    }
+
+    /// The blob of the generic credential `target`: `Ok(None)` when there is none, else the
+    /// Windows error code.
+    pub(crate) fn read(target: &str) -> Result<Option<Vec<u8>>, u32> {
+        let name = wide(target);
+        let mut cred: *mut CREDENTIALW = std::ptr::null_mut();
+        // SAFETY: `name` is NUL-terminated; on success `cred` points to a buffer the
+        // system owns until CredFree.
+        let ok = unsafe { CredReadW(name.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred) };
+        if ok == 0 || cred.is_null() {
+            // SAFETY: no other call ran since CredReadW on this thread.
+            let code = unsafe { GetLastError() };
+            return if code == ERROR_NOT_FOUND {
+                Ok(None)
+            } else {
+                Err(code)
+            };
+        }
+        // SAFETY: CredReadW succeeded, so `cred` and its blob are valid until CredFree. The
+        // system's copy is zeroed before it is freed: it may be a private key.
+        unsafe {
+            let c = &*cred;
+            let blob = if c.CredentialBlob.is_null() {
+                Vec::new()
+            } else {
+                let b =
+                    std::slice::from_raw_parts_mut(c.CredentialBlob, c.CredentialBlobSize as usize);
+                let v = b.to_vec();
+                b.fill(0);
+                v
+            };
+            CredFree(cred as *const _);
+            Ok(Some(blob))
+        }
+    }
+
+    /// Creates or replaces the generic credential `target` (this machine only, never
+    /// roaming) with `blob`; the Windows error code on failure.
+    pub(crate) fn write(target: &str, blob: &[u8]) -> Result<(), u32> {
+        let mut name = wide(target);
+        let mut blob = blob.to_vec();
+        let cred = CREDENTIALW {
+            Flags: 0,
+            Type: CRED_TYPE_GENERIC,
+            TargetName: name.as_mut_ptr(),
+            Comment: std::ptr::null_mut(),
+            LastWritten: FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            },
+            CredentialBlobSize: blob.len() as u32,
+            CredentialBlob: blob.as_mut_ptr(),
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            AttributeCount: 0,
+            Attributes: std::ptr::null_mut(),
+            TargetAlias: std::ptr::null_mut(),
+            UserName: std::ptr::null_mut(),
+        };
+        // SAFETY: every pointer in `cred` is valid for the call; the system copies them.
+        let ok = unsafe { CredWriteW(&cred, 0) };
+        // SAFETY: no other call ran since CredWriteW on this thread.
+        let code = if ok == 0 {
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
+        blob.fill(0);
+        if ok == 0 {
+            return Err(code);
+        }
+        Ok(())
+    }
+
+    /// Removes the generic credential `target`; one that is not there counts as removed.
+    pub(crate) fn delete(target: &str) -> Result<(), u32> {
+        let name = wide(target);
+        // SAFETY: `name` is NUL-terminated.
+        let ok = unsafe { CredDeleteW(name.as_ptr(), CRED_TYPE_GENERIC, 0) };
+        if ok == 0 {
+            // SAFETY: no other call ran since CredDeleteW on this thread.
+            let code = unsafe { GetLastError() };
+            if code != ERROR_NOT_FOUND {
+                return Err(code);
+            }
+        }
+        Ok(())
     }
 
     impl KeyStore for CredentialManager {
         fn load(&self, provider: &str) -> Option<String> {
-            let name = target(provider);
-            let mut cred: *mut CREDENTIALW = std::ptr::null_mut();
-            // SAFETY: `name` is NUL-terminated; on success `cred` points to a buffer the
-            // system owns until CredFree.
-            let ok = unsafe { CredReadW(name.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred) };
-            if ok == 0 || cred.is_null() {
-                return None;
-            }
-            // SAFETY: CredReadW succeeded, so `cred` and its blob are valid until CredFree.
-            let key = unsafe {
-                let c = &*cred;
-                let blob = if c.CredentialBlob.is_null() {
-                    &[][..]
-                } else {
-                    std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize)
-                };
-                let key = String::from_utf8(blob.to_vec()).ok();
-                CredFree(cred as *const _);
-                key
-            };
-            key.filter(|k| !k.is_empty())
+            let blob = read(&target(provider)).ok()??;
+            String::from_utf8(blob).ok().filter(|k| !k.is_empty())
         }
 
         fn save(&self, provider: &str, key: &str) -> Result<(), String> {
-            let mut name = target(provider);
-            let mut blob = key.as_bytes().to_vec();
-            let cred = CREDENTIALW {
-                Flags: 0,
-                Type: CRED_TYPE_GENERIC,
-                TargetName: name.as_mut_ptr(),
-                Comment: std::ptr::null_mut(),
-                LastWritten: FILETIME {
-                    dwLowDateTime: 0,
-                    dwHighDateTime: 0,
-                },
-                CredentialBlobSize: blob.len() as u32,
-                CredentialBlob: blob.as_mut_ptr(),
-                Persist: CRED_PERSIST_LOCAL_MACHINE,
-                AttributeCount: 0,
-                Attributes: std::ptr::null_mut(),
-                TargetAlias: std::ptr::null_mut(),
-                UserName: std::ptr::null_mut(),
-            };
-            // SAFETY: every pointer in `cred` is valid for the call; the system copies them.
-            let ok = unsafe { CredWriteW(&cred, 0) };
-            blob.fill(0);
-            if ok == 0 {
-                // SAFETY: no other call ran since CredWriteW on this thread.
-                let code = unsafe { GetLastError() };
-                return Err(format!("Credential Manager refused the key (error {code})"));
-            }
-            Ok(())
+            write(&target(provider), key.as_bytes())
+                .map_err(|code| format!("Credential Manager refused the key (error {code})"))
         }
 
         fn delete(&self, provider: &str) -> Result<(), String> {
-            let name = target(provider);
-            // SAFETY: `name` is NUL-terminated.
-            let ok = unsafe { CredDeleteW(name.as_ptr(), CRED_TYPE_GENERIC, 0) };
-            if ok == 0 {
-                // SAFETY: no other call ran since CredDeleteW on this thread.
-                let code = unsafe { GetLastError() };
-                if code != ERROR_NOT_FOUND {
-                    return Err(format!(
-                        "Credential Manager did not remove the key (error {code})"
-                    ));
-                }
-            }
-            Ok(())
+            delete(&target(provider))
+                .map_err(|code| format!("Credential Manager did not remove the key (error {code})"))
         }
 
         fn name(&self) -> &'static str {

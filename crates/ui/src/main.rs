@@ -41,6 +41,7 @@ mod settings;
 mod settings_modal;
 mod shell;
 mod shortcuts;
+mod signing_key_store;
 mod ssh_tunnel;
 mod terminal_tab;
 mod theme;
@@ -524,8 +525,9 @@ impl PetardApp {
         let (recents, recents_notice) = entry::recents::Recents::load(
             settings_path().map(|p| p.with_file_name(entry::recents::FILE_NAME)),
         );
-        let notice = settings_notice
+        let notice = human_key::startup_notice()
             .into_iter()
+            .chain(settings_notice)
             .chain(recents_notice)
             .chain(intent.notes.iter().cloned())
             .collect::<Vec<_>>()

@@ -969,7 +969,7 @@ fn human_key_row(
         t,
         "Human signing key",
         SourceTag::ReadOnly,
-        "Approve, reject, constraint retirement, snapshot restore, git actions and model settings are signed with a key that stays on this machine. The stack only gets the public key. Delete the key file and restart the app to rotate it.",
+        "Approve, reject, constraint retirement, snapshot restore, git actions and model settings are signed with a key that stays on this machine, in its OS keystore. The stack only gets the public key. Delete the keystore entry shown below and restart the app to rotate it.",
         |ui| {
             ui.label(
                 RichText::new(line)
@@ -984,12 +984,26 @@ fn human_key_row(
                     effect.toast = Some("Copied PETARD_HUMAN_PUBKEY for .env".into());
                 }
             }
-            if let Some(path) = &status.path {
-                ui.label(
-                    RichText::new(format!("Key file: {}", path.display()))
-                        .size(11.0)
-                        .color(t.muted),
-                );
+            match &status.storage {
+                Some(crate::human_key::Storage::Keystore { name, entry }) => {
+                    ui.label(
+                        RichText::new(format!("Private key in {name}: {entry}"))
+                            .size(11.0)
+                            .color(t.muted),
+                    );
+                }
+                Some(crate::human_key::Storage::File(path)) => {
+                    ui.label(
+                        RichText::new(format!("Private key file: {}", path.display()))
+                            .size(11.0)
+                            .color(t.muted),
+                    );
+                }
+                None => {}
+            }
+            // #798: a private key anyone running as this user can read, said loudly.
+            if let Some(warning) = &status.warning {
+                ui.label(RichText::new(warning).size(11.5).strong().color(t.danger));
             }
         },
     );

@@ -54,3 +54,12 @@ raw-window-handle = "0.6"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
 # eframe builds wgpu without default features; enable the DX12 backend the shell renders with.
 wgpu = { version = "24", default-features = false, features = ["dx12"] }
+
+# The human signing key (#798) in the login keychain.
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+# The human signing key (#798) in the Secret Service (GNOME Keyring, KWallet, KeePassXC).
+# Pure Rust over zbus 4, which accesskit already brings in; no libdbus.
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { version = "4", default-features = false, features = ["rt-async-io-crypto-rust"] }
