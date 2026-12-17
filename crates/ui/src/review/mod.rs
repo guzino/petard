@@ -154,6 +154,12 @@ pub enum ReviewAction {
         draft: bool,
         update_existing: bool,
     },
+    /// Human pin of the repository Commit and Create PR may publish this project to (#965).
+    PinRepo {
+        project_id: String,
+        repo: String,
+        base_branch: String,
+    },
     Refresh,
     /// Open a changed file in the file viewer at `line` (Change Story row menu, #276).
     OpenFile {
@@ -221,9 +227,13 @@ pub struct ReviewViewState {
     pub confirm_delete_last: bool,
     /// The open project origin is a GitHub repository.
     pub github_backed: bool,
-    /// `owner/repo` of the open project's origin (empty when it is not GitHub). Refreshed
-    /// only while no publish sheet is open.
+    /// The pinned `owner/repo` of the open project (#965): set by the person's signed clone
+    /// or pin, kept by petard-host in memory. Empty when nothing is pinned. Refreshed only
+    /// while no publish sheet is open.
     pub github_repo: String,
+    /// `owner/repo` the project record (agent-writable) names, refreshed on every poll so
+    /// the sheet can warn when it stops matching the pin. Empty when it names none.
+    pub record_repo: String,
     /// Default base branch from the project, used when the sheet opens.
     pub default_base_branch: String,
     pub commit_open: bool,
@@ -231,6 +241,8 @@ pub struct ReviewViewState {
     /// The destination the open sheet shows, fixed when it opened: what the person sees is
     /// what the signed request names (#947).
     pub pr_repo: String,
+    /// What the person types to pin the repository when none is pinned (#965).
+    pub pin_repo_draft: String,
     pub pr_base: String,
     pub pr_head: String,
     pub pr_message: String,
@@ -298,10 +310,12 @@ impl Default for ReviewViewState {
             confirm_delete_last: false,
             github_backed: false,
             github_repo: String::new(),
+            record_repo: String::new(),
             default_base_branch: "main".to_string(),
             commit_open: false,
             pr_open: false,
             pr_repo: String::new(),
+            pin_repo_draft: String::new(),
             pr_base: String::new(),
             pr_head: String::new(),
             pr_message: String::new(),
@@ -414,6 +428,7 @@ impl ReviewViewState {
         self.commit_open = false;
         self.pr_open = false;
         self.pr_repo.clear();
+        self.pin_repo_draft.clear();
         self.pr_base.clear();
         self.pr_head.clear();
         self.pr_message.clear();
@@ -759,6 +774,14 @@ impl ReviewViewState {
                     Arc::clone(dirty),
                     inbox,
                 );
+            }
+            ReviewAction::PinRepo {
+                project_id,
+                repo,
+                base_branch,
+            } => {
+                self.action_in_flight = true;
+                feed::post_pin_async(project_id, repo, base_branch, Arc::clone(dirty), inbox);
             }
             ReviewAction::Refresh => {
                 dirty.store(true, std::sync::atomic::Ordering::Release);

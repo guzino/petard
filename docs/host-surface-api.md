@@ -37,7 +37,7 @@ Covered routes:
 | Surface `:7410` | DELETE | `/api/constraints/:id` | - |
 | Surface `:7410` | POST | `/api/snapshots/:id/restore` | - |
 | Host `:7420` | POST | `/model`, `/model/key`, `/model/test` (`/model` can point `base_url` anywhere the stored key is then sent) | `/api/host/model*` |
-| Host `:7420` | POST | `/projects/:id/github/commit`, `/projects/:id/github/pr` | `/api/projects/:id/github/*`, `/api/host/projects/...` |
+| Host `:7420` | POST | `/projects/:id/github/commit`, `/projects/:id/github/pr`, `/projects/:id/github/pin` | `/api/projects/:id/github/*`, `/api/host/projects/...` |
 | Host `:7420` | any but GET | `/github/session`, `/github/installation` | `/api/github/*` |
 | Host `:7420` | POST | `/facts/mcp/servers/{name}` (start or stop an external MCP server) | `/api/facts/mcp/servers/{name}` |
 | Host `:7420` | POST | `/run/control`, `/run/mode`, `/run/policy` (pause, stop and step the agent; step mode; turn policy) | `/api/host/run/*` |
@@ -622,11 +622,11 @@ The signed body must also name the active project and the `tree_sha256` the app 
 2. verifies the stored request with `PETARD_HUMAN_PUBKEY`: a `POST` to `/api/review/approve` or `/api/review/force-approve`, signature over the canonical string with the stored `ts` and `nonce` (no 60 s window, no nonce cache: it is a record, not a live request);
 3. requires the signed body's `project_id` to be this project, `revision` this revision (a force-approve of revision 0 counts for revision 1 only), and `tree_sha256` the hash from step 1.
 
-Then, with its own token and before any blob is uploaded, petard-host asks GitHub for `GET /repos/:owner/:repo/compare/<target branch>...<base_sha>`, where the target branch is the signed request's `base_branch` (required: `409 base_unsigned` without it; the project's recorded branch `ProjectMeta.git_branch`, read from the agent-writable `.petard/meta.json`, is no longer a fallback. The app prefills the Commit dialog's Base branch field from it, so the branch the person sees there is what they sign, and its default can come from the agent), never a value from control. A branch name git's `check-ref-format` refuses, or one containing `#` or `%`, is `400 bad_branch`. In GitHub's answer the status must be `identical` (the base is the branch head) or `behind` (an ancestor), with `merge_base_commit.sha` equal to `base_sha`; it checks the sha, never `base_commit.subject`, which is agent-written text. Otherwise it answers `409 base_not_on_target_branch` with `base_sha`, `target_branch` and `compare_status` (`ahead`, `diverged`, `not_found`, ...) and logs it to the `petard_host::audit` target: the agent can move the project's `HEAD` before the first proposal, and a base commit that is not on the branch would carry changes the review never showed. A successful Commit or Create PR returns `base_sha` and `base_status`.
+Then, with its own token and before any blob is uploaded, petard-host asks GitHub for `GET /repos/:owner/:repo/compare/<target branch>...<base_sha>`, where the target branch is the signed request's `base_branch` (required: `409 base_unsigned` without it; the project's recorded branch `ProjectMeta.git_branch`, read from the agent-writable `.petard/meta.json`, is neither a fallback nor the Commit dialog's prefill, which comes from the pin (#965)), never a value from control. A branch name git's `check-ref-format` refuses, or one containing `#` or `%`, is `400 bad_branch`. In GitHub's answer the status must be `identical` (the base is the branch head) or `behind` (an ancestor), with `merge_base_commit.sha` equal to `base_sha`; it checks the sha, never `base_commit.subject`, which is agent-written text. Otherwise it answers `409 base_not_on_target_branch` with `base_sha`, `target_branch` and `compare_status` (`ahead`, `diverged`, `not_found`, ...) and logs it to the `petard_host::audit` target: the agent can move the project's `HEAD` before the first proposal, and a base commit that is not on the branch would carry changes the review never showed. A successful Commit or Create PR returns `base_sha` and `base_status`.
 
 Refusals are `409 {"ok": false, "reason": "...", "error": "..."}`: `approval_missing` (none stored: approved before signed approvals, or a forged status), `approval_invalid` (not signed by the app's key, edited, or not an approve request), `approval_mismatch` (another project, revision or tree), `approval_unverifiable` (the export cannot be hashed for sure). Without a usable key the answer is the `401` of every human-only route. Nothing reaches GitHub on a refusal.
 
-### Commit and Create PR publish to the signed repository (#947)
+### Commit and Create PR publish to the pinned, signed repository (#947, #965)
 
 `POST /projects/:id/github/commit` and `/github/pr` are human-only, so the whole body is signed by the desktop app. Besides `revision`, `worktree_hash`, `head_branch` and the commit and pull request text, the body names the destination:
 
@@ -634,15 +634,27 @@ Refusals are `409 {"ok": false, "reason": "...", "error": "..."}`: `approval_mis
 { "revision": 4, "worktree_hash": "…", "repo": "owner/repo", "base_branch": "main", "head_branch": "petard/rev-4-fix", "commit_message": "…" }
 ```
 
-The app shows `repo` read-only in the Commit dialog (the project's GitHub origin when the dialog opened) with a sentence naming the head branch, the repository and the base branch, and signs it with the rest. Petard-host publishes only to the signed `owner/repo` and the signed branches. The project record (`ProjectMeta.source_display` from `.petard/meta.json`, or `.petard/projects.json` when the project folder has none) is agent-writable, so it is only compared with `repo`, never used:
+**The pin.** Each project's destination is pinned by a person, and petard-host keeps the pin in its memory only, like the GitHub App installation: every file in the container, `/workspace` included, is writable by the agent's uid, so no file could hold it. A pin is set two ways:
+
+- a **clone the desktop app signed** (`POST /project` with `kind` `clone` or `github`, carrying the app's signature headers) pins the cloned URL's `owner/repo`, with the requested branch as the base branch. The route stays open to unsigned callers (the agent can clone too), but an unsigned clone, or one that is not a GitHub repository, pins nothing;
+- **`POST /projects/:id/github/pin`** (human-only) `{ "repo": "owner/repo", "base_branch": "main" }` pins what the person typed. `base_branch` is optional. The project must exist (`404 not_found`); `repo` must be exactly `owner/repo` (`400 bad_repo`); a base branch git refuses is `400 bad_branch`. It answers `{ ok, project_id, pin: { repo, base_branch, pinned_by } }` and logs to `petard_host::audit`.
+
+`GET /status` carries the open project's pin as `publish_pin` (`null` when none). Deleting the project drops its pin.
+
+**Default: no pin, no publish.** A project imported or opened before #965, a local or uploaded project, and every project after a petard-host restart has no pin. Its Commit and Create PR are refused with `409 repo_unpinned` rather than trusting the record. The Commit dialog then says "Not pinned" and offers a **Pin repository** form: the person types `owner/repo` (the record is shown beside it only for comparison, never prefilled, with a danger line when it differs), and the pin is the signed `/github/pin` above.
+
+**The dialog.** It shows the pinned `repo` read-only (fixed when the dialog opened), with a sentence naming the head branch, the repository and the base branch, and signs it with the rest. The Base branch field starts from the pin's base branch, or `main`, never from the record's `git_branch`; the branch is a field the person edits and signs. When the project record names another repository than the pin (a near miss such as `guzlno/petard` included), the dialog shows a danger line naming both and cannot publish.
+
+**What petard-host checks**, before a token is resolved or anything is fetched from control or GitHub. The record (`ProjectMeta.source_display` from `.petard/meta.json`, or `.petard/projects.json` when the project folder has none) is agent-writable, so it is only compared, never used. Owner and name compare without case, as GitHub does; calls use the pinned spelling.
 
 - `409 repo_unsigned`: the signed body has no `repo`;
 - `400 bad_repo`: `repo` is not exactly `owner/repo` (no URL, no `.git`, no third segment);
-- `409 repo_mismatch` (with `signed_repo`, logged to `petard_host::audit`): the record names another repository (owner and name compared without case), or none;
+- `409 repo_unpinned`: no repository is pinned for this project;
+- `409 repo_unpinned_mismatch` (with `signed_repo`, `pinned_repo` and `recorded_repo`, logged to `petard_host::audit`): the signed repository is not the pin, or the record names another GitHub repository than the pin. A record that names no GitHub repository (a local or uploaded project, or a record the agent deleted) does not block a pinned publish: the pin is the trusted value and the record only adds a near-miss check, so refusing would only let the agent stop publishes;
 - `409 base_unsigned`: the signed body has no `base_branch`;
 - `401`: the body was changed after signing, for example a captured request replayed with another `repo`.
 
-All of these refuse before a token is resolved or anything is fetched from control or GitHub. Rewriting the record can stop a publish but not redirect it.
+So rewriting the record can stop a publish but neither redirect it nor change what the dialog shows as the destination. The project folder petard-host writes the pull request metadata to is `/workspace/projects/<route id>`; the record's `id` and `workspace_path` are not used for it. A GitHub App installation covers a repository, and attributes its commits, whatever the case of the names.
 
 ### `POST /api/review/reject` (surface only, human-only)
 
