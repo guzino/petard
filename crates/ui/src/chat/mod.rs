@@ -80,6 +80,8 @@ pub enum ChatAction {
     ApproveGate,
     /// Inline gate band: stop the turn at the gate (same path as Shift+F5).
     RejectGate,
+    /// Inline gate band: refuse the held call with a note; the turn goes on (#982).
+    DenyGate(String),
     /// Inline gate band: show the pending write in Memory.
     InspectGate,
     /// Open the dock's Review tab, on revision `rev` when given, focused on `path` when given.
@@ -212,6 +214,7 @@ pub fn draw_agents_page(
 ) -> Vec<ChatAction> {
     let chat = page.chat;
     let mut actions = Vec::new();
+    client::fetch_full_outputs(ui.ctx());
     // Reopen a file picked from the bottom-bar activity history.
     if let Some(target) = crate::activity::take_reopen(ui.ctx()) {
         view.active_popup = Some(popups::ChatPopup::open_file(
@@ -802,6 +805,7 @@ pub fn draw_agents_page(
             Some(gate_card::GateAction::Reject) => {
                 actions.push(ChatAction::RejectGate);
             }
+            Some(gate_card::GateAction::Deny(note)) => actions.push(ChatAction::DenyGate(note)),
             Some(gate_card::GateAction::Inspect) => actions.push(ChatAction::InspectGate),
             None => {}
         }

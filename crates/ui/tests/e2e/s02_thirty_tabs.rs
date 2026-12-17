@@ -20,6 +20,7 @@ fn worker(i: usize) -> String {
 fn with_tabs(size: WindowSize) -> (FakeHost, Harness<'static, E2eApp>) {
     let host = FakeHost::start();
     host.route("/api/host/status", fixtures::host_status(SPAWNED));
+    host.route("/api/chat", fixtures::empty_chat());
     let mut h = support::app_at(size, &host.url());
     support::step_until(&mut h, Duration::from_secs(15), "the agent tabs", |h| {
         h.state().in_workspace() && support::button_bounds(h, &worker(1)).is_some()

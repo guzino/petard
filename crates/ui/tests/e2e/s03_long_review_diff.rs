@@ -19,6 +19,7 @@ fn open_review(size: WindowSize) -> (FakeHost, Harness<'static, E2eApp>) {
     let host = FakeHost::start();
     host.route("/api/host/status", fixtures::host_status(0));
     host.route("/api/review", fixtures::long_review(LINES));
+    host.route("/api/chat", fixtures::empty_chat());
     let mut h = support::app_at(size, &host.url());
     support::step_until(&mut h, Duration::from_secs(15), "the review loads", |h| {
         h.state().in_workspace() && h.state().review_loaded() == Some((4, LINES))

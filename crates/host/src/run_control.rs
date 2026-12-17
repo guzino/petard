@@ -272,11 +272,15 @@ pub enum Action {
     FastForward,
     Stop,
     Reset,
+    /// Refuse the call held at a pre-call gate and let the turn go on: the agent gets the
+    /// refusal, with the person's note, as that call's result (#982).
+    Deny,
 }
 
 impl Action {
     fn parse(s: &str) -> Option<Self> {
         match s {
+            "deny" => Some(Action::Deny),
             "pause" => Some(Action::Pause),
             "resume" => Some(Action::Resume),
             "step" => Some(Action::Step),
@@ -296,7 +300,12 @@ pub struct Request {
     pub pause_id: Option<u64>,
     /// Stop with `options.target: "kill"`; Reset always kills.
     pub kill: bool,
+    /// Deny: the person's note to the agent (may be empty).
+    pub note: String,
 }
+
+/// Longest note a Deny carries to the agent.
+pub const DENY_NOTE_MAX: usize = 2000;
 
 impl Request {
     pub fn parse(body: &Value) -> Result<Self, String> {
@@ -323,14 +332,19 @@ impl Request {
         };
         if matches!(
             action,
-            Action::Pause | Action::Resume | Action::Step | Action::FastForward
+            Action::Pause | Action::Resume | Action::Step | Action::FastForward | Action::Deny
         ) && turn_id.is_none()
         {
             return Err("turn_id required".into());
         }
-        if action == Action::Resume && pause_id.is_none() {
+        if matches!(action, Action::Resume | Action::Deny) && pause_id.is_none() {
             return Err("pause_id required".into());
         }
+        let note = match body.get("note") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.trim().chars().take(DENY_NOTE_MAX).collect(),
+            Some(_) => return Err("note must be a string".into()),
+        };
         let kill = match body.pointer("/options/target").and_then(Value::as_str) {
             None | Some("keep") => action == Action::Reset,
             Some("kill") => true,
@@ -346,6 +360,7 @@ impl Request {
             turn_id,
             pause_id,
             kill,
+            note,
         })
     }
 }
@@ -413,6 +428,9 @@ pub struct RunControl {
     approved_intrusive: bool,
     /// Intrusive calls that ran in Mutation Gate without a human release. Must stay 0.
     pub ungated_intrusive: u32,
+    /// A Deny released the held pre-call gate: the call does not run, and this note goes
+    /// to the agent as its result. Taken by the gate that held it.
+    pub denied: Option<String>,
     replies: VecDeque<(String, (u16, Value))>,
 }
 
@@ -465,6 +483,7 @@ impl RunControl {
             ending: false,
             approved_intrusive: false,
             ungated_intrusive: 0,
+            denied: None,
             replies: VecDeque::new(),
         }
     }
@@ -529,6 +548,7 @@ impl RunControl {
         self.proposed = false;
         self.ending = false;
         self.approved_intrusive = false;
+        self.denied = None;
     }
 
     pub fn end_turn(&mut self, state: RunState) {
@@ -544,6 +564,7 @@ impl RunControl {
         self.rounds.final_ = true;
         self.ending = false;
         self.approved_intrusive = false;
+        self.denied = None;
     }
 
     pub fn active(&self) -> bool {
@@ -666,6 +687,7 @@ impl RunControl {
             Action::FastForward => "fast_forwarded",
             Action::Pause => "resumed",
             Action::Stop | Action::Reset => "stopped",
+            Action::Deny => "denied",
         };
         if p.reason == PauseReason::MutationGate && matches!(how, Action::Resume | Action::Step) {
             self.approved_intrusive = true;
@@ -737,6 +759,7 @@ impl RunControl {
         self.step = None;
         self.fast_forward = false;
         self.pending_calls = 0;
+        self.denied = None;
         gate
     }
 
@@ -747,6 +770,15 @@ impl RunControl {
         };
     }
 
+    /// The held pause is before a call, so Deny can refuse that call.
+    pub fn deniable(&self) -> bool {
+        self.state == RunState::Paused
+            && self
+                .pause
+                .as_ref()
+                .is_some_and(|p| p.boundary == Boundary::Pre && p.tool.is_some())
+    }
+
     pub fn allowed(&self, mode: Mode) -> Vec<&'static str> {
         let ff = mode != Mode::MutationGate;
         let mut out: Vec<&'static str> = match self.state {
@@ -755,6 +787,9 @@ impl RunControl {
             RunState::Paused => vec!["pause", "resume", "step"],
             _ => vec![],
         };
+        if self.deniable() {
+            out.push("deny");
+        }
         if ff
             && matches!(
                 self.state,
@@ -771,7 +806,7 @@ impl RunControl {
     pub fn check(&self, req: &Request) -> Result<(), Rejection> {
         let needs_turn = matches!(
             req.action,
-            Action::Pause | Action::Resume | Action::Step | Action::FastForward
+            Action::Pause | Action::Resume | Action::Step | Action::FastForward | Action::Deny
         );
         match (&self.turn_id, &req.turn_id) {
             (None, _) if needs_turn => return Err(Rejection::InvalidState),
@@ -780,7 +815,7 @@ impl RunControl {
         }
         if matches!(
             req.action,
-            Action::Resume | Action::Step | Action::FastForward
+            Action::Resume | Action::Step | Action::FastForward | Action::Deny
         ) {
             let held = self.pause.as_ref().map(|p| p.id);
             match (held, req.pause_id) {
@@ -790,7 +825,7 @@ impl RunControl {
                         "pause_id required while paused".into(),
                     ))
                 }
-                (None, None) if req.action != Action::Resume => {}
+                (None, None) if !matches!(req.action, Action::Resume | Action::Deny) => {}
                 _ => return Err(Rejection::StalePause),
             }
         }
@@ -815,6 +850,12 @@ impl RunControl {
             }
             (Action::FastForward, _) if mode == Mode::MutationGate => {
                 return Err(Rejection::InvalidState)
+            }
+            (Action::Deny, RunState::Paused) if self.deniable() => {
+                let mut gate = self.release(Action::Deny);
+                gate["note"] = json!(req.note);
+                self.denied = Some(req.note.clone());
+                out.gate = Some(gate);
             }
             (Action::Resume | Action::Step | Action::FastForward, RunState::Paused) => {
                 out.gate = Some(self.release(req.action));
@@ -1180,9 +1221,18 @@ mod tests {
                 .unwrap()
                 .noop
         );
+        // #982: a call held before it runs can also be denied.
         assert_eq!(
             rc.allowed(Mode::SemanticStep),
-            vec!["pause", "resume", "step", "fast_forward", "stop", "reset"]
+            vec![
+                "pause",
+                "resume",
+                "step",
+                "deny",
+                "fast_forward",
+                "stop",
+                "reset"
+            ]
         );
 
         assert_eq!(

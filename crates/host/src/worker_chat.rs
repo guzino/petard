@@ -173,6 +173,8 @@ pub(crate) fn step_start(
         args_preview: serde_json::to_string(args).ok().and_then(|s| preview(&s)),
         output_preview: None,
         extra_content: None,
+        edit: crate::tool_output::edit_preview(name, args),
+        output_ref: None,
     });
     changed(st);
 }
@@ -209,6 +211,19 @@ pub(crate) fn step_end(
     .into();
     step.duration_ms = Some(duration_ms);
     step.output_preview = serde_json::to_string(result).ok().and_then(|s| preview(&s));
+    // The full output, for "Show full output" (#982).
+    if crate::tool_output::exceeds_preview(result, PREVIEW_CHARS) {
+        if let Some(project) = st.project.as_ref().map(|p| p.id.clone()) {
+            let text = crate::tool_output::full_text(result);
+            let turn = st.run.turn_id.clone().unwrap_or_default();
+            let id = st.tool_outputs.insert(&project, &turn, text);
+            if let Some(step) = assistant_mut(st, agent_id, msg_id)
+                .and_then(|m| m.tool_steps.iter_mut().rev().find(|s| s.id == call_id))
+            {
+                step.output_ref = Some(id);
+            }
+        }
+    }
     changed(st);
 }
 

@@ -115,6 +115,7 @@ async fn record_tool_step_start(
     let args_preview = serde_json::to_string(args)
         .ok()
         .and_then(|s| preview_cap(&s));
+    let edit = crate::tool_output::edit_preview(name, args);
     let mut st = state.lock().await;
     let mut changed = false;
     if let Some(msg) = active_assistant_mut(&mut st, assistant_msg_id) {
@@ -128,12 +129,44 @@ async fn record_tool_step_start(
             args_preview,
             output_preview: None,
             extra_content,
+            edit,
+            output_ref: None,
         });
         changed = true;
     }
     if changed {
         st.bump_chat_rev();
         publish_chat_state(&mut st);
+    }
+}
+
+/// Keeps the full output of `call_id` when it says more than its preview, and names it on
+/// the step (`output_ref`); the next step update publishes it (#982).
+async fn record_full_output(
+    state: &Arc<Mutex<HostState>>,
+    assistant_msg_id: Option<u64>,
+    call_id: &str,
+    result: &Value,
+) {
+    if !crate::tool_output::exceeds_preview(result, PREVIEW_CAP) {
+        return;
+    }
+    let text = crate::tool_output::full_text(result);
+    let mut st = state.lock().await;
+    let Some(project) = st.project.as_ref().map(|p| p.id.clone()) else {
+        return;
+    };
+    let turn = st.run.turn_id.clone().unwrap_or_default();
+    let has_step = active_assistant_mut(&mut st, assistant_msg_id)
+        .is_some_and(|msg| msg.tool_steps.iter().any(|s| s.id == call_id));
+    if !has_step {
+        return;
+    }
+    let id = st.tool_outputs.insert(&project, &turn, text);
+    if let Some(step) = active_assistant_mut(&mut st, assistant_msg_id)
+        .and_then(|msg| msg.tool_steps.iter_mut().rev().find(|s| s.id == call_id))
+    {
+        step.output_ref = Some(id);
     }
 }
 
@@ -320,11 +353,24 @@ fn needs_you_decision(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum GatePass {
     Proceed,
     /// Review approved while paused: do not run this call; the turn ends at its next round.
     Skip,
+    /// The person denied this call (#982): it does not run, and the agent gets the note.
+    Deny(String),
+}
+
+/// The result a denied call gives the agent: the refusal and the person's note.
+pub(crate) fn denied_result(tool: &str, note: &str) -> Value {
+    json!({
+        "ok": false,
+        "denied_by_human": true,
+        "note": note,
+        "tool": tool,
+        "error": "denied_by_human",
+    })
 }
 
 /// Run-control boundary. Holds the turn while paused; a Stop or Reset turns the hold into
@@ -397,7 +443,14 @@ async fn gate(
             if st.run.pause.is_some() {
                 (None, None)
             } else {
-                let pass = if boundary == Boundary::Pre && st.run.ending {
+                let denied = if boundary == Boundary::Pre {
+                    st.run.denied.take()
+                } else {
+                    None
+                };
+                let pass = if let Some(note) = denied {
+                    GatePass::Deny(note)
+                } else if boundary == Boundary::Pre && st.run.ending {
                     GatePass::Skip
                 } else {
                     GatePass::Proceed
@@ -1620,7 +1673,7 @@ async fn stub_turn_inner(
         if cancel.load(Ordering::SeqCst) {
             return Err(anyhow!("cancelled"));
         }
-        if gate(state, cancel, Boundary::Pre, Some(name), Some(&args)).await? == GatePass::Skip {
+        if gate(state, cancel, Boundary::Pre, Some(name), Some(&args)).await? != GatePass::Proceed {
             continue;
         }
         tracing::info!(tool = name, "host tool call");
@@ -2516,6 +2569,7 @@ async fn model_turn_inner(
                     orch_op.end(&args, &result, ok, orch_err.as_deref()).await;
                     lane.after_tool(&name, ok);
                     let dur = t0_orch.elapsed().as_millis() as u64;
+                    record_full_output(state, assistant_msg_id, &call_id, &result).await;
                     record_tool_step_update(
                         state,
                         assistant_msg_id,
@@ -3473,7 +3527,7 @@ pub(crate) async fn gate_for_worker(
     tool: &str,
     args: &Value,
     _client: &mut McpClient,
-) -> Result<bool> {
+) -> Result<WorkerGate> {
     if worker_cancel.load(Ordering::SeqCst) || turn_cancel.load(Ordering::SeqCst) {
         return Err(anyhow!("cancelled"));
     }
@@ -3492,10 +3546,20 @@ pub(crate) async fn gate_for_worker(
         }
         publish_run(&mut st, None);
     }
-    match res? {
-        GatePass::Proceed => Ok(true),
-        GatePass::Skip => Ok(false),
-    }
+    Ok(match res? {
+        GatePass::Proceed => WorkerGate::Run,
+        GatePass::Skip => WorkerGate::Skip,
+        GatePass::Deny(note) => WorkerGate::Denied(note),
+    })
+}
+
+/// What a worker's held call does once its gate opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorkerGate {
+    Run,
+    Skip,
+    /// The person denied it, with this note (#982).
+    Denied(String),
 }
 
 pub(crate) async fn gate_post_for_worker(
@@ -5135,7 +5199,30 @@ async fn execute_one_tool_inner(
         }
     }
 
-    if gate(state, cancel, Boundary::Pre, Some(&name), Some(&args)).await? == GatePass::Skip {
+    let pass = gate(state, cancel, Boundary::Pre, Some(&name), Some(&args)).await?;
+    if let GatePass::Deny(note) = pass {
+        if assistant_msg_id.is_some() {
+            let shown = if note.is_empty() {
+                "denied by the person".to_string()
+            } else {
+                format!("denied by the person: {note}")
+            };
+            record_tool_step_update(
+                state,
+                assistant_msg_id,
+                &call_id,
+                "skipped",
+                Some(0),
+                None,
+                preview_cap(&shown),
+            )
+            .await;
+        }
+        end_call(state, &name, None).await;
+        let result = denied_result(&name, &note);
+        return Ok((call_id, name, result, true, None, "-".into(), false));
+    }
+    if pass == GatePass::Skip {
         if assistant_msg_id.is_some() {
             record_tool_step_update(
                 state,
@@ -5292,6 +5379,7 @@ async fn execute_one_tool_inner(
         let output_preview = serde_json::to_string(&result)
             .ok()
             .and_then(|s| preview_cap(&s));
+        record_full_output(state, assistant_msg_id, &call_id, &result).await;
         record_tool_step_update(
             state,
             assistant_msg_id,

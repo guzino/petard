@@ -314,6 +314,13 @@ impl EventBus {
         for key in ["turn_id", "pause_id", "decision", "tool", "summary"] {
             obj.insert(key.into(), gate.get(key).cloned().unwrap_or(Value::Null));
         }
+        // A Deny's note to the agent (#982), scrubbed and bounded like op event text.
+        if let Some(note) = gate.get("note").and_then(Value::as_str) {
+            obj.insert(
+                "note".into(),
+                json!(crate::text_guard::redact_text(note, 2000)),
+            );
+        }
         obj.insert("actor".into(), json!("human"));
         self.push_and_broadcast(v);
     }
@@ -798,6 +805,25 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #982: the audit entry of a Deny keeps the person's note, scrubbed.
+    #[test]
+    fn run_gate_keeps_a_denys_note() {
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let gate = json!({ "turn_id": "t-1", "pause_id": 2, "decision": "denied",
+                           "tool": "write_memory", "summary": "s",
+                           "note": "wrong address; password=hunter2" });
+        bus.emit_run_gate(gate.as_object().unwrap());
+        let v: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            (v["decision"].as_str(), v["actor"].as_str()),
+            (Some("denied"), Some("human"))
+        );
+        let note = v["note"].as_str().unwrap();
+        assert!(note.starts_with("wrong address"), "{note}");
+        assert!(!note.contains("hunter2"), "{note}");
+    }
 
     #[test]
     fn scan_summaries_leave_out_the_searched_bytes() {

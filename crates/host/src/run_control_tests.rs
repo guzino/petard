@@ -305,6 +305,12 @@ impl Rig {
             .await
     }
 
+    /// The actions the run offers now, as `GET /run` reports them.
+    async fn allowed(&self) -> Vec<&'static str> {
+        let st = self.state.lock().await;
+        st.run.allowed(st.run_mode())
+    }
+
     async fn act(&self, action: &str, pause_id: Option<u64>) -> (u16, Value) {
         let turn_id = self.state.lock().await.run.turn_id.clone();
         let mut body = json!({ "action": action, "request_id": rid(), "turn_id": turn_id });
@@ -883,6 +889,165 @@ async fn mutation_gate_holds_every_intrusive_call() {
         seqs.windows(2).all(|w| w[0] < w[1]),
         "agent_state out of order: {seqs:?}"
     );
+}
+
+/// #982: Deny refuses the held call, keeps the turn going, and hands the agent the
+/// person's note as that call's result. The audit event says who and why.
+#[tokio::test]
+async fn deny_skips_the_held_call_and_the_agent_gets_the_note() {
+    let bodies = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&bodies);
+    let first = tool_reply(&[
+        ("write_memory", json!({ "addr": 1, "bytes": "00" })),
+        ("read_memory", json!({})),
+    ]);
+    let reply: Reply = Arc::new(move |idx, body| {
+        seen.lock().unwrap().push(body.to_string());
+        if idx == 0 {
+            first.clone()
+        } else {
+            text_reply("done")
+        }
+    });
+    let mut r = rig(reply, false, false).await;
+    r.mode("mutation_gate").await;
+    r.start("fix").await;
+    let run = r.paused(None).await;
+    assert_eq!(run["pause"]["tool"], "write_memory", "{run}");
+    let allowed = r.allowed().await;
+    assert!(allowed.contains(&"deny"), "{allowed:?} {run}");
+    let id = pause_id(&run);
+    let turn_id = r.state.lock().await.run.turn_id.clone();
+    let (code, out) = handle_run_control(
+        &r.state,
+        &json!({ "action": "deny", "request_id": rid(), "turn_id": turn_id,
+                 "pause_id": id, "note": "Not that address; read it first." }),
+    )
+    .await;
+    assert_eq!(code, 200, "{out}");
+    r.finished().await;
+    let executed = r.executed();
+    assert!(
+        !executed.contains(&"write_memory".to_string()),
+        "{executed:?}"
+    );
+    assert!(
+        executed.contains(&"read_memory".to_string()),
+        "the turn went on"
+    );
+    let bodies = bodies.lock().unwrap().clone();
+    assert!(bodies.len() >= 2, "the agent got a next round");
+    let next = &bodies[1];
+    assert!(next.contains("denied_by_human"), "{next}");
+    assert!(next.contains("Not that address; read it first."), "{next}");
+    let st = r.state.lock().await;
+    let step = st
+        .chat
+        .iter()
+        .flat_map(|m| &m.tool_steps)
+        .find(|s| s.name == "write_memory")
+        .unwrap();
+    assert_eq!(step.status, "skipped");
+    assert!(step
+        .output_preview
+        .as_deref()
+        .is_some_and(|p| p.contains("Not that address")));
+    drop(st);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let denied = r.drain_surface().into_iter().find_map(|(path, body)| {
+            (path == "/events/agent_state" && body["gate"]["decision"] == "denied").then_some(body)
+        });
+        if let Some(body) = denied {
+            assert_eq!(body["gate"]["actor"], "human");
+            assert_eq!(body["gate"]["note"], "Not that address; read it first.");
+            break;
+        }
+        assert!(Instant::now() < deadline, "no denied gate event");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// #982: Deny needs a held pre-call gate and its pause id; nothing else can be denied.
+#[tokio::test]
+async fn deny_without_a_held_call_is_refused() {
+    let r = rig(
+        script(vec![tools(&["read_memory", "continue"])]),
+        true,
+        false,
+    )
+    .await;
+    let (code, out) = handle_run_control(
+        &r.state,
+        &json!({ "action": "deny", "request_id": rid(), "turn_id": "t" }),
+    )
+    .await;
+    assert_eq!(code, 400, "pause_id is required: {out}");
+    // Paused after a call ran (post boundary): no call is held, so nothing to deny.
+    let run = r.start_and_pause_mid_model("look").await;
+    let id = pause_id(&run);
+    r.act("step", Some(id)).await;
+    let run = r.paused(Some(id)).await;
+    assert_eq!(run["pause"]["boundary"], "post", "{run}");
+    let allowed = r.allowed().await;
+    assert!(!allowed.contains(&"deny"), "{allowed:?} {run}");
+    let (code, out) = r.act("deny", Some(pause_id(&run))).await;
+    assert_eq!(
+        (code, out["error"].as_str()),
+        (409, Some("invalid_state")),
+        "{out}"
+    );
+    assert!(r.state.lock().await.run.denied.is_none());
+    r.model.permits.add_permits(64);
+    r.act("resume", Some(pause_id(&run))).await;
+    r.finished().await;
+}
+
+/// #982: a long tool result keeps its full, scrubbed text for "Show full output", read
+/// only through the open project's chat; a workspace edit carries its structured edit.
+#[tokio::test]
+async fn long_outputs_are_kept_for_the_open_project_only() {
+    let r = rig(
+        script(vec![tool_reply(&[(
+            "workspace_write",
+            json!({ "path": "a.c", "content": "int x;\n" }),
+        )])]),
+        false,
+        false,
+    )
+    .await;
+    r.start("write").await;
+    r.finished().await;
+    let mut st = r.state.lock().await;
+    let step = st
+        .chat
+        .iter()
+        .flat_map(|m| &m.tool_steps)
+        .find(|s| s.name == "workspace_write")
+        .unwrap()
+        .clone();
+    assert_eq!(step.edit.as_ref().unwrap()["path"], "a.c", "{step:?}");
+    assert_eq!(step.edit.as_ref().unwrap()["new"], "int x;\n");
+    // Plant a long result on a step, as a tool would, and read it back.
+    let long = json!({ "stdout": "y\n".repeat(2000), "token": "sekret-value" });
+    let text = tool_output::full_text(&long);
+    let id = st.tool_outputs.insert("proj-run", "t", text);
+    let msg = st
+        .chat
+        .iter_mut()
+        .rev()
+        .find(|m| !m.tool_steps.is_empty())
+        .unwrap();
+    msg.tool_steps[0].output_ref = Some(id.clone());
+    let (code, out) = tool_output_reply(&st, &id);
+    assert_eq!(code, 200, "{out}");
+    let shown = out["text"].as_str().unwrap();
+    assert!(shown.contains("stdout:\n  y\n"));
+    assert!(!shown.contains("sekret-value"), "{shown}");
+    assert_eq!(tool_output_reply(&st, "out-999").0, 404);
+    // Another project's chat cannot read it.
+    st.project.as_mut().unwrap().id = "proj-other".into();
+    assert_eq!(tool_output_reply(&st, &id).0, 404);
 }
 
 // Check 13: Stop during a model call that would sleep for 30 s reaches idle in under 1 s,
@@ -3390,6 +3555,8 @@ fn tool_step(name: &str, args: &str, output: &str) -> ChatToolStep {
         args_preview: Some(args.into()),
         output_preview: Some(output.into()),
         extra_content: None,
+        edit: None,
+        output_ref: None,
     }
 }
 
