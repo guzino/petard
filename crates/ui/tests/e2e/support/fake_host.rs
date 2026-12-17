@@ -51,6 +51,9 @@ impl FakeHost {
                 .spawn(move || {
                     for stream in listener.incoming() {
                         if stop.load(Ordering::Acquire) {
+                            if let Ok(s) = &stream {
+                                close_without_time_wait(s);
+                            }
                             break;
                         }
                         let Ok(stream) = stream else { continue };
@@ -137,7 +140,7 @@ fn reserve_port() -> socket2::Socket {
     socket
 }
 
-/// A `127.0.0.1` port that accepts every connection and closes it unanswered, until dropped.
+/// A `127.0.0.1` port that accepts every connection and resets it unanswered, until dropped.
 ///
 /// It listens rather than only holding the port: with nothing listening, Windows retries a
 /// loopback connect for about two seconds, and a listener someone else opened on the port
@@ -162,10 +165,12 @@ impl Sink {
                 .name("e2e-dead-host".into())
                 .spawn(move || {
                     for stream in listener.incoming() {
+                        if let Ok(s) = &stream {
+                            close_without_time_wait(s);
+                        }
                         if stop.load(Ordering::Acquire) {
                             break;
                         }
-                        drop(stream);
                     }
                 })
                 .expect("spawn dead host")
@@ -230,6 +235,15 @@ pub fn dead_url() -> DeadHost {
     DeadHost { url, _sink: sink }
 }
 
+/// Closes `stream` with a reset, so no `TIME_WAIT` stays on our port after it is released.
+///
+/// The side that closes a TCP connection first keeps `TIME_WAIT` on its address for a minute,
+/// and on Linux that blocks a later bind of the port. The scenario's sockets must leave the port
+/// free, so a scenario's port can be bound again to check that nothing still connects to it.
+fn close_without_time_wait(stream: &TcpStream) {
+    let _ = socket2::SockRef::from(stream).set_linger(Some(Duration::ZERO));
+}
+
 fn serve(stream: TcpStream, routes: &Mutex<Routes>, log: &Mutex<Vec<String>>, stop: &AtomicBool) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut peek = [0u8; 8];
@@ -251,6 +265,7 @@ fn serve(stream: TcpStream, routes: &Mutex<Routes>, log: &Mutex<Vec<String>>, st
                     Err(_) => break,
                 }
             }
+            close_without_time_wait(ws.get_ref());
         }
         return;
     }
@@ -297,6 +312,11 @@ fn serve(stream: TcpStream, routes: &Mutex<Routes>, log: &Mutex<Vec<String>>, st
         payload.len()
     );
     let _ = stream.flush();
+    // `Connection: close`: let the client close first, so its end keeps the `TIME_WAIT`.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    let mut rest = [0u8; 64];
+    while matches!(stream.read(&mut rest), Ok(n) if n > 0) {}
+    close_without_time_wait(&stream);
 }
 
 #[cfg(test)]
@@ -403,10 +423,17 @@ mod tests {
         assert_port_not_shared(host.addr, "the fake host");
     }
 
-    /// Counts the connections a foreign listener on `at` accepts in `window`.
+    /// Counts the connections a foreign listener on `at` accepts in `window`; `None` if the port
+    /// can't be bound again within about 3 s.
+    ///
+    /// On Linux the listener sets `SO_REUSEADDR`, so a stray `TIME_WAIT` on the released port
+    /// doesn't block the rebind (the fake hosts reset their connections so they leave none).
+    /// That proves no less: Linux still refuses the bind while any other socket listens on or is
+    /// bound to the port. Windows keeps a plain bind, because there `SO_REUSEADDR` could share a
+    /// port that is still in use.
     fn connections_to(at: SocketAddr, window: Duration) -> Option<usize> {
         let listener = (0..60).find_map(|_| {
-            foreign_socket(at, false)
+            foreign_socket(at, cfg!(not(windows)))
                 .map_err(|_| std::thread::sleep(Duration::from_millis(50)))
                 .ok()
         })?;
@@ -424,41 +451,49 @@ mod tests {
         Some(n)
     }
 
+    /// Runs a scenario against a live fake host or a dead URL, ends it, then listens on the
+    /// port it used: `None` if that port couldn't be bound again, else the connections it got.
+    fn connections_after_scenario(live: bool) -> (String, Option<usize>) {
+        let (url, holder): (String, Box<dyn std::any::Any>) = if live {
+            let host = FakeHost::start();
+            host.route("/api/host/status", crate::support::fixtures::host_status(0));
+            (host.url(), Box::new(host))
+        } else {
+            let dead = dead_url();
+            (dead.url(), Box::new(dead))
+        };
+        let mut h = support::app_at(MEDIUM, &url);
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            h.step();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        // The order a scenario's locals drop in: the harness, then the host.
+        drop(h);
+        drop(holder);
+        let addr: SocketAddr = url.trim_start_matches("http://").parse().unwrap();
+        (url, connections_to(addr, Duration::from_secs(4)))
+    }
+
+    /// Both the live and the dead case must be checked. A port taken by some other socket in
+    /// the meantime can't be checked, so that case runs again on a new port, up to 4 times.
     #[test]
     fn pollers_never_reach_a_released_port_after_the_scenario_ends() {
         let _serial = support::serial();
-        let mut checked = 0;
         for live in [true, false] {
-            let (url, holder): (String, Box<dyn std::any::Any>) = if live {
-                let host = FakeHost::start();
-                host.route("/api/host/status", crate::support::fixtures::host_status(0));
-                (host.url(), Box::new(host))
-            } else {
-                let dead = dead_url();
-                (dead.url(), Box::new(dead))
-            };
-            let mut h = support::app_at(MEDIUM, &url);
-            let start = std::time::Instant::now();
-            while start.elapsed() < Duration::from_secs(2) {
-                h.step();
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            // The order a scenario's locals drop in: the harness, then the host.
-            drop(h);
-            drop(holder);
-            let addr: SocketAddr = url.trim_start_matches("http://").parse().unwrap();
-            let Some(n) = connections_to(addr, Duration::from_secs(4)) else {
-                continue; // the OS kept the port; nothing can reach a listener there
-            };
-            assert_eq!(
-                n, 0,
-                "{url} (live host {live}): pollers reached the released port"
+            let checked = (0..4).find_map(|_| {
+                let (url, n) = connections_after_scenario(live);
+                let n = n?;
+                assert_eq!(
+                    n, 0,
+                    "{url} (live host {live}): pollers reached the released port"
+                );
+                Some(url)
+            });
+            assert!(
+                checked.is_some(),
+                "live host {live}: no released port could be bound again in 4 scenarios"
             );
-            checked += 1;
         }
-        assert!(
-            checked > 0,
-            "no released port could be bound again to check"
-        );
     }
 }
