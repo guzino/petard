@@ -1760,6 +1760,30 @@ impl ReviewStore {
         revision: u32,
         worktree_hash: &str,
     ) -> ReviewResult<Value> {
+        self.export_snapshot(project_id, revision, worktree_hash, false)
+    }
+
+    /// `export_files` plus the old side Export's patch needs (#978): `base_files`, each
+    /// changed path's mode and bytes in the base commit (`absent` where it has none), read
+    /// from git and verified as the view's diff is, never from the agent-writable baseline
+    /// copy, and `base_subject`. Refuses `no_base_commit` when the project has no base
+    /// commit and `base_unverified` when its files cannot be read and verified.
+    pub fn export_files_with_base(
+        &mut self,
+        project_id: &str,
+        revision: u32,
+        worktree_hash: &str,
+    ) -> ReviewResult<Value> {
+        self.export_snapshot(project_id, revision, worktree_hash, true)
+    }
+
+    fn export_snapshot(
+        &mut self,
+        project_id: &str,
+        revision: u32,
+        worktree_hash: &str,
+        with_base: bool,
+    ) -> ReviewResult<Value> {
         self.require_session()?;
         self.refresh_live(true)?;
         let session = self.session.as_ref().expect("session");
@@ -1857,7 +1881,7 @@ impl ReviewStore {
         }
         // petard-host checks this signature against the files above before it commits.
         let approval = read_approval(&session.dir, revision);
-        Ok(json!({
+        let mut out = json!({
             "ok": true,
             "revision": revision,
             "base_sha": base_sha,
@@ -1865,7 +1889,13 @@ impl ReviewStore {
             "files": files,
             "deleted": deleted,
             "approval": approval,
-        }))
+        });
+        if with_base {
+            let (base_files, subject) = export_base_files(&root, &base_sha, &out)?;
+            out["base_files"] = json!(base_files);
+            out["base_subject"] = json!(subject);
+        }
+        Ok(out)
     }
 
     /// `POST /api/review/revisions/last`: delete the newest revision directory.
@@ -2226,6 +2256,56 @@ fn read_approval(session_dir: &Path, n: u32) -> Value {
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or(Value::Null)
+}
+
+/// The old side of every path in `snapshot` (`files` and `deleted`), read from commit
+/// `base_sha` of the repository at `root` and verified (#978): `{path, mode, content_base64,
+/// sha256}`, or `{path, absent: true}` where the base has no file. With the base commit's
+/// subject.
+fn export_base_files(
+    root: &Path,
+    base_sha: &str,
+    snapshot: &Value,
+) -> ReviewResult<(Vec<Value>, String)> {
+    if base_sha.is_empty() {
+        return Err(ReviewError::conflict(json!({
+            "reason": "no_base_commit",
+            "error": "the project has no base commit, so there is nothing a patch could apply onto",
+        })));
+    }
+    let mut paths: Vec<String> = snapshot["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f["path"].as_str().map(str::to_string))
+        .collect();
+    paths.extend(
+        snapshot["deleted"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d.as_str().map(str::to_string)),
+    );
+    let read = crate::git_base::read_base_files(root, base_sha, paths.iter()).ok_or_else(|| {
+        ReviewError::conflict(json!({
+            "reason": "base_unverified",
+            "error": "the base commit's files could not be read from git and verified, so no patch can be made against it",
+        }))
+    })?;
+    let base_files = paths
+        .iter()
+        .map(|path| match read.files.get(path) {
+            Some(Some((mode, bytes))) => json!({
+                "path": path,
+                "mode": mode,
+                "encoding": "base64",
+                "content_base64": base64_encode(bytes),
+                "sha256": sha256_hex(bytes),
+            }),
+            _ => json!({ "path": path, "absent": true }),
+        })
+        .collect();
+    Ok((base_files, read.subject))
 }
 
 /// `human_sig::approval_tree_hash` of the change set `export_files` sends for tree `t`:
@@ -3249,7 +3329,10 @@ fn escaping_symlink(root: &Path) -> Option<String> {
         let entries = fs::read_dir(dir).ok()?;
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if prefix.is_empty() && IGNORED_DIRS.contains(&name.as_str()) {
+            // At any depth, as `scan_path` skips them: no file under a nested `target/`
+            // is in the tree, so no link there is either (#978; cxx-build and build
+            // scripts leave links under `target/` that point anywhere).
+            if IGNORED_DIRS.contains(&name.as_str()) {
                 continue;
             }
             let rel = if prefix.is_empty() {
@@ -3284,7 +3367,10 @@ fn safe_symlinks(root: &Path) -> Vec<ExportLink> {
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if prefix.is_empty() && IGNORED_DIRS.contains(&name.as_str()) {
+            // At any depth, as `scan_path` skips them: no file under a nested `target/`
+            // is in the tree, so no link there is either (#978; cxx-build and build
+            // scripts leave links under `target/` that point anywhere).
+            if IGNORED_DIRS.contains(&name.as_str()) {
                 continue;
             }
             let rel = if prefix.is_empty() {
@@ -5473,6 +5559,51 @@ mod tests {
         assert_eq!(reason(&err), "symlink_escape");
     }
 
+    /// #978: links a build leaves under `target/` (`target/cxxbridge`, `target/.../out`),
+    /// top level or nested, are not in the tree: they neither block the export nor go
+    /// into it, wherever they point. A link in the tree is exported as a link, its target
+    /// text with mode 120000, never read through.
+    #[cfg(unix)]
+    #[test]
+    fn export_skips_build_links_under_target_and_never_follows_a_link() {
+        use std::os::unix::fs::symlink;
+        let env = Env::new("review-978-target-links");
+        env.write("src/a.c", &c_source("<="));
+        env.write("sub/Cargo.toml", "[package]\n");
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+        env.write("src/a.c", &c_source("<"));
+        symlink("a.c", env.root.join("src/alias")).unwrap();
+        for dir in ["target/cxxbridge", "sub/target/debug/build/x-1/out"] {
+            fs::create_dir_all(env.root.join(dir)).unwrap();
+            symlink("/etc/passwd", env.root.join(dir).join("leak")).unwrap();
+            symlink("/etc", env.root.join(dir).join("etc")).unwrap();
+        }
+        symlink(
+            "../../../../src/a.c",
+            env.root.join("sub/target/debug/inside"),
+        )
+        .unwrap();
+        store.propose(&ir, &[], &args("export me")).unwrap();
+        store.approve(1, None, None).unwrap();
+        let hash = store.test_stamp().1.unwrap();
+        let export = store.export_files("p1", 1, &hash).unwrap();
+        let files = export["files"].as_array().unwrap();
+        let paths: Vec<&str> = files.iter().filter_map(|f| f["path"].as_str()).collect();
+        assert!(paths.iter().all(|p| !p.contains("target")), "{paths:?}");
+        let alias = files
+            .iter()
+            .find(|f| f["path"] == "src/alias")
+            .expect("{export}");
+        assert_eq!(alias["mode"], "120000");
+        assert_eq!(alias["content_base64"], base64_encode(b"a.c"));
+        // A link outside `target/` that leaves the tree still refuses.
+        symlink("/etc/passwd", env.root.join("sub/leak")).unwrap();
+        let err = store.export_files("p1", 1, &hash).unwrap_err();
+        assert_eq!(reason(&err), "symlink_escape");
+    }
+
     #[test]
     fn export_files_allows_nested_review_dir_and_rebaselines_on_git_head_move() {
         let env = Env::new("review-nested-rebaseline");
@@ -5675,6 +5806,77 @@ mod tests {
         // ... but nothing signed it: the view says so and Commit refuses.
         assert_eq!(signed_flag(&mut store, 1), Some(false));
         assert_eq!(commit_check(&mut store, 1).unwrap_err(), "approval_missing");
+    }
+
+    /// #978: Export's snapshot carries each changed path's old side, read from the base
+    /// commit in git and verified, never from the agent-writable baseline copy; Commit's
+    /// snapshot is unchanged. A base blob that cannot be read refuses `base_unverified`.
+    #[test]
+    fn export_with_base_carries_the_verified_base_side() {
+        let (env, mut store) = proposed("review-978-base");
+        let tree = shown(&mut store, 1);
+        store
+            .approve(1, None, Some(&approval_of("p1", 1, &tree)))
+            .unwrap();
+        let worktree = store.test_stamp().1.unwrap();
+        let plain = store.export_files("p1", 1, &worktree).unwrap();
+        assert!(plain.get("base_files").is_none(), "{plain}");
+        // The agent rewrites the baseline copy: the export's old side stays git's.
+        let copy = env.review.join("projects/p1/baseline/src/a.c");
+        fs::write(&copy, "int decoy;\n").unwrap();
+        let export = store.export_files_with_base("p1", 1, &worktree).unwrap();
+        assert_eq!(human_sig::export_tree_hash(&export).unwrap(), tree);
+        assert_eq!(export["base_subject"], "base");
+        let base = export["base_files"].as_array().unwrap().clone();
+        let side = |p: &str| base.iter().find(|b| b["path"] == p).cloned().unwrap();
+        assert_eq!(base.len(), 2, "{export}");
+        assert_eq!(side("src/a.c")["mode"], "100644");
+        assert_eq!(
+            side("src/a.c")["content_base64"],
+            base64_encode(c_source("<=").as_bytes())
+        );
+        assert_eq!(
+            side("src/gone.c")["content_base64"],
+            base64_encode(b"int gone;\n")
+        );
+        // The base commit's blob of src/gone.c goes missing.
+        let oid = git(&env.root, None, &["rev-parse", "HEAD:src/gone.c"]).unwrap();
+        let oid = oid.trim();
+        let object = env
+            .root
+            .join(".git/objects")
+            .join(&oid[..2])
+            .join(&oid[2..]);
+        fs::remove_file(object).unwrap();
+        let err = store
+            .export_files_with_base("p1", 1, &worktree)
+            .unwrap_err();
+        assert_eq!((err.status, reason(&err)), (409, "base_unverified"));
+        assert!(store.export_files("p1", 1, &worktree).is_ok());
+    }
+
+    /// #978: with no base commit there is nothing a patch could apply onto.
+    #[test]
+    fn export_with_base_needs_a_base_commit() {
+        let env = Env::new("review-978-nobase");
+        env.write("src/a.c", &c_source("<="));
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", &c_source("<"));
+        store
+            .propose(&IrGraph::new(), &[], &args("fix bound"))
+            .unwrap();
+        let tree = shown(&mut store, 1);
+        store
+            .approve(1, None, Some(&approval_of("p1", 1, &tree)))
+            .unwrap();
+        let worktree = store.test_stamp().1.unwrap();
+        let err = store
+            .export_files_with_base("p1", 1, &worktree)
+            .unwrap_err();
+        assert_eq!((err.status, reason(&err)), (409, "no_base_commit"));
     }
 
     #[test]
