@@ -2524,6 +2524,55 @@ mod tests {
     use eframe::egui::{Event, PointerButton, RawInput};
 
     #[test]
+    fn a_search_field_scrolled_out_of_view_paints_nothing_outside_it() {
+        // #993 M4: the search field replaced its parent's clip with its own, so in the GitHub
+        // sheet's short scroll body its text was painted below the sheet's border.
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut query = String::new();
+        let mut view = Rect::NOTHING;
+        let mut out = None;
+        for _ in 0..2 {
+            out = Some(ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 400.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let scroll = egui::ScrollArea::vertical()
+                            .max_height(60.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.add_space(80.0);
+                                crate::shell::themed_search_input(
+                                    ui,
+                                    &t,
+                                    "q",
+                                    &mut query,
+                                    "Search repositories",
+                                    200.0,
+                                );
+                            });
+                        view = scroll.inner_rect;
+                    });
+                },
+            ));
+        }
+        for c in &out.unwrap().shapes {
+            if let Shape::Text(ts) = &c.shape {
+                if ts.galley.text() == "Search repositories" {
+                    let seen = Rect::from_min_size(ts.pos, ts.galley.size()).intersect(c.clip_rect);
+                    assert!(
+                        !seen.is_positive() || view.expand(0.5).contains_rect(seen),
+                        "hint painted at {seen:?}, outside the scroll view {view:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_kit_control_is_named_in_the_accessibility_tree() {
         // #993 M1: kit buttons, ghost buttons, toggles, segments, dropdowns and text fields
         // painted with no AccessKit node, so e2e and screen readers could not find them.
