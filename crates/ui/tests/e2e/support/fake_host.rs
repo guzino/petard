@@ -403,10 +403,16 @@ mod tests {
         assert_port_not_shared(host.addr, "the fake host");
     }
 
-    /// Counts the connections a foreign listener on `at` accepts in `window`.
+    /// Counts the connections a foreign listener on `at` accepts in `window`; `None` if the port
+    /// can't be bound again within about 3 s.
+    ///
+    /// On Linux the listener sets `SO_REUSEADDR`, so a `TIME_WAIT` left on the released port by
+    /// the scenario's own connections doesn't block the rebind. That proves no less: Linux still
+    /// refuses the bind while any other socket listens on or is bound to the port. Windows keeps
+    /// a plain bind, because there `SO_REUSEADDR` could share a port that is still in use.
     fn connections_to(at: SocketAddr, window: Duration) -> Option<usize> {
         let listener = (0..60).find_map(|_| {
-            foreign_socket(at, false)
+            foreign_socket(at, cfg!(not(windows)))
                 .map_err(|_| std::thread::sleep(Duration::from_millis(50)))
                 .ok()
         })?;
@@ -424,41 +430,49 @@ mod tests {
         Some(n)
     }
 
+    /// Runs a scenario against a live fake host or a dead URL, ends it, then listens on the
+    /// port it used: `None` if that port couldn't be bound again, else the connections it got.
+    fn connections_after_scenario(live: bool) -> (String, Option<usize>) {
+        let (url, holder): (String, Box<dyn std::any::Any>) = if live {
+            let host = FakeHost::start();
+            host.route("/api/host/status", crate::support::fixtures::host_status(0));
+            (host.url(), Box::new(host))
+        } else {
+            let dead = dead_url();
+            (dead.url(), Box::new(dead))
+        };
+        let mut h = support::app_at(MEDIUM, &url);
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            h.step();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        // The order a scenario's locals drop in: the harness, then the host.
+        drop(h);
+        drop(holder);
+        let addr: SocketAddr = url.trim_start_matches("http://").parse().unwrap();
+        (url, connections_to(addr, Duration::from_secs(4)))
+    }
+
+    /// Both the live and the dead case must be checked. A port taken by some other socket in
+    /// the meantime can't be checked, so that case runs again on a new port, up to 4 times.
     #[test]
     fn pollers_never_reach_a_released_port_after_the_scenario_ends() {
         let _serial = support::serial();
-        let mut checked = 0;
         for live in [true, false] {
-            let (url, holder): (String, Box<dyn std::any::Any>) = if live {
-                let host = FakeHost::start();
-                host.route("/api/host/status", crate::support::fixtures::host_status(0));
-                (host.url(), Box::new(host))
-            } else {
-                let dead = dead_url();
-                (dead.url(), Box::new(dead))
-            };
-            let mut h = support::app_at(MEDIUM, &url);
-            let start = std::time::Instant::now();
-            while start.elapsed() < Duration::from_secs(2) {
-                h.step();
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            // The order a scenario's locals drop in: the harness, then the host.
-            drop(h);
-            drop(holder);
-            let addr: SocketAddr = url.trim_start_matches("http://").parse().unwrap();
-            let Some(n) = connections_to(addr, Duration::from_secs(4)) else {
-                continue; // the OS kept the port; nothing can reach a listener there
-            };
-            assert_eq!(
-                n, 0,
-                "{url} (live host {live}): pollers reached the released port"
+            let checked = (0..4).find_map(|_| {
+                let (url, n) = connections_after_scenario(live);
+                let n = n?;
+                assert_eq!(
+                    n, 0,
+                    "{url} (live host {live}): pollers reached the released port"
+                );
+                Some(url)
+            });
+            assert!(
+                checked.is_some(),
+                "live host {live}: no released port could be bound again in 4 scenarios"
             );
-            checked += 1;
         }
-        assert!(
-            checked > 0,
-            "no released port could be bound again to check"
-        );
     }
 }
