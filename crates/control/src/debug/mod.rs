@@ -173,11 +173,11 @@ use self::syscall_catch::*;
 pub(crate) use self::tasks::ABANDON_WAIT;
 #[cfg(test)]
 pub(crate) use self::tasks::OWED_SIGSTOPS_TAKEN;
-#[cfg(test)]
-pub(crate) use self::tasks::SWALLOW_LATE;
 use self::tasks::*;
 #[cfg(test)]
 pub(crate) use self::tasks::{SendInHoldingSwallow, SEND_IN_HOLDING_SWALLOW};
+#[cfg(test)]
+pub(crate) use self::tasks::{SWALLOW_LATE, SWALLOW_PRODS_SENT, SWALLOW_PROD_AT_ONCE};
 use self::threads_info::*;
 use self::type_layout::*;
 use self::unwind::*;
@@ -462,6 +462,19 @@ struct TargetSlot {
 }
 
 impl TargetSlot {
+    /// The thread group to name task `tid` with in `tgkill` or `rt_tgsigqueueinfo`: its
+    /// own (`other_tgid`, noted when it was adopted) when it is in another thread group
+    /// (a raw `clone(CLONE_VM)` child kept as a task, #810), else the target's. A tid
+    /// not in the table is looked up in `/proc` (`attach_stop::tgid_for`).
+    pub(super) fn tgid_of_task(&self, tid: i32) -> i32 {
+        let leader = self.pid.as_raw();
+        match self.tasks.get(tid) {
+            _ if tid == leader => leader,
+            Some(t) => t.other_tgid.unwrap_or(leader),
+            None => attach_stop::tgid_for(leader, tid),
+        }
+    }
+
     /// The `stdin` evidence record with `write_stdin`'s writes so far (#495), those made
     /// while a continue ran included: the input handle keeps them.
     pub(super) fn stdin_evidence(&self) -> Option<Value> {
@@ -930,7 +943,7 @@ impl DebugSession {
     /// trap is dequeued first and the SIGSTOP stays queued behind it).
     #[cfg(test)]
     pub(crate) fn queue_own_sigstop_for_test(&mut self, tid: i32) {
-        let tgid = self.active_pid.expect("a target");
+        let tgid = self.active_slot().expect("a target").tgid_of_task(tid);
         // SAFETY: tgkill takes plain integers.
         unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, libc::SIGSTOP) };
         let task = self.active_slot_mut().unwrap().tasks.get_mut(tid).unwrap();
