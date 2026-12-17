@@ -282,9 +282,15 @@ pub fn snapshot(h: &mut Harness<'_, E2eApp>, name: &str, size: WindowSize) {
         ));
         return;
     }
-    let options = SnapshotOptions::new().output_path(dir);
+    let options = SnapshotOptions::new().output_path(dir.clone());
+    // kittest saves every render as `<name>.new.png`; keep it only when it differs, so a
+    // passing run leaves the tree clean.
+    let rendered = dir.join(format!("{full}.new.png"));
     match h.try_snapshot_options(&full, &options) {
-        Ok(()) => eprintln!("[e2e] snapshot {full}: match"),
+        Ok(()) => {
+            let _ = std::fs::remove_file(&rendered);
+            eprintln!("[e2e] snapshot {full}: match");
+        }
         Err(SnapshotError::Diff {
             diff, diff_path, ..
         }) => {
@@ -295,6 +301,8 @@ pub fn snapshot(h: &mut Harness<'_, E2eApp>, name: &str, size: WindowSize) {
                 "snapshot {full}: {diff} pixels differ (allowed {allowed}); see {}",
                 diff_path.display()
             );
+            let _ = std::fs::remove_file(&rendered);
+            let _ = std::fs::remove_file(&diff_path);
             eprintln!("[e2e] snapshot {full}: {diff} pixels differ, within {allowed}");
         }
         Err(e) => panic!("snapshot {full}: {e}"),

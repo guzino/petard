@@ -68,3 +68,5 @@ wgpu = { version = "24", default-features = false, features = ["dx12"] }
 # End-to-end UI scenarios (#980): drives the app headless through AccessKit; the wgpu
 # renderer takes snapshots where an adapter exists. Test-only.
 egui_kittest = { version = "0.31", features = ["eframe", "snapshot", "wgpu"] }
+# A dead surface for e2e that keeps its port bound without listening (connections refused).
+socket2 = "0.6"

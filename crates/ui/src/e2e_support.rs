@@ -36,6 +36,15 @@ pub fn register_fake_host(surface: &str) {
     }
 }
 
+/// Forgets `surface`: the fake host behind it is gone, and its port may now belong to
+/// anything. The fake host calls this when it is dropped.
+pub fn unregister_fake_host(surface: &str) {
+    if let Ok(mut hosts) = FAKE_HOSTS.lock() {
+        let s = surface.trim_end_matches('/');
+        hosts.retain(|h| h != s);
+    }
+}
+
 /// Why `surface` may not be an e2e surface, or `Ok` for a registered fake host on a
 /// loopback IP literal away from the real stack's ports.
 fn check_surface(surface: &str, fake_hosts: &[String]) -> Result<(), String> {
