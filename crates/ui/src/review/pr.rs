@@ -44,12 +44,23 @@ pub fn github_repo(source: &str) -> Option<String> {
         .then(|| format!("{owner}/{repo}"))
 }
 
-/// `owner/repo` exactly, as petard-host takes it for a pin or a publish: one slash, ASCII
-/// letters, digits, `-`, `_`, `.`, no URL and no `.git`.
+/// `owner/repo` exactly, as petard-host takes it for a pin or a publish (#968): one slash,
+/// no URL, and names GitHub can hold. The owner is 1 to 39 ASCII letters, digits, `-` or
+/// `_`, starting and ending with a letter or digit; the repository is 1 to 100 ASCII
+/// letters, digits, `-`, `_` or `.`, not `.` or `..`, without a `.git` suffix.
 pub fn parse_owner_repo(text: &str) -> Option<String> {
     let text = text.trim();
     let (owner, repo) = text.split_once('/')?;
-    (!repo.contains('/') && segment_ok(owner) && segment_ok(repo)).then(|| text.to_string())
+    let owner_ok = (1..=39).contains(&owner.len())
+        && owner.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && owner.ends_with(|c: char| c.is_ascii_alphanumeric())
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    let repo_ok = (1..=100).contains(&repo.len())
+        && !repo.to_ascii_lowercase().ends_with(".git")
+        && segment_ok(repo);
+    (owner_ok && repo_ok).then(|| text.to_string())
 }
 
 /// The signed body of a pin: the repository the person typed, and the base branch on the
@@ -403,6 +414,9 @@ mod tests {
             "a/b/c",
             "../x",
             "a/ b",
+            "guzino/petard.git",
+            "-/-",
+            "guzino-/x",
         ] {
             assert_eq!(parse_owner_repo(bad), None, "{bad}");
         }
