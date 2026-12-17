@@ -8,7 +8,7 @@ use crate::shell::{self, SegmentOption, TextInputOptions};
 use crate::shortcuts;
 use crate::theme::Tokens;
 use eframe::egui::{
-    self, Align, Align2, Id, Key, Layout, Modifiers, Response, RichText, Sense, Ui, Vec2,
+    self, Align, Align2, Id, Key, Layout, Modifiers, Rect, Response, RichText, Sense, Ui, Vec2,
 };
 use std::hash::Hash;
 
@@ -173,15 +173,22 @@ pub fn show<R>(
                     let (inner, close) =
                         shell::modal_chrome(ui, t, id, title, width, !busy, |ui| {
                             let content_w = ui.max_rect().width();
-                            egui::ScrollArea::vertical()
+                            let slot = FooterSlot::begin(ctx, id);
+                            let body_max = max_h
+                                - shell::MODAL_HEADER_H
+                                - 44.0
+                                - slot.map_or(0.0, |_| FOOTER_H);
+                            let inner = egui::ScrollArea::vertical()
                                 .id_salt(id.with("body"))
                                 .auto_shrink([false, true])
-                                .max_height((max_h - shell::MODAL_HEADER_H - 44.0).max(80.0))
+                                .max_height(body_max.max(80.0))
                                 .show(ui, |ui| {
                                     ui.set_width(content_w);
                                     add(ui)
                                 })
-                                .inner
+                                .inner;
+                            FooterSlot::end(ui, id, slot, content_w);
+                            inner
                         });
                     dismiss = close;
                     inner
@@ -239,9 +246,103 @@ pub fn field_label(ui: &mut Ui, t: &Tokens, text: &str) {
     ui.label(RichText::new(text).size(11.0).strong().color(t.muted));
 }
 
+/// Height of the footer row: its 12 pt gap plus one control.
+const FOOTER_H: f32 = 12.0 + shell::CONTROL_HEIGHT;
+
+/// The sheet's footer row, pinned below its scrolling body so the primary action never
+/// scrolls out of a short window (#993 m4). A flow draws its footer inside the body as
+/// before; while a sheet body runs, [`footer_buttons`] paints into the slot the sheet
+/// reserved under the scroll area on the previous pass.
+#[derive(Clone, Copy)]
+struct FooterSlot {
+    sheet: Id,
+    rect: Option<Rect>,
+}
+
+impl FooterSlot {
+    fn active_id() -> Id {
+        Id::new("flow_sheet_footer_slot")
+    }
+
+    /// Opens the slot for this pass; `Some` when the sheet had a footer last pass.
+    fn begin(ctx: &egui::Context, sheet: Id) -> Option<Rect> {
+        let rect = ctx.data(|d| d.get_temp::<Rect>(sheet.with("footer_rect")));
+        ctx.data_mut(|d| {
+            d.insert_temp(Self::active_id(), FooterSlot { sheet, rect });
+            d.insert_temp(sheet.with("footer_used"), false);
+        });
+        rect
+    }
+
+    /// Closes the slot and reserves the footer row under the body when one was drawn.
+    fn end(ui: &mut Ui, sheet: Id, prev: Option<Rect>, width: f32) {
+        let ctx = ui.ctx().clone();
+        let used = ctx.data_mut(|d| {
+            d.remove::<FooterSlot>(Self::active_id());
+            d.get_temp::<bool>(sheet.with("footer_used"))
+                .unwrap_or(false)
+        });
+        let rect = used.then(|| {
+            ui.allocate_exact_size(Vec2::new(width, FOOTER_H), Sense::hover())
+                .0
+        });
+        if rect != prev {
+            ctx.data_mut(|d| match rect {
+                Some(r) => d.insert_temp(sheet.with("footer_rect"), r),
+                None => d.remove::<Rect>(sheet.with("footer_rect")),
+            });
+            // The footer moved or appeared: lay the sheet out again before showing it.
+            ctx.request_discard("sheet footer slot");
+        }
+    }
+}
+
 /// Kit primary and secondary buttons, right-aligned; returns `(primary, secondary)`. An empty
-/// `primary` label draws only the secondary button.
+/// `primary` label draws only the secondary button. Inside a sheet the row is pinned below
+/// the scrolling body.
 pub fn footer_buttons(
+    ui: &mut Ui,
+    t: &Tokens,
+    primary: &str,
+    primary_enabled: bool,
+    secondary: &str,
+    secondary_enabled: bool,
+) -> (bool, bool) {
+    let slot = ui
+        .ctx()
+        .data(|d| d.get_temp::<FooterSlot>(FooterSlot::active_id()));
+    if let Some(slot) = slot {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(slot.sheet.with("footer_used"), true));
+        if let Some(rect) = slot.rect {
+            let mut pinned = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            // The slot sits outside the body's scroll clip, on purpose.
+            pinned.set_clip_rect(rect.intersect(ui.ctx().screen_rect()));
+            return footer_row(
+                &mut pinned,
+                t,
+                primary,
+                primary_enabled,
+                secondary,
+                secondary_enabled,
+            );
+        }
+    }
+    footer_row(
+        ui,
+        t,
+        primary,
+        primary_enabled,
+        secondary,
+        secondary_enabled,
+    )
+}
+
+fn footer_row(
     ui: &mut Ui,
     t: &Tokens,
     primary: &str,
@@ -321,6 +422,78 @@ mod tests {
             ));
         }
         rect_shapes(&out.unwrap().shapes)
+    }
+
+    #[test]
+    fn a_tall_sheet_keeps_its_footer_visible_and_clickable() {
+        // #993 m4: the Clone sheet's "Clone and open" scrolled below a 640 pt window.
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 640.0));
+        let mut clicked = false;
+        let frame = |events: Vec<egui::Event>, clicked: &mut bool| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let out = show(ctx, &t, "tall", "Tall", false, |ui| {
+                        ui.add_space(900.0);
+                        footer_buttons(ui, &t, "Create", true, "Cancel", true)
+                    });
+                    *clicked |= out.inner.0;
+                },
+            )
+        };
+        let mut out = None;
+        for _ in 0..4 {
+            out = Some(frame(Vec::new(), &mut clicked));
+        }
+        let out = out.unwrap();
+        fn walk(clip: Rect, shape: &egui::Shape, out: &mut Vec<(Rect, egui::epaint::RectShape)>) {
+            match shape {
+                egui::Shape::Rect(r) => out.push((clip, r.clone())),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(clip, s, out)),
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        for c in &out.shapes {
+            walk(c.clip_rect, &c.shape, &mut rects);
+        }
+        let (clip, primary) = rects
+            .iter()
+            .find(|(_, r)| {
+                r.fill == shell::ACCENT && (r.rect.height() - shell::CONTROL_HEIGHT).abs() < 0.5
+            })
+            .cloned()
+            .expect("primary button painted");
+        assert!(
+            screen.contains_rect(primary.rect) && clip.contains_rect(primary.rect),
+            "primary at {:?} clipped by {clip:?} in {screen:?}",
+            primary.rect
+        );
+        let at = primary.rect.center();
+        for events in [
+            vec![egui::Event::PointerMoved(at)],
+            vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+            vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        ] {
+            frame(events, &mut clicked);
+        }
+        assert!(clicked, "the pinned primary button takes the click");
     }
 
     #[test]

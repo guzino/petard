@@ -572,6 +572,7 @@ pub enum StartPage {
     Agents,
     Memory,
     IrGraph,
+    Facts,
     Console,
 }
 
@@ -781,6 +782,12 @@ pub struct SettingsStore {
     shared: Arc<Mutex<UiSettings>>,
     saved: UiSettings,
     dirty_since: Option<Instant>,
+    /// After a failed save: when the next try may run (backs off while it keeps failing).
+    retry_at: Option<Instant>,
+    /// Failed saves in a row; 0 once a save lands.
+    failures: u32,
+    /// The bottom-bar error for the current failure streak, until the app takes it.
+    unreported_error: Option<String>,
 }
 
 impl SettingsStore {
@@ -794,6 +801,9 @@ impl SettingsStore {
             shared: Arc::new(Mutex::new(loaded.settings.clone())),
             saved: loaded.settings,
             dirty_since: None,
+            retry_at: None,
+            failures: 0,
+            unreported_error: None,
         };
         (store, loaded.notice)
     }
@@ -813,8 +823,17 @@ impl SettingsStore {
     /// Deletes `settings.json` (if present) and restores all Local settings to defaults.
     pub fn reset_all(&mut self) {
         self.dirty_since = None;
+        self.retry_at = None;
+        self.failures = 0;
         if let Some(path) = self.path.as_deref() {
-            let _ = std::fs::remove_file(path);
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    log::warn!("could not remove {}: {e}", path.display());
+                    self.unreported_error =
+                        Some(format!("Could not reset the saved settings file: {e}"));
+                }
+                _ => {}
+            }
         }
         let defaults = UiSettings::default();
         if let Ok(mut g) = self.shared.lock() {
@@ -839,30 +858,73 @@ impl SettingsStore {
         }
     }
 
-    /// Call every frame: writes once the debounce has elapsed.
+    /// Call every frame: writes once the debounce has elapsed, and retries a failed save with
+    /// backoff.
     pub fn tick(&mut self) {
-        if self
+        let due = self
             .dirty_since
             .is_some_and(|t| t.elapsed() >= SAVE_DEBOUNCE)
-        {
+            && self.retry_at.is_none_or(|t| Instant::now() >= t);
+        if due {
             self.flush();
         }
     }
 
+    /// Writes the current settings now; a failure is kept for the bottom bar (see
+    /// [`Self::try_flush`]).
     pub fn flush(&mut self) {
-        self.dirty_since = None;
+        let _ = self.try_flush();
+    }
+
+    /// Writes the current settings now. On failure the change stays pending (`tick` retries
+    /// it with backoff) and the first failure of a streak is kept for
+    /// [`Self::take_save_error`].
+    pub fn try_flush(&mut self) -> Result<(), String> {
         let current = self.get();
         if current == self.saved {
-            return;
+            // Reverted to what is on disk: the failure streak is over, so the next failure
+            // reports again.
+            self.dirty_since = None;
+            self.retry_at = None;
+            self.failures = 0;
+            return Ok(());
         }
         if let Some(path) = self.path.as_deref() {
             if let Err(e) = save_atomic(path, &current) {
-                eprintln!("[petard-ui] failed to save {}: {e}", path.display());
-                return;
+                let err = e.to_string();
+                log::warn!("failed to save {}: {err}", path.display());
+                if self.failures == 0 {
+                    self.unreported_error = Some(format!("Could not save settings: {err}"));
+                }
+                self.failures = self.failures.saturating_add(1);
+                self.dirty_since.get_or_insert_with(Instant::now);
+                self.retry_at = Some(Instant::now() + save_retry_delay(self.failures));
+                return Err(err);
             }
         }
         self.saved = current;
+        self.dirty_since = None;
+        self.retry_at = None;
+        self.failures = 0;
+        Ok(())
     }
+
+    /// Time until the next retry of a failed save, so an idle window still wakes for it.
+    pub fn retry_in(&self) -> Option<Duration> {
+        self.dirty_since?;
+        self.retry_at
+            .map(|t| t.saturating_duration_since(Instant::now()))
+    }
+
+    /// The error to show in the bottom bar, once per failure streak.
+    pub fn take_save_error(&mut self) -> Option<String> {
+        self.unreported_error.take()
+    }
+}
+
+/// Wait before retry `n` (1-based) of a failed save: 1 s, doubling, at most 30 s.
+fn save_retry_delay(n: u32) -> Duration {
+    Duration::from_secs((1u64 << n.saturating_sub(1).min(5)).min(30))
 }
 
 impl Drop for SettingsStore {
@@ -1441,5 +1503,83 @@ mod tests {
             c.endpoints().host("/status").as_deref(),
             Some("http://127.0.0.1:7420/status")
         );
+    }
+    #[test]
+    fn a_failed_save_stays_dirty_and_retries() {
+        // A directory where settings.json should be: the final rename fails (#984).
+        let path = scratch("save-fails");
+        std::fs::create_dir_all(&path).unwrap();
+        let (mut store, _) = SettingsStore::open(Some(path.clone()));
+        store.update(|s| s.layout.start_page = StartPage::Console);
+        let err = store
+            .try_flush()
+            .expect_err("the rename onto a folder fails");
+        assert!(
+            store.dirty_since.is_some(),
+            "a failed save keeps the change pending"
+        );
+        assert_ne!(store.saved, store.get());
+        // One bottom-bar error per failure streak.
+        let report = store.take_save_error().expect("the failure is reported");
+        assert!(report.starts_with("Could not save settings: "), "{report}");
+        assert!(report.contains(&err), "{report}");
+        assert!(store.try_flush().is_err());
+        assert_eq!(
+            store.take_save_error(),
+            None,
+            "the same streak reports once"
+        );
+        // Retries back off: the next try waits even though the debounce has passed.
+        store.dirty_since = Instant::now().checked_sub(SAVE_DEBOUNCE * 2);
+        assert!(store.retry_at.is_some_and(|t| t > Instant::now()));
+        // The path is fixed; the next due retry saves it.
+        std::fs::remove_dir_all(&path).unwrap();
+        store.retry_at = Some(Instant::now());
+        store.tick();
+        assert!(store.dirty_since.is_none(), "saved once the path works");
+        assert_eq!(store.saved, store.get());
+        assert_eq!(load(&path).settings.layout.start_page, StartPage::Console);
+        // A new streak reports again.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        store.update(|s| s.layout.start_page = StartPage::Memory);
+        assert!(store.try_flush().is_err());
+        assert!(store.take_save_error().is_some());
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    /// #984 review: fail, revert to what is saved, then fail again: the second failure
+    /// still shows the pill.
+    #[test]
+    fn a_failure_after_a_revert_is_reported_again() {
+        let path = scratch("save-fails-revert");
+        std::fs::create_dir_all(&path).unwrap();
+        let (mut store, _) = SettingsStore::open(Some(path.clone()));
+        let before = store.get().layout.start_page;
+        store.update(|s| s.layout.start_page = StartPage::Console);
+        assert!(store.try_flush().is_err());
+        assert!(store.take_save_error().is_some());
+        store.update(|s| s.layout.start_page = before);
+        assert!(
+            store.try_flush().is_ok(),
+            "nothing to save after the revert"
+        );
+        store.update(|s| s.layout.start_page = StartPage::Memory);
+        assert!(store.try_flush().is_err());
+        assert!(
+            store.take_save_error().is_some(),
+            "the failure after a revert is a new streak"
+        );
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn facts_is_a_start_page() {
+        let mut s = UiSettings::default();
+        s.layout.start_page = StartPage::Facts;
+        let json = to_json(&s);
+        assert!(json.contains("\"start_page\": \"facts\""), "{json}");
+        let back: UiSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.layout.start_page, StartPage::Facts);
     }
 }
