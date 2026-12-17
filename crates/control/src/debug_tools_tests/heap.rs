@@ -1114,6 +1114,18 @@ async fn at_939(state: &Arc<Mutex<AppState>>, mode: &str) -> (i64, i64) {
     (pid, tid)
 }
 
+/// `reset` kills the worker and collects the leader. `stop` would leave the worker
+/// stopped and the leader a zombie child of the test process, which the surface tests'
+/// zombie check counts (#939).
+async fn reset_939(state: &Arc<Mutex<AppState>>, pid: i64) {
+    let reset = tool(state, "reset", json!({})).await;
+    assert_eq!(reset["killed"], json!([pid]), "{reset}");
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "the leader is reaped, not left a zombie"
+    );
+}
+
 /// The start of `[heap]` from the fixture's `heap0`, aligned as glibc's first chunk.
 async fn heap_start_939(state: &Arc<Mutex<AppState>>, tid: i64) -> u64 {
     (ptr_at(state, tid, "heap0", 0).await + 15) & !15
@@ -1127,7 +1139,7 @@ async fn heap_start_939(state: &Arc<Mutex<AppState>>, tid: i64) -> u64 {
 async fn heap_tools_read_after_the_leader_ends() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let (state, _root) = pthread_state("debug-heap-939", "heap939", HEAP_939_FIXTURE).await;
-    let (_pid, tid) = at_939(&state, "exit").await;
+    let (pid, tid) = at_939(&state, "exit").await;
     let truth = ptr_at(&state, tid, "arena_truth", 0).await;
     let start = heap_start_939(&state, tid).await;
     for s in ["before", "a", "b", "c", "d", "w"] {
@@ -1158,7 +1170,7 @@ async fn heap_tools_read_after_the_leader_ends() {
     )
     .unwrap();
     assert!(start < tc && tc < w, "the worker's own struct: {bins}");
-    tool(&state, "stop", json!({})).await;
+    reset_939(&state, pid).await;
 }
 
 // #939 / #925: after the leader ends no live thread names its tcache struct at [heap]'s
@@ -1169,7 +1181,7 @@ async fn heap_tools_read_after_the_leader_ends() {
 async fn a_forged_system_mem_is_refused_after_the_leader_ends() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let (state, _root) = pthread_state("debug-heap-939-forge", "heap939", HEAP_939_FIXTURE).await;
-    let (_pid, tid) = at_939(&state, "forge").await;
+    let (pid, tid) = at_939(&state, "forge").await;
     let start = heap_start_939(&state, tid).await;
     for s in ["before", "a", "b", "c", "d", "w"] {
         let p = ptr_at(&state, tid, s, 0).await;
@@ -1182,5 +1194,5 @@ async fn a_forged_system_mem_is_refused_after_the_leader_ends() {
     let first = chunk(&state, start + 0x20).await;
     assert_eq!(first["chunk"], hex(start), "{first}");
     assert_eq!(first["state"], "in_use", "{first}");
-    tool(&state, "stop", json!({})).await;
+    reset_939(&state, pid).await;
 }
