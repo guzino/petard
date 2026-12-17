@@ -44,6 +44,8 @@ enum Style {
 const CONTEXT: usize = 3;
 /// Above this many edits the hunk is the whole file: still exact, only less readable.
 const MAX_EDIT_COST: usize = 1000;
+/// Line comparisons one file's search may take before it falls back to the whole file.
+const MAX_DIFF_WORK: usize = 50_000_000;
 
 /// The `.patch`: one mbox message for `git am` onto the base commit.
 pub fn format_patch(changes: &[Change], mail: &Mail<'_>, sha256_repo: bool) -> Vec<u8> {
@@ -261,7 +263,8 @@ fn myers(a: &[&[u8]], b: &[&[u8]]) -> Option<Vec<Op>> {
     if max == 0 {
         return Some(Vec::new());
     }
-    let limit = max.min(MAX_EDIT_COST);
+    // Each step walks up to `n + m` lines: keep the whole search within a fixed budget.
+    let limit = max.min(MAX_EDIT_COST).min((MAX_DIFF_WORK / max).max(1));
     let off = limit as isize + 1;
     let mut v = vec![0isize; 2 * limit + 3];
     let mut trace: Vec<Vec<isize>> = Vec::new();
@@ -615,6 +618,23 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "@@ -1,3 +1,3 @@\n a\n-b\n-c\n+B\n+c\n\\ No newline at end of file\n"
         );
+        // Past the edit budget the hunk is the whole file, still exact.
+        let old: Vec<u8> = (0..1500)
+            .flat_map(|i| format!("o{i}\n").into_bytes())
+            .collect();
+        let new: Vec<u8> = (0..1500)
+            .flat_map(|i| format!("n{i}\n").into_bytes())
+            .collect();
+        let mut out = Vec::new();
+        text_hunks(&mut out, &old, &new);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.starts_with("@@ -1,1500 +1,1500 @@\n-o0\n"),
+            "{}",
+            &text[..40]
+        );
+        assert_eq!(text.lines().filter(|l| l.starts_with('-')).count(), 1500);
+        assert_eq!(text.lines().filter(|l| l.starts_with('+')).count(), 1500);
         assert_eq!(quote("a/b c"), "a/b c");
         assert_eq!(quote_tabbed("a/b c"), "a/b c\t");
         assert_eq!(quote("a/\u{e9}\t\"x"), "\"a/\\303\\251\\t\\\"x\"");
