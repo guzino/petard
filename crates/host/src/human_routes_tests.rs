@@ -282,6 +282,67 @@ async fn no_public_key_refuses_even_a_valid_signature() {
     }
 }
 
+/// #986: a discard's feedback names the revision it froze and the one the person signed
+/// (`from_rev`); anything else is refused. Accepted, it reaches the agent as a system line
+/// and the new revision stays proposed.
+#[tokio::test]
+async fn discard_feedback_must_be_the_discard_the_person_signed() {
+    let state = state().await;
+    let human = test_keys::human();
+    let target = "/api/review/hunks/discard";
+    let signed = r#"{"project_id":"p1","revision":4,"hunk_ids":["a1b2c3d4e5f6"]}"#;
+    let body = |decision: &str, revision: u32, from_rev: u32| {
+        serde_json::json!({
+            "decision": decision, "revision": revision, "from_rev": from_rev,
+            "hunk_ids": ["a1b2c3d4e5f6"],
+            "hunks": [{ "id": "a1b2c3d4e5f6", "path": "src/a.c", "start": 3, "end": 4, "lines": ["-x", "+y"] }],
+            "human_request": { "method": "POST", "target": target, "body": signed },
+        })
+        .to_string()
+    };
+    for (what, b) in [
+        ("revision not the next one", body("discard", 6, 4)),
+        ("from_rev not the signed one", body("discard", 5, 3)),
+        ("decision flipped to approve", body("approve", 5, 4)),
+    ] {
+        let h = sign(&human, "POST", target, signed, human_sig::now_secs());
+        let r = send_raw(
+            &state,
+            raw_request("POST", "/review/feedback", &b, &with(&h)),
+        )
+        .await;
+        refused(what, "/review/feedback", &r, "human_signature_invalid");
+    }
+    {
+        let mut st = state.lock().await;
+        st.run.proposed = true;
+        st.run.state = crate::run_control::RunState::AwaitingReview;
+    }
+    let h = sign(&human, "POST", target, signed, human_sig::now_secs());
+    let (code, reply) = send_raw(
+        &state,
+        raw_request(
+            "POST",
+            "/review/feedback",
+            &body("discard", 5, 4),
+            &with(&h),
+        ),
+    )
+    .await;
+    assert_eq!(code, 200, "{reply}");
+    assert_eq!(reply["decision"], "discard");
+    assert_eq!(
+        reply["action"], "record",
+        "a discard starts no revision turn"
+    );
+    let st = state.lock().await;
+    let msg = st.chat.last().expect("a chat line");
+    assert_eq!(msg.role, "system");
+    assert!(msg.text.contains("- src/a.c:3-4"), "{}", msg.text);
+    assert!(st.run.proposed, "rev 5 still waits for the person");
+    assert_eq!(st.run.state, crate::run_control::RunState::AwaitingReview);
+}
+
 /// The review feedback control forwards after a signed approve or reject: the desktop
 /// app's request and its signature headers ride along.
 fn feedback(

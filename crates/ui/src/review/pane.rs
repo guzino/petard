@@ -1249,6 +1249,7 @@ fn status_label(status: ProjectionStatus) -> &'static str {
         ProjectionStatus::Proposed => "PROPOSED",
         ProjectionStatus::Approved => "APPROVED",
         ProjectionStatus::NeedsRevision => "NEEDS REV",
+        ProjectionStatus::Superseded => "SUPERSEDED",
     }
 }
 
@@ -1259,6 +1260,7 @@ fn status_color(t: &Tokens, status: ProjectionStatus) -> Color32 {
         ProjectionStatus::Proposed => t.purple,
         ProjectionStatus::Approved => t.ok,
         ProjectionStatus::NeedsRevision => t.danger,
+        ProjectionStatus::Superseded => t.muted,
     }
 }
 

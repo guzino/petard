@@ -365,12 +365,18 @@ impl Verifier {
             ("POST", "/api/review/approve") => ("approve", false),
             ("POST", "/api/review/force-approve") => ("approve", true),
             ("POST", "/api/review/reject") => ("reject", false),
-            _ => return Err(invalid("the signed request is not an approve or reject")),
+            ("POST", "/api/review/hunks/discard") => ("discard", false),
+            _ => {
+                return Err(invalid(
+                    "the signed request is not an approve, reject or discard",
+                ))
+            }
         };
         self.verify(method, &[target.to_string()], body.as_bytes(), header, now)?;
         let claimed = match feedback["decision"].as_str().map(str::trim) {
             Some("approve" | "approved") => "approve",
             Some("reject" | "rejected" | "needs_revision") => "reject",
+            Some("discard") => "discard",
             _ => "",
         };
         if claimed != decision {
@@ -384,6 +390,18 @@ impl Verifier {
         else {
             return Err(invalid("the signed request names no revision"));
         };
+        // A discard (#986) freezes the next revision from the one the person signed, so
+        // the feedback names that next one and the signed one as `from_rev`.
+        if decision == "discard" {
+            if feedback["from_rev"].as_u64() != Some(signed_rev)
+                || feedback["revision"].as_u64() != Some(signed_rev + 1)
+            {
+                return Err(invalid(
+                    "the feedback's revisions are not the discard the person signed",
+                ));
+            }
+            return Ok(());
+        }
         let expected = if forced && signed_rev == 0 {
             if feedback["forced"] != serde_json::Value::Bool(true) {
                 return Err(invalid(

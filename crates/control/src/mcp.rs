@@ -3256,6 +3256,8 @@ mod tests {
             "retire",
             "restore_workspace",
             "touch",
+            // #986: discarding hunks writes the project tree for the person.
+            "discard",
         ] {
             assert!(
                 !names.iter().any(|n| n.contains(forbidden)),
