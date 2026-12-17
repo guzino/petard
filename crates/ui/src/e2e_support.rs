@@ -213,6 +213,14 @@ impl E2eApp {
     pub fn review_h_scroll(&self) -> f32 {
         self.app.review_view.cache.split_h_scroll
     }
+
+    /// The IR canvas: its rect, each card's on-screen rect by id (cards off the canvas
+    /// included), and the focus card's id. `None` until the canvas has drawn a graph.
+    #[allow(clippy::type_complexity)]
+    pub fn ir_canvas(&self) -> Option<(egui::Rect, Vec<(String, egui::Rect)>, Option<String>)> {
+        let ws = self.app.workspace.as_ref()?;
+        crate::ir_graph::canvas_snapshot(&ws.ir_view)
+    }
 }
 
 impl Drop for E2eApp {

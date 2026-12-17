@@ -1123,8 +1123,9 @@ fn draw_header_island(
             draw_dropdowns(ui, state);
         });
         // One row that scrolls sideways: wrapping left "Tools" alone on a second row and
-        // cost body height at 1024 (#993 m1).
-        egui::ScrollArea::horizontal()
+        // cost body height at 1024 (#993 m1). An edge with more chips past it fades out, so
+        // a half-shown chip reads as "scroll for more" (#993).
+        let chips = egui::ScrollArea::horizontal()
             .id_salt("facts_kind_chips")
             .auto_shrink([false, true])
             .show(ui, |ui| {
@@ -1133,6 +1134,7 @@ fn draw_header_island(
                     draw_kind_chips(ui, state);
                 });
             });
+        crate::widgets::paint_scroll_edge_fades(ui, &chips, t.bg_island);
     }
 
     if state.kind_filter == FactsKindFilter::Group(FactsGroup::Tools) {
@@ -1843,6 +1845,80 @@ mod tests {
                 "w={w}: chips wrapped: {tops:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_kind_chip_cut_by_the_panel_edge_fades_out_to_say_the_row_scrolls() {
+        // #993 batch 2: at 1024 "Tools" was cut at the panel edge with no sign the row scrolls.
+        let t = Tokens::default();
+        let fades = |w: f32| {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut state = FactsViewState::fixture();
+            let mut out = None;
+            for _ in 0..3 {
+                out = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, 640.0))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| {
+                                draw_facts_panel_live(ui, &t, &mut state, None);
+                            });
+                    },
+                ));
+            }
+            let out = out.unwrap();
+            let tools = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some("Tools"))
+                .and_then(|(_, n)| n.bounds())
+                .map(|b| {
+                    Rect::from_min_max(
+                        Pos2::new(b.x0 as f32, b.y0 as f32),
+                        Pos2::new(b.x1 as f32, b.y1 as f32),
+                    )
+                })
+                .expect("Tools chip");
+            let meshes: Vec<Rect> = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    Shape::Mesh(m)
+                        if m.vertices.len() == 4
+                            && m.vertices.iter().any(|v| v.color == t.bg_island)
+                            && m.vertices.iter().any(|v| v.color == Color32::TRANSPARENT) =>
+                    {
+                        Some(Rect::from_points(
+                            &m.vertices.iter().map(|v| v.pos).collect::<Vec<_>>(),
+                        ))
+                    }
+                    _ => None,
+                })
+                .collect();
+            (tools, meshes)
+        };
+        let (tools, meshes) = fades(450.0);
+        assert!(
+            meshes
+                .iter()
+                .any(|m| m.intersects(tools) && m.right() >= tools.left()),
+            "no fade over the cut Tools chip {tools:?}: {meshes:?}"
+        );
+        // Wide enough for every chip: nothing fades.
+        let (_, meshes) = fades(740.0);
+        assert!(
+            meshes.is_empty(),
+            "a fade with nothing to scroll: {meshes:?}"
+        );
     }
 
     #[test]
