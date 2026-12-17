@@ -2542,6 +2542,12 @@ impl PetardApp {
                 .and_then(|project| project.source.as_deref())
                 .is_some_and(review::pr::is_github_source);
             if !self.review_view.commit_open && !self.review_view.pr_open {
+                // The sheet shows (and the signed request names) the repository as it was
+                // when the sheet opened; a later poll does not change it underneath (#947).
+                self.review_view.github_repo = project
+                    .and_then(|project| project.source.as_deref())
+                    .and_then(review::pr::github_repo)
+                    .unwrap_or_default();
                 self.review_view.default_base_branch = project
                     .and_then(|project| project.git_branch.clone())
                     .filter(|branch| !branch.trim().is_empty())

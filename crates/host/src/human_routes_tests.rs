@@ -61,7 +61,12 @@ async fn state() -> Arc<Mutex<HostState>> {
     state
 }
 
-fn raw_request(method: &str, target: &str, body: &str, headers: &[(&str, &str)]) -> String {
+pub(crate) fn raw_request(
+    method: &str,
+    target: &str,
+    body: &str,
+    headers: &[(&str, &str)],
+) -> String {
     let extra: String = headers
         .iter()
         .map(|(k, v)| format!("{k}: {v}\r\n"))
