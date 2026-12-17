@@ -22,7 +22,7 @@ use crate::github_auth::{
 use crate::human_sig;
 use crate::mount;
 use crate::review_client::{self, SurfaceError};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use reqwest::header::{ACCEPT, AUTHORIZATION};
 use reqwest::redirect::Policy;
 use reqwest::Url;
@@ -1675,12 +1675,10 @@ fn remember_pr(dir: &Path, revision: u32, published: &Value) -> Result<()> {
     if value_has_secret_key(&current) {
         return Err(anyhow!("pull request metadata must not contain a token"));
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let text = serde_json::to_string_pretty(&current)?;
-    std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))?;
-    Ok(())
+    // Through a fresh temporary file and a rename (#973): a FIFO or symlink the agent
+    // plants as `github_prs.json` is replaced, never opened, so the reply to a publish
+    // GitHub has already taken cannot hang on it.
+    crate::project_store::write_json_atomic(&path, &current)
 }
 
 fn value_has_secret_key(value: &Value) -> bool {
@@ -3792,6 +3790,170 @@ mod tests {
             );
             assert!(seen.lock().unwrap().is_empty());
             let _ = std::fs::remove_dir_all(&ws);
+        }
+
+        /// #973: FIFOs the agent plants where petard-host writes. Every write goes through a
+        /// fresh temporary file and a rename, so none of them is opened: each route answers,
+        /// and `/status` (which takes the host-state lock) answers meanwhile.
+        #[cfg(unix)]
+        mod planted_fifos {
+            use super::*;
+            use nix::sys::stat::Mode;
+            use std::future::Future;
+            use std::path::Path;
+            use std::sync::mpsc;
+            use std::time::Duration;
+
+            #[derive(Clone, Copy, Debug)]
+            enum Plant {
+                Fifo,
+                SymlinkToFifo,
+            }
+
+            fn plant(path: &Path, how: Plant) {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let _ = std::fs::remove_file(path);
+                match how {
+                    Plant::Fifo => nix::unistd::mkfifo(path, Mode::S_IRWXU).unwrap(),
+                    Plant::SymlinkToFifo => {
+                        let target = path.with_extension("fifo-target");
+                        let _ = std::fs::remove_file(&target);
+                        nix::unistd::mkfifo(&target, Mode::S_IRWXU).unwrap();
+                        std::os::unix::fs::symlink(&target, path).unwrap();
+                    }
+                }
+            }
+
+            /// Runs `scenario` on its own thread and runtime, and expects the steps it
+            /// reports in order, each within 10 s. A write blocked on a FIFO hangs only that
+            /// thread; the step it never reached names the failure.
+            fn expect_steps<F, Fut>(label: &str, steps: &[&str], scenario: F)
+            where
+                F: FnOnce(mpsc::Sender<String>) -> Fut + Send + 'static,
+                Fut: Future<Output = ()>,
+            {
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let rt = tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    rt.block_on(scenario(tx));
+                    // A handler still blocked on a FIFO would hold the runtime's drop.
+                    rt.shutdown_background();
+                });
+                for want in steps {
+                    match rx.recv_timeout(Duration::from_secs(10)) {
+                        Ok(got) => assert_eq!(&got, want, "{label}"),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            panic!("{label}: `{want}` did not answer within 10 s")
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            panic!("{label}: the scenario failed before `{want}`")
+                        }
+                    }
+                }
+            }
+
+            async fn status(state: &Arc<Mutex<HostState>>) -> u16 {
+                send_raw(state, raw_request("GET", "/status", "", &[]))
+                    .await
+                    .0
+            }
+
+            /// `POST /project/close` writes `chat.json`, `meta.json` and `projects.json`
+            /// under the host-state lock.
+            #[test]
+            fn closing_a_project_with_fifos_at_its_temporary_files_answers() {
+                for how in [Plant::Fifo, Plant::SymlinkToFifo] {
+                    let label = format!("{how:?}");
+                    expect_steps(&label, &["status 200", "close 200"], move |tx| async move {
+                        let (state, ws, _) = host().await;
+                        let dir = ws.join("projects").join("p1");
+                        plant_meta(&ws, "https://github.com/guzino/petard");
+                        let _ = project_store::sync_registry(&ws, None, None);
+                        state.lock().await.project = Some(crate::tests::project("p1", &dir));
+                        for path in [
+                            dir.join(".petard").join("chat.json.tmp"),
+                            dir.join(".petard").join("meta.json.tmp"),
+                            ws.join(".petard").join("projects.json.tmp"),
+                        ] {
+                            plant(&path, how);
+                        }
+                        let s = Arc::clone(&state);
+                        let close = tokio::spawn(async move {
+                            send_raw(&s, raw_request("POST", "/project/close", "{}", &[])).await
+                        });
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        let _ = tx.send(format!("status {}", status(&state).await));
+                        let (code, value) = close.await.unwrap();
+                        let _ = tx.send(format!("close {code}"));
+                        assert_eq!(value["closed_project_id"], "p1", "{value}");
+                        assert!(dir.join(".petard").join("chat.json").is_file());
+                        let _ = std::fs::remove_dir_all(&ws);
+                    });
+                }
+            }
+
+            /// `GET /projects` and a signed delete rewrite `projects.json`.
+            #[test]
+            fn listing_and_deleting_with_a_fifo_at_the_registry_temporary_file_answer() {
+                for how in [Plant::Fifo, Plant::SymlinkToFifo] {
+                    let label = format!("{how:?}");
+                    let steps = ["projects 200", "status 200", "delete 200"];
+                    expect_steps(&label, &steps, move |tx| async move {
+                        let (state, ws, _) = host().await;
+                        plant_meta(&ws, "https://github.com/guzino/petard");
+                        plant(&ws.join(".petard").join("projects.json.tmp"), how);
+                        let (code, _) =
+                            send_raw(&state, raw_request("GET", "/projects", "", &[])).await;
+                        let _ = tx.send(format!("projects {code}"));
+                        let _ = tx.send(format!("status {}", status(&state).await));
+                        let (code, _) = send_signed(&state, "DELETE", "/projects/p1", "").await;
+                        let _ = tx.send(format!("delete {code}"));
+                        let _ = std::fs::remove_dir_all(&ws);
+                    });
+                }
+            }
+
+            /// A signed publish records the PR in `github_prs.json` after GitHub took it; a
+            /// FIFO there, or a symlink to one, is replaced, not opened.
+            #[test]
+            fn a_publish_with_a_fifo_at_github_prs_json_answers() {
+                for how in [Plant::Fifo, Plant::SymlinkToFifo] {
+                    let label = format!("{how:?}");
+                    expect_steps(
+                        &label,
+                        &["status 200", "publish 200"],
+                        move |tx| async move {
+                            let (state, ws, _) = host().await;
+                            plant_meta(&ws, "https://github.com/guzino/petard");
+                            assert_eq!(pin(&state, "guzino/petard").await.0, 200);
+                            let record = ws
+                                .join("projects")
+                                .join("p1")
+                                .join(".petard")
+                                .join("github_prs.json");
+                            plant(&record, how);
+                            let s = Arc::clone(&state);
+                            let publish = tokio::spawn(async move {
+                                send_signed(&s, "POST", PR, &pr_body("guzino/petard")).await
+                            });
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            let _ = tx.send(format!("status {}", status(&state).await));
+                            let (code, value) = publish.await.unwrap();
+                            let _ = tx.send(format!("publish {code}"));
+                            assert_eq!(value["pr_number"], 161, "{value}");
+                            let kind = std::fs::symlink_metadata(&record).unwrap().file_type();
+                            assert!(kind.is_file(), "{kind:?}");
+                            let text = std::fs::read_to_string(&record).unwrap();
+                            assert!(text.contains("161"), "{text}");
+                            let _ = std::fs::remove_dir_all(&ws);
+                        },
+                    );
+                }
+            }
         }
 
         /// #970: a pin racing the person's delete never outlives the project. The pin is held
