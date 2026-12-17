@@ -791,6 +791,10 @@ pub fn layout_graph(graph: &IrGraphDto, opts: &LayoutOptions<'_>) -> LaidGraph {
 }
 
 /// Opening view transform: fit when `fit >= 0.85` (clamped `0.85..=1.0`), else `0.85` centered on focus card.
+/// World gap left above or beside the first whole card when the initial view snaps past a
+/// card its edge would cut.
+const SNAP_GAP: f32 = 12.0;
+
 pub fn initial_view(graph: &LaidGraph, canvas: Rect) -> ViewTransform {
     let Some(bounds) = graph_bounds(graph) else {
         return ViewTransform::default();
@@ -823,20 +827,54 @@ pub fn initial_view(graph: &LaidGraph, canvas: Rect) -> ViewTransform {
             // A focus card larger than the view keeps its near edge visible.
             need.min(f_lo - pad).max(start).min(max_start)
         };
-        let left = axis(
+        // A card cut by the view's top or left edge moves out of view instead, as far as
+        // the focus card's near edge allows.
+        let snap = |start: f32, spans: &[(f32, f32)], limit: f32| {
+            let mut s = start;
+            for _ in 0..spans.len() {
+                let Some(hi) = spans
+                    .iter()
+                    .filter(|(lo, hi)| *lo < s - 0.5 && s < *hi)
+                    .map(|(_, hi)| *hi)
+                    .reduce(f32::max)
+                else {
+                    break;
+                };
+                if hi + SNAP_GAP > limit {
+                    break;
+                }
+                s = hi + SNAP_GAP;
+            }
+            s
+        };
+        let mut left = axis(
             bounds.left(),
             bounds.right(),
             focus.left(),
             focus.right(),
             view.x,
         );
-        let top = axis(
+        let mut top = axis(
             bounds.top(),
             bounds.bottom(),
             focus.top(),
             focus.bottom(),
             view.y,
         );
+        let y_spans: Vec<(f32, f32)> = graph
+            .cards
+            .iter()
+            .filter(|c| c.rect.right() > left && c.rect.left() < left + view.x)
+            .map(|c| (c.rect.top(), c.rect.bottom()))
+            .collect();
+        top = snap(top, &y_spans, focus.top() - pad);
+        let x_spans: Vec<(f32, f32)> = graph
+            .cards
+            .iter()
+            .filter(|c| c.rect.bottom() > top && c.rect.top() < top + view.y)
+            .map(|c| (c.rect.left(), c.rect.right()))
+            .collect();
+        left = snap(left, &x_spans, focus.left() - pad);
         ViewTransform {
             zoom,
             pan: Vec2::new(canvas.left() - left * zoom, canvas.top() - top * zoom),
@@ -1563,64 +1601,71 @@ mod tests {
 
     #[test]
     fn initial_view_of_a_large_graph_opens_at_its_top_left_with_the_focus_card_whole() {
-        // #993 M3: centring the focus card opened mid-graph with the top cards cut in half.
-        let graph = live_v34();
-        let expanded = HashSet::new();
-        let laid = layout_graph(
-            &graph,
-            &LayoutOptions {
-                expanded_groups: &expanded,
-                show_past_processes: true,
-                show_derived_edges: true,
-            },
-        );
-        let bounds = graph_bounds(&laid).expect("cards");
-        for size in [
-            Vec2::new(640.0, 420.0),
-            Vec2::new(400.0, 260.0),
-            Vec2::new(900.0, 300.0),
-        ] {
-            let canvas = Rect::from_min_size(Pos2::new(10.0, 20.0), size);
-            let xf = initial_view(&laid, canvas);
-            let to_screen = |r: Rect| {
-                Rect::from_min_max(
-                    (r.min.to_vec2() * xf.zoom + xf.pan).to_pos2(),
-                    (r.max.to_vec2() * xf.zoom + xf.pan).to_pos2(),
-                )
+        // #993 M3: centring the focus card opened mid-graph, with the cards above and to
+        // the left of it cut in half by the canvas edges.
+        let card = |id: &str, x: f32, y: f32| LaidCard {
+            id: id.into(),
+            kind: CardKind::Node,
+            class: "logic".into(),
+            display: Default::default(),
+            rect: Rect::from_min_size(Pos2::new(x, y), Vec2::new(200.0, 90.0)),
+            expand_rect: None,
+            dimmed: false,
+            raw_node_id: None,
+            props: BTreeMap::new(),
+        };
+        let mut cards = Vec::new();
+        for row in 0..6 {
+            for col in 0..5 {
+                cards.push(card(
+                    &format!("c{row}{col}"),
+                    col as f32 * 260.0,
+                    row as f32 * 140.0,
+                ));
+            }
+        }
+        for focus in ["c00", "c22", "c31", "c54", "c43"] {
+            let graph = LaidGraph {
+                focus_card_id: Some(focus.into()),
+                cards: cards.clone(),
+                ..Default::default()
             };
-            let g = to_screen(bounds);
-            if (xf.zoom - 0.85).abs() < 1e-4 {
+            for size in [
+                Vec2::new(640.0, 300.0),
+                Vec2::new(520.0, 420.0),
+                Vec2::new(900.0, 260.0),
+            ] {
+                let canvas = Rect::from_min_size(Pos2::new(10.0, 20.0), size);
+                let xf = initial_view(&graph, canvas);
                 assert!(
-                    g.top() >= canvas.top() - 0.5 || g.bottom() >= canvas.bottom(),
-                    "{size:?}: empty band above the graph"
+                    (xf.zoom - 0.85).abs() < 1e-4,
+                    "{size:?}: graph should not fit"
                 );
-            }
-            if let Some(focus) = laid
-                .focus_card_id
-                .as_deref()
-                .and_then(|id| laid.cards.iter().find(|c| c.id == id))
-            {
-                let f = to_screen(focus.rect);
-                if f.width() <= canvas.width() && f.height() <= canvas.height() {
+                let to_screen = |r: Rect| {
+                    Rect::from_min_max(
+                        (r.min.to_vec2() * xf.zoom + xf.pan).to_pos2(),
+                        (r.max.to_vec2() * xf.zoom + xf.pan).to_pos2(),
+                    )
+                };
+                let f = to_screen(graph.cards.iter().find(|c| c.id == focus).unwrap().rect);
+                assert!(
+                    canvas.expand(0.5).contains_rect(f),
+                    "{focus} {size:?}: focus card {f:?} cut by canvas {canvas:?}"
+                );
+                for c in &graph.cards {
+                    let r = to_screen(c.rect);
+                    let in_x = r.right() > canvas.left() && r.left() < canvas.right();
+                    let in_y = r.bottom() > canvas.top() && r.top() < canvas.bottom();
                     assert!(
-                        canvas.expand(0.5).contains_rect(f),
-                        "{size:?}: focus card {f:?} cut by canvas {canvas:?}"
+                        !(in_x && r.top() < canvas.top() - 0.5 && r.bottom() > canvas.top() + 0.5),
+                        "{focus} {size:?}: {} cut at the top edge: {r:?}",
+                        c.id
                     );
-                }
-            }
-            // No card straddles the top or left canvas edge unless the focus card forced a
-            // scroll past it.
-            let first_row_top = laid
-                .cards
-                .iter()
-                .map(|c| c.rect.top())
-                .fold(f32::MAX, f32::min);
-            for c in laid.cards.iter().filter(|c| c.rect.top() == first_row_top) {
-                let r = to_screen(c.rect);
-                if r.right() > canvas.left() && r.left() < canvas.right() {
                     assert!(
-                        r.top() >= canvas.top() - 0.5 || r.bottom() <= canvas.top() + 0.5,
-                        "{size:?}: top-row card {} cut at the top edge: {r:?}",
+                        !(in_y
+                            && r.left() < canvas.left() - 0.5
+                            && r.right() > canvas.left() + 0.5),
+                        "{focus} {size:?}: {} cut at the left edge: {r:?}",
                         c.id
                     );
                 }
