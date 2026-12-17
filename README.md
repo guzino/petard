@@ -19,7 +19,7 @@ Petard is designed specifically for engineers working on systems/low-level softw
 ## Architecture
 
 ```text
- Petard desktop app (crates/ui, petard-ui)            Docker sandbox (petard-control:phase4)
+ Petard desktop app (crates/ui, petard-ui)            Docker sandbox (ghcr.io/guzino/petard-control)
  +-------------------------------------+        +-------------------------------------------+
  | Agents & Chat | Memory Inspector    |  HTTP  | petard-control                            |
  | Semantic IR Graph | Console         | <----> |   :7410 surface API (HTTP + WS)           |
@@ -59,6 +59,8 @@ In short:
 docker compose up --build          # control + host in the sandbox
 cargo run -p petard-ui --release   # desktop app (on the host machine)
 ```
+
+The sandbox image is also published as `ghcr.io/guzino/petard-control` (linux/amd64) once a release exists; until then `docker compose pull` fails with `denied`, so build it as above.
 
 Windows toolchain notes for the app: [docs/rust-ui-migration.md](docs/rust-ui-migration.md).
 

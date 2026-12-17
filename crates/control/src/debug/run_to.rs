@@ -33,7 +33,7 @@ impl DebugSession {
                 || i.text.starts_with("rep") && is_string_op(&i.text)
         });
         let Some(insn) = over else {
-            let mut out = self.step()?;
+            let mut out = self.step_with(timeout)?;
             out["operation"] = serde_json::json!({
                 "kind": "step_over",
                 "over": false,
@@ -184,7 +184,7 @@ impl DebugSession {
         let mut carried: Option<Value> = None;
         if read_user_regs(tid).map_err(|e| self.escalate_gone(e))?.rip == addr {
             self.active_slot_mut()?.tasks.current = tid.as_raw();
-            let first = self.step();
+            let first = self.step_with(timeout);
             // The previous current thread comes back only after a plain step: a step that
             // stopped on anything else (a breakpoint, watchpoint, signal, a thread's exit)
             // is reported on the thread that stopped, which the stop made current, and

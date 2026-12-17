@@ -739,8 +739,14 @@ impl DebugSession {
     /// task table and counts in `threads_created`. The wait loop collects its start-up
     /// stop.
     fn adopt_new_task(&mut self, child: i32) {
+        let tgid = attach_stop::tgid_of(child);
         if let Ok(slot) = self.active_slot_mut() {
             slot.tasks.add_new_thread(child);
+            if tgid != slot.pid.as_raw() {
+                if let Some(t) = slot.tasks.get_mut(child) {
+                    t.other_tgid = Some(tgid);
+                }
+            }
             #[cfg(test)]
             born_as_adopted_for_test(&mut slot.tasks, child);
         }
