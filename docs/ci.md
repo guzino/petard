@@ -94,7 +94,7 @@ The coverage inventory, with each surface and action mapped to its scenario, is 
 - It completes the `/ws` WebSocket handshake and then sends nothing.
 - Any other request gets `404 {}`. The fake host records every request.
 - The app reaches it through its Connection settings, the same seam a person uses. A scenario never reaches a real stack on `127.0.0.1:7410`.
-- `E2eApp::new` refuses any surface that is not a fake host this test process started (`FakeHost::start` and `dead_url` register their addresses), that is not a loopback IP literal, or that is on 7410 or 7420.
+- `E2eApp::new` refuses any surface that is not a fake host this test process started (`FakeHost::start` and `dead_url` register their addresses, and dropping the host or the `DeadHost` handle unregisters them; `dead_url` keeps its port bound, not listening, for the handle's life), that is not a loopback IP literal, or that is on 7410 or 7420.
 - Every scenario also runs `gh` as a program that does not exist, so the GitHub sheet shows "not installed" and never the developer's own login, repositories or token. Open Project's `./workspace` root is pinned to none, so its text is the same on every machine.
 
 Scenarios run one at a time, because the endpoint switch is process-wide.
@@ -111,7 +111,7 @@ Scenarios run one at a time, because the endpoint switch is process-wide.
 
 **Updating snapshots.** Run `UPDATE_SNAPSHOTS=1 cargo test -p petard-ui --test e2e` on the OS whose images changed, look at every changed PNG, and commit the images with the change that caused them.
 
-- kittest leaves `<name>.new.png` (the last render) and, on a mismatch, `<name>.diff.png` next to each image. Both are git-ignored.
+- kittest writes `<name>.new.png` (the last render) and, on a mismatch, `<name>.diff.png` next to each image. A passing snapshot deletes both; a failing one keeps them for inspection. Both are git-ignored.
 - On a mismatch the failure message names the diff image. Open it before you update anything.
 
 **Adding a scenario.**
