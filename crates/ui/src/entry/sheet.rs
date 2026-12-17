@@ -8,7 +8,7 @@ use crate::shell::{self, SegmentOption, TextInputOptions};
 use crate::shortcuts;
 use crate::theme::Tokens;
 use eframe::egui::{
-    self, Align, Align2, Id, Key, Layout, Modifiers, Rect, Response, RichText, Sense, Ui, Vec2,
+    self, Align, Align2, Id, Key, Layout, Modifiers, Response, RichText, Sense, Ui, Vec2,
 };
 use std::hash::Hash;
 

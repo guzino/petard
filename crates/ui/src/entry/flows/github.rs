@@ -735,7 +735,7 @@ mod tests {
         let t = Tokens::default();
         let env = FlowEnv::test();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 640.0));
-        let mut frame = |f: &mut GithubFlow| {
+        let frame = |f: &mut GithubFlow| {
             ctx.run(
                 egui::RawInput {
                     screen_rect: Some(screen),

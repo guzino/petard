@@ -540,10 +540,14 @@ fn empty_state_text(err: Option<&str>) -> (String, Option<String>) {
     }
 }
 
+/// The canvas rect, each card's screen rect by id, and the focus card's id.
+#[doc(hidden)]
+pub type CanvasSnapshot = (Rect, Vec<(String, Rect)>, Option<String>);
+
 /// What the IR canvas shows, for the e2e seam: the canvas rect, every card's screen rect by
 /// id, and the focus card's id. `None` before the canvas has drawn a graph.
 #[doc(hidden)]
-pub fn canvas_snapshot(view: &IrViewState) -> Option<(Rect, Vec<(String, Rect)>, Option<String>)> {
+pub fn canvas_snapshot(view: &IrViewState) -> Option<CanvasSnapshot> {
     let canvas = view.last_canvas_rect?;
     let cards = view
         .layout

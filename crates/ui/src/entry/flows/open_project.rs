@@ -1288,9 +1288,21 @@ mod tests {
                 frame(&mut f, e);
             }
             let (found, _, _) = frame(&mut f, vec![]);
-            assert!(found.iter().any(|(l, _, _)| l.contains("cannot be undone")));
+            let warning = found
+                .iter()
+                .find(|(l, _, _)| l.contains("cannot be undone"))
+                .map(|(_, p, _)| *p)
+                .expect("the confirm dialog");
+            // The dialog's button, not the sheet footer's own "Cancel" behind it: both are
+            // named in the accessibility tree (#993 M1).
+            let button = found
+                .iter()
+                .filter(|(l, _, _)| l == confirm)
+                .map(|(_, p, _)| *p)
+                .min_by(|a, b| a.distance(warning).total_cmp(&b.distance(warning)))
+                .unwrap_or_else(|| panic!("no {confirm} in the dialog"));
             let mut acts = Vec::new();
-            for e in click(at(&found, confirm).0, egui::PointerButton::Primary) {
+            for e in click(button, egui::PointerButton::Primary) {
                 acts.extend(frame(&mut f, e).1);
             }
             let want: Vec<FlowAction> = if confirm == "Delete" {
