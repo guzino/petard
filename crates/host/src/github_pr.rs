@@ -3826,8 +3826,13 @@ mod tests {
 
             /// Runs `scenario` on its own thread and runtime, and expects the steps it
             /// reports in order, each within 10 s. A write blocked on a FIFO hangs only that
-            /// thread; the step it never reached names the failure.
-            fn expect_steps<F, Fut>(label: &str, steps: &[&str], scenario: F)
+            /// thread; the step it never reached names the failure, which is returned so the
+            /// FIFO and symlink cases both report.
+            fn expect_steps<F, Fut>(
+                label: &str,
+                steps: &[&str],
+                scenario: F,
+            ) -> std::result::Result<(), String>
             where
                 F: FnOnce(mpsc::Sender<String>) -> Fut + Send + 'static,
                 Fut: Future<Output = ()>,
@@ -3845,15 +3850,25 @@ mod tests {
                 });
                 for want in steps {
                     match rx.recv_timeout(Duration::from_secs(10)) {
-                        Ok(got) => assert_eq!(&got, want, "{label}"),
+                        Ok(got) if got == *want => {}
+                        Ok(got) => return Err(format!("{label}: got `{got}`, want `{want}`")),
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            panic!("{label}: `{want}` did not answer within 10 s")
+                            return Err(format!("{label}: `{want}` did not answer within 10 s"))
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            panic!("{label}: the scenario failed before `{want}`")
+                            return Err(format!("{label}: the scenario failed before `{want}`"))
                         }
                     }
                 }
+                Ok(())
+            }
+
+            fn both_plants(run: impl Fn(Plant) -> std::result::Result<(), String>) {
+                let failures: Vec<String> = [Plant::Fifo, Plant::SymlinkToFifo]
+                    .into_iter()
+                    .filter_map(|how| run(how).err())
+                    .collect();
+                assert!(failures.is_empty(), "{failures:#?}");
             }
 
             async fn status(state: &Arc<Mutex<HostState>>) -> u16 {
@@ -3866,7 +3881,7 @@ mod tests {
             /// under the host-state lock.
             #[test]
             fn closing_a_project_with_fifos_at_its_temporary_files_answers() {
-                for how in [Plant::Fifo, Plant::SymlinkToFifo] {
+                both_plants(|how| {
                     let label = format!("{how:?}");
                     expect_steps(&label, &["status 200", "close 200"], move |tx| async move {
                         let (state, ws, _) = host().await;
@@ -3888,18 +3903,18 @@ mod tests {
                         tokio::time::sleep(Duration::from_millis(300)).await;
                         let _ = tx.send(format!("status {}", status(&state).await));
                         let (code, value) = close.await.unwrap();
-                        let _ = tx.send(format!("close {code}"));
                         assert_eq!(value["closed_project_id"], "p1", "{value}");
                         assert!(dir.join(".petard").join("chat.json").is_file());
+                        let _ = tx.send(format!("close {code}"));
                         let _ = std::fs::remove_dir_all(&ws);
-                    });
-                }
+                    })
+                });
             }
 
             /// `GET /projects` and a signed delete rewrite `projects.json`.
             #[test]
             fn listing_and_deleting_with_a_fifo_at_the_registry_temporary_file_answer() {
-                for how in [Plant::Fifo, Plant::SymlinkToFifo] {
+                both_plants(|how| {
                     let label = format!("{how:?}");
                     let steps = ["projects 200", "status 200", "delete 200"];
                     expect_steps(&label, &steps, move |tx| async move {
@@ -3913,15 +3928,15 @@ mod tests {
                         let (code, _) = send_signed(&state, "DELETE", "/projects/p1", "").await;
                         let _ = tx.send(format!("delete {code}"));
                         let _ = std::fs::remove_dir_all(&ws);
-                    });
-                }
+                    })
+                });
             }
 
             /// A signed publish records the PR in `github_prs.json` after GitHub took it; a
             /// FIFO there, or a symlink to one, is replaced, not opened.
             #[test]
             fn a_publish_with_a_fifo_at_github_prs_json_answers() {
-                for how in [Plant::Fifo, Plant::SymlinkToFifo] {
+                both_plants(|how| {
                     let label = format!("{how:?}");
                     expect_steps(
                         &label,
@@ -3943,16 +3958,16 @@ mod tests {
                             tokio::time::sleep(Duration::from_millis(300)).await;
                             let _ = tx.send(format!("status {}", status(&state).await));
                             let (code, value) = publish.await.unwrap();
-                            let _ = tx.send(format!("publish {code}"));
                             assert_eq!(value["pr_number"], 161, "{value}");
                             let kind = std::fs::symlink_metadata(&record).unwrap().file_type();
                             assert!(kind.is_file(), "{kind:?}");
                             let text = std::fs::read_to_string(&record).unwrap();
                             assert!(text.contains("161"), "{text}");
+                            let _ = tx.send(format!("publish {code}"));
                             let _ = std::fs::remove_dir_all(&ws);
                         },
-                    );
-                }
+                    )
+                });
             }
         }
 
