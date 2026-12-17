@@ -294,6 +294,9 @@ pub(super) struct Heap<'a> {
     pub arenas: Vec<u64>,
     /// (tid, tcache struct user address or None, arena of the thread or None).
     pub threads: Vec<(i32, Option<u64>, Option<u64>)>,
+    /// A leader in `threads` that ended with `pthread_exit` (a zombie) while others run:
+    /// its tcache struct is the main arena's first chunk, its TLS is not read (#939).
+    pub ended_leader: Option<i32>,
     /// Why the main arena's first chunk `system_mem` names was not taken (#925).
     pub first_refused: Option<String>,
 }
@@ -633,14 +636,35 @@ fn main_first_chunk(mem: &Mem, heap: (u64, u64), top: u64, system_mem: u64) -> O
 /// every struct after it), or a chunk at the head of one of the main arena's fastbins or
 /// bins, or of a thread's tcache bins, in `[heap]` below it. A word overwritten in
 /// `system_mem` would otherwise put live chunks in the `gap` before the first chunk.
+/// Also a chunk at the start of `[heap]` that reads as a tcache struct (0x290 bytes,
+/// entries valid) whether or not a thread's TLS points at it (#939): a leader that ended
+/// with `pthread_exit` leaves its struct allocated with no live thread to name it (glibc
+/// frees a struct only when a thread it started ends), and a thread's TLS pointer to its
+/// struct may be zeroed (#916). Not when the live leader's TLS names the struct at
+/// `first` (`leader_tls`): the main thread's first malloc made that one the first chunk,
+/// so a 0x290 header at `[heap]`'s start is the program's own sbrk'd memory.
 fn below_first_chunk(
     mem: &Mem,
     heap: (u64, u64),
     first: u64,
     main_arena: u64,
     threads: &[(i32, Option<u64>, Option<u64>)],
+    leader_tls: Option<u64>,
+    in_heap: &dyn Fn(u64) -> bool,
 ) -> Option<String> {
     let below = |c: u64| heap.0 <= c && c < first;
+    let start = heap.0.checked_add(15)? & !15;
+    if below(start)
+        && leader_tls != first.checked_add(16)
+        && mem.u64(start + 8).map(|s| s & !SIZE_BITS) == Some(TCACHE_CHUNK)
+        && tcache_entries_valid(mem, start + 16, in_heap).is_some()
+    {
+        return Some(format!(
+            "the chunk at {}, the start of [heap], reads as a tcache struct (glibc's first \
+             chunk)",
+            hex(start)
+        ));
+    }
     for &(tid, tc, _) in threads {
         let Some(tc) = tc else { continue };
         if below(tc.wrapping_sub(16)) {
@@ -1315,14 +1339,16 @@ pub(super) fn thread_tcache_and_arena(
 }
 
 /// glibc's (major, minor) of the libc at `path` in the target's mount namespace
-/// (`/proc/<pid>/root`), read once per file: cached by device, inode, size and mtime.
-fn libc_version(pid: i32, path: &str) -> Result<(u32, u32)> {
+/// (`/proc/<tid>/root`, `tid` a live task: a leader that ended alone with
+/// `pthread_exit` no longer serves its root (#939)), read once per file: cached by
+/// device, inode, size and mtime.
+fn libc_version(tid: i32, path: &str) -> Result<(u32, u32)> {
     use std::os::unix::fs::MetadataExt;
     use std::sync::{Mutex, OnceLock};
     /// (device, inode, size, mtime) of a libc file.
     type FileId = (u64, u64, u64, i64);
     static CACHE: OnceLock<Mutex<HashMap<FileId, (u32, u32)>>> = OnceLock::new();
-    let at = format!("/proc/{pid}/root{path}");
+    let at = format!("/proc/{tid}/root{path}");
     let meta = std::fs::metadata(&at).with_context(|| format!("stat {path}"))?;
     let key = (meta.dev(), meta.ino(), meta.size(), meta.mtime());
     let cache = CACHE.get_or_init(Default::default);
@@ -1404,7 +1430,8 @@ impl DebugSession {
             })?
             .path
             .clone();
-        let version = libc_version(self.require_pid()?.as_raw(), &libc)?;
+        // Through the task memory is read through: a live one (#939).
+        let version = libc_version(self.mem_pid()?.as_raw(), &libc)?;
         check_version(version)?;
         let heap = maps.iter().find(|m| m.path == "[heap]").ok_or_else(|| {
             anyhow!(
@@ -1565,31 +1592,43 @@ impl DebugSession {
             }
         }
         let pid = self.require_pid()?.as_raw();
-        let tids: Vec<i32> = read_task_threads(pid)
-            .map_err(|e| self.escalate_gone(e))?
-            .into_iter()
-            .map(|(t, _)| t)
-            .collect();
-        let fs_bases: Vec<(i32, u64)> = tids
-            .into_iter()
-            .map(|tid| {
-                let fs = read_user_regs(Pid::from_raw(tid))
-                    .map(|r| r.fs_base)
-                    .unwrap_or(0);
-                (tid, fs)
-            })
-            .collect();
+        // A task that ended (a zombie until the others end) has no TLS any more (#939).
+        // A thread glibc started freed its tcache struct as it ended, so it is left out.
+        // A leader that called `pthread_exit` did not: glibc never frees the main
+        // thread's struct, so its tcache is still the main arena's first chunk, and its
+        // free chunks are still on it.
+        let mut ended_leader = None;
+        let mut fs_bases: Vec<(i32, u64)> = Vec::new();
+        for (tid, state) in read_task_threads(pid).map_err(|e| self.escalate_gone(e))? {
+            if matches!(state.as_str(), "Z" | "X") {
+                if tid == pid {
+                    ended_leader = Some(tid);
+                    fs_bases.push((tid, 0));
+                }
+                continue;
+            }
+            let fs = read_user_regs(Pid::from_raw(tid))
+                .map(|r| r.fs_base)
+                .unwrap_or(0);
+            fs_bases.push((tid, fs));
+        }
+        // The threads and the struct the live leader's TLS names (None for one that
+        // ended).
         let threads_of = |regions: &[HeapRegion]| {
             let first = regions[0].first;
             let in_heap = |x: u64| regions.iter().any(|r| r.contains(x));
             let is_first = |c: u64| regions.iter().any(|r| r.first == c);
             let mut threads = Vec::new();
+            let mut leader_tls = None;
             for &(tid, fs) in &fs_bases {
                 let (mut tc, arena) = if fs == 0 {
                     (None, None)
                 } else {
                     thread_tcache_and_arena(mem, fs, &in_heap, &is_first, &arenas)
                 };
+                if tid == pid {
+                    leader_tls = tc;
+                }
                 // The main thread's tcache is the main arena's first chunk.
                 if tc.is_none()
                     && tid == pid
@@ -1600,20 +1639,23 @@ impl DebugSession {
                 }
                 threads.push((tid, tc, arena));
             }
-            threads
+            (threads, leader_tls)
         };
-        let mut threads = threads_of(&regions);
+        let (mut threads, leader_tls) = threads_of(&regions);
         // `system_mem` is one word of the target's: a first chunk it names is taken only
         // when nothing outside it says the arena's chunks start lower (#925).
         let mut first_refused = None;
         if let (Some(named), Some(m)) = (named_first, main_arena) {
-            if let Some(why) = below_first_chunk(mem, heap, named, m, &threads) {
+            let in_heap = |x: u64| regions.iter().any(|r| r.contains(x));
+            if let Some(why) =
+                below_first_chunk(mem, heap, named, m, &threads, leader_tls, &in_heap)
+            {
                 first_refused = Some(format!(
                     "main_arena.system_mem puts the main arena's first chunk at {}, past memory sbrk'd before malloc's, but {why}: the walk starts at the start of [heap] instead",
                     hex(named)
                 ));
                 regions[0].first = heap.0;
-                threads = threads_of(&regions);
+                threads = threads_of(&regions).0;
             }
         }
         Ok(Heap {
@@ -1625,6 +1667,7 @@ impl DebugSession {
             main_arena_candidates: candidates,
             arenas,
             threads,
+            ended_leader,
             first_refused,
         })
     }
@@ -1873,12 +1916,16 @@ impl DebugSession {
                     walk.json(&format!("tcache[0x{size:x}]"), Some(*count), shown)
                 })
                 .collect();
-            tcache.push(json!({
+            let mut entry = json!({
                 "tid": tid,
                 "tcache": tc.map(|t| hex(t - 16)),
                 "arena": arena.map(hex),
                 "bins": bins,
-            }));
+            });
+            if heap.ended_leader == Some(tid) {
+                entry["ended"] = true.into();
+            }
+            tcache.push(entry);
         }
         out["tcache"] = tcache.into();
         let mut arenas = Vec::new();
@@ -2009,6 +2056,7 @@ mod tests {
             main_arena_candidates: vec![],
             arenas: vec![],
             threads: vec![],
+            ended_leader: None,
             first_refused: None,
         };
         heap.walk_single(first, 16, 100)

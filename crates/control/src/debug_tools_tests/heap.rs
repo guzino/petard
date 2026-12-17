@@ -1016,3 +1016,301 @@ async fn heap_chunk_reports_an_enlarged_old_top_as_corrupt() {
         tool(&state, "stop", json!({})).await;
     }
 }
+
+/// #939: `M_ARENA_MAX=1`. `main` records `[heap]`'s start (`heap0`) and mallocs as the
+/// #846 fixture's `truth()`, then `before` and `a` .. `d`, starts a worker and calls
+/// `pthread_exit`. The worker mallocs `w` first (its tcache struct lands past `d`) and
+/// waits until the leader is a zombie. The leader's tcache struct, the first chunk, stays
+/// allocated: glibc frees a struct only when a thread it started ends. By mode, `exit`:
+/// nothing more; `forge`: the main arena's `system_mem` is overwritten to name `c`'s
+/// chunk as the first chunk (#925); `frees`: before `pthread_exit` the leader frees `e`
+/// (tcache[0x50]) and `f` (tcache[0x90]) and frees `d` twice (tcache[0x30], its key
+/// cleared in between: a cycle), after a thread that ends with `pthread_exit` first, so
+/// the leader's own `pthread_exit` loads nothing (libgcc_s) that would malloc them back.
+/// `fpsbrk` (no threads): the program `sbrk`s a zeroed page with a 0x291 header at its
+/// start before its first malloc, then `before` and `a`, and `checkpoint`.
+const HEAP_939_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <fcntl.h>
+#include <malloc.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+unsigned long arena_truth;
+void *heap0, *before, *a, *b, *c, *d, *e, *f, *w;
+const char *mode;
+pthread_barrier_t ready;
+
+__attribute__((noinline)) void checkpoint(void) { __asm__ volatile(""); }
+
+static void truth(void) {
+    void *p = malloc(0x4f8);
+    void *g = malloc(0x18);
+    free(p);
+    arena_truth = *(unsigned long *)p - 96;
+    p = malloc(0x4f8);
+    (void)g;
+}
+
+/* No stdio: it would malloc. */
+static int leader_ended(void) {
+    char path[64], buf[512];
+    snprintf(path, sizeof path, "/proc/self/task/%d/stat", (int)getpid());
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 1;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return 1;
+    buf[n] = 0;
+    char *r = strrchr(buf, ')');
+    return r && (r[2] == 'Z' || r[2] == 'X');
+}
+
+static void *quit(void *x) {
+    pthread_exit(x);
+}
+
+static void *worker(void *x) {
+    w = malloc(0x48);
+    pthread_barrier_wait(&ready);
+    while (!leader_ended()) usleep(1000);
+    if (!strcmp(mode, "forge")) {
+        unsigned long top = ((unsigned long *)arena_truth)[12];
+        unsigned long end = top + (((unsigned long *)top)[1] & ~7ul);
+        *(unsigned long *)(arena_truth + 2184) = end - ((unsigned long)c - 16);
+    }
+    checkpoint();
+    _exit(0);
+    return x;
+}
+
+int main(int argc, char **argv) {
+    mode = argc > 1 ? argv[1] : "exit";
+    if (!strcmp(mode, "fpsbrk")) {
+        char *p = sbrk(0x1000);
+        heap0 = p;
+        memset(p, 0, 0x1000);
+        ((unsigned long *)(((unsigned long)p + 15) & ~15ul))[1] = 0x291;
+        before = malloc(0x100);
+        a = malloc(0x28);
+        checkpoint();
+        return 0;
+    }
+    mallopt(M_ARENA_MAX, 1);
+    heap0 = sbrk(0);
+    truth();
+    before = malloc(0x100);
+    a = malloc(0x28); b = malloc(0x28); c = malloc(0x28); d = malloc(0x28);
+    e = malloc(0x48); f = malloc(0x88);
+    pthread_t t;
+    if (!strcmp(mode, "frees")) {
+        pthread_create(&t, 0, quit, 0);
+        pthread_join(t, 0);
+    }
+    pthread_barrier_init(&ready, 0, 2);
+    pthread_create(&t, 0, worker, 0);
+    pthread_barrier_wait(&ready);
+    if (!strcmp(mode, "frees")) {
+        free(e);
+        free(f);
+        free(d);
+        ((unsigned long *)d)[1] = 0; /* the tcache key: glibc would see the double free */
+        free(d);
+    }
+    pthread_exit(0);
+}
+"#;
+
+/// Launch the #939 fixture in `mode` and continue to `checkpoint`, hit in the worker
+/// with the leader a zombie: (pid, the worker's tid).
+async fn at_939(state: &Arc<Mutex<AppState>>, mode: &str) -> (i64, i64) {
+    let launched = tool(
+        state,
+        "launch",
+        json!({ "binary": "heap939", "args": [mode], "breakpoints": "none" }),
+    )
+    .await;
+    let pid = launched["pid"].as_i64().unwrap();
+    tool(state, "set_breakpoint", json!({ "addr": "checkpoint" })).await;
+    let stop = cont(state).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "breakpoint", "{mode}: {stop}");
+    let tid = reason["tid"].as_i64().expect("tid");
+    if mode == "fpsbrk" {
+        assert_eq!(tid, pid, "{mode}: {stop}");
+        return (pid, tid);
+    }
+    assert_ne!(tid, pid, "{mode}: hit in the worker: {stop}");
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/stat")).unwrap();
+    let st = stat.rsplit_once(')').unwrap().1.trim_start().chars().next();
+    assert_eq!(st, Some('Z'), "{mode}: the leader is a zombie");
+    (pid, tid)
+}
+
+/// `reset` kills the worker and collects the leader. `stop` would leave the worker
+/// stopped and the leader a zombie child of the test process, which the surface tests'
+/// zombie check counts (#939).
+async fn reset_939(state: &Arc<Mutex<AppState>>, pid: i64) {
+    let reset = tool(state, "reset", json!({})).await;
+    assert_eq!(reset["killed"], json!([pid]), "{reset}");
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "the leader is reaped, not left a zombie"
+    );
+}
+
+/// The start of `[heap]` from the fixture's `heap0`, aligned as glibc's first chunk.
+async fn heap_start_939(state: &Arc<Mutex<AppState>>, tid: i64) -> u64 {
+    (ptr_at(state, tid, "heap0", 0).await + 15) & !15
+}
+
+// #939: the leader called `pthread_exit` while the worker runs (a zombie, its
+// `/proc/<pid>/root` and memory gone). heap_chunk and heap_bins read libc and the heap
+// through a live task: every chunk reads in_use where it is, the leader's tcache struct
+// (the first chunk) too, and both tcaches are listed: the leader's (ended) at [heap]'s
+// start, glibc never frees it, and the worker's own, past `d`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heap_tools_read_after_the_leader_ends() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-heap-939", "heap939", HEAP_939_FIXTURE).await;
+    let (pid, tid) = at_939(&state, "exit").await;
+    let truth = ptr_at(&state, tid, "arena_truth", 0).await;
+    let start = heap_start_939(&state, tid).await;
+    for s in ["before", "a", "b", "c", "d", "w"] {
+        let p = ptr_at(&state, tid, s, 0).await;
+        let c = chunk(&state, p).await;
+        assert_eq!(c["state"], "in_use", "{s}: {c}");
+        assert_eq!(c["chunk"], hex(p - 16), "{s}: {c}");
+        assert!(c.get("first_chunk_note").is_none(), "{s}: {c}");
+    }
+    let first = chunk(&state, start + 0x20).await;
+    assert_eq!(first["chunk"], hex(start), "{first}");
+    assert_eq!(first["size"], "0x290", "{first}");
+    assert_eq!(first["state"], "in_use", "{first}");
+    let bins = tool(&state, "heap_bins", json!({})).await;
+    assert_eq!(bins["main_arena"], hex(truth), "{bins}");
+    let w = ptr_at(&state, tid, "w", 0).await;
+    let tcaches = bins["tcache"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{bins}"));
+    assert_eq!(tcaches.len(), 2, "the leader's and the worker's: {bins}");
+    assert_eq!(tcaches[0]["tid"], pid, "{bins}");
+    assert_eq!(tcaches[0]["tcache"], hex(start), "{bins}");
+    assert_eq!(tcaches[0]["ended"], true, "{bins}");
+    assert_eq!(tcaches[1]["tid"], tid, "{bins}");
+    assert!(tcaches[1].get("ended").is_none(), "{bins}");
+    let tc = u64::from_str_radix(
+        tcaches[1]["tcache"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{bins}"))
+            .trim_start_matches("0x"),
+        16,
+    )
+    .unwrap();
+    assert!(start < tc && tc < w, "the worker's own struct: {bins}");
+    reset_939(&state, pid).await;
+}
+
+// #939 / #925: after the leader ends no live thread names its tcache struct at [heap]'s
+// start, and the worker's struct is past `c`. `system_mem` is overwritten to name `c`'s
+// chunk as the first. The chunk at [heap]'s start still reads as a tcache struct, so the
+// name is refused: `before`, `a` and `b` read in_use, not hidden in a gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forged_system_mem_is_refused_after_the_leader_ends() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-heap-939-forge", "heap939", HEAP_939_FIXTURE).await;
+    let (pid, tid) = at_939(&state, "forge").await;
+    let start = heap_start_939(&state, tid).await;
+    for s in ["before", "a", "b", "c", "d", "w"] {
+        let p = ptr_at(&state, tid, s, 0).await;
+        let c = chunk(&state, p).await;
+        assert_eq!(c["state"], "in_use", "{s}: {c}");
+        assert_eq!(c["chunk"], hex(p - 16), "{s}: {c}");
+        let note = c["first_chunk_note"].as_str().unwrap_or_default();
+        assert!(note.contains("reads as a tcache struct"), "{s}: {c}");
+    }
+    let first = chunk(&state, start + 0x20).await;
+    assert_eq!(first["chunk"], hex(start), "{first}");
+    assert_eq!(first["state"], "in_use", "{first}");
+    reset_939(&state, pid).await;
+}
+
+// #939: chunks the leader freed before `pthread_exit` stay on its tcache, which glibc
+// never frees: after it ends they read freed in the leader's bins, the double free a
+// cycle, and heap_bins lists them under the leader (ended), not as in_use or nowhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chunks_the_leader_freed_stay_on_its_tcache_after_it_ends() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-heap-939-frees", "heap939", HEAP_939_FIXTURE).await;
+    let (pid, tid) = at_939(&state, "frees").await;
+    let start = heap_start_939(&state, tid).await;
+    for (s, b) in [
+        ("e", "tcache[0x50]"),
+        ("f", "tcache[0x90]"),
+        ("d", "tcache[0x30]"),
+    ] {
+        let p = ptr_at(&state, tid, s, 0).await;
+        let c = chunk(&state, p).await;
+        assert_eq!(c["state"], "freed", "{s}: {c}");
+        assert_eq!(c["bin"], b, "{s}: {c}");
+        assert_eq!(c["thread"].as_i64(), Some(pid), "{s}: {c}");
+        assert_eq!(c["chunk"], hex(p - 16), "{s}: {c}");
+        let double = text(&c["note"]).contains("double free");
+        assert_eq!(double, s == "d", "{s}: {c}");
+    }
+    for s in ["before", "a", "b", "c", "w"] {
+        let p = ptr_at(&state, tid, s, 0).await;
+        assert_eq!(chunk(&state, p).await["state"], "in_use", "{s}");
+    }
+    let d = ptr_at(&state, tid, "d", 0).await;
+    let bins = tool(&state, "heap_bins", json!({})).await;
+    let tcaches = bins["tcache"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{bins}"));
+    let leader = tcaches
+        .iter()
+        .find(|t| t["tid"] == pid)
+        .unwrap_or_else(|| panic!("the leader's tcache: {bins}"));
+    assert_eq!(leader["tcache"], hex(start), "{bins}");
+    assert_eq!(leader["ended"], true, "{bins}");
+    let leader_bins = &leader["bins"];
+    let tc30 = bin(leader_bins, "tcache[0x30]");
+    assert_eq!(tc30["count"], 2, "{tc30}");
+    assert_eq!(tc30["cycle"], true, "{tc30}");
+    assert_eq!(tc30["chunks"][0], hex(d - 16), "{tc30}");
+    for (s, b) in [("e", "tcache[0x50]"), ("f", "tcache[0x90]")] {
+        let p = ptr_at(&state, tid, s, 0).await;
+        let l = bin(leader_bins, b);
+        assert_eq!(l["count"], 1, "{l}");
+        assert_eq!(l["chunks"], json!([hex(p - 16)]), "{l}");
+    }
+    // The leader's tid still selects its tcache.
+    let only = tool(&state, "heap_bins", json!({ "thread": pid })).await;
+    assert_eq!(only["tcache"].as_array().map(Vec::len), Some(1), "{only}");
+    assert_eq!(only["tcache"][0]["tid"], pid, "{only}");
+    reset_939(&state, pid).await;
+}
+
+// #939: a program that sbrk'd memory before its first malloc and left a 0x290 size with
+// null entries at [heap]'s start: a tcache struct to look at, but the live leader's TLS
+// names its struct where system_mem puts the first chunk, so that name is taken and the
+// lookalike reads gap, not a reason to walk from [heap]'s start into corrupt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tcache_lookalike_sbrkd_before_malloc_is_not_the_first_chunk() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-heap-939-fp", "heap939", HEAP_939_FIXTURE).await;
+    let (pid, _) = at_939(&state, "fpsbrk").await;
+    let start = heap_start_939(&state, pid).await;
+    for s in ["before", "a"] {
+        let p = ptr_at(&state, pid, s, 0).await;
+        let c = chunk(&state, p).await;
+        assert_eq!(c["state"], "in_use", "{s}: {c}");
+        assert_eq!(c["chunk"], hex(p - 16), "{s}: {c}");
+        assert!(c.get("first_chunk_note").is_none(), "{s}: {c}");
+    }
+    let lookalike = chunk(&state, start + 0x20).await;
+    assert_eq!(lookalike["state"], "gap", "{lookalike}");
+    tool(&state, "stop", json!({})).await;
+}

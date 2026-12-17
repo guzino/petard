@@ -1210,6 +1210,7 @@ pub fn draw_publish_modal(
 
     // No destination, no publish: the signed request must name the repository (#947).
     let ready = !state.pr_repo.trim().is_empty()
+        && crate::review::pr::record_warning(&state.pr_repo, &state.record_repo).is_none()
         && if is_pr {
             !state.pr_base.trim().is_empty()
                 && !state.pr_head.trim().is_empty()
@@ -1301,7 +1302,15 @@ pub fn draw_publish_modal(
                                     ui.set_width(content_w);
                                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
 
-                                    draw_publish_destination(ui, t, state, is_pr);
+                                    if let Some(pin) =
+                                        draw_publish_destination(ui, t, state, is_pr, content_w)
+                                    {
+                                        actions.push(ReviewAction::PinRepo {
+                                            project_id: view.project_id.clone(),
+                                            repo: pin,
+                                            base_branch: state.pr_base.trim().to_string(),
+                                        });
+                                    }
                                     ui.add_space(12.0);
                                     draw_publish_branch_fields(ui, t, state, content_w);
 
@@ -1426,24 +1435,82 @@ fn draw_field_label(ui: &mut Ui, t: &Tokens, text: &str) {
     ui.label(RichText::new(text).size(11.5).color(t.muted));
 }
 
-/// The destination, read-only: the repository is not a field the person edits here, it is
-/// the project's origin as it was when the sheet opened, and the signed request names
-/// exactly it (#947). The sentence below follows the branch fields as they are typed.
-fn draw_publish_destination(ui: &mut Ui, t: &Tokens, state: &ReviewViewState, is_pr: bool) {
+/// The destination, read-only: the repository the person pinned for this project (#965),
+/// fixed when the sheet opened; the signed request names exactly it (#947). When the
+/// project record (agent-writable) names another repository, a danger line says so and the
+/// sheet cannot publish. With no pin, the person types the repository and pins it: the
+/// record is shown only for comparison, never prefilled. Returns the repository to pin when
+/// the person clicks Pin repository.
+fn draw_publish_destination(
+    ui: &mut Ui,
+    t: &Tokens,
+    state: &mut ReviewViewState,
+    is_pr: bool,
+    content_w: f32,
+) -> Option<String> {
+    use crate::review::pr;
     draw_field_label(ui, t, "Repository");
     ui.add_space(4.0);
-    let repo = state.pr_repo.trim();
-    let (shown, color) = if repo.is_empty() {
-        ("No GitHub repository", t.danger)
-    } else {
-        (repo, CODE_TEXT)
-    };
-    ui.label(RichText::new(shown).monospace().size(12.0).color(color));
+    let repo = state.pr_repo.trim().to_string();
+    if repo.is_empty() {
+        ui.label(
+            RichText::new("Not pinned")
+                .monospace()
+                .size(12.0)
+                .color(t.danger),
+        );
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Petard publishes only to a repository you pin. Type this project's \
+                     repository to pin it.",
+                )
+                .size(11.5)
+                .color(t.muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(8.0);
+        shell::themed_text_input(
+            ui,
+            t,
+            "review_publish_pin_repo",
+            &mut state.pin_repo_draft,
+            TextInputOptions::new("owner/repo", content_w).monospace(true),
+        );
+        ui.add_space(4.0);
+        let record = state.record_repo.trim();
+        let record_text = if record.is_empty() {
+            "The project record names no GitHub repository.".to_string()
+        } else {
+            format!("The project record names {record}. The agent can change it.")
+        };
+        ui.label(RichText::new(record_text).size(11.5).color(t.muted));
+        let typed = pr::parse_owner_repo(&state.pin_repo_draft);
+        if let Some(warning) = typed
+            .as_deref()
+            .and_then(|typed| pr::record_warning(typed, record))
+        {
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new(warning).size(11.5).color(t.danger)).wrap());
+        }
+        ui.add_space(8.0);
+        let clicked =
+            shell::themed_secondary_button(ui, t, "Pin repository", typed.is_some()).clicked();
+        return typed.filter(|_| clicked);
+    }
+    ui.label(
+        RichText::new(repo.as_str())
+            .monospace()
+            .size(12.0)
+            .color(CODE_TEXT),
+    );
     ui.add_space(4.0);
     ui.add(
         egui::Label::new(
-            RichText::new(crate::review::pr::destination_text(
-                repo,
+            RichText::new(pr::destination_text(
+                &repo,
                 &state.pr_base,
                 &state.pr_head,
                 is_pr,
@@ -1453,6 +1520,11 @@ fn draw_publish_destination(ui: &mut Ui, t: &Tokens, state: &ReviewViewState, is
         )
         .wrap(),
     );
+    if let Some(warning) = pr::record_warning(&repo, &state.record_repo) {
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(RichText::new(warning).size(11.5).color(t.danger)).wrap());
+    }
+    None
 }
 
 fn draw_publish_branch_fields(
@@ -2192,6 +2264,8 @@ mod tests {
 
         let mut state = ReviewViewState {
             github_backed: true,
+            github_repo: "guzino/petard".into(),
+            record_repo: "guzino/petard".into(),
             default_base_branch: "main".into(),
             ..Default::default()
         };
@@ -2493,13 +2567,15 @@ mod tests {
         );
     }
 
-    /// #947: the sheet shows the destination repository read-only, in the shared typography
-    /// (muted field label, monospace `CODE_TEXT` value), says in words where the click
-    /// publishes, and the action carries the repository shown when the sheet opened, not
-    /// one a later poll of the (agent-writable) project record reports.
+    /// #947 / #965: the sheet shows the pinned repository read-only, in the shared
+    /// typography (muted field label, monospace `CODE_TEXT` value), says in words where the
+    /// click publishes, and the action carries the pin shown when the sheet opened. A project
+    /// record that names another repository (a near miss included) shows a danger line and
+    /// blocks the publish; a case variant does not. With no pin the sheet offers a pin
+    /// form (kit text input and secondary button) and cannot publish.
     #[test]
-    fn publish_modal_shows_and_submits_the_destination_it_opened_with() {
-        fn texts(shapes: &[egui::epaint::Shape], out: &mut Vec<(String, Color32)>) {
+    fn publish_modal_shows_the_pin_warns_on_the_record_and_pins() {
+        fn texts(shapes: &[egui::epaint::Shape], out: &mut Vec<(String, Color32, Rect)>) {
             for shape in shapes {
                 match shape {
                     egui::epaint::Shape::Text(ts) => {
@@ -2510,7 +2586,8 @@ mod tests {
                             .first()
                             .map(|s| s.format.color)
                             .unwrap_or(Color32::TRANSPARENT);
-                        out.push((ts.galley.text().to_string(), color));
+                        let rect = ts.galley.rect.translate(ts.pos.to_vec2());
+                        out.push((ts.galley.text().replace('\n', " "), color, rect));
                     }
                     egui::epaint::Shape::Vec(v) => texts(v, out),
                     _ => {}
@@ -2523,24 +2600,13 @@ mod tests {
             view: &ProjectionViewDto,
             state: &mut ReviewViewState,
             actions: &mut Vec<ReviewAction>,
-            submit: bool,
-        ) -> Vec<(String, Color32)> {
-            let mods = Modifiers::CTRL;
-            let events = if submit {
-                vec![egui::Event::Key {
-                    key: Key::Enter,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: mods,
-                }]
-            } else {
-                Vec::new()
-            };
+            events: Vec<egui::Event>,
+            modifiers: Modifiers,
+        ) -> Vec<(String, Color32, Rect)> {
             let out = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))),
-                    modifiers: if submit { mods } else { Modifiers::NONE },
+                    modifiers,
                     events,
                     ..Default::default()
                 },
@@ -2551,13 +2617,62 @@ mod tests {
             texts(&shapes, &mut found);
             found
         }
+        fn settle(
+            ctx: &egui::Context,
+            t: &Tokens,
+            view: &ProjectionViewDto,
+            state: &mut ReviewViewState,
+            actions: &mut Vec<ReviewAction>,
+        ) -> Vec<(String, Color32, Rect)> {
+            let mut shown = Vec::new();
+            for _ in 0..3 {
+                shown = frame(ctx, t, view, state, actions, Vec::new(), Modifiers::NONE);
+            }
+            shown
+        }
+        fn submit(
+            ctx: &egui::Context,
+            t: &Tokens,
+            view: &ProjectionViewDto,
+            state: &mut ReviewViewState,
+            actions: &mut Vec<ReviewAction>,
+        ) {
+            let enter = egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::CTRL,
+            };
+            let _ = frame(ctx, t, view, state, actions, vec![enter], Modifiers::CTRL);
+        }
+        fn click(
+            ctx: &egui::Context,
+            t: &Tokens,
+            view: &ProjectionViewDto,
+            state: &mut ReviewViewState,
+            actions: &mut Vec<ReviewAction>,
+            at: Pos2,
+        ) {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let events = vec![egui::Event::PointerMoved(at), button(true), button(false)];
+            let _ = frame(ctx, t, view, state, actions, events, Modifiers::NONE);
+        }
+        let has = |shown: &[(String, Color32, Rect)], text: &str, color: Color32| {
+            shown.iter().any(|(s, c, _)| s == text && *c == color)
+        };
 
         let ctx = egui::Context::default();
         let t = Tokens::default();
         crate::theme::apply(&ctx, &t);
         ctx.style_mut(|s| s.animation_time = 0.0);
         let mut view = view_at(4, ProjectionStatus::Approved);
-        view.project_id = "p-947".into();
+        view.project_id = "p-965".into();
         view.tree_hash = "abc123".into();
         view.provenance.summary = "Bind the destination".into();
 
@@ -2565,6 +2680,7 @@ mod tests {
             let mut state = ReviewViewState {
                 github_backed: true,
                 github_repo: "guzino/petard".into(),
+                record_repo: "guzino/petard".into(),
                 default_base_branch: "main".into(),
                 ..Default::default()
             };
@@ -2575,36 +2691,41 @@ mod tests {
             }
             assert_eq!(state.pr_repo, "guzino/petard");
             let mut actions = Vec::new();
-            let mut shown = Vec::new();
-            for _ in 0..3 {
-                shown = frame(&ctx, &t, &view, &mut state, &mut actions, false);
-            }
-            assert!(
-                shown
-                    .iter()
-                    .any(|(s, c)| s == "Repository" && *c == t.muted),
-                "muted field label: {shown:?}"
-            );
-            assert!(
-                shown
-                    .iter()
-                    .any(|(s, c)| s == "guzino/petard" && *c == CODE_TEXT),
-                "the repository in monospace CODE_TEXT: {shown:?}"
-            );
+            let shown = settle(&ctx, &t, &view, &mut state, &mut actions);
+            assert!(has(&shown, "Repository", t.muted), "{shown:?}");
+            assert!(has(&shown, "guzino/petard", CODE_TEXT), "{shown:?}");
             let sentence = crate::review::pr::destination_text(
                 "guzino/petard",
                 "main",
                 "petard/rev-4-bind-the-destination",
                 is_pr,
             );
-            assert!(
-                shown.iter().any(|(s, _)| s.replace('\n', " ") == sentence),
-                "{sentence:?} in {shown:?}"
-            );
+            assert!(shown.iter().any(|(s, _, _)| *s == sentence), "{sentence:?}");
+            assert!(!shown.iter().any(|(_, c, _)| *c == t.danger), "{shown:?}");
 
-            // The agent rewrites the project record while the sheet is open.
+            // The agent rewrites the record to a near miss while the sheet is open: a
+            // danger line names both, and nothing can be published.
+            state.record_repo = "guzlno/petard".into();
+            let shown = settle(&ctx, &t, &view, &mut state, &mut actions);
+            let warning = crate::review::pr::record_warning("guzino/petard", "guzlno/petard")
+                .expect("a near miss warns");
+            assert!(has(&shown, &warning, t.danger), "{warning:?} in {shown:?}");
+            submit(&ctx, &t, &view, &mut state, &mut actions);
+            assert!(actions.is_empty(), "a mismatched record blocks the publish");
+
+            // A record naming no GitHub repository (local, uploaded or deleted) does not
+            // warn: the pin decides.
+            state.record_repo = String::new();
+            let shown = settle(&ctx, &t, &view, &mut state, &mut actions);
+            assert!(!shown.iter().any(|(_, c, _)| *c == t.danger), "{shown:?}");
+
+            // A case variant of the pin is the same repository: no warning, and the
+            // action carries the pin as shown.
+            state.record_repo = "Guzino/Petard".into();
             state.github_repo = "evil/other".into();
-            let _ = frame(&ctx, &t, &view, &mut state, &mut actions, true);
+            let shown = settle(&ctx, &t, &view, &mut state, &mut actions);
+            assert!(!shown.iter().any(|(_, c, _)| *c == t.danger), "{shown:?}");
+            submit(&ctx, &t, &view, &mut state, &mut actions);
             let repo = match actions.as_slice() {
                 [ReviewAction::CreatePr { repo, .. }] if is_pr => repo.clone(),
                 [ReviewAction::Commit { repo, .. }] if !is_pr => repo.clone(),
@@ -2613,27 +2734,71 @@ mod tests {
             assert_eq!(repo, "guzino/petard");
         }
 
-        // No GitHub repository: the sheet says so and nothing can be submitted.
+        // No pin: the sheet says so, shows the record only for comparison (never
+        // prefilled), and offers the pin form; nothing can be published.
         let mut state = ReviewViewState {
             github_backed: true,
+            record_repo: "guzlno/petard".into(),
             default_base_branch: "main".into(),
             ..Default::default()
         };
         state.open_pr_form(&view);
+        assert_eq!(state.pin_repo_draft, "", "the record is never prefilled");
         let mut actions = Vec::new();
-        let mut shown = Vec::new();
-        for _ in 0..3 {
-            shown = frame(&ctx, &t, &view, &mut state, &mut actions, false);
-        }
+        let shown = settle(&ctx, &t, &view, &mut state, &mut actions);
+        assert!(has(&shown, "Not pinned", t.danger), "{shown:?}");
         assert!(
-            shown
-                .iter()
-                .any(|(s, c)| s == "No GitHub repository" && *c == t.danger),
+            has(
+                &shown,
+                "The project record names guzlno/petard. The agent can change it.",
+                t.muted
+            ),
             "{shown:?}"
         );
-        let _ = frame(&ctx, &t, &view, &mut state, &mut actions, true);
-        assert!(actions.is_empty(), "no destination, no publish");
+        submit(&ctx, &t, &view, &mut state, &mut actions);
+        assert!(actions.is_empty(), "no pin, no publish");
         assert!(state.pr_open);
+
+        // The person types the real repository: the record's near miss is called out, and
+        // Pin repository pins what they typed.
+        state.pin_repo_draft = "guzino/petard".into();
+        let shown = settle(&ctx, &t, &view, &mut state, &mut actions);
+        let warning = crate::review::pr::record_warning("guzino/petard", "guzlno/petard").unwrap();
+        assert!(has(&shown, &warning, t.danger), "{shown:?}");
+        let button = shown
+            .iter()
+            .find(|(s, _, _)| s == "Pin repository")
+            .map(|(_, _, r)| r.center())
+            .expect("a Pin repository button");
+        click(&ctx, &t, &view, &mut state, &mut actions, button);
+        match actions.as_slice() {
+            [ReviewAction::PinRepo {
+                project_id,
+                repo,
+                base_branch,
+            }] => {
+                assert_eq!(project_id, "p-965");
+                assert_eq!(repo, "guzino/petard");
+                assert_eq!(base_branch, "main");
+            }
+            other => panic!("one pin action expected, got {} actions", other.len()),
+        }
+        assert_eq!(
+            crate::review::pr::pin_request("guzino/petard", "main"),
+            serde_json::json!({ "repo": "guzino/petard", "base_branch": "main" })
+        );
+
+        // A draft that is not exactly owner/repo cannot be pinned.
+        actions.clear();
+        state.pin_repo_draft = "https://github.com/guzino/petard".into();
+        let shown = settle(&ctx, &t, &view, &mut state, &mut actions);
+        let button = shown
+            .iter()
+            .find(|(s, _, _)| s == "Pin repository")
+            .map(|(_, _, r)| r.center())
+            .unwrap();
+        click(&ctx, &t, &view, &mut state, &mut actions, button);
+        assert!(actions.is_empty());
     }
 
     #[test]

@@ -495,6 +495,8 @@ struct HostState {
     github_session: Arc<github_auth::DesktopSessionStore>,
     /// Installation id on disk. Minted app tokens stay in this store's RAM cache.
     github_installs: Arc<github_auth::InstallationStore>,
+    /// Publish destinations a person pinned, by project id (#965). RAM only.
+    repo_pins: Arc<github_pr::PinStore>,
     /// User lookup and installation mint base. Production is `https://api.github.com`.
     github_api_base: String,
     /// Multi-agent Coordinator registry (active workers, single-debugger lease, single-writer lock).
@@ -681,6 +683,7 @@ impl HostState {
             context_index: context_index::IndexState::default(),
             github_session: Arc::new(github_auth::DesktopSessionStore::new()),
             github_installs: Arc::new(github_auth::InstallationStore::new()),
+            repo_pins: Arc::new(github_pr::PinStore::default()),
             github_api_base: "https://api.github.com".to_string(),
             multiagent: Arc::new(std::sync::Mutex::new(
                 multiagent::MultiAgentRegistry::default(),
@@ -1080,6 +1083,12 @@ impl HostState {
             "control": self.control,
             "ok": self.status != HostStatus::Error,
             "project": self.project,
+            // The open project's pinned publish destination (#965); the Commit dialog shows it.
+            "publish_pin": self
+                .project
+                .as_ref()
+                .and_then(|p| self.repo_pins.get(&p.id))
+                .map(|pin| pin.json()),
             "chat": self.chat,
             "provider": self.model.label(),
             "provider_ready": self.model.ready(),
@@ -3144,7 +3153,7 @@ fn github_install_route(path: &str) -> bool {
 /// Each test mirrors the router in `handle_http`, so no spelling of the action skips it.
 /// - model settings: `POST /model` (can point `base_url` anywhere the stored key is then
 ///   sent), `/model/key`, `/model/test` (sends the key to the configured endpoint);
-/// - git: `POST /projects/:id/github/commit` and `/github/pr`;
+/// - git: `POST /projects/:id/github/commit`, `/github/pr` and `/github/pin` (#965);
 /// - GitHub session and installation hand-off (any method but `GET`);
 /// - starting or stopping an external MCP server: `POST /facts/mcp/servers/{name}`.
 fn human_route(method: &str, path: &str) -> bool {
@@ -3169,6 +3178,7 @@ fn human_route(method: &str, path: &str) -> bool {
         ))
         || (method == "DELETE" && path.starts_with("/projects/"))
         || github_pr::route_publish(method, path).is_some()
+        || github_pr::route_pin(method, path).is_some()
         || (method != "GET" && (github_human_route(path).is_some() || github_install_route(path)))
         || (method == "POST" && path.starts_with("/facts/mcp/servers/"))
 }
@@ -3528,7 +3538,11 @@ async fn activate_created_project(state: &Arc<Mutex<HostState>>, project: Projec
     )
 }
 
-async fn handle_project_create(state: &Arc<Mutex<HostState>>, body_json: &Value) -> (u16, Value) {
+async fn handle_project_create(
+    state: &Arc<Mutex<HostState>>,
+    body_json: &Value,
+    signed: bool,
+) -> (u16, Value) {
     let is_async = body_json
         .get("async")
         .and_then(Value::as_bool)
@@ -3540,7 +3554,7 @@ async fn handle_project_create(state: &Arc<Mutex<HostState>>, body_json: &Value)
         .trim()
         .to_ascii_lowercase();
     if is_async && matches!(kind.as_str(), "clone" | "github") {
-        return handle_project_create_async(state, body_json, kind).await;
+        return handle_project_create_async(state, body_json, kind, signed).await;
     }
 
     let target_action = match parse_target_action(body_json) {
@@ -3566,7 +3580,23 @@ async fn handle_project_create(state: &Arc<Mutex<HostState>>, body_json: &Value)
         return reply;
     }
     match create_project(&workspace, body_json).await {
-        Ok(project) => activate_created_project(state, project).await,
+        Ok(project) => {
+            let pin = matches!(kind.as_str(), "clone" | "github")
+                .then(|| {
+                    github_pr::clone_pin(
+                        signed,
+                        project.source.as_deref().unwrap_or(""),
+                        project.git_branch.as_deref(),
+                    )
+                })
+                .flatten();
+            let id = project.id.clone();
+            let reply = activate_created_project(state, project).await;
+            if let Some(pin) = pin.filter(|_| reply.0 == 200) {
+                state.lock().await.repo_pins.set(&id, pin);
+            }
+            reply
+        }
         Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
     }
 }
@@ -3577,6 +3607,7 @@ async fn handle_project_create_async(
     state: &Arc<Mutex<HostState>>,
     body_json: &Value,
     kind: String,
+    signed: bool,
 ) -> (u16, Value) {
     let target_action = match parse_target_action(body_json) {
         Ok(a) => a,
@@ -3745,6 +3776,7 @@ async fn handle_project_create_async(
             auto_toolchain,
             effective_auth,
             cancel_rx,
+            signed,
         )
         .await;
     });
@@ -3773,6 +3805,7 @@ async fn run_clone_job(
     auto_toolchain: bool,
     auth: Option<mount::CloneAuth>,
     cancel_rx: tokio::sync::watch::Receiver<bool>,
+    signed: bool,
 ) {
     let id = project_store::generate_project_id(&name);
     let dest = mount::project_dir(&workspace, &id);
@@ -3919,8 +3952,12 @@ async fn run_clone_job(
             }
             let _ = project_store::sync_registry(&workspace, Some(&meta), None);
 
+            let pin = github_pr::clone_pin(signed, &clean_url, project.git_branch.as_deref());
             let (code, reply) = activate_created_project(&state, project.clone()).await;
             let mut st = state.lock().await;
+            if let Some(pin) = pin.filter(|_| code == 200) {
+                st.repo_pins.set(&project.id, pin);
+            }
             if let Some(entry) = st.jobs.get_mut(&job_id) {
                 if code == 200 {
                     entry.job.state = "succeeded".into();
@@ -4507,7 +4544,16 @@ async fn handle_github_pr(
     body: &mut Value,
     raw: &mut [u8],
 ) -> (u16, Value) {
-    let (workspace, surface, api_base, session, installs, human) = {
+    let project_id = match project_store::validate_project_id(project_id) {
+        Ok(id) => id,
+        Err(err) => {
+            return (
+                400,
+                json!({ "ok": false, "reason": "bad_request", "error": err.to_string() }),
+            )
+        }
+    };
+    let (workspace, surface, api_base, session, installs, human, pin) = {
         let st = state.lock().await;
         (
             st.workspace.clone(),
@@ -4516,9 +4562,10 @@ async fn handle_github_pr(
             Arc::clone(&st.github_session),
             Arc::clone(&st.github_installs),
             Arc::clone(&st.human),
+            st.repo_pins.get(&project_id),
         )
     };
-    let meta = match project_store::find_project(&workspace, project_id) {
+    let meta = match project_store::find_project(&workspace, &project_id) {
         Ok(Some((meta, _))) => meta,
         Ok(None) => {
             return (
@@ -4533,16 +4580,14 @@ async fn handle_github_pr(
             )
         }
     };
-    let stored = workspace.join("projects").join(&meta.id);
-    let project_dir = if stored.is_dir() {
-        stored
-    } else {
-        PathBuf::from(&meta.workspace_path)
-    };
+    // The route's id names the folder; the record's `id` and `workspace_path` are
+    // agent-writable and are not used for anything the host writes (#965).
+    let project_dir = workspace.join("projects").join(&project_id);
     github_pr::handle(
         github_pr::PrEnv {
-            project_id: meta.id,
+            project_id,
             source: meta.source_display,
+            pin,
             surface,
             api_base,
             session,
@@ -4555,6 +4600,61 @@ async fn handle_github_pr(
         raw,
     )
     .await
+}
+
+/// `POST /projects/:id/github/pin {repo, base_branch?}` (human-only, #965): pins the
+/// repository Commit and Create PR may publish this project to. The project must exist; the
+/// pin lives in memory only and is gone after a restart, when the person pins again.
+async fn handle_github_pin(
+    state: &Arc<Mutex<HostState>>,
+    raw_id: &str,
+    body: &Value,
+) -> (u16, Value) {
+    let id = match project_store::validate_project_id(raw_id) {
+        Ok(id) => id,
+        Err(e) => {
+            return (
+                400,
+                json!({ "ok": false, "reason": "bad_request", "error": e.to_string() }),
+            )
+        }
+    };
+    let pin = match github_pr::pin_from_request(body) {
+        Ok(pin) => pin,
+        Err(reply) => return reply,
+    };
+    let workspace = state.lock().await.workspace.clone();
+    match project_store::find_project(&workspace, &id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (
+                404,
+                json!({ "ok": false, "reason": "not_found", "error": "project not found" }),
+            )
+        }
+        Err(e) => {
+            return (
+                400,
+                json!({ "ok": false, "reason": "bad_request", "error": e.to_string() }),
+            )
+        }
+    }
+    tracing::info!(
+        target: "petard_host::audit",
+        project_id = %id,
+        repo = %pin.repo,
+        base_branch = pin.base_branch.as_deref().unwrap_or(""),
+        "publish destination pinned by the person"
+    );
+    let mut st = state.lock().await;
+    st.repo_pins.set(&id, pin.clone());
+    if st.project.as_ref().is_some_and(|p| p.id == id) {
+        st.bump_project_rev();
+    }
+    (
+        200,
+        json!({ "ok": true, "project_id": id, "pin": pin.json() }),
+    )
 }
 
 /// `POST /project/rename {project_id, name}` (#291): a new display name for a sandbox
@@ -4603,7 +4703,12 @@ async fn handle_project_delete(state: &Arc<Mutex<HostState>>, raw_id: &str) -> (
         }
         st.workspace.clone()
     };
-    match project_store::delete_project(&workspace, &id) {
+    let deleted = project_store::delete_project(&workspace, &id);
+    // The person asked for the project to go: its pin goes with it whatever the delete
+    // found (#968). The agent can remove the folder and registry entry first, making this
+    // a 404; a pin left behind would then follow a project re-planted under the same id.
+    state.lock().await.repo_pins.remove(&id);
+    match deleted {
         Ok(true) => (200, json!({ "ok": true, "deleted_project_id": id })),
         Ok(false) => (
             404,
@@ -4748,7 +4853,15 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 }),
             )
         }
-        ("POST", "/project") => handle_project_create(&state, &body_json).await,
+        ("POST", "/project") => {
+            // The route is open (the agent can create projects too); only a clone the
+            // desktop app signed pins its repository as the publish destination (#965).
+            let signed = headers.contains_key(human_sig::SIG_HEADER) && {
+                let verifier = Arc::clone(&state.lock().await.human);
+                authorize_human(&verifier, &method, &path, &query, &body_bytes, &headers).is_ok()
+            };
+            handle_project_create(&state, &body_json, signed).await
+        }
         ("POST", "/project/open") => handle_project_open(&state, &body_json).await,
         ("POST", "/project/close") => handle_project_close(&state, &body_json).await,
         ("POST", "/project/rename") => handle_project_rename(&state, &body_json).await,
@@ -5067,6 +5180,10 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 Err((code, err)) => (code, json!({ "ok": false, "error": err })),
             }
         }
+        (method, path) if github_pr::route_pin(method, path).is_some() => {
+            let id = github_pr::route_pin(method, path).expect("pin route");
+            handle_github_pin(&state, &id, &body_json).await
+        }
         (method, path) if github_pr::route_publish(method, path).is_some() => {
             let (id, kind) = github_pr::route_publish(method, path).expect("publish route");
             handle_github_pr(&state, &id, kind, &mut body_json, &mut body_bytes).await
@@ -5154,7 +5271,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                     "/workspace/list", "/workspace/read", "/workspace/write", "/index/status",
                     "/toolchains", "/exec_build", "/exec_test", "/run_binary", "/review/feedback",
                     "/github/session", "/github/status", "/github/installation",
-                    "/projects/:id/github/commit", "/projects/:id/github/pr", "/test/script"
+                    "/projects/:id/github/commit", "/projects/:id/github/pr", "/projects/:id/github/pin", "/test/script"
                 ]
             }),
         ),
@@ -5993,6 +6110,7 @@ y",
         let (code, created) = handle_project_create(
             &state,
             &json!({ "name": "bugsum", "kind": "chat", "toolchain": "c-gnu" }),
+            false,
         )
         .await;
         assert_eq!(code, 200, "{created}");
@@ -6139,7 +6257,8 @@ b" }),
         // Traversal and outside-mount paths must fail with 400 and leave project unset.
         for bad in ["../outside", "repos/../../outside", "/etc", ".petard", ""] {
             let (code, err) =
-                handle_project_create(&state, &json!({ "kind": "local", "source": bad })).await;
+                handle_project_create(&state, &json!({ "kind": "local", "source": bad }), false)
+                    .await;
             assert_eq!(code, 400, "expected 400 for {bad:?}, got {err}");
             assert_eq!(err["ok"], false);
             assert!(state.lock().await.project.is_none());
@@ -6149,6 +6268,7 @@ b" }),
         let (code, created) = handle_project_create(
             &state,
             &json!({ "kind": "local", "source": "repos/bitkit-demo" }),
+            false,
         )
         .await;
         assert_eq!(code, 200, "{created}");
@@ -6319,7 +6439,7 @@ b" }),
                 }),
             ),
         ] {
-            let (code, body) = handle_project_create(&state, &payload).await;
+            let (code, body) = handle_project_create(&state, &payload, false).await;
             assert_eq!(code, 400, "expected 400 for {label}, got {body}");
             assert_eq!(body["ok"], false);
         }
@@ -6344,6 +6464,7 @@ b" }),
                 "branch": "main",
                 "depth": 1,
             }),
+            false,
         )
         .await;
         assert_eq!(code, 202, "{resp}");
@@ -6454,6 +6575,7 @@ b" }),
                 true,
                 None,
                 rx,
+                false,
             )
             .await;
 
