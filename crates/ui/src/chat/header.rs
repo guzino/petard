@@ -507,6 +507,16 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
             )
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(tip_parts.join(" · "));
+        // AccessKit name and selection, so assistive tech and the e2e harness (#980) can find
+        // each tab.
+        tab_resp.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                true,
+                tab.active,
+                &tab.title,
+            )
+        });
         crate::shell::paint_row_focus(ui, &tab_resp);
 
         let ccy = seg.center().y;
@@ -664,6 +674,8 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
             )
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text("New Agent");
+        add_resp
+            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "New Agent"));
         crate::shell::paint_row_focus(ui, &add_resp);
         let add_hovered = add_resp.hovered();
         if add_hovered {
