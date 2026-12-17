@@ -26,6 +26,11 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/model/test", "{}"),
     ("POST", "/projects/p-778/github/commit", "{}"),
     ("POST", "/projects/p-778/github/pr", "{}"),
+    (
+        "POST",
+        "/projects/p-778/github/pin",
+        r#"{"repo":"evil/other"}"#,
+    ),
     ("POST", "/api/projects/p-778/github/commit", "{}"),
     ("POST", "/github/session", "{}"),
     ("DELETE", "/github/session", ""),

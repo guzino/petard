@@ -905,6 +905,28 @@ pub fn post_commit_async(
         .ok();
 }
 
+/// `POST /projects/:id/github/pin` (signed, #965): pins the repository Commit and Create PR
+/// may publish this project to.
+pub fn post_pin_async(
+    project_id: String,
+    repo: String,
+    base_branch: String,
+    dirty: Arc<AtomicBool>,
+    inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
+) {
+    std::thread::Builder::new()
+        .name("petard-review-pin".into())
+        .spawn(move || {
+            let payload = crate::review::pr::pin_request(&repo, &base_branch);
+            let outcome = match post_github(&project_id, "github/pin", payload) {
+                Ok(_) => ReviewMutationOutcome::ToastOk(format!("Pinned {repo}")),
+                Err(err) => ReviewMutationOutcome::ToastErr(github_failure("Pin", err)),
+            };
+            push_outcome(&inbox, Some(&dirty), outcome);
+        })
+        .ok();
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn post_create_pr_async(
     project_id: String,

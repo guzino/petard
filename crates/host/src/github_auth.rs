@@ -293,8 +293,11 @@ pub(crate) struct InstallationRecord {
 
 impl InstallationRecord {
     fn allows(&self, owner: &str, repo: &str) -> bool {
+        // GitHub names compare without case (#965).
         let full = format!("{owner}/{repo}");
-        self.repos.iter().any(|item| item == &full)
+        self.repos
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case(&full))
     }
 
     fn to_value(&self) -> Value {
