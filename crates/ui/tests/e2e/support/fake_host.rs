@@ -454,6 +454,11 @@ mod tests {
                 n, 0,
                 "{url} (live host {live}): pollers reached the released port"
             );
+            checked += 1;
         }
+        assert!(
+            checked > 0,
+            "no released port could be bound again to check"
+        );
     }
 }
