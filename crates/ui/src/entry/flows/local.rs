@@ -370,11 +370,38 @@ pub fn spawn_pick_file(
 mod tests {
     use super::*;
 
-    fn scratch(name: &str) -> PathBuf {
+    /// A fresh temp dir, removed when the test ends (pass or panic), so runs no longer leave
+    /// `petard-ui-local-*` dirs behind (#980).
+    struct Scratch(PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(name: &str) -> Scratch {
         let d = std::env::temp_dir().join(format!("petard-ui-local-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        d
+        Scratch(d)
+    }
+
+    #[test]
+    fn scratch_dirs_are_removed_when_the_test_ends() {
+        let path = {
+            let d = scratch("cleanup");
+            std::fs::write(d.join("f"), "x").unwrap();
+            d.0.clone()
+        };
+        assert!(!path.exists(), "{path:?} left behind");
     }
 
     #[test]
@@ -387,14 +414,17 @@ mod tests {
         assert_eq!(found, repo.join("workspace"));
         let other = scratch("discover-env");
         assert_eq!(
-            discover_workspace_root(Some(other.to_str().unwrap()), std::slice::from_ref(&repo)),
+            discover_workspace_root(Some(other.to_str().unwrap()), std::slice::from_ref(&*repo)),
             Some(other.clone())
         );
         assert_eq!(
-            discover_workspace_root(Some("Z:\\no\\such\\dir"), &[repo]),
+            discover_workspace_root(Some("Z:\\no\\such\\dir"), std::slice::from_ref(&*repo)),
             None
         );
-        assert_eq!(discover_workspace_root(None, &[other]), None);
+        assert_eq!(
+            discover_workspace_root(None, std::slice::from_ref(&*other)),
+            None
+        );
     }
 
     #[test]
