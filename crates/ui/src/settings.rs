@@ -882,8 +882,11 @@ impl SettingsStore {
     pub fn try_flush(&mut self) -> Result<(), String> {
         let current = self.get();
         if current == self.saved {
+            // Reverted to what is on disk: the failure streak is over, so the next failure
+            // reports again.
             self.dirty_since = None;
             self.retry_at = None;
+            self.failures = 0;
             return Ok(());
         }
         if let Some(path) = self.path.as_deref() {
@@ -1542,6 +1545,31 @@ mod tests {
         store.update(|s| s.layout.start_page = StartPage::Memory);
         assert!(store.try_flush().is_err());
         assert!(store.take_save_error().is_some());
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    /// #984 review: fail, revert to what is saved, then fail again: the second failure
+    /// still shows the pill.
+    #[test]
+    fn a_failure_after_a_revert_is_reported_again() {
+        let path = scratch("save-fails-revert");
+        std::fs::create_dir_all(&path).unwrap();
+        let (mut store, _) = SettingsStore::open(Some(path.clone()));
+        let before = store.get().layout.start_page;
+        store.update(|s| s.layout.start_page = StartPage::Console);
+        assert!(store.try_flush().is_err());
+        assert!(store.take_save_error().is_some());
+        store.update(|s| s.layout.start_page = before);
+        assert!(
+            store.try_flush().is_ok(),
+            "nothing to save after the revert"
+        );
+        store.update(|s| s.layout.start_page = StartPage::Memory);
+        assert!(store.try_flush().is_err());
+        assert!(
+            store.take_save_error().is_some(),
+            "the failure after a revert is a new streak"
+        );
         std::fs::remove_dir_all(&path).unwrap();
     }
 

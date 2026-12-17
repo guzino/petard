@@ -329,18 +329,14 @@ pub fn draw_console(
             }
             let font = FontId::monospace(LINE_FONT);
             let row_h = ui.fonts(|f| f.row_height(&font)) + 2.0 * ROW_PAD_Y;
-            let char_w = ui.fonts(|f| f.glyph_width(&font, 'x'));
-            // Only the rows in view are laid out; the widest line sets how far the log
-            // scrolls sideways.
-            let widest = shown
-                .iter()
-                .map(|(_, l)| {
-                    (l.ts.chars().count() + l.tag.chars().count() + l.message.chars().count())
-                        as f32
-                })
-                .fold(0.0_f32, f32::max)
-                * char_w
-                + 2.0 * (COL_GAP + ROW_PAD_X);
+            // Only the rows in view are painted; the widest line, measured from its laid-out
+            // text (egui caches the galleys), sets how far the log scrolls sideways.
+            let widest = ui.fonts(|fonts| {
+                shown
+                    .iter()
+                    .map(|(_, l)| line_text_w(fonts, &font, l))
+                    .fold(0.0_f32, f32::max)
+            });
             ui.spacing_mut().item_spacing.y = ROW_GAP;
             let mut scroll = egui::ScrollArea::both()
                 .auto_shrink([false, false])
@@ -410,8 +406,30 @@ pub fn draw_console(
     out
 }
 
-/// One log row, `row_w` x `row_h`: time, tag and message on one line, never wrapped (the log
-/// scrolls sideways instead).
+/// The first line of `message`, with an ellipsis when more lines follow: a row is one text
+/// line tall, so a multi-line message must not paint over the next row (#984).
+fn first_line(message: &str) -> std::borrow::Cow<'_, str> {
+    match message.split_once('\n') {
+        None => std::borrow::Cow::Borrowed(message.trim_end_matches('\r')),
+        Some((first, _)) => {
+            std::borrow::Cow::Owned(format!("{} \u{2026}", first.trim_end_matches('\r')))
+        }
+    }
+}
+
+/// Width of a row's text as [`draw_line`] lays it out, padding included.
+fn line_text_w(fonts: &egui::text::Fonts, font: &FontId, line: &LogLine) -> f32 {
+    let w = |s: &str| {
+        fonts
+            .layout_no_wrap(s.to_string(), font.clone(), Color32::PLACEHOLDER)
+            .size()
+            .x
+    };
+    w(&line.ts) + w(&line.tag) + w(&first_line(&line.message)) + 2.0 * (COL_GAP + ROW_PAD_X)
+}
+
+/// One log row, `row_w` x `row_h`: time, tag and the message's first line, never wrapped
+/// (the log scrolls sideways instead).
 fn draw_line(
     ui: &mut Ui,
     t: &Tokens,
@@ -437,7 +455,7 @@ fn draw_line(
     let parts = [
         layout(&line.ts, t.muted),
         layout(&line.tag, tag_color),
-        layout(&line.message, msg_color),
+        layout(&first_line(&line.message), msg_color),
     ];
     let text_w = parts.iter().map(|g| g.size().x).sum::<f32>() + 2.0 * (COL_GAP + ROW_PAD_X);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w.max(text_w), row_h), Sense::hover());
@@ -907,6 +925,72 @@ mod tests {
         assert!(
             after < before - 100.0,
             "a horizontal scroll reveals the end of the line ({before} -> {after})"
+        );
+    }
+
+    /// #984 review: a message with line breaks shows its first line and an ellipsis, inside
+    /// its own row, never over the next one.
+    #[test]
+    fn a_multi_line_message_stays_in_its_row() {
+        let bus = BusState {
+            logs: vec![
+                line("10:00:00.000", "[Mem]", "FIRST\nsecond\nthird", None),
+                line("10:00:00.001", "[Mem]", "NEXT", None),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut flash = None;
+        let out = run_console(&ctx, &bus, &mut flash, 600.0, 2, |_| Vec::new());
+        let shown = texts(&out);
+        let first = shown
+            .iter()
+            .find(|(s, _)| s.starts_with("FIRST"))
+            .expect("the first line is drawn");
+        let next = shown.iter().find(|(s, _)| s == "NEXT").expect("next row");
+        assert_eq!(first.0, "FIRST \u{2026}");
+        assert!(
+            first.1.bottom() <= next.1.top() + 0.5,
+            "{:?} overlaps {:?}",
+            first.1,
+            next.1
+        );
+        assert!(!shown.iter().any(|(s, _)| s.contains("second")));
+    }
+
+    /// #984 review: the sideways scroll is measured from the laid-out text, so a line of
+    /// wide glyphs scrolls all the way to its end.
+    #[test]
+    fn a_wide_glyph_line_scrolls_to_its_end() {
+        let msg = format!("{}TAIL", "\u{6f22}".repeat(200));
+        let bus = BusState {
+            logs: vec![line("10:00:00.000", "[Mem]", &msg, None)].into(),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut flash = None;
+        let out = run_console(&ctx, &bus, &mut flash, 600.0, 40, |i| {
+            if i < 2 {
+                return Vec::new();
+            }
+            vec![
+                egui::Event::PointerMoved(Pos2::new(300.0, 200.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(-4000.0, 0.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        });
+        let row = texts(&out)
+            .into_iter()
+            .find(|(s, _)| s.ends_with("TAIL"))
+            .expect("the line is drawn");
+        assert!(
+            row.1.right() <= 600.0 + 0.5,
+            "the end stays out of reach: {:?}",
+            row.1
         );
     }
 

@@ -386,8 +386,8 @@ struct PetardApp {
     undo_toast: Option<String>,
     /// For posting to the bottom-bar activity feed from helpers that are not handed a context.
     ui_ctx: egui::Context,
-    /// The zoom the window's minimum size was last sent for (0 = not yet).
-    min_size_zoom: f32,
+    /// The window minimum last sent, in UI points (None = not yet).
+    min_size_sent: Option<Vec2>,
     /// The toast showing this message offers Reopen for this host project id.
     reopen_toast: Option<(String, String)>,
     /// New Project / Open Project sheet.
@@ -581,7 +581,7 @@ impl PetardApp {
             missing_checked_at: None,
             undo_toast: None,
             ui_ctx: cc.egui_ctx.clone(),
-            min_size_zoom: 0.0,
+            min_size_sent: None,
             reopen_toast: None,
             flow: None,
             flow_entered: false,
@@ -645,9 +645,11 @@ impl PetardApp {
         }
         // The minimum window size is in UI points, so it grows with zoom: a 760 px window at
         // 1.5x would otherwise leave the title bar about 507 pt (#984).
-        if let Some(cmd) = min_size_command(self.min_size_zoom, ctx.zoom_factor()) {
+        let monitor = ctx.input(|i| i.viewport().monitor_size);
+        let target = min_window_target(ctx.zoom_factor(), monitor);
+        if let Some(cmd) = min_size_command(self.min_size_sent, target) {
             ctx.send_viewport_cmd(cmd);
-            self.min_size_zoom = ctx.zoom_factor();
+            self.min_size_sent = Some(target);
         }
         self.settings.tick();
         if let Some(err) = self.settings.take_save_error() {
@@ -3799,14 +3801,33 @@ fn save_recents_to_feed(ctx: &egui::Context, recents: &entry::recents::Recents) 
     }
 }
 
-/// Smallest window, in UI points at any zoom.
+/// Smallest window, in UI points at any zoom, where the monitor has room for it.
 const MIN_WINDOW_PT: [f32; 2] = [760.0, 600.0];
+/// Room left around the minimum window on the monitor (taskbar, title bar), in points.
+const MIN_WINDOW_MARGIN_PT: f32 = 80.0;
 
-/// The min-size command to send when the zoom changed since `sent_for` (0 = never sent).
-/// Viewport commands are in UI points, so the same size scales with zoom.
-fn min_size_command(sent_for: f32, zoom: f32) -> Option<egui::ViewportCommand> {
-    ((sent_for - zoom).abs() > 1e-4)
-        .then(|| egui::ViewportCommand::MinInnerSize(Vec2::from(MIN_WINDOW_PT)))
+/// The window minimum for `zoom`, in UI points: 760x600 pt, so the title bar keeps its
+/// zones at any zoom, but never more than the monitor minus a margin. Where even that is
+/// too small, or the monitor is unknown, it falls back to the 760x600 logical px the window
+/// always had, so zoom never asks for a window larger than the screen (#984).
+fn min_window_target(zoom: f32, monitor_pt: Option<Vec2>) -> Vec2 {
+    let zoom = zoom.max(0.1);
+    let floor = Vec2::from(MIN_WINDOW_PT) / zoom;
+    let want = Vec2::from(MIN_WINDOW_PT);
+    let Some(monitor) = monitor_pt.filter(|m| m.x > 0.0 && m.y > 0.0) else {
+        return floor;
+    };
+    let room = monitor - Vec2::splat(MIN_WINDOW_MARGIN_PT);
+    Vec2::new(
+        want.x.min(room.x.max(floor.x)),
+        want.y.min(room.y.max(floor.y)),
+    )
+}
+
+/// The min-size command to send when the target differs from the one last sent.
+fn min_size_command(sent: Option<Vec2>, target: Vec2) -> Option<egui::ViewportCommand> {
+    let same = sent.is_some_and(|s| (s - target).abs().max_elem() < 0.5);
+    (!same).then_some(egui::ViewportCommand::MinInnerSize(target))
 }
 
 /// `PETARD_UI_NAV` (for testers) wins over the saved start page.
@@ -5943,12 +5964,63 @@ mod tests {
     }
     #[test]
     fn min_window_size_is_resent_when_zoom_changes() {
-        // Sent in UI points, so the same size grows with zoom (#984).
+        let big = Some(Vec2::new(2560.0, 1440.0));
+        let at_1 = min_window_target(1.0, big);
         assert!(matches!(
-            min_size_command(0.0, 1.0),
+            min_size_command(None, at_1),
             Some(egui::ViewportCommand::MinInnerSize(s)) if s == Vec2::new(760.0, 600.0)
         ));
-        assert!(min_size_command(1.0, 1.0).is_none());
-        assert!(min_size_command(1.0, 1.5).is_some());
+        assert!(min_size_command(Some(at_1), at_1).is_none());
+        // A zoom change on a large monitor keeps 760x600 pt (more logical px): unchanged
+        // in points, so nothing new to send; a smaller monitor changes the target.
+        assert_eq!(
+            min_window_target(1.5, big.map(|m| m / 1.5)),
+            Vec2::new(760.0, 600.0)
+        );
+        let small = min_window_target(1.5, Some(Vec2::new(1280.0, 720.0) / 1.5));
+        assert!(min_size_command(Some(at_1), small).is_some());
+    }
+
+    /// #984 review: 1.5x on a 1080p laptop at 150 % OS scale (about 1280x720 logical px)
+    /// must not ask for a window taller than the screen.
+    #[test]
+    fn min_window_is_clamped_to_the_monitor() {
+        for zoom in [1.0_f32, 1.25, 1.5] {
+            for monitor_px in [
+                Vec2::new(1280.0, 720.0),
+                Vec2::new(1366.0, 768.0),
+                Vec2::new(800.0, 600.0),
+                Vec2::new(1920.0, 1080.0),
+            ] {
+                let monitor_pt = monitor_px / zoom;
+                let target = min_window_target(zoom, Some(monitor_pt));
+                let px = target * zoom;
+                let pre_pr = Vec2::new(760.0, 600.0);
+                // Fits the monitor with the margin, unless the pre-PR minimum itself
+                // does not; never above the pre-PR minimum then.
+                for (got, room, old) in [
+                    (px.x, monitor_px.x - MIN_WINDOW_MARGIN_PT * zoom, pre_pr.x),
+                    (px.y, monitor_px.y - MIN_WINDOW_MARGIN_PT * zoom, pre_pr.y),
+                ] {
+                    assert!(
+                        got <= room.max(old) + 0.5,
+                        "zoom {zoom} monitor {monitor_px:?}: {px:?}"
+                    );
+                    assert!(
+                        got >= old.min(760.0 * zoom) - 0.5,
+                        "{zoom} {monitor_px:?}: {px:?}"
+                    );
+                }
+                assert!(target.x <= 760.0 + 0.01 && target.y <= 600.0 + 0.01);
+            }
+        }
+        // 1.5x on 1280x720 px: height can't fit 600 pt, so it stays at 600 logical px.
+        let t = min_window_target(1.5, Some(Vec2::new(1280.0, 720.0) / 1.5));
+        assert!((t.y * 1.5 - 600.0).abs() < 0.5, "{t:?}");
+        // Unknown monitor: the pre-PR 760x600 logical px.
+        assert_eq!(
+            min_window_target(1.25, None) * 1.25,
+            Vec2::new(760.0, 600.0)
+        );
     }
 }
