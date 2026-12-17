@@ -1,10 +1,8 @@
 # Quickstart
 
-This guide takes you from a fresh clone to a first debugging session. You build the sandbox image locally, start it, and drive a live process through the MCP debugger. Then you open the desktop app to review what the session proposed.
+This guide takes you from a fresh clone to a first debugging session. You build the sandbox image from this repository (or pull a published release), start it, and drive a live process through the MCP debugger. Then you open the desktop app to review what the session proposed.
 
-<!-- TODO(#791): once the owner publishes the sandbox image, add the "pull a published image" path here (registry, tag scheme, verification) as the fast alternative to step 2. Until then, build locally. -->
-
-> **Published image: not available yet.** There is no public registry image of the sandbox. Build it from this repository as shown in step 2.
+> **Published image.** Releases are published as `ghcr.io/guzino/petard-control` for **linux/amd64** only: `:latest` is the newest release and `:X.Y.Z` a fixed one. Pulling works only once a release has been published (a `vX.Y.Z` tag, with the package set to public). Until then, build from source. A pull that fails with `denied` means the image is not published, or not public, yet. Step 2 builds from source first and shows the pull as the alternative.
 
 ## Prerequisites
 
@@ -54,13 +52,24 @@ cp .env.example .env
 
 `.env` is gitignored. The defaults are fine for this guide: the model provider is `stub`, an offline scripted model.
 
-## 2. Build and start the sandbox
+## 2. Start the sandbox
+
+Build the image from this checkout and start it:
 
 ```bash
 docker compose up --build -d
 ```
 
-The first build compiles Petard and installs the sandbox toolchains (gcc, g++, Rust, Go, Node, Python). It takes a while; see [Measured](#measured). Later builds reuse Docker's layer cache.
+The first build compiles Petard and installs the sandbox toolchains (gcc, g++, Rust, Go, Node, Python). It takes a while; see [Measured](#measured). Later builds reuse Docker's layer cache. The build is tagged with the published name, `ghcr.io/guzino/petard-control:latest`, so later `docker compose up` runs use it until the next `docker compose pull`.
+
+**Or pull a published release.** Pulling works only once a release has been published (a `vX.Y.Z` tag, with the package set to public). Until then, build from source. A pull that fails with `denied` means the image is not published, or not public, yet. Once a release exists:
+
+```bash
+docker compose pull
+docker compose up -d
+```
+
+The image is built for linux/amd64. To stay on one release, set `PETARD_IMAGE_TAG` in `.env` (for example `PETARD_IMAGE_TAG=0.1.0`) before pulling.
 
 Check that the sandbox is up:
 
@@ -70,10 +79,10 @@ curl -s http://127.0.0.1:7410/health
 
 The answer is a JSON object with `"ok": true`. The MCP endpoint listens on `127.0.0.1:7400`, and the API for the desktop app on `127.0.0.1:7410`. Both are published on the loopback interface only.
 
-**Without the Compose plugin.** These two commands do the same with plain Docker:
+**Without the Compose plugin.** These commands do the same with plain Docker. Once a release is published, `docker pull ghcr.io/guzino/petard-control:latest` can replace the `docker build` line; until then it fails with `denied`.
 
 ```bash
-docker build -t petard-control:phase4 .
+docker build -t ghcr.io/guzino/petard-control:latest .
 docker run -d --name petard-control --env-file .env \
   -p 127.0.0.1:7400:7400 -p 127.0.0.1:7410:7410 \
   -v "$PWD/workspace:/workspace" -v "$PWD/review:/review" \
@@ -81,7 +90,7 @@ docker run -d --name petard-control --env-file .env \
   --cap-drop ALL --cap-add SYS_PTRACE --cap-add KILL \
   --security-opt seccomp=seccomp/ptrace.json --security-opt no-new-privileges:true \
   --read-only --tmpfs /tmp:exec,size=128m,mode=1777 --tmpfs /home/petard:size=32m,mode=1777 \
-  petard-control:phase4
+  ghcr.io/guzino/petard-control:latest
 ```
 
 Without BuildKit (Docker's legacy builder), `docker build` runs the Dockerfile's stages one after another, which is slower but gives the same image. If the health check fails, read the logs with `docker compose logs control` (or `docker logs petard-control`).
@@ -145,7 +154,7 @@ Step 4 was not run for this guide's measurements, which were taken on a machine 
 
 ```bash
 docker compose down                      # or: docker rm -f petard-control
-docker image rm petard-control:phase4    # the image
+docker image rm ghcr.io/guzino/petard-control:latest    # the image
 docker builder prune                     # Docker's build cache
 ```
 
@@ -167,4 +176,17 @@ Measured with the steps above on a fresh checkout. The setup:
 | Step 3, `agent_loop.py` | 5 s | `workspace/` 24 KB, `review/` 80 KB |
 | Step 2 again, no changes (cached) | 1 to 3 s | |
 
-With Compose and BuildKit, independent stages build in parallel, so the first build should be no slower than this. On a laptop with fewer cores, or behind a slower link, expect the first build to take several times as long. `docker image rm petard-control:phase4` gives the image's space back; with the legacy builder, intermediate images of the stages stay until `docker image prune`.
+With Compose and BuildKit, independent stages build in parallel, so the first build should be no slower than this. On a laptop with fewer cores, or behind a slower link, expect the first build to take several times as long. `docker image rm ghcr.io/guzino/petard-control:latest` gives the image's space back; with the legacy builder, intermediate images of the stages stay until `docker image prune`.
+
+## Publishing a release
+
+For maintainers. Pushing a release tag publishes the image:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The `release-image` workflow (`.github/workflows/release-image.yml`) runs only for tags that start with `v`, and refuses any that is not `vX.Y.Z` or `vX.Y.Z-suffix`. It builds the Dockerfile's default target for linux/amd64 and pushes `ghcr.io/guzino/petard-control:X.Y.Z` and `:latest`. A pre-release tag (`v1.2.0-rc.1`) pushes only its own tag (`:1.2.0-rc.1`) and leaves `:latest` on the last plain release. It signs in with the workflow's own `GITHUB_TOKEN`; no other secret is used.
+
+On the first publish, the package is private. Open the package's settings on GitHub (the repository's **Packages** > `petard-control` > **Package settings**) and set its visibility to **Public**, so `docker compose pull` works without signing in.

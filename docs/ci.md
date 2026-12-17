@@ -45,6 +45,10 @@ The "Test counts" step adds up every `test result:` line in each suite's log. It
 
 The cargo registry and the dependency artifacts in the target dir are kept as one cache entry. Its key is the Rust version plus a hash of `Cargo.lock` and the `Cargo.toml` files. There is no fallback key. After a dependency change, the first run builds all dependencies from scratch, which adds a few minutes. It does not restore an older target dir and add to it, so the entry cannot keep growing. Workspace crates are pruned before the save, so the entry holds only dependency artifacts. A run saves the entry only when the key was missing and both test suites compiled. GitHub evicts entries that are not used for 7 days.
 
+## Sandbox image release
+
+[release-image.yml](../.github/workflows/release-image.yml) runs only when a `v*` tag is pushed, never on a pull request or a branch push. It builds the sandbox image's default target for linux/amd64 and pushes it to `ghcr.io/guzino/petard-control`: `:X.Y.Z`, and `:latest` for a plain `vX.Y.Z` (a pre-release tag such as `v1.2.0-rc.1` leaves `:latest` alone). It signs in with the job's own `GITHUB_TOKEN` (`packages: write`) and uses no other secret. See [Publishing a release](quickstart.md#publishing-a-release).
+
 ## When a run does not start
 
 Sometimes GitHub does not deliver the event for a PR's first push, and no CI run appears. To start one, push a new commit to the branch (an empty commit works: `git commit --allow-empty`). Someone with write access can also run the workflow on the branch from the Actions tab ("Run workflow"). This only works once the `workflow_dispatch` trigger is on `main`.

@@ -168,5 +168,9 @@ USER petard
 
 # --- runtime sandbox (default target) ---
 FROM runtime-base
+# Published as ghcr.io/guzino/petard-control (.github/workflows/release-image.yml, #791).
+LABEL org.opencontainers.image.source="https://github.com/guzino/petard" \
+      org.opencontainers.image.description="Petard sandbox: the MCP debugger (petard-control) and agent host (petard-host) with their toolchains" \
+      org.opencontainers.image.licenses="Apache-2.0"
 COPY --from=build /usr/local/bin/petard-control /usr/local/bin/petard-control
 COPY --from=build /usr/local/bin/petard-host /usr/local/bin/petard-host
