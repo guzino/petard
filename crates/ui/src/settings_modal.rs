@@ -161,6 +161,12 @@ pub struct SettingsModalState {
     pub key_draft: String,
     /// Keys already saved in this window, one per provider. Not settings.json and not an OS store.
     pub provider_keys: Arc<Mutex<PopupKeys>>,
+    /// Unsent GitHub read token text (#979). Wiped on Save and when the modal opens or
+    /// closes. Never written to settings.
+    pub read_token_draft: String,
+    /// The GitHub read token, shared with the status poller that sends it again after a
+    /// host restart.
+    pub read_token: crate::github_session::SharedReadToken,
     pub model_in_flight: Arc<AtomicBool>,
     pub model_result: Arc<Mutex<Option<TestOutcome>>>,
     pub model_live: Arc<Mutex<Option<ModelPublicView>>>,
@@ -188,6 +194,8 @@ impl Default for SettingsModalState {
             staged_rounds: 8,
             key_draft: String::new(),
             provider_keys: Arc::new(Mutex::new(PopupKeys::default())),
+            read_token_draft: String::new(),
+            read_token: Arc::default(),
             model_in_flight: Arc::new(AtomicBool::new(false)),
             model_result: Arc::new(Mutex::new(None)),
             model_live: Arc::new(Mutex::new(None)),
@@ -206,6 +214,12 @@ impl SettingsModalState {
         }
     }
 
+    /// Shares `read_token` (the GitHub read token, #979) with the status poller.
+    pub fn with_read_token(mut self, read_token: crate::github_session::SharedReadToken) -> Self {
+        self.read_token = read_token;
+        self
+    }
+
     pub fn open_to(&mut self, category: SettingsCategory, current: &UiSettings) {
         self.category = category;
         self.open_preserving_category(current);
@@ -217,6 +231,7 @@ impl SettingsModalState {
             self.staged_host_url = current.connection.host_url.clone();
             self.stage_model(&current.model);
             self.key_draft.clear();
+            wipe(&mut self.read_token_draft);
             if let Ok(mut g) = self.test_result.lock() {
                 *g = None;
             }
@@ -234,6 +249,7 @@ impl SettingsModalState {
             self.open = false;
             self.confirm_reset_all = false;
             self.key_draft.clear();
+            wipe(&mut self.read_token_draft);
             self.model_fetch_started.store(false, Ordering::Release);
             store.flush();
         }
@@ -922,6 +938,7 @@ fn draw_connection_page(
     );
 
     human_key_row(ui, t, snap.health_human_key.as_deref(), effect);
+    read_token_row(ui, t, state);
 
     if shell::themed_secondary_button(ui, t, "Reset section to defaults", true).clicked() {
         let def = ConnectionSettings::default();
@@ -931,6 +948,96 @@ fn draw_connection_page(
         endpoints::configure(mctx.store.get().connection.endpoints());
         effect.settings_changed = true;
     }
+}
+
+/// Overwrites a text buffer that held a secret, then empties it.
+fn wipe(s: &mut String) {
+    drop(crate::github::TransientToken::new(std::mem::take(s)));
+}
+
+/// The GitHub read token row's help: what it is for and where Save keeps it.
+fn read_token_help(store: Option<&str>) -> String {
+    let kept = match store {
+        Some(store) => format!("Save keeps it in {store} and sends it to petard-host"),
+        None => "Save keeps it in this window only and sends it to petard-host".to_string(),
+    };
+    format!(
+        "A fine-grained GitHub token with read-only access, used to clone private          repositories. {kept}, which holds it in memory and gets it again after a restart.          Classic, OAuth and app tokens are refused. {}",
+        crate::github_session::HOW_TO_CREATE
+    )
+}
+
+/// GitHub read token (#979): paste, Save (checked here, then by petard-host against
+/// GitHub), Remove.
+fn read_token_row(ui: &mut Ui, t: &Tokens, state: &mut SettingsModalState) {
+    let (view, busy, has_token, error, store) = match state.read_token.lock() {
+        Ok(g) => (
+            g.view.clone(),
+            g.busy,
+            g.has_token(),
+            g.error.clone(),
+            g.store_name(),
+        ),
+        Err(_) => return,
+    };
+    setting_row(
+        ui,
+        t,
+        "GitHub read token",
+        SourceTag::Host,
+        &read_token_help(store),
+        |ui| {
+            ui.label(
+                RichText::new(&view.text)
+                    .size(12.0)
+                    .color(if view.connected { t.cyan } else { t.ink }),
+            );
+            ui.add_space(6.0);
+            let w = (ui.available_width() - 2.0).clamp(120.0, 280.0);
+            shell::themed_text_input(
+                ui,
+                t,
+                "settings_github_read_token",
+                &mut state.read_token_draft,
+                TextInputOptions::new("github_pat_...", w).password(true),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                let ctx = ui.ctx().clone();
+                let can_save = !busy && !state.read_token_draft.trim().is_empty();
+                if shell::themed_primary_button(ui, t, "Save token", can_save).clicked() {
+                    let token = state
+                        .read_token
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.begin_save(&mut state.read_token_draft));
+                    wipe(&mut state.read_token_draft);
+                    if let Some(token) = token {
+                        crate::github_session::spawn_save(
+                            Arc::clone(&state.read_token),
+                            token,
+                            ctx.clone(),
+                        );
+                    }
+                }
+                let can_remove = !busy && (has_token || view.connected);
+                if shell::themed_secondary_button(ui, t, "Remove token", can_remove).clicked() {
+                    wipe(&mut state.read_token_draft);
+                    crate::github_session::spawn_remove(Arc::clone(&state.read_token), ctx);
+                }
+            });
+            if busy {
+                ui.label(
+                    RichText::new("Checking with GitHub...")
+                        .size(11.0)
+                        .color(t.muted),
+                );
+            } else if let Some(err) = error {
+                ui.add(egui::Label::new(RichText::new(err).size(11.5).color(t.danger)).wrap());
+            }
+        },
+    );
 }
 
 /// One line on whether the stack trusts this app's signing key (#778), and whether it is a
@@ -948,7 +1055,7 @@ fn human_key_state(own: Result<&str, &str>, stack: Option<&str>) -> (String, boo
             true,
         ),
         (Ok(_), None) => (
-            "The stack has no key, so it refuses approve, restore, git and model changes. Set PETARD_HUMAN_PUBKEY below in .env and restart it."
+            "The stack has no key, so it refuses approve, restore, GitHub read token and model changes. Set PETARD_HUMAN_PUBKEY below in .env and restart it."
                 .into(),
             true,
         ),
@@ -969,7 +1076,7 @@ fn human_key_row(
         t,
         "Human signing key",
         SourceTag::ReadOnly,
-        "Approve, reject, constraint retirement, snapshot restore, git actions and model settings are signed with a key that stays on this machine. The stack only gets the public key. Delete the key file and restart the app to rotate it.",
+        "Approve, reject, constraint retirement, snapshot restore, the GitHub read token and model settings are signed with a key that stays on this machine. The stack only gets the public key. Delete the key file and restart the app to rotate it.",
         |ui| {
             ui.label(
                 RichText::new(line)

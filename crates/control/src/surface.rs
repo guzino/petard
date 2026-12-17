@@ -433,7 +433,6 @@ fn github_session_host_path(path: &str) -> Option<&'static str> {
     match path {
         "/api/github/session" => Some("/github/session"),
         "/api/github/status" => Some("/github/status"),
-        "/api/github/installation" => Some("/github/installation"),
         _ => None,
     }
 }
@@ -1754,10 +1753,8 @@ mod tests {
             github_session_host_path("/api/github/status"),
             Some("/github/status")
         );
-        assert_eq!(
-            github_session_host_path("/api/github/installation"),
-            Some("/github/installation")
-        );
+        // The GitHub App installation is gone with the write path (#979).
+        assert_eq!(github_session_host_path("/api/github/installation"), None);
         assert_eq!(github_session_host_path("/api/projects/p/github/pr"), None);
     }
 

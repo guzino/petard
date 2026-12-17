@@ -1,10 +1,11 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! B5: Local desktop `gh` CLI bridge for GitHub repository discovery and transient in-RAM token
-//! handoff for private clones, plus masked one-shot PAT fallback. Zero tokens are persisted.
+//! B5: Local desktop `gh` CLI bridge for GitHub repository discovery (the clone picker), and
+//! `TransientToken`, the zeroized in-RAM secret buffer. The `gh` sign-in stays on this
+//! machine: no token from it is read here or sent to petard-host (#979).
 
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::fmt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{compiler_fence, Ordering};
@@ -353,156 +354,6 @@ pub fn list_repos(
     parse_gh_repo_list_json(&stdout, current_login)
 }
 
-/// Fetches a transient in-RAM `gh auth token` ONLY when `repo.is_private` is true.
-/// Public repositories return `Ok(None)` without touching `gh auth token`.
-pub fn fetch_transient_token_for_private_repo(
-    repo: &GithubRepo,
-) -> Result<Option<TransientToken>, String> {
-    if !repo.is_private {
-        return Ok(None);
-    }
-    let mut cmd = Command::new("gh");
-    cmd.args(["auth", "token", "--hostname", "github.com"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    hide_console_window(&mut cmd);
-
-    let out = cmd
-        .output()
-        .map_err(|e| format!("run gh auth token: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("gh auth token failed: {}", stderr.trim()));
-    }
-    let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if token.is_empty() {
-        return Err("gh auth token returned an empty token".into());
-    }
-    Ok(Some(TransientToken::new(token)))
-}
-
-/// Sends `token` to the host session route, then clears this local copy.
-/// The host keeps it in RAM. This does not write a file or a `.env`.
-/// The Connect control calls this; until that ships, tests cover the wipe path.
-#[allow(dead_code)]
-pub fn handoff_session(mut token: TransientToken) -> Result<Value, String> {
-    let result = crate::chat::client::post_github_session(&token);
-    token.clear();
-    result
-}
-
-/// Validates a one-shot masked Personal Access Token entered by the user when `gh` is absent.
-/// Wraps it in `TransientToken` (never stored on disk).
-pub fn validate_one_shot_pat(raw: &str) -> Result<TransientToken, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Personal access token must not be empty".into());
-    }
-    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(
-            "Personal access token must not contain whitespace or control characters".into(),
-        );
-    }
-    if trimmed.len() > 512 {
-        return Err("Personal access token is unexpectedly long".into());
-    }
-    Ok(TransientToken::new(trimmed.to_string()))
-}
-
-/// Builds the `POST /api/project` B4 async clone payload for a selected `GithubRepo`.
-/// Always keeps `source` credential-free (`https://github.com/owner/repo.git`) and attaches
-/// ephemeral `auth` only when a `TransientToken` is supplied.
-/// The shell sends the equivalent body from `chat::client::clone_request_body`, which also
-/// covers non-GitHub hosts; this stays as the B5 payload contract its tests pin.
-#[allow(dead_code)]
-pub fn build_clone_request_body(
-    repo: &GithubRepo,
-    branch: Option<&str>,
-    depth: u32,
-    token: Option<&TransientToken>,
-) -> Value {
-    let base_url = repo.url.trim_end_matches('/');
-    let clean_url = if base_url.ends_with(".git") {
-        base_url.to_string()
-    } else {
-        format!("{base_url}.git")
-    };
-    let mut body = json!({
-        "kind": "github",
-        "async": true,
-        "name": repo.name,
-        "source": clean_url,
-        "depth": depth,
-        "toolchain": "auto",
-    });
-    if let Some(b) = branch
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(repo.default_branch.as_deref())
-    {
-        body["branch"] = json!(b);
-    }
-    if let Some(tok) = token.filter(|t| !t.is_empty()) {
-        body["auth"] = json!({
-            "username": "x-access-token",
-            "token": tok.as_str(),
-        });
-    }
-    body
-}
-
-/// Body for `POST /github/installation`. The installation id and the OAuth identity only.
-#[cfg(test)]
-pub fn installation_connect_body(
-    installation_id: u64,
-    login: &str,
-    name: &str,
-    email: &str,
-    repos: &[&str],
-) -> Result<Value, String> {
-    if installation_id == 0 {
-        return Err("installation id is required".into());
-    }
-    let login = login.trim();
-    if login.is_empty() || repos.is_empty() {
-        return Err("login and repos are required".into());
-    }
-    let body = json!({
-        "installation_id": installation_id,
-        "login": login,
-        "name": name,
-        "email": email,
-        "repos": repos,
-    });
-    if installation_body_has_secret(&body) {
-        return Err("installation body must not carry a token".into());
-    }
-    Ok(body)
-}
-
-fn installation_body_has_secret(body: &Value) -> bool {
-    body.as_object().is_some_and(|obj| {
-        obj.keys().any(|key| {
-            let folded = key.to_ascii_lowercase();
-            folded.contains("token")
-                || folded.contains("secret")
-                || folded.contains("private")
-                || folded == "jwt"
-                || folded == "pem"
-        })
-    })
-}
-
-/// Posts the installation id. A body with a token field is refused before any request.
-#[allow(dead_code)]
-pub fn post_github_installation(body: &Value) -> Result<Value, String> {
-    if installation_body_has_secret(body) {
-        return Err("installation body must not carry a token".into());
-    }
-    crate::chat::client::post_github_installation(body)
-}
-
 #[cfg(windows)]
 fn hide_console_window(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
@@ -519,10 +370,11 @@ mod tests {
 
     #[test]
     fn transient_token_redacts_debug_and_clears_buffer() {
-        let mut tok = TransientToken::new("ghp_SuperSecretToken123".into());
+        let secret = format!("ghp_{}", "SuperSecretToken123");
+        let mut tok = TransientToken::new(secret.clone());
         assert_eq!(format!("{tok:?}"), "TransientToken(\"[REDACTED]\")");
         assert!(!format!("{tok:?}").contains("SuperSecretToken"));
-        assert_eq!(tok.as_str(), "ghp_SuperSecretToken123");
+        assert_eq!(tok.as_str(), secret);
         tok.clear();
         assert!(tok.is_empty());
         assert_eq!(tok.as_str(), "");
@@ -607,55 +459,5 @@ mod tests {
 
         assert!(build_gh_repo_list_args(50, Some("--jq=.evil")).is_err());
         assert!(build_gh_repo_list_args(50, Some("bad/owner")).is_err());
-    }
-
-    #[test]
-    fn public_repo_never_fetches_token_and_clone_body_keeps_source_clean() {
-        let pub_repo = GithubRepo {
-            name: "petard".into(),
-            name_with_owner: "guzino/petard".into(),
-            url: "https://github.com/guzino/petard".into(),
-            is_private: false,
-            default_branch: Some("main".into()),
-            description: None,
-            updated_at: None,
-            owner_login: "guzino".into(),
-            is_org: false,
-        };
-        assert!(fetch_transient_token_for_private_repo(&pub_repo)
-            .unwrap()
-            .is_none());
-
-        let pub_body = build_clone_request_body(&pub_repo, None, 1, None);
-        assert_eq!(pub_body["kind"], "github");
-        assert_eq!(pub_body["async"], true);
-        assert_eq!(pub_body["source"], "https://github.com/guzino/petard.git");
-        assert_eq!(pub_body["branch"], "main");
-        assert!(pub_body.get("auth").is_none());
-
-        let pat = validate_one_shot_pat("ghp_OneShotToken42").unwrap();
-        let priv_body = build_clone_request_body(&pub_repo, Some("dev"), 0, Some(&pat));
-        assert_eq!(priv_body["source"], "https://github.com/guzino/petard.git");
-        assert_eq!(priv_body["branch"], "dev");
-        assert_eq!(priv_body["depth"], 0);
-        assert_eq!(priv_body["auth"]["username"], "x-access-token");
-        assert_eq!(priv_body["auth"]["token"], "ghp_OneShotToken42");
-
-        assert!(validate_one_shot_pat("").is_err());
-        assert!(validate_one_shot_pat("bad token with space").is_err());
-    }
-
-    #[test]
-    fn installation_connect_body_keeps_the_id_and_refuses_a_token() {
-        let body =
-            installation_connect_body(42, "guzino", "Sam", "sam@example.com", &["guzino/petard"])
-                .unwrap();
-        assert_eq!(body["installation_id"], 42);
-        assert_eq!(body["login"], "guzino");
-        assert_eq!(body["email"], "sam@example.com");
-        assert!(body.get("token").is_none());
-        let mut poisoned = body.clone();
-        poisoned["token"] = json!("ghs_should_not_send");
-        assert!(post_github_installation(&poisoned).is_err());
     }
 }

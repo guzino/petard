@@ -101,14 +101,6 @@ pub(crate) struct HostProject {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-pub(crate) struct HostPublishPin {
-    #[serde(default)]
-    pub(crate) repo: String,
-    #[serde(default)]
-    pub(crate) base_branch: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct HostRunInfo {
     #[serde(default)]
     pub(crate) guard: Option<String>,
@@ -216,9 +208,6 @@ pub(crate) struct HostStatus {
     pub(crate) last_error: Option<String>,
     #[serde(default)]
     pub(crate) project: Option<HostProject>,
-    /// The open project's pinned publish destination (#965); `None` when none is pinned.
-    #[serde(default)]
-    pub(crate) publish_pin: Option<HostPublishPin>,
     #[serde(default)]
     pub(crate) run: Option<HostRunInfo>,
     /// Host `CARGO_PKG_VERSION`; empty on hosts that predate the field.
@@ -237,7 +226,7 @@ pub(crate) struct StatusSnapshot {
     pub(crate) health_version: Option<String>,
     pub(crate) health_sandbox_backend: Option<String>,
     /// Public key the stack checks human-only requests against (#778); `None` when it has
-    /// none, so approve, restore, git and model settings are refused.
+    /// none, so approve, restore, GitHub read token and model settings are refused.
     pub(crate) health_human_key: Option<String>,
 }
 
@@ -403,7 +392,7 @@ struct PetardApp {
     /// Folder on this machine behind the sheet's pending local or import request.
     pending_local_path: Option<String>,
     /// Credential for the clone being submitted; moved into the create worker, never stored.
-    pending_clone_auth: Option<entry::flows::clone::AuthSource>,
+    pending_clone_auth: Option<entry::flows::clone::CloneAuth>,
     /// Clone job progress written by the create worker's poll loop.
     clone_progress: Arc<Mutex<Option<entry::flows::JobProgress>>>,
     /// Live `ssh -N -L` tunnel; while set, every request goes to the remote sandbox.
@@ -412,7 +401,9 @@ struct PetardApp {
     key_pick_result: PickSlot,
     gh_status_result: Arc<Mutex<Option<github::GhAuthStatus>>>,
     gh_repos_result: RepoListSlot,
-    gh_session_result: Arc<Mutex<Option<github_session::SessionUpdate>>>,
+    gh_session_result: Arc<Mutex<Option<Result<github_session::SessionView, String>>>>,
+    /// The GitHub read token (#979), shared with Settings and the status poller.
+    read_token: github_session::SharedReadToken,
     /// `Reopen last project on startup` has had its one chance.
     reopen_checked: bool,
 }
@@ -494,6 +485,12 @@ impl PetardApp {
             Some(store) => settings::PopupKeys::with_store(store),
             None => settings::PopupKeys::default(),
         }));
+        // The GitHub read token (#979): kept in the OS store, sent again by the status
+        // poller whenever petard-host holds none.
+        let read_token = Arc::new(Mutex::new(match key_store::os_github_store() {
+            Some(store) => github_session::ReadToken::with_store(store),
+            None => github_session::ReadToken::default(),
+        }));
         spawn_status_poller(
             Arc::clone(&status),
             Arc::clone(&chat),
@@ -502,6 +499,7 @@ impl PetardApp {
             Arc::clone(&index_status),
             settings.shared(),
             Arc::clone(&provider_keys),
+            Arc::clone(&read_token),
             Arc::clone(&status_wake),
             Some(cc.egui_ctx.clone()),
         );
@@ -548,7 +546,8 @@ impl PetardApp {
             review_view,
             run_store,
             index_status,
-            settings_modal: SettingsModalState::with_provider_keys(provider_keys),
+            settings_modal: SettingsModalState::with_provider_keys(provider_keys)
+                .with_read_token(Arc::clone(&read_token)),
             last_poll: None,
             state: AppState::new(intent, Instant::now()),
             workspace: None,
@@ -593,6 +592,7 @@ impl PetardApp {
             gh_status_result: Arc::new(Mutex::new(None)),
             gh_repos_result: Arc::new(Mutex::new(None)),
             gh_session_result: Arc::new(Mutex::new(None)),
+            read_token,
             reopen_checked: false,
         };
         app.apply_settings(&cc.egui_ctx, &prefs);
@@ -1401,54 +1401,18 @@ impl PetardApp {
             .ok();
     }
 
-    fn spawn_session_connect(&self, ctx: &egui::Context, offer: Option<github::TransientToken>) {
-        let slot = Arc::clone(&self.gh_session_result);
-        let ctx = ctx.clone();
-        std::thread::Builder::new()
-            .name("petard-gh-session".into())
-            .spawn(move || {
-                let result = github_session::run_session_connect(offer);
-                if let Ok(mut g) = slot.lock() {
-                    *g = Some(github_session::SessionUpdate {
-                        refresh: false,
-                        result,
-                    });
-                }
-                ctx.request_repaint();
-            })
-            .ok();
-    }
-
-    fn spawn_session_disconnect(&self, ctx: &egui::Context) {
-        let slot = Arc::clone(&self.gh_session_result);
-        let ctx = ctx.clone();
-        std::thread::Builder::new()
-            .name("petard-gh-session".into())
-            .spawn(move || {
-                let result = github_session::run_session_disconnect();
-                if let Ok(mut g) = slot.lock() {
-                    *g = Some(github_session::SessionUpdate {
-                        refresh: false,
-                        result,
-                    });
-                }
-                ctx.request_repaint();
-            })
-            .ok();
-    }
-
+    /// The GitHub sheet's read token line. Sends the stored token again if petard-host
+    /// holds none, so a private clone right after a host restart still has it.
     fn spawn_session_status(&self, ctx: &egui::Context) {
         let slot = Arc::clone(&self.gh_session_result);
+        let read_token = Arc::clone(&self.read_token);
         let ctx = ctx.clone();
         std::thread::Builder::new()
             .name("petard-gh-session".into())
             .spawn(move || {
-                let result = github_session::run_session_status();
+                let result = github_session::refresh(&read_token);
                 if let Ok(mut g) = slot.lock() {
-                    *g = Some(github_session::SessionUpdate {
-                        refresh: true,
-                        result,
-                    });
+                    *g = Some(result);
                 }
                 ctx.request_repaint();
             })
@@ -1718,24 +1682,10 @@ impl PetardApp {
             }
             A::GhStatus => self.spawn_gh_status(ctx),
             A::GhList { owner, limit } => self.spawn_gh_list(ctx, owner, limit),
-            A::ConnectSession => {
-                let offer = match self.flow.as_mut() {
-                    Some(entry::flows::Flow::Github(f)) => f.take_session_offer(),
-                    _ => None,
-                };
-                self.spawn_session_connect(ctx, offer);
-            }
-            A::DisconnectSession => self.spawn_session_disconnect(ctx),
             A::OpenClone { url, branch } => {
-                let auth = match self.flow.as_mut() {
-                    Some(entry::flows::Flow::Github(f)) => f.take_auth(),
-                    _ => None,
-                };
+                // No credential: petard-host clones with its GitHub read token (#979).
                 self.flow = None;
                 self.open_clone_sheet(&url, branch.as_deref());
-                if let Some(entry::flows::Flow::Clone(f)) = self.flow.as_mut() {
-                    f.set_auth(auth);
-                }
             }
             A::OpenSandbox(id) => {
                 let already_open = self.state.workspace_project().is_some_and(|p| p.id == id);
@@ -2548,36 +2498,6 @@ impl PetardApp {
                         h.auto_summarize.limit_tokens.map(u64::from),
                     )
                 }));
-            let project = snap.host.as_ref().and_then(|host| host.project.as_ref());
-            let pin = snap
-                .host
-                .as_ref()
-                .and_then(|host| host.publish_pin.as_ref())
-                .filter(|pin| review::pr::parse_owner_repo(&pin.repo).is_some());
-            // The project record is agent-writable: it is shown only to be compared with
-            // the pin, never as the destination (#965).
-            self.review_view.record_repo = project
-                .and_then(|project| project.source.as_deref())
-                .and_then(review::pr::github_repo)
-                .unwrap_or_default();
-            self.review_view.github_backed =
-                pin.is_some() || !self.review_view.record_repo.is_empty();
-            if !self.review_view.commit_open && !self.review_view.pr_open {
-                // The sheet shows (and the signed request names) the pinned repository as
-                // it was when the sheet opened; a later poll does not change it (#947).
-                self.review_view.github_repo = pin.map(|pin| pin.repo.clone()).unwrap_or_default();
-                // The base branch starts from the pin, never from the record (#965).
-                self.review_view.default_base_branch = pin
-                    .and_then(|pin| pin.base_branch.clone())
-                    .filter(|branch| !branch.trim().is_empty())
-                    .unwrap_or_else(|| "main".to_string());
-            } else if self.review_view.pr_repo.is_empty() {
-                // The person just pinned from the open sheet: show the pin they made.
-                if let Some(pin) = pin {
-                    self.review_view.github_repo = pin.repo.clone();
-                    self.review_view.pr_repo = pin.repo.clone();
-                }
-            }
         }
         let context_visible = self.review_view.dock.is_open()
             && self.review_view.dock.active == dock::DockTab::Context;
@@ -3469,9 +3389,7 @@ impl eframe::App for PetardApp {
                 || self.settings_modal.open
                 || self.state.modal_overlay()
                 || self.app_menu.open
-                || self.flow.is_some()
-                || self.review_view.commit_open
-                || self.review_view.pr_open,
+                || self.flow.is_some(),
         );
 
         let collapsed = review::should_collapse_nav(
@@ -4597,6 +4515,7 @@ fn spawn_status_poller(
     index_status: Arc<Mutex<Option<transport::IndexStatus>>>,
     settings: Arc<Mutex<UiSettings>>,
     provider_keys: Arc<Mutex<settings::PopupKeys>>,
+    read_token: github_session::SharedReadToken,
     status_wake: Arc<AtomicBool>,
     egui_ctx: Option<egui::Context>,
 ) {
@@ -4606,6 +4525,7 @@ fn spawn_status_poller(
             let mut default_mode_attempt: Option<(String, transport::StepMode)> = None;
             let mut fix_loop_policy_attempt: Option<(String, bool)> = None;
             let mut model_session: Option<String> = None;
+            let mut read_token_session: Option<String> = None;
             loop {
                 let generation = endpoints::generation();
                 let eps = endpoints::current();
@@ -4634,6 +4554,7 @@ fn spawn_status_poller(
                         &mut fix_loop_policy_attempt,
                     );
                     sync_saved_model(value, &settings, &provider_keys, &mut model_session);
+                    sync_read_token(value, &read_token, &mut read_token_session);
                 }
                 if let Ok(mut g) = slot.lock() {
                     *g = next;
@@ -4811,6 +4732,27 @@ fn sync_saved_model(
             eprintln!("[petard-ui] model settings not applied: {e}");
             *last_session = Some(session);
         }
+    }
+}
+
+/// On a new host session (first connect, or the host restarted): send the GitHub read token
+/// again if petard-host holds none (it keeps it in RAM only, #979). A failure is only
+/// logged and retried on the next new session or when the GitHub sheet opens.
+fn sync_read_token(
+    status: &serde_json::Value,
+    read_token: &github_session::SharedReadToken,
+    last_session: &mut Option<String>,
+) {
+    let session = status
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if session.is_empty() || last_session.as_deref() == Some(session) {
+        return;
+    }
+    *last_session = Some(session.to_string());
+    if let Err(e) = github_session::refresh(read_token) {
+        eprintln!("[petard-ui] GitHub read token not re-sent: {e}");
     }
 }
 

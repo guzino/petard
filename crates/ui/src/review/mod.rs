@@ -12,7 +12,6 @@ pub mod layout;
 pub mod line_select;
 pub mod navigator;
 pub mod pane;
-pub mod pr;
 pub mod steer;
 
 pub use feed::{spawn_review_poller, ReviewFeedState};
@@ -127,39 +126,6 @@ pub enum ReviewAction {
         note: String,
     },
     RestoreSnapshot(String),
-    /// Human confirm of Commit. Publishes through the branch ref and does not open a pull request.
-    Commit {
-        project_id: String,
-        revision: u32,
-        worktree_hash: String,
-        /// `owner/repo` the sheet showed; signed with the request (#947).
-        repo: String,
-        base_branch: String,
-        head_branch: String,
-        commit_message: String,
-        update_existing: bool,
-    },
-    /// Human confirm of Commit and Create PR. The token is not stored here.
-    CreatePr {
-        project_id: String,
-        revision: u32,
-        worktree_hash: String,
-        /// `owner/repo` the sheet showed; signed with the request (#947).
-        repo: String,
-        base_branch: String,
-        head_branch: String,
-        commit_message: String,
-        title: String,
-        body: String,
-        draft: bool,
-        update_existing: bool,
-    },
-    /// Human pin of the repository Commit and Create PR may publish this project to (#965).
-    PinRepo {
-        project_id: String,
-        repo: String,
-        base_branch: String,
-    },
     Refresh,
     /// Open a changed file in the file viewer at `line` (Change Story row menu, #276).
     OpenFile {
@@ -225,34 +191,6 @@ pub struct ReviewViewState {
     pub pending_restore_snap: Option<String>,
     /// Confirmation popup for deleting the newest stored revision.
     pub confirm_delete_last: bool,
-    /// The open project origin is a GitHub repository.
-    pub github_backed: bool,
-    /// The pinned `owner/repo` of the open project (#965): set by the person's signed clone
-    /// or pin, kept by petard-host in memory. Empty when nothing is pinned. Refreshed only
-    /// while no publish sheet is open.
-    pub github_repo: String,
-    /// `owner/repo` the project record (agent-writable) names, refreshed on every poll so
-    /// the sheet can warn when it stops matching the pin. Empty when it names none.
-    pub record_repo: String,
-    /// Default base branch from the project, used when the sheet opens.
-    pub default_base_branch: String,
-    pub commit_open: bool,
-    pub pr_open: bool,
-    /// The destination the open sheet shows, fixed when it opened: what the person sees is
-    /// what the signed request names (#947).
-    pub pr_repo: String,
-    /// What the person types to pin the repository when none is pinned (#965).
-    pub pin_repo_draft: String,
-    pub pr_base: String,
-    pub pr_head: String,
-    pub pr_message: String,
-    pub pr_title: String,
-    pub pr_body: String,
-    pub pr_draft: bool,
-    pub pr_update_existing: bool,
-    /// Last branch published via Commit or Commit and Create PR, so follow-up commits
-    /// or opening a PR after Commit default to updating that branch.
-    pub last_published_branch: Option<String>,
     // Mutation status & 409 stale banner.
     pub stale_approve_error: Option<StaleApproveErrorDto>,
     pub action_in_flight: bool,
@@ -308,22 +246,6 @@ impl Default for ReviewViewState {
             snapshot_note: String::new(),
             pending_restore_snap: None,
             confirm_delete_last: false,
-            github_backed: false,
-            github_repo: String::new(),
-            record_repo: String::new(),
-            default_base_branch: "main".to_string(),
-            commit_open: false,
-            pr_open: false,
-            pr_repo: String::new(),
-            pin_repo_draft: String::new(),
-            pr_base: String::new(),
-            pr_head: String::new(),
-            pr_message: String::new(),
-            pr_title: String::new(),
-            pr_body: String::new(),
-            pr_draft: false,
-            pr_update_existing: false,
-            last_published_branch: None,
             stale_approve_error: None,
             action_in_flight: false,
             pending_action_results: Arc::new(Mutex::new(Vec::new())),
@@ -409,8 +331,6 @@ impl ReviewViewState {
             || self.snapshot_open
             || self.pending_restore_snap.is_some()
             || self.confirm_delete_last
-            || self.commit_open
-            || self.pr_open
     }
 
     pub fn close_inline_forms(&mut self) {
@@ -425,50 +345,6 @@ impl ReviewViewState {
         self.snapshot_note.clear();
         self.pending_restore_snap = None;
         self.confirm_delete_last = false;
-        self.commit_open = false;
-        self.pr_open = false;
-        self.pr_repo.clear();
-        self.pin_repo_draft.clear();
-        self.pr_base.clear();
-        self.pr_head.clear();
-        self.pr_message.clear();
-        self.pr_title.clear();
-        self.pr_body.clear();
-        self.pr_draft = false;
-        self.pr_update_existing = false;
-    }
-
-    pub fn open_commit_form(&mut self, view: &ProjectionViewDto) {
-        let draft = pr::pr_defaults_with_branch(
-            view,
-            &self.default_base_branch,
-            self.last_published_branch.as_deref(),
-        );
-        self.close_inline_forms();
-        self.pr_repo = self.github_repo.clone();
-        self.pr_base = draft.base_branch;
-        self.pr_head = draft.head_branch;
-        self.pr_message = draft.commit_message;
-        self.pr_update_existing = draft.update_existing;
-        self.commit_open = true;
-    }
-
-    pub fn open_pr_form(&mut self, view: &ProjectionViewDto) {
-        let draft = pr::pr_defaults_with_branch(
-            view,
-            &self.default_base_branch,
-            self.last_published_branch.as_deref(),
-        );
-        self.close_inline_forms();
-        self.pr_repo = self.github_repo.clone();
-        self.pr_base = draft.base_branch;
-        self.pr_head = draft.head_branch;
-        self.pr_message = draft.commit_message;
-        self.pr_title = draft.title;
-        self.pr_body = draft.body;
-        self.pr_draft = draft.draft;
-        self.pr_update_existing = draft.update_existing;
-        self.pr_open = true;
     }
 
     pub fn open_reject_form(&mut self) {
@@ -609,21 +485,6 @@ impl ReviewViewState {
                 self.stale_approve_error = None;
                 Activity::new(ActivityKind::Done, msg)
             }
-            ReviewMutationOutcome::Published {
-                message,
-                branch,
-                link,
-            } => {
-                self.stale_approve_error = None;
-                if !branch.trim().is_empty() {
-                    self.last_published_branch = Some(branch);
-                }
-                let entry = Activity::new(ActivityKind::Done, message);
-                match link {
-                    Some(url) => entry.with_detail(url.clone()).with_link(url),
-                    None => entry,
-                }
-            }
             ReviewMutationOutcome::DeletedLast { deleted, latest } => {
                 self.stale_approve_error = None;
                 if let Some(feed) = feed {
@@ -720,68 +581,6 @@ impl ReviewViewState {
             ReviewAction::RestoreSnapshot(id) => {
                 self.action_in_flight = true;
                 feed::post_restore_snapshot_async(id, Arc::clone(dirty), inbox);
-            }
-            ReviewAction::Commit {
-                project_id,
-                revision,
-                worktree_hash,
-                repo,
-                base_branch,
-                head_branch,
-                commit_message,
-                update_existing,
-            } => {
-                self.action_in_flight = true;
-                feed::post_commit_async(
-                    project_id,
-                    revision,
-                    worktree_hash,
-                    repo,
-                    base_branch,
-                    head_branch,
-                    commit_message,
-                    update_existing,
-                    Arc::clone(dirty),
-                    inbox,
-                );
-            }
-            ReviewAction::CreatePr {
-                project_id,
-                revision,
-                worktree_hash,
-                repo,
-                base_branch,
-                head_branch,
-                commit_message,
-                title,
-                body,
-                draft,
-                update_existing,
-            } => {
-                self.action_in_flight = true;
-                feed::post_create_pr_async(
-                    project_id,
-                    revision,
-                    worktree_hash,
-                    repo,
-                    base_branch,
-                    head_branch,
-                    commit_message,
-                    title,
-                    body,
-                    draft,
-                    update_existing,
-                    Arc::clone(dirty),
-                    inbox,
-                );
-            }
-            ReviewAction::PinRepo {
-                project_id,
-                repo,
-                base_branch,
-            } => {
-                self.action_in_flight = true;
-                feed::post_pin_async(project_id, repo, base_branch, Arc::clone(dirty), inbox);
             }
             ReviewAction::Refresh => {
                 dirty.store(true, std::sync::atomic::Ordering::Release);
@@ -971,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn action_results_become_activity_entries_and_prs_carry_their_link() {
+    fn action_results_become_activity_entries() {
         let mut state = ReviewViewState {
             action_in_flight: true,
             ..Default::default()
@@ -983,19 +782,6 @@ mod tests {
         assert!(!state.action_in_flight);
         assert_eq!(approved.kind, ActivityKind::Done);
         assert_eq!(approved.text, "Approved rev 3");
-
-        let pr = state.apply_mutation_outcome(
-            ReviewMutationOutcome::Published {
-                message: "Opened pull request #12 from petard/fix".into(),
-                branch: "petard/fix".into(),
-                link: Some("https://github.com/o/r/pull/12".into()),
-            },
-            None,
-        );
-        assert_eq!(pr.kind, ActivityKind::Done);
-        assert_eq!(pr.link.as_deref(), Some("https://github.com/o/r/pull/12"));
-        assert!(pr.opens());
-        assert_eq!(state.last_published_branch.as_deref(), Some("petard/fix"));
 
         let deleted = state.apply_mutation_outcome(
             ReviewMutationOutcome::DeletedLast {
@@ -1009,7 +795,7 @@ mod tests {
         assert_eq!(deleted.detail.as_deref(), Some("Rev 4 is now the latest"));
 
         let failed = state.apply_mutation_outcome(
-            ReviewMutationOutcome::ToastErr("Commit failed".into()),
+            ReviewMutationOutcome::ToastErr("Approve failed".into()),
             None,
         );
         assert_eq!(failed.kind, ActivityKind::Error);

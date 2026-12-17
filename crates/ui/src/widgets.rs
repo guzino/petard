@@ -1858,7 +1858,7 @@ pub fn popover_frame(inner_margin: Margin) -> Frame {
         .inner_margin(inner_margin)
 }
 
-/// App dialog in the shared modal anatomy (Settings / publish modal): dimmed backdrop, borderless
+/// App dialog in the shared modal anatomy (Settings and the other dialogs): dimmed backdrop, borderless
 /// `SHELL_BG` shell with island corners, a 44 pt header (title + close icon), and `body` inside a
 /// recessed `bg_island` content island inset by the 8 pt shell bezel. Dragging the header moves
 /// it. Use this for every confirmation or form dialog instead of `egui::Window`.
@@ -1897,11 +1897,8 @@ pub fn modal_shell_frame() -> Frame {
         .inner_margin(Margin::ZERO)
 }
 
-/// What [`modal_header`] drew, so a dialog can add to it (a revision badge after the title).
+/// What [`modal_header`] reports back.
 pub struct ModalHeader {
-    pub rect: Rect,
-    /// Right edge of the painted title.
-    pub title_right: f32,
     pub close_clicked: bool,
 }
 
@@ -1927,11 +1924,6 @@ pub fn modal_header(
     let title_font = FontId::proportional(15.0);
     let max_title_w = (w - 18.0 - 44.0).max(40.0);
     let fitted = fit_single_line(ui, title, &title_font, max_title_w);
-    let title_w = ui.fonts(|f| {
-        f.layout_no_wrap(fitted.clone(), title_font.clone(), t.ink)
-            .size()
-            .x
-    });
     for dx in [0.0, 0.4] {
         ui.painter().text(
             Pos2::new(hdr.left() + 18.0 + dx, cy),
@@ -1969,8 +1961,6 @@ pub fn modal_header(
         egui::WidgetInfo::labeled(egui::WidgetType::Button, close_enabled, "Close")
     });
     ModalHeader {
-        rect: hdr,
-        title_right: hdr.left() + 18.0 + title_w,
         close_clicked: close_enabled && close.clicked(),
     }
 }

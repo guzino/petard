@@ -109,9 +109,6 @@ pub fn show_review_panel(
             projection.as_ref(),
             &mut actions,
         );
-        if let Some(view) = projection.as_ref() {
-            crate::review::steer::draw_publish_modal(ctx, t, view, state, &mut actions);
-        }
         return actions;
     }
 
@@ -199,10 +196,6 @@ pub fn show_review_panel(
         handle_splitter(ctx, rect, window_w, nav_width, state);
     } else {
         state.dock.dragging_splitter = false;
-    }
-
-    if let Some(view) = projection.as_ref() {
-        crate::review::steer::draw_publish_modal(ctx, t, view, state, &mut actions);
     }
 
     actions
@@ -598,9 +591,7 @@ fn draw_open_review_body(
     let bottom_inner_w = (body_w - bottom_margin.sum().x).max(1.0);
     let approved = matches!(view.status, ProjectionStatus::Approved)
         && !crate::review::steer::approval_unsigned(view);
-    let show_github =
-        approved && crate::review::steer::offers_github_publish(state.github_backed, view.status);
-    let action_need = steer_action_row_height(bottom_inner_w, approved, show_github);
+    let action_need = steer_action_row_height(bottom_inner_w, approved);
     let (body_outer_h, upper_cap_h, action_h) =
         split_review_vertical_budget(usable_h, state.measured_upper_bottom_h, action_need);
 
@@ -902,7 +893,7 @@ fn draw_header(
         ui.spacing_mut().item_spacing.x = HEADER_GAP;
         // The dock tab strip above names the tab and carries Expand / Collapse, so this row
         // is just the revision selector and Delete.
-        // Approved without a signature Commit accepts (#782): say so, never show the check.
+        // Approved without a valid signature (#782): say so, never show the check.
         let unsigned = projection.is_some_and(crate::review::steer::approval_unsigned);
         let badge_text = if unsigned {
             format!("NO VALID SIGNATURE · rev {rev}")
@@ -1180,7 +1171,7 @@ fn approved_check(ui: &mut Ui, t: &Tokens, revision: u32) {
     });
     resp.on_hover_text(format!(
         "Revision {revision} approved
-Frozen for review; ready for Commit or Commit and Create PR."
+Frozen for review."
     ));
 }
 
@@ -1304,7 +1295,7 @@ mod tests {
         assert_eq!(upper, 0.0);
         assert_eq!(body, 80.0);
 
-        let tall = crate::review::steer::steer_action_row_height(300.0, false, false);
+        let tall = crate::review::steer::steer_action_row_height(300.0, false);
         assert!(tall > STEER_ACTION_ROW_HEIGHT);
         let (body, upper, action) = split_review_vertical_budget(560.0, 96.0, tall);
         assert!((body + upper + action - 560.0).abs() < 1e-4);
@@ -1723,7 +1714,6 @@ mod tests {
                 docked_width: docked_w,
                 ..Default::default()
             },
-            github_backed: true,
             ..Default::default()
         };
         tweak(&mut state);
@@ -1842,8 +1832,6 @@ mod tests {
                 "Unverified",
                 "Reject",
                 "Constraint",
-                "Commit",
-                "Commit and Create PR",
                 "Restore",
             ] {
                 let r = find_text(&shapes, label)
@@ -1929,18 +1917,14 @@ mod tests {
         let steer = *islands.last().unwrap();
         let row_y = |label: &str| find_text(&shapes, label).unwrap().center().y;
         assert!(
-            (row_y("Commit") - row_y("Commit and Create PR")).abs() < 2.0,
-            "Commit and Commit and Create PR must wrap together"
-        );
-        assert!(
-            row_y("Reject") < row_y("Commit") - 1.0,
-            "the decision cluster starts its own line when the row wraps"
+            (row_y("Reject") - row_y("Constraint")).abs() < 2.0,
+            "Reject and Constraint stay on one line"
         );
         assert!(
             (row_y("Snap") - row_y("Restore")).abs() < 2.0,
             "+ Snap and Restore must wrap together"
         );
-        let last = find_text(&shapes, "Commit and Create PR").unwrap();
+        let last = find_text(&shapes, "Constraint").unwrap();
         assert!(
             last.bottom() <= steer.bottom() + 0.5,
             "wrapped Steer row must fit its island: {last:?} vs {steer:?}"

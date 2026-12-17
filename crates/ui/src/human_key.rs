@@ -11,7 +11,7 @@
 //! to `human-signing-key.pub` and shown in Settings > Connection).
 //!
 //! Every human-only request (approve, reject, constraint retirement, snapshot restore, the
-//! git actions, model settings, GitHub session hand-off, MCP server start) is signed here;
+//! model settings, GitHub read token, MCP server start) is signed here;
 //! petard-control and petard-host refuse it unsigned. Delete the `.pk8` file and restart the
 //! app to rotate the key, then give the stack the new public key.
 
