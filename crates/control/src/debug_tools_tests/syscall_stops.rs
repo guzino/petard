@@ -259,6 +259,94 @@ async fn a_thread_at_syscall_entry_does_not_take_a_queued_sigstop() {
     assert_eq!(read_u64_at(&state, "last_ret").await, pid as u64);
 }
 
+// #930: a SIGSTOP of Petard's queued to a thread at a syscall-entry stop (the all-stop's,
+// sent while the thread was making a call, as thread start-up does) cannot be taken
+// there; a `step` of that thread runs the call to its exit, past which it is still
+// queued. The step takes it before it reports, as a `continue` does (#676): a user's
+// SIGSTOP sent to the thread afterwards is reported, not merged into Petard's and
+// swallowed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_takes_its_threads_queued_sigstop_of_petards() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-930-step", "t636", SIGNALS_636_FIXTURE).await;
+    let pid = tool(
+        &state,
+        "launch",
+        json!({ "binary": "t636", "args": ["thr"] }),
+    )
+    .await["pid"]
+        .as_i64()
+        .unwrap();
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "do_getpid+5" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    let b = hit["stop_reason"]["tid"].as_i64().unwrap();
+    let threads = tool(&state, "list_threads", json!({})).await;
+    let a = threads["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["tid"].as_i64())
+        .find(|&t| t != b && t != pid)
+        .expect("spinner thread");
+    // A step of A first steps B off the breakpoint into its call's entry (#636).
+    tool(&state, "select_thread", json!({ "tid": a })).await;
+    let step = within(
+        &state,
+        std::time::Duration::from_secs(20),
+        tool(&state, "step", json!({})),
+    )
+    .await
+    .expect("step returned");
+    assert_eq!(step["stop_reason"]["kind"], "step", "{step}");
+    tool(&state, "select_thread", json!({ "tid": b })).await;
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["syscall_entry"]["at_entry"], true, "{regs}");
+
+    // The all-stop's SIGSTOP, queued to B at its syscall-entry stop.
+    let b32 = b as i32;
+    let s = state.clone();
+    crate::tracer::run(move || s.blocking_lock().session.queue_own_sigstop_for_test(b32))
+        .await
+        .unwrap();
+    let stop_bit = 1u64 << (libc::SIGSTOP - 1);
+    let b_pending = || {
+        std::fs::read_to_string(format!("/proc/{pid}/task/{b}/status"))
+            .ok()
+            .and_then(|st| {
+                st.lines()
+                    .find_map(|l| l.strip_prefix("SigPnd:"))
+                    .and_then(|m| u64::from_str_radix(m.trim(), 16).ok())
+            })
+            .unwrap_or(0)
+    };
+    assert_ne!(b_pending() & stop_bit, 0, "queued to B");
+    let step = within(
+        &state,
+        std::time::Duration::from_secs(20),
+        tool(&state, "step", json!({})),
+    )
+    .await
+    .expect("step returned");
+    assert_eq!(step["stop_reason"]["kind"], "step", "{step}");
+    assert_eq!(step["stop_reason"]["tid"].as_i64(), Some(b), "{step}");
+    assert_eq!(
+        b_pending() & stop_bit,
+        0,
+        "the step left Petard's SIGSTOP queued"
+    );
+
+    // A user's SIGSTOP to B now is its own: reported by the next `continue`.
+    foreign_sigstop(pid as i32, Some(b));
+    tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["signal"], "SIGSTOP", "{stop}");
+    assert_eq!(stop["stop_reason"]["tid"].as_i64(), Some(b), "{stop}");
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+    assert_eq!(read_u64_at(&state, "thr_calls").await, 5);
+}
+
 // #636 (2): `step` from a `syscall` breakpoint runs the call and is reported as a step
 // (`kind: "step"`), rip past the `syscall` and rax the call's result. With a second
 // breakpoint on the `ret` right after it, the step lands there: that hit is the step's
