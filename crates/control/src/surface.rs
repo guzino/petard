@@ -293,8 +293,12 @@ async fn handle_conn(
     let human = human_sig_headers(&head_str);
     if let Some(rest) = path.strip_prefix("/api/host") {
         let sub = if rest.is_empty() { "/status" } else { rest };
+        // The scripted test provider's routes (#983) take the host token; no other route
+        // ever gets it through this proxy.
+        let mut headers = human.clone();
+        headers.extend(script_token_header(sub, &head_str));
         let sub = with_query(sub, query);
-        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw), &human).await;
+        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw), &headers).await;
     }
     if path == "/api/project"
         || path.starts_with("/api/project/")
@@ -1396,6 +1400,23 @@ fn human_sig_headers(head: &str) -> Vec<(&'static str, String)> {
         .collect()
 }
 
+/// The routes of the scripted test provider (#983) that may receive `X-Petard-Host-Token`
+/// through the `/api/host/*` proxy, by exact path (no query). petard-host still refuses them
+/// unless `PETARD_SCRIPTED_PROVIDER` (or the scripted provider) is on and the token matches.
+const SCRIPT_TOKEN_ROUTES: [&str; 2] = ["/test/script", "/test/script/inputs"];
+
+/// `X-Petard-Host-Token` from the request, to forward only when `sub` (the host path, no
+/// query) is a scripted-provider route. A value with anything but visible, non-space ASCII
+/// is dropped, so nothing can be spliced into the forwarded head.
+fn script_token_header(sub: &str, head: &str) -> Option<(&'static str, String)> {
+    if !SCRIPT_TOKEN_ROUTES.contains(&sub) {
+        return None;
+    }
+    let token = header_value(head, "X-Petard-Host-Token")?;
+    (!token.is_empty() && token.len() <= 512 && token.bytes().all(|b| b.is_ascii_graphic()))
+        .then_some(("X-Petard-Host-Token", token))
+}
+
 async fn forward_http(
     addr: &str,
     method: &str,
@@ -1794,6 +1815,76 @@ mod tests {
             assert!(req.contains(line), "{line:?} missing from {req}");
         }
         assert!(!req.to_ascii_lowercase().contains("x-other"), "{req}");
+    }
+
+    /// #983: the host token reaches petard-host through `/api/host/*` for the scripted
+    /// provider's two routes only, by exact path; every other route, a near miss or a value
+    /// that could split the head forwards no token.
+    #[tokio::test]
+    async fn host_token_is_forwarded_for_the_script_routes_only() {
+        let head = |path: &str, token: &str| {
+            format!("POST /api/host{path} HTTP/1.1\r\nX-Petard-Host-Token: {token}\r\n\r\n")
+        };
+        for sub in ["/test/script", "/test/script/inputs"] {
+            assert_eq!(
+                script_token_header(sub, &head(sub, "tok-123")),
+                Some(("X-Petard-Host-Token", "tok-123".to_string())),
+                "{sub}"
+            );
+        }
+        for sub in [
+            "/model",
+            "/model/key",
+            "/chat",
+            "/start",
+            "/status",
+            "/test/scripts",
+            "/test/script/",
+            "/test/script/../model",
+            "/test/script/inputs/x",
+            "/TEST/SCRIPT",
+            "//test/script",
+            "/projects/p/github/commit",
+            "/review/feedback",
+        ] {
+            assert_eq!(
+                script_token_header(sub, &head(sub, "tok-123")),
+                None,
+                "{sub}"
+            );
+        }
+        assert_eq!(
+            script_token_header("/test/script", &head("/test/script", "a b")),
+            None
+        );
+        assert_eq!(
+            script_token_header("/test/script", "GET / HTTP/1.1\r\n\r\n"),
+            None
+        );
+        let long = "x".repeat(513);
+        assert_eq!(
+            script_token_header("/test/script", &head("/test/script", &long)),
+            None
+        );
+
+        // On the wire: the token goes out for /test/script and not for /model.
+        for (sub, forwarded) in [("/test/script", true), ("/model", false)] {
+            let (base, host) = fake_host(200).await;
+            let addr = host_addr(&base).unwrap();
+            let headers: Vec<(&str, String)> = script_token_header(sub, &head(sub, "tok-123"))
+                .into_iter()
+                .collect();
+            let (code, _) = forward_http(&addr, "GET", sub, b"", &headers)
+                .await
+                .unwrap();
+            assert_eq!(code, 200);
+            let req = host.await.unwrap().to_ascii_lowercase();
+            assert_eq!(
+                req.contains("x-petard-host-token: tok-123\r\n"),
+                forwarded,
+                "{sub}: {req}"
+            );
+        }
     }
 
     fn feedback() -> Value {

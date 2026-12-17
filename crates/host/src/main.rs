@@ -31,6 +31,7 @@ mod review_client;
 mod run_control;
 #[cfg(test)]
 mod run_control_tests;
+mod script;
 // One environment policy for sandbox commands, shared with petard-control (#772).
 #[path = "../../control/src/sandbox_env.rs"]
 mod sandbox_env;
@@ -2585,6 +2586,7 @@ async fn handle_chat_steer(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16,
     if let Some(pending) = st.pending_ask.take() {
         let answers = ask_user::free_text_answers(&pending.questions, &text);
         st.resolve_ask(pending, answers);
+        st.model.script_ctl.signal(script::ScriptEvent::Answer);
         let rev = st.bump_chat_rev();
         publish_chat_state(&mut st);
         return (
@@ -2594,6 +2596,7 @@ async fn handle_chat_steer(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16,
     }
     let msg_id = st.push_steer_msg(text.clone(), &req_turn_id);
     st.push_steer_inbox(text, Some(msg_id));
+    st.model.script_ctl.signal(script::ScriptEvent::Steer);
     let rev = st.bump_chat_rev();
     publish_chat_state(&mut st);
     (
@@ -2664,6 +2667,7 @@ async fn handle_chat_answer(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16
         }
     };
     st.resolve_ask(pending, answers);
+    st.model.script_ctl.signal(script::ScriptEvent::Answer);
     let rev = st.bump_chat_rev();
     publish_chat_state(&mut st);
     (200, json!({ "ok": true, "rev": rev }))
@@ -2745,6 +2749,9 @@ async fn handle_review_feedback(state: &Arc<Mutex<HostState>>, body: &Value) -> 
         }
         ReviewAction::Record => {}
     }
+    st.model
+        .script_ctl
+        .signal(script::ScriptEvent::ReviewDecision);
     st.bump_chat_rev();
     publish_run(&mut st, gate);
     publish_chat_state(&mut st);
@@ -5191,16 +5198,19 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 &headers,
                 st.model.scripted_enabled(),
             ) {
-                Ok(()) => (
-                    200,
-                    json!({
-                        "ok": true,
-                        "enabled": true,
-                        "active": st.model.kind == provider::ProviderKind::Scripted,
-                        "provider": st.model.label(),
-                        "pending_steps": st.model.pending_script_steps(),
-                    }),
-                ),
+                Ok(()) => (200, script::get_status(&st.model)),
+                Err((code, err)) => (code, json!({ "ok": false, "error": err })),
+            }
+        }
+        ("GET", "/test/script/inputs") => {
+            let st = state.lock().await;
+            match authorize_scripted_request(
+                peer_ip,
+                st.host_token.as_deref(),
+                &headers,
+                st.model.scripted_enabled(),
+            ) {
+                Ok(()) => script::get_inputs(&st.model, &query),
                 Err((code, err)) => (code, json!({ "ok": false, "error": err })),
             }
         }
@@ -5255,32 +5265,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 &headers,
                 st.model.scripted_enabled(),
             ) {
-                Ok(()) => match provider::parse_script_steps(&body_json) {
-                    Ok(steps) => {
-                        let reset = body_json
-                            .get("reset")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(true);
-                        let activate = body_json
-                            .get("activate")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(true);
-                        if activate {
-                            st.model.kind = provider::ProviderKind::Scripted;
-                            st.model.label = "scripted".to_string();
-                        }
-                        let pending = st.model.load_script(steps, reset);
-                        (
-                            200,
-                            json!({
-                                "ok": true,
-                                "provider": st.model.label(),
-                                "pending_steps": pending,
-                            }),
-                        )
-                    }
-                    Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
-                },
+                Ok(()) => script::post_script(&mut st.model, &body_json),
                 Err((code, err)) => (code, json!({ "ok": false, "error": err })),
             }
         }
@@ -5456,6 +5441,8 @@ y",
             )),
             script_log: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             script_tools: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            script_ctl: Default::default(),
+            script_agent: None,
         }
     }
 
