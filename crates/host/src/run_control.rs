@@ -394,6 +394,14 @@ pub struct Applied {
     pub interrupt: bool,
 }
 
+/// How a released pause ended, for the gate that held it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Released {
+    Proceed,
+    /// The person denied the held call, with this note.
+    Deny(String),
+}
+
 #[derive(Debug)]
 pub struct RunControl {
     /// Unique per host process, so control never orders a restarted host behind the old one.
@@ -424,13 +432,16 @@ pub struct RunControl {
     pub proposed_revision: Option<u64>,
     /// Review approved while paused: held and later calls are skipped until the turn ends.
     pub ending: bool,
-    /// Mutation Gate approval for the next intrusive call.
-    approved_intrusive: bool,
+    /// Mutation Gate approvals not yet spent: each Resume or Step of a held intrusive call
+    /// adds one, and that call spends it when it runs. `decide` never reads it, so a call
+    /// queued behind another can't run on that call's approval.
+    approved_intrusive: u32,
     /// Intrusive calls that ran in Mutation Gate without a human release. Must stay 0.
     pub ungated_intrusive: u32,
-    /// A Deny released the held pre-call gate: the call does not run, and this note goes
-    /// to the agent as its result. Taken by the gate that held it.
-    pub denied: Option<String>,
+    /// How each released pause ended, by pause id, until the gate that held it takes it:
+    /// a Deny's note there means the call does not run and the note goes to the agent as
+    /// its result. Keyed so a decision reaches only the call the person saw (#1001).
+    pub released: HashMap<u64, Released>,
     replies: VecDeque<(String, (u16, Value))>,
 }
 
@@ -481,9 +492,9 @@ impl RunControl {
             proposed: false,
             proposed_revision: None,
             ending: false,
-            approved_intrusive: false,
+            approved_intrusive: 0,
             ungated_intrusive: 0,
-            denied: None,
+            released: HashMap::new(),
             replies: VecDeque::new(),
         }
     }
@@ -524,7 +535,8 @@ impl RunControl {
         self.proposed = false;
         self.proposed_revision = None;
         self.ending = false;
-        self.approved_intrusive = false;
+        self.approved_intrusive = 0;
+        self.released.clear();
         true
     }
 
@@ -547,8 +559,8 @@ impl RunControl {
         self.last_instruction_preview = Some(preview).filter(|s| !s.is_empty());
         self.proposed = false;
         self.ending = false;
-        self.approved_intrusive = false;
-        self.denied = None;
+        self.approved_intrusive = 0;
+        self.released.clear();
     }
 
     pub fn end_turn(&mut self, state: RunState) {
@@ -563,8 +575,8 @@ impl RunControl {
         self.current_tool = None;
         self.rounds.final_ = true;
         self.ending = false;
-        self.approved_intrusive = false;
-        self.denied = None;
+        self.approved_intrusive = 0;
+        self.released.clear();
     }
 
     pub fn active(&self) -> bool {
@@ -609,7 +621,7 @@ impl RunControl {
                         }
                     }
                 }
-                if mode == Mode::MutationGate && class.intrusive && !self.approved_intrusive {
+                if mode == Mode::MutationGate && class.intrusive {
                     return Some(PauseReason::MutationGate);
                 }
                 None
@@ -631,8 +643,8 @@ impl RunControl {
     /// The turn is about to run `tool` in `mode`; consumes a Mutation Gate approval.
     pub fn note_execute(&mut self, mode: Mode, tool: &str) {
         if mode == Mode::MutationGate && classify(tool).intrusive {
-            if self.approved_intrusive {
-                self.approved_intrusive = false;
+            if self.approved_intrusive > 0 {
+                self.approved_intrusive -= 1;
             } else {
                 self.ungated_intrusive = self.ungated_intrusive.saturating_add(1);
                 tracing::warn!(%tool, "intrusive call ran in mutation gate without a human release");
@@ -690,8 +702,10 @@ impl RunControl {
             Action::Deny => "denied",
         };
         if p.reason == PauseReason::MutationGate && matches!(how, Action::Resume | Action::Step) {
-            self.approved_intrusive = true;
+            self.approved_intrusive = self.approved_intrusive.saturating_add(1);
         }
+        // A Deny overwrites this with its note in `apply`.
+        self.released.insert(p.id, Released::Proceed);
         self.state = RunState::Running;
         match how {
             Action::Step => {
@@ -753,13 +767,13 @@ impl RunControl {
     /// Stop/Reset: discard any held pause. Returns its `run_gate stopped` payload.
     pub fn begin_stop(&mut self) -> Option<Value> {
         let gate = self.pause.take().map(|p| self.gate_event(&p, "stopped"));
+        self.released.clear();
         self.state = RunState::Stopping;
         self.substate = Some(Substate::Interrupting);
         self.pause_requested = false;
         self.step = None;
         self.fast_forward = false;
         self.pending_calls = 0;
-        self.denied = None;
         gate
     }
 
@@ -854,7 +868,9 @@ impl RunControl {
             (Action::Deny, RunState::Paused) if self.deniable() => {
                 let mut gate = self.release(Action::Deny);
                 gate["note"] = json!(req.note);
-                self.denied = Some(req.note.clone());
+                if let Some(id) = req.pause_id {
+                    self.released.insert(id, Released::Deny(req.note.clone()));
+                }
                 out.gate = Some(gate);
             }
             (Action::Resume | Action::Step | Action::FastForward, RunState::Paused) => {

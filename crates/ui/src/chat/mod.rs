@@ -214,6 +214,11 @@ pub fn draw_agents_page(
 ) -> Vec<ChatAction> {
     let chat = page.chat;
     let mut actions = Vec::new();
+    timeline::scope_full_outputs(
+        ui.ctx(),
+        chat.project.as_ref().map_or("", |p| p.id.as_str()),
+        page.run.map_or("", |r| r.epoch.as_str()),
+    );
     client::fetch_full_outputs(ui.ctx());
     // Reopen a file picked from the bottom-bar activity history.
     if let Some(target) = crate::activity::take_reopen(ui.ctx()) {

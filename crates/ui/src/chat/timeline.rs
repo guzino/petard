@@ -42,12 +42,30 @@ pub enum FullOutput {
     Failed(String),
 }
 
-/// Full outputs the chat has asked for, by output id, kept for the session in the egui
-/// context; `pending` are the ids to fetch next (the chat page starts the fetches).
+/// Full outputs the chat has asked for, by output id, kept in the egui context for one
+/// project on one host process (`scope`); `pending` are the ids to fetch next (the chat
+/// page starts the fetches).
 #[derive(Debug, Default)]
 pub struct FullOutputs {
     pub entries: HashMap<String, FullOutput>,
     pub pending: Vec<String>,
+    /// The project and host process the entries came from (#1001).
+    pub scope: String,
+}
+
+/// Keeps the full-output store for `project` on the host process `host_epoch`: another
+/// project or a restarted host empties it, so no output is shown for a call it is not.
+pub fn scope_full_outputs(ctx: &egui::Context, project: &str, host_epoch: &str) {
+    let scope = format!("{project}\u{0}{host_epoch}");
+    let store = full_outputs(ctx);
+    let Ok(mut g) = store.lock() else {
+        return;
+    };
+    if g.scope != scope {
+        g.entries.clear();
+        g.pending.clear();
+        g.scope = scope;
+    }
 }
 
 pub type FullOutputStore = std::sync::Arc<std::sync::Mutex<FullOutputs>>;
@@ -76,7 +94,7 @@ fn request_full_output(ctx: &egui::Context, id: &str) {
     g.pending.push(id.to_string());
 }
 
-/// An output id as the host makes them (`out-<n>`), so it is safe in a query string.
+/// An output id as the host makes them (`out-<boot>-<n>`), so it is safe in a query string.
 pub fn valid_output_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 40 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
@@ -2467,6 +2485,50 @@ mod tests {
         assert!(text_at(&out, "Show full output").is_none());
         // A second click elsewhere does not fetch again.
         assert!(store.lock().unwrap().pending.is_empty());
+    }
+
+    /// #1001: a fetched output is kept for one project on one host process. Another
+    /// project or a restarted host (a new run epoch) empties the store, so a step never
+    /// shows text cached for another call.
+    #[test]
+    fn full_outputs_are_kept_per_project_and_host_process() {
+        let ctx = egui::Context::default();
+        scope_full_outputs(&ctx, "p1", "e-1");
+        let old = || {
+            full_outputs(&ctx)
+                .lock()
+                .unwrap()
+                .entries
+                .insert("out-1".into(), FullOutput::Text("OLD CALL OUTPUT".into()));
+        };
+        old();
+        let mut msg = ChatMessage::local("assistant", "done");
+        msg.status = Some("final".into());
+        let mut step = host_step("error");
+        step.output_ref = Some("out-1".into());
+        msg.tool_steps = vec![step];
+        let mut exp_s = HashSet::from(["step:m1:call_1".to_string()]);
+        let shows_old = |exp_s: &mut HashSet<String>| {
+            rich_frame(&ctx, &msg, exp_s, vec![]);
+            let out = rich_frame(&ctx, &msg, exp_s, vec![]);
+            format!("{:?}", out.shapes).contains("OLD CALL OUTPUT")
+        };
+        scope_full_outputs(&ctx, "p1", "e-1");
+        assert!(shows_old(&mut exp_s), "the same scope keeps it");
+        scope_full_outputs(&ctx, "p1", "e-2");
+        assert!(
+            !shows_old(&mut exp_s),
+            "a restarted host's ids are not the old ones"
+        );
+        assert_eq!(
+            full_outputs(&ctx).lock().unwrap().pending,
+            ["out-1"],
+            "fetched anew"
+        );
+        old();
+        scope_full_outputs(&ctx, "p2", "e-2");
+        assert!(!shows_old(&mut exp_s), "another project");
+        assert!(valid_output_id("out-0123456789abcdef-18446744073709551615"));
     }
 
     /// #982: a failed host-local call has no op in Console; its pill opens its own output.

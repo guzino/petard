@@ -997,7 +997,14 @@ async fn deny_without_a_held_call_is_refused() {
         (409, Some("invalid_state")),
         "{out}"
     );
-    assert!(r.state.lock().await.run.denied.is_none());
+    assert!(!r
+        .state
+        .lock()
+        .await
+        .run
+        .released
+        .values()
+        .any(|o| matches!(o, crate::run_control::Released::Deny(_))));
     r.model.permits.add_permits(64);
     r.act("resume", Some(pause_id(&run))).await;
     r.finished().await;
@@ -1048,6 +1055,53 @@ async fn long_outputs_are_kept_for_the_open_project_only() {
     // Another project's chat cannot read it.
     st.project.as_mut().unwrap().id = "proj-other".into();
     assert_eq!(tool_output_reply(&st, &id).0, 404);
+}
+
+/// #1001: a chat saved by an earlier host process names that process's output ids. This
+/// process never hands out the same ids, so an old step gets 404, never a newer call's
+/// output.
+#[tokio::test]
+async fn output_ids_are_not_reused_after_a_host_restart() {
+    let state = crate::tests::test_state("http://127.0.0.1:1");
+    let mut st = state.lock().await;
+    let dir = std::env::temp_dir().join(format!("petard-restart-ids-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    st.project = Some(crate::tests::project("proj-a", &dir));
+    // What the earlier process kept, its first id, as `chat.json` keeps it.
+    let earlier = {
+        let mut store = crate::tool_output::Store::default();
+        store.insert("proj-a", "t-1", "the old call's output".into())
+    };
+    st.push_chat_msg("assistant", "old turn".into(), None, None);
+    let mut old = crate::ChatToolStep {
+        id: "old-call".into(),
+        round: 0,
+        name: "exec_build".into(),
+        status: "error".into(),
+        op_id: None,
+        duration_ms: None,
+        args_preview: None,
+        output_preview: Some("build failed".into()),
+        extra_content: None,
+        edit: None,
+        output_ref: Some(earlier.clone()),
+    };
+    st.chat.last_mut().unwrap().tool_steps.push(old.clone());
+    let mut ids = std::collections::HashSet::new();
+    for _ in 0..50 {
+        ids.insert(
+            st.tool_outputs
+                .insert("proj-a", "t-1", "A NEWER CALL".into()),
+        );
+    }
+    assert_eq!(ids.len(), 50);
+    assert!(!ids.contains(&earlier), "{earlier} handed out again");
+    assert_eq!(tool_output_reply(&st, &earlier).0, 404);
+    // The pre-#1001 form too.
+    old.output_ref = Some("out-1".into());
+    st.chat.last_mut().unwrap().tool_steps.push(old);
+    assert_eq!(tool_output_reply(&st, "out-1").0, 404);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // Check 13: Stop during a model call that would sleep for 30 s reaches idle in under 1 s,
