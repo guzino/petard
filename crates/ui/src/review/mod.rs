@@ -7,6 +7,7 @@
 
 pub mod chrome;
 pub mod diff_view;
+pub mod export;
 pub mod feed;
 pub mod layout;
 pub mod line_select;
@@ -154,6 +155,13 @@ pub enum ReviewAction {
         draft: bool,
         update_existing: bool,
     },
+    /// Human Export of an approved revision (#978): pick a folder, then write the patch,
+    /// diff, files and signed evidence into a new folder in it. Nothing leaves the machine.
+    Export {
+        project_id: String,
+        revision: u32,
+        worktree_hash: String,
+    },
     /// Human pin of the repository Commit and Create PR may publish this project to (#965).
     PinRepo {
         project_id: String,
@@ -274,6 +282,18 @@ pub struct ReviewViewState {
     pub context: crate::context_tab::ContextTabState,
     /// The dock's Terminal tab (#293).
     pub terminal: crate::terminal_tab::TerminalTabState,
+    /// The last Export's result, shown until the person closes it (#978).
+    pub export_result: Option<ExportResult>,
+}
+
+/// What an Export wrote, for the "Exported to …" sheet (#978).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportResult {
+    pub dir: std::path::PathBuf,
+    pub name: String,
+    pub not_written: Vec<(String, String)>,
+    /// Open folder failed: why.
+    pub open_error: Option<String>,
 }
 
 impl Default for ReviewViewState {
@@ -337,6 +357,7 @@ impl Default for ReviewViewState {
             partial_ack: None,
             context: Default::default(),
             terminal: Default::default(),
+            export_result: None,
         }
     }
 }
@@ -688,6 +709,30 @@ impl ReviewViewState {
                 };
                 Activity::new(ActivityKind::Done, format!("Deleted rev {deleted}")).with_detail(now)
             }
+            ReviewMutationOutcome::Exported(written) => {
+                self.stale_approve_error = None;
+                let dir = written.dir.display().to_string();
+                let [am, apply] = export::commands(&written.name);
+                let skipped = written.not_written.len();
+                self.export_result = Some(ExportResult {
+                    dir: written.dir,
+                    name: written.name,
+                    not_written: written.not_written,
+                    open_error: None,
+                });
+                if skipped == 0 {
+                    Activity::new(ActivityKind::Done, format!("Exported to {dir}"))
+                        .with_detail(format!("{am}\n{apply}"))
+                } else {
+                    Activity::new(
+                        ActivityKind::Warn,
+                        format!(
+                            "Exported to {dir}; {skipped} file(s) have names Windows cannot hold"
+                        ),
+                    )
+                    .with_detail("They are in the .patch and .diff, not in files/")
+                }
+            }
             ReviewMutationOutcome::ToastErr(msg) => Activity::new(ActivityKind::Error, msg),
             ReviewMutationOutcome::StaleApprove(err) => {
                 let files = err.changed_files.join(", ");
@@ -823,6 +868,20 @@ impl ReviewViewState {
                     body,
                     draft,
                     update_existing,
+                    Arc::clone(dirty),
+                    inbox,
+                );
+            }
+            ReviewAction::Export {
+                project_id,
+                revision,
+                worktree_hash,
+            } => {
+                self.action_in_flight = true;
+                feed::post_export_async(
+                    project_id,
+                    revision,
+                    worktree_hash,
                     Arc::clone(dirty),
                     inbox,
                 );
