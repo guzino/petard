@@ -19,7 +19,7 @@ Petard is designed specifically for engineers working on systems/low-level softw
 ## Architecture
 
 ```text
- Petard desktop app (crates/ui, petard-ui)            Docker sandbox (petard-control:phase4)
+ Petard desktop app (crates/ui, petard-ui)            Docker sandbox (ghcr.io/guzino/petard-control)
  +-------------------------------------+        +-------------------------------------------+
  | Agents & Chat | Memory Inspector    |  HTTP  | petard-control                            |
  | Semantic IR Graph | Console         | <----> |   :7410 surface API (HTTP + WS)           |

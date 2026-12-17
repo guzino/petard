@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # One-command sandbox:
-#   docker compose up --build
+#   docker compose up --build     (build the image from this checkout)
+#   docker compose pull && docker compose up -d   (or pull the published one, linux/amd64)
+# The image is ghcr.io/guzino/petard-control:${PETARD_IMAGE_TAG:-latest}; a local build
+# is tagged with that name too, so later `up` runs use whichever came last.
 # Stronger overlay: docker compose -f docker-compose.yml -f docker-compose.strong.yml up --build
 #
 # MCP TCP: 127.0.0.1:7400
@@ -18,7 +21,7 @@ services:
       args:
         RUST_VERSION: ${PETARD_RUST_VERSION:-1.91.1}
         PETARD_RUST_NATIVE_DEPS: ${PETARD_RUST_NATIVE_DEPS:-1}
-    image: petard-control:phase4
+    image: ghcr.io/guzino/petard-control:${PETARD_IMAGE_TAG:-latest}
     container_name: petard-control
     ports:
       - "127.0.0.1:7400:7400"

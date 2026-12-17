@@ -1,0 +1,81 @@
+# Copyright 2026 Guzino (https://github.com/guzino)
+# SPDX-License-Identifier: Apache-2.0
+#
+# Publishes the sandbox image (#791) when a release tag is pushed: `vX.Y.Z` builds the
+# Dockerfile's default (final) target for linux/amd64 and pushes
+# ghcr.io/guzino/petard-control:X.Y.Z and :latest. Tags only: no pull request or branch
+# runs it. The only credential is the workflow's own GITHUB_TOKEN (packages: write).
+# Plain docker CLI steps, no third-party actions; actions/checkout is pinned to a full
+# commit SHA, as in ci.yml. See docs/quickstart.md#publishing-a-release.
+name: release-image
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+  packages: write
+
+# One publish per tag at a time; a second run for the same tag waits instead of racing
+# the first one's pushes.
+concurrency:
+  group: release-image-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    name: build and push ghcr.io/guzino/petard-control
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      IMAGE: ghcr.io/guzino/petard-control
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Image version from the tag
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        # vX.Y.Z, optionally with a pre-release suffix (v1.2.0-rc.1). Anything else is
+        # refused before a build, so a stray `v*` tag cannot publish an odd image tag.
+        run: |
+          version="${TAG#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::tag '$TAG' is not vX.Y.Z or vX.Y.Z-suffix; nothing is published"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to ghcr.io
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+
+      - name: Build the default target (linux/amd64)
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          REVISION: ${{ github.sha }}
+        run: |
+          docker build --platform linux/amd64 \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.revision=$REVISION" \
+            -t "$IMAGE:$VERSION" -t "$IMAGE:latest" .
+
+      - name: Push
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          docker push "$IMAGE:$VERSION"
+          docker push "$IMAGE:latest"
+
+      - name: Log out
+        if: always()
+        run: docker logout ghcr.io

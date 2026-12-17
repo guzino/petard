@@ -2,6 +2,8 @@
 
 GitHub Actions runs [.github/workflows/ci.yml](../.github/workflows/ci.yml) on every pull request, every push to `main`, and a manual run (`workflow_dispatch`, "Run workflow" in the Actions tab). It has two jobs: the sandbox job (tests, fmt, clippy) and a gitleaks secret scan.
 
+A second workflow, [.github/workflows/release-image.yml](../.github/workflows/release-image.yml), runs only when a `v*` tag is pushed. It publishes the sandbox image to `ghcr.io/guzino/petard-control`; see [Publishing a release](quickstart.md#publishing-a-release).
+
 ## What runs
 
 1. Build the sandbox image from the `Dockerfile` target `ci`: the runtime base plus clang 14, without the release build. The image layers are cached with the buildx `gha` cache.
