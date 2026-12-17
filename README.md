@@ -19,7 +19,7 @@ Petard is designed specifically for engineers working on systems/low-level softw
 ## Architecture
 
 ```text
- Petard desktop app (crates/ui, petard-ui)            Docker sandbox (petard-control:phase4)
+ Petard desktop app (crates/ui, petard-ui)            Docker sandbox (ghcr.io/guzino/petard-control)
  +-------------------------------------+        +-------------------------------------------+
  | Agents & Chat | Memory Inspector    |  HTTP  | petard-control                            |
  | Semantic IR Graph | Console         | <----> |   :7410 surface API (HTTP + WS)           |
@@ -51,10 +51,16 @@ Approve, reject, commit / create PR, constraint retirement, and workspace snapsh
 
 ## Quick start
 
+New to Petard? Follow **[docs/quickstart.md](docs/quickstart.md)**: prerequisites, building the sandbox image locally, a first debugging session, and review in the desktop app, with measured build times and disk use.
+
+In short:
+
 ```bash
 docker compose up --build          # control + host in the sandbox
 cargo run -p petard-ui --release   # desktop app (on the host machine)
 ```
+
+The sandbox image is also published as `ghcr.io/guzino/petard-control` (linux/amd64) once a release exists; until then `docker compose pull` fails with `denied`, so build it as above.
 
 Windows toolchain notes for the app: [docs/rust-ui-migration.md](docs/rust-ui-migration.md).
 
@@ -130,7 +136,7 @@ petard-host --control 127.0.0.1:7400 --bind 127.0.0.1:7420 --workspace /workspac
   "mcpServers": {
     "petard": {
       "command": "python",
-      "args": ["C:/Users/Public/repos/petard/examples/mcp_stdio_bridge.py", "--host", "127.0.0.1", "--port", "7400"]
+      "args": ["/path/to/petard/examples/mcp_stdio_bridge.py", "--host", "127.0.0.1", "--port", "7400"]
     }
   }
 }
@@ -181,6 +187,7 @@ python examples/smoke_toolchain_c.py
 
 ## Docs
 
+- Quickstart, from a fresh clone to a first debugging session: [docs/quickstart.md](docs/quickstart.md)
 - Guided manual, screenshots, and architecture: [Petard GitHub Wiki](https://github.com/guzino/petard/wiki)
 - Use cases, market fit, and product direction: [docs/use-cases.md](docs/use-cases.md)
 - MCP tools: [docs/tools.md](docs/tools.md)

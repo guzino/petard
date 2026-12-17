@@ -592,6 +592,10 @@ mod tests {
     /// #772: the entrypoint's bash `is_secret` and the Rust rules agree on one matrix of
     /// names and values, and both catch scheme-less and scheme-relative userinfo.
     #[cfg(unix)]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "entrypoint.sh runs in the sandbox's bash 5; macOS ships bash 3.2 (no ${x^^})"
+    )]
     #[test]
     fn bash_and_rust_agree_on_secrets_and_userinfo() {
         use std::path::Path;

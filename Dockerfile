@@ -45,6 +45,8 @@ RUN mkdir -p crates/control/src crates/host/src crates/ui/src \
 COPY crates/control crates/control
 COPY crates/host crates/host
 COPY crates/ui crates/ui
+# petard-control embeds the container's seccomp profile (`sandbox_profile.rs`, #847).
+COPY seccomp seccomp
 RUN touch crates/control/src/main.rs crates/host/src/main.rs \
     && cargo build --release -p petard-control -p petard-host \
     && cp target/release/petard-control /usr/local/bin/petard-control \
@@ -166,5 +168,9 @@ USER petard
 
 # --- runtime sandbox (default target) ---
 FROM runtime-base
+# Published as ghcr.io/guzino/petard-control (.github/workflows/release-image.yml, #791).
+LABEL org.opencontainers.image.source="https://github.com/guzino/petard" \
+      org.opencontainers.image.description="Petard sandbox: the MCP debugger (petard-control) and agent host (petard-host) with their toolchains" \
+      org.opencontainers.image.licenses="Apache-2.0"
 COPY --from=build /usr/local/bin/petard-control /usr/local/bin/petard-control
 COPY --from=build /usr/local/bin/petard-host /usr/local/bin/petard-host

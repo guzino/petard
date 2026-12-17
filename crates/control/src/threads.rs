@@ -17,12 +17,31 @@ use nix::sys::ptrace;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+/// A call with a timeout that Petard's own stop ended with EINTR and that Petard has the
+/// kernel restart (#907). The restart starts its whole timeout again, so the call is
+/// ended as timed out once that timeout has passed since Petard first stopped it there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PetardRestart {
+    /// RIP (past the system call instruction), `orig_rax`, RSP and the six arguments.
+    pub call: (u64, u64, u64, [u64; 6]),
+    /// The call's own timeout.
+    pub timeout: std::time::Duration,
+    /// What the call returns when it times out (0 events, or `-EAGAIN`).
+    pub timed_out: i64,
+    /// When Petard first stopped the thread in this call.
+    pub first_stop: std::time::Instant,
+    /// When the thread was last resumed into the restart.
+    pub resumed: Option<std::time::Instant>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Task {
     /// In a ptrace stop: ptrace requests on it are allowed.
     pub stopped: bool,
     /// We sent this task SIGSTOP (to stop it with the others) and it is still queued.
     pub sigstop_pending: bool,
+    /// The call with a timeout Petard is restarting after its own stop (#907).
+    pub petard_restart: Option<PetardRestart>,
     /// New thread (from PTRACE_EVENT_CLONE) whose start-up SIGSTOP has not arrived.
     pub awaiting_initial_stop: bool,
     /// A stop seen while the other tasks were being stopped; reported on the next resume.
@@ -108,6 +127,10 @@ pub struct Task {
     pub exit_seen: bool,
     /// Its exit stop is the one that ends the whole process (`kind: "exiting"`).
     pub group_exit: bool,
+    /// The task's own thread group when it is not the target's: a raw
+    /// `clone(CLONE_VM)` child kept as a task (#810), or a thread of one. Its
+    /// `exit_group` or fatal signal ends that group only, never the target.
+    pub other_tgid: Option<i32>,
     /// A thread born traced under an earlier session's options and taken over by an
     /// attach in another stop, its start-up SIGSTOP still queued (#628). The kernel
     /// queues that one with no siginfo, so it reads as `SI_USER` from pid 0, like a
