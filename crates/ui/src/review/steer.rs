@@ -332,7 +332,8 @@ pub fn steer_action_row_count(inner_w: f32, approved: bool, show_github: bool) -
     // Export (#978) is offered for every signed approved revision, GitHub-backed or not.
     let decision: &[f32] = if approved {
         if show_github {
-            &[STEER_EXPORT_W, STEER_COMMIT_W, STEER_PR_W]
+            // Reading order: the Commit pair first, so a wrap never splits it.
+            &[STEER_COMMIT_W, STEER_PR_W, STEER_EXPORT_W]
         } else {
             &[STEER_EXPORT_W]
         }
@@ -494,9 +495,9 @@ fn draw_decision_cluster_reading_order(
     is_approved: bool,
 ) {
     if is_approved {
-        draw_export_button(ui, t, view, state, actions, busy);
         draw_commit_button(ui, t, view, state, busy);
         draw_pr_button(ui, t, view, state, busy);
+        draw_export_button(ui, t, view, state, actions, busy);
     } else {
         draw_force_button(ui, t, view, state, actions, busy);
         draw_approve_button(ui, t, view, state, actions, busy);

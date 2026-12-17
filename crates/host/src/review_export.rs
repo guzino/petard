@@ -301,7 +301,7 @@ fn read_side(
             let bytes = item
                 .get("content_base64")
                 .and_then(Value::as_str)
-                .and_then(|e| human_sig::decode_base64_canonical(e))
+                .and_then(human_sig::decode_base64_canonical)
                 .ok_or_else(|| fail(502, "export", "export file was not valid base64"))?;
             if item.get("sha256").and_then(Value::as_str) != Some(sha256_hex(&bytes).as_str()) {
                 return Err(fail(
