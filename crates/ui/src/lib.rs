@@ -5941,17 +5941,19 @@ mod tests {
     fn the_toast_only_carries_undo_and_reopen() {
         // #984: errors and notices go to the bottom-bar activity feed; the floating toast is
         // kept only for the two messages that carry a button.
-        let code = include_str!("main.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap();
+        // The app is in lib.rs since #989 (main.rs is the entry stub).
+        let code = include_str!("lib.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(
+            code.contains("fn save_recents_to_feed"),
+            "scanned the app source"
+        );
         let lines: Vec<&str> = code.lines().collect();
         for (i, l) in lines.iter().enumerate() {
             if l.contains("self.toast = Some(") || l.contains("toast: (") {
                 let near = lines[i.saturating_sub(2)..i].join("\n");
                 assert!(
                     near.contains("undo_toast = Some") || near.contains("reopen_toast = Some"),
-                    "main.rs:{}: a toast without Undo or Reopen: {}",
+                    "lib.rs:{}: a toast without Undo or Reopen: {}",
                     i + 1,
                     l.trim()
                 );

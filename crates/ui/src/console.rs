@@ -86,6 +86,68 @@ pub struct ConsoleViewState {
     menu_line: Option<LogLine>,
     /// Middle-click autoscroll is driving the log (it turns stick-to-bottom off, #295).
     autoscrolling: bool,
+    /// The widest shown line, so the log is not laid out in full every frame (#984).
+    widest: Option<WidestCache>,
+}
+
+/// What the widest-line width was measured for. A new filter, Clear point or pane width
+/// measures every shown line again; new lines at the end are measured on their own.
+#[derive(Debug, Clone, PartialEq)]
+struct WidestCache {
+    filter: String,
+    cleared_at: Option<LogLine>,
+    pane_w: f32,
+    shown_len: usize,
+    /// The last shown line when measured; lines after it are the new ones.
+    last: Option<LogLine>,
+    widest: f32,
+}
+
+/// The widest of `shown` by `measure`, from `cache` when nothing it depends on changed.
+/// When the log only grew (its old last line is still shown), only the new lines are
+/// measured; a rotated-out line may leave the width a little wide, which only adds scroll.
+fn cached_widest(
+    cache: &mut Option<WidestCache>,
+    shown: &[(usize, &LogLine)],
+    filter: &str,
+    cleared_at: Option<&LogLine>,
+    pane_w: f32,
+    mut measure: impl FnMut(&LogLine) -> f32,
+) -> f32 {
+    let last = shown.last().map(|(_, l)| *l);
+    if let Some(c) = cache
+        .as_mut()
+        .filter(|c| c.filter == filter && c.cleared_at.as_ref() == cleared_at && c.pane_w == pane_w)
+    {
+        if c.last.as_ref() == last && c.shown_len == shown.len() {
+            return c.widest;
+        }
+        if let Some(prev) = c.last.as_ref() {
+            if let Some(at) = shown.iter().rposition(|(_, l)| *l == prev) {
+                let new = shown[at + 1..]
+                    .iter()
+                    .map(|(_, l)| measure(l))
+                    .fold(0.0_f32, f32::max);
+                c.widest = c.widest.max(new);
+                c.last = last.cloned();
+                c.shown_len = shown.len();
+                return c.widest;
+            }
+        }
+    }
+    let widest = shown
+        .iter()
+        .map(|(_, l)| measure(l))
+        .fold(0.0_f32, f32::max);
+    *cache = Some(WidestCache {
+        filter: filter.to_string(),
+        cleared_at: cleared_at.cloned(),
+        pane_w,
+        shown_len: shown.len(),
+        last: last.cloned(),
+        widest,
+    });
+    widest
 }
 
 /// What a Console line asks the rest of the app to do.
@@ -330,12 +392,18 @@ pub fn draw_console(
             let font = FontId::monospace(LINE_FONT);
             let row_h = ui.fonts(|f| f.row_height(&font)) + 2.0 * ROW_PAD_Y;
             // Only the rows in view are painted; the widest line, measured from its laid-out
-            // text (egui caches the galleys), sets how far the log scrolls sideways.
+            // text and cached until the log, filter, Clear point or pane width changes, sets
+            // how far the log scrolls sideways.
+            let pane_w = ui.available_width();
             let widest = ui.fonts(|fonts| {
-                shown
-                    .iter()
-                    .map(|(_, l)| line_text_w(fonts, &font, l))
-                    .fold(0.0_f32, f32::max)
+                cached_widest(
+                    &mut state.widest,
+                    &shown,
+                    &state.filter,
+                    state.cleared_at.as_ref(),
+                    pane_w,
+                    |l| line_text_w(fonts, &font, l),
+                )
             });
             ui.spacing_mut().item_spacing.y = ROW_GAP;
             let mut scroll = egui::ScrollArea::both()
@@ -992,6 +1060,61 @@ mod tests {
             "the end stays out of reach: {:?}",
             row.1
         );
+    }
+
+    /// #984 review: the widest-line width is measured once, then again only when the log,
+    /// the filter, the Clear point or the pane width changes; appended lines alone are
+    /// measured on their own.
+    #[test]
+    fn the_widest_line_is_cached_until_its_inputs_change() {
+        let logs: Vec<LogLine> = (0..50)
+            .map(|i| line("10:00:00.000", "[Mem]", &format!("m{i}"), None))
+            .collect();
+        let shown = |logs: &[LogLine]| -> Vec<(usize, LogLine)> {
+            logs.iter().cloned().enumerate().collect()
+        };
+        let mut cache = None;
+        let measured = std::cell::Cell::new(0usize);
+        let mut run = |logs: &[LogLine], filter: &str, cleared: Option<&LogLine>, w: f32| {
+            let owned = shown(logs);
+            let refs: Vec<(usize, &LogLine)> = owned.iter().map(|(i, l)| (*i, l)).collect();
+            measured.set(0);
+            let widest = cached_widest(&mut cache, &refs, filter, cleared, w, |l| {
+                measured.set(measured.get() + 1);
+                l.message.len() as f32
+            });
+            (widest, measured.get())
+        };
+        assert_eq!(
+            run(&logs, "", None, 600.0),
+            (3.0, 50),
+            "first frame measures all"
+        );
+        assert_eq!(run(&logs, "", None, 600.0), (3.0, 0), "unchanged: cached");
+        let mut grown = logs.clone();
+        grown.push(line("10:00:00.001", "[Mem]", "a-much-longer-line", None));
+        assert_eq!(run(&grown, "", None, 600.0), (18.0, 1), "only the new line");
+        assert_eq!(
+            run(&grown, "m", None, 600.0).1,
+            51,
+            "a new filter measures again"
+        );
+        assert_eq!(
+            run(&grown, "m", None, 480.0).1,
+            51,
+            "a new pane width measures again"
+        );
+        let cut = grown[10].clone();
+        assert_eq!(
+            run(&grown, "m", Some(&cut), 480.0).1,
+            51,
+            "a Clear measures again"
+        );
+        // A different log (not an extension of the old one) measures in full.
+        let other: Vec<LogLine> = (0..5)
+            .map(|i| line("11:00:00.000", "[Agent]", &format!("x{i}"), None))
+            .collect();
+        assert_eq!(run(&other, "m", Some(&cut), 480.0).1, 5);
     }
 
     #[test]
