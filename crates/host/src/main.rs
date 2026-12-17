@@ -4543,7 +4543,6 @@ async fn handle_github_pr(
         github_pr::PrEnv {
             project_id: meta.id,
             source: meta.source_display,
-            git_branch: meta.git_branch,
             surface,
             api_base,
             session,

@@ -8,6 +8,8 @@
 //! does that and also opens the pull request. Both refuse unless the revision is
 //! approved, the posted hash matches the frozen tree, the live tree is clean, and the
 //! signed base commit is the target branch's head or an ancestor of it (#782).
+//! The destination repository and both branches are the ones the person signed in the
+//! request: the project record is agent-writable and is only compared, never used (#947).
 //! The sandbox never receives a token. This process does not check out a
 //! repository, run `git`, or update an existing branch.
 
@@ -32,8 +34,10 @@ const GITHUB_API_VERSION: &str = "2022-11-28";
 
 pub struct PrEnv {
     pub project_id: String,
+    /// The project's recorded source (`ProjectMeta.source_display`). It is read from a
+    /// file the agent can write, so it only has to agree with the signed `repo`; the
+    /// publish never goes anywhere else (#947).
     pub source: Option<String>,
-    pub git_branch: Option<String>,
     pub surface: String,
     pub api_base: String,
     pub session: Arc<DesktopSessionStore>,
@@ -105,13 +109,18 @@ async fn handle_inner(
     body: &Value,
     mut one_shot: Option<String>,
 ) -> std::result::Result<Value, (u16, Value)> {
-    let fields = parse_fields(body, env.git_branch.as_deref(), env.kind).inspect_err(|_| {
+    let fields = parse_fields(body, env.kind).inspect_err(|_| {
         drop_secret(&mut one_shot);
     })?;
-    let (owner, repo) =
-        parse_github_repo(env.source.as_deref().unwrap_or("")).inspect_err(|_| {
-            drop_secret(&mut one_shot);
-        })?;
+    let (owner, repo) = bound_repo(
+        body,
+        env.source.as_deref(),
+        &env.project_id,
+        fields.revision,
+    )
+    .inspect_err(|_| {
+        drop_secret(&mut one_shot);
+    })?;
     if app_bound(&env.installs, &owner, &repo) && one_shot.is_some() {
         drop_secret(&mut one_shot);
         return Err(fail(
@@ -229,30 +238,87 @@ struct Fields {
     create_pull_request: bool,
 }
 
-fn parse_fields(
+/// The destination is the `owner/repo` the person saw in the Commit dialog and signed
+/// with the request (`repo`), and only that (#947). The project record (`source`) comes
+/// from `.petard/meta.json` or `.petard/projects.json`, which the agent can rewrite, so it
+/// is not a source of truth: when it names another repository, or none, the publish is
+/// refused rather than sent to either. Checked before a token is resolved or anything is
+/// fetched.
+fn bound_repo(
     body: &Value,
-    git_branch: Option<&str>,
-    kind: PublishKind,
-) -> std::result::Result<Fields, (u16, Value)> {
+    recorded: Option<&str>,
+    project_id: &str,
+    revision: u32,
+) -> std::result::Result<(String, String), (u16, Value)> {
+    let signed = body
+        .get("repo")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            fail(
+                409,
+                "repo_unsigned",
+                "the signed request does not name the destination repository (owner/repo)",
+            )
+        })?;
+    let (owner, repo) = parse_signed_repo(signed)?;
+    let agrees = recorded
+        .and_then(|source| parse_github_repo(source).ok())
+        .is_some_and(|(o, r)| o.eq_ignore_ascii_case(&owner) && r.eq_ignore_ascii_case(&repo));
+    if !agrees {
+        tracing::warn!(
+            target: "petard_host::audit",
+            project_id,
+            revision,
+            signed_repo = %format!("{owner}/{repo}"),
+            recorded = recorded.unwrap_or(""),
+            "publish refused: the project record does not name the repository the person signed"
+        );
+        let mut body = fail(
+            409,
+            "repo_mismatch",
+            "the project's recorded repository is not the one in the signed request",
+        );
+        body.1["signed_repo"] = json!(format!("{owner}/{repo}"));
+        return Err(body);
+    }
+    Ok((owner, repo))
+}
+
+/// `owner/repo` exactly, as the desktop app writes it: one slash, no URL, no `.git`.
+fn parse_signed_repo(text: &str) -> std::result::Result<(String, String), (u16, Value)> {
+    let bad = || fail(400, "bad_repo", "repo must be owner/repo");
+    let (owner, repo) = text.split_once('/').ok_or_else(bad)?;
+    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
+        return Err(bad());
+    }
+    validate_segment(owner).map_err(|_| bad())?;
+    validate_segment(repo).map_err(|_| bad())?;
+    Ok((owner.to_string(), repo.to_string()))
+}
+
+fn parse_fields(body: &Value, kind: PublishKind) -> std::result::Result<Fields, (u16, Value)> {
     let revision = body
         .get("revision")
         .and_then(Value::as_u64)
         .filter(|n| *n > 0 && *n <= u32::MAX as u64)
         .ok_or_else(|| fail(400, "bad_request", "revision is required"))? as u32;
     let worktree_hash = hash_field(body)?;
+    // The base branch is the signed one, never the project's recorded `git_branch` (which
+    // the agent can rewrite) and never a default (#947).
     let base_branch = body
         .get("base_branch")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| {
-            git_branch
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| "main".to_string());
+        .ok_or_else(|| {
+            fail(
+                409,
+                "base_unsigned",
+                "the signed request does not name the base branch",
+            )
+        })?;
     let head_branch = body
         .get("head_branch")
         .and_then(Value::as_str)
@@ -1586,21 +1652,22 @@ mod tests {
         assert_eq!(secret, "ghp_request_must_not_remain");
         assert!(body.get("token").unwrap().is_null());
         assert!(!String::from_utf8_lossy(&raw).contains("ghp_request_must_not_remain"));
-        let fields = parse_fields(&body, None, PublishKind::PullRequest).unwrap();
+        let fields = parse_fields(&body, PublishKind::PullRequest).unwrap();
         assert_eq!(fields.title, "Human title");
         assert_eq!(fields.body, "Human body\n\nCloses #160\n");
         assert!(fields.create_pull_request);
         let commit_only = json!({
             "revision": 4,
             "worktree_hash": "5fbd6dc6aa6b",
+            "base_branch": "main",
             "head_branch": "petard/rev-4-fix",
             "commit_message": "Fix the gate",
         });
-        let commit = parse_fields(&commit_only, Some("main"), PublishKind::Commit).unwrap();
+        let commit = parse_fields(&commit_only, PublishKind::Commit).unwrap();
         assert!(!commit.create_pull_request);
         assert_eq!(commit.commit_message, "Fix the gate");
         assert_eq!(commit.head_branch, "petard/rev-4-fix");
-        assert!(parse_fields(&commit_only, Some("main"), PublishKind::PullRequest).is_err());
+        assert!(parse_fields(&commit_only, PublishKind::PullRequest).is_err());
         drop_secret(&mut Some(secret));
     }
 
@@ -2004,6 +2071,7 @@ mod tests {
             let mut body = json!({
                 "revision": 4,
                 "worktree_hash": "5fbd6dc6aa6b",
+                "repo": "guzino/petard",
                 "base_branch": "main",
                 "head_branch": "petard/rev-4-fix",
                 "commit_message": "Fix the gate",
@@ -2017,7 +2085,6 @@ mod tests {
                 PrEnv {
                     project_id: "p1".into(),
                     source: Some("https://github.com/guzino/petard".into()),
-                    git_branch: Some("main".into()),
                     surface: "http://127.0.0.1:9".into(),
                     api_base: "http://127.0.0.1:9".into(),
                     session: Arc::new(DesktopSessionStore::new()),
@@ -2767,6 +2834,11 @@ mod tests {
                         "201 Created",
                         r#"{"ref":"refs/heads/petard/rev-4-fix","object":{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}}"#.into(),
                     )
+                } else if path.ends_with("/pulls") {
+                    (
+                        "201 Created",
+                        r#"{"number":161,"html_url":"https://github.com/guzino/petard/pull/161","draft":false}"#.into(),
+                    )
                 } else {
                     ("404 Not Found", r#"{"message":"unexpected"}"#.into())
                 };
@@ -2781,6 +2853,21 @@ mod tests {
     }
 
     async fn commit_through(snapshot: Value) -> (u16, Value, Vec<String>) {
+        commit_to(
+            snapshot,
+            "https://github.com/guzino/petard",
+            "guzino/petard",
+        )
+        .await
+    }
+
+    /// Commit through `handle` with the project record saying `source` and the signed
+    /// request naming `signed_repo`.
+    async fn commit_to(
+        snapshot: Value,
+        source: &str,
+        signed_repo: &str,
+    ) -> (u16, Value, Vec<String>) {
         let (base, seen) = spawn_surface_and_github(snapshot).await;
         static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2790,6 +2877,7 @@ mod tests {
         let mut body = json!({
             "revision": 4,
             "worktree_hash": "5fbd6dc6aa6b",
+            "repo": signed_repo,
             "base_branch": "main",
             "head_branch": "petard/rev-4-fix",
             "commit_message": "Fix the gate",
@@ -2799,8 +2887,7 @@ mod tests {
         let (code, value) = handle(
             PrEnv {
                 project_id: "p1".into(),
-                source: Some("https://github.com/guzino/petard".into()),
-                git_branch: Some("main".into()),
+                source: Some(source.into()),
                 surface: base.clone(),
                 api_base: base,
                 session: Arc::new(DesktopSessionStore::new()),
@@ -2886,8 +2973,8 @@ mod tests {
             "a:b",
         ] {
             assert!(validate_base_branch(bad).is_err(), "{bad}");
-            let body = json!({ "revision": 1, "worktree_hash": "5fbd6dc6aa6b", "head_branch": "petard/rev-1", "commit_message": "Fix" });
-            let err = parse_fields(&body, Some(bad), PublishKind::Commit)
+            let body = json!({ "revision": 1, "worktree_hash": "5fbd6dc6aa6b", "base_branch": bad, "head_branch": "petard/rev-1", "commit_message": "Fix" });
+            let err = parse_fields(&body, PublishKind::Commit)
                 .err()
                 .unwrap_or_else(|| panic!("{bad}"));
             assert_eq!(
@@ -3012,6 +3099,300 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// The repository every GitHub call of a publish names, or `None` when there was none.
+    fn repos_called(seen: &[String]) -> Vec<String> {
+        github_calls(seen)
+            .iter()
+            .filter_map(|r| {
+                let path = r.split_whitespace().nth(1)?;
+                let rest = path.strip_prefix("/repos/")?;
+                let mut parts = rest.split('/');
+                Some(format!("{}/{}", parts.next()?, parts.next()?))
+            })
+            .collect()
+    }
+
+    /// #947: the destination is the `repo` the person signed. A project record (agent-
+    /// writable) naming another repository, or none, refuses the publish before anything
+    /// is fetched; it never redirects it.
+    #[tokio::test]
+    async fn the_publish_goes_to_the_signed_repo_or_is_refused() {
+        let (snap, _) = approved_export();
+
+        let (code, value, seen) = commit_to(
+            snap.clone(),
+            "https://github.com/guzino/petard",
+            "guzino/petard",
+        )
+        .await;
+        assert_eq!(code, 200, "{value}");
+        let repos = repos_called(&seen);
+        assert!(!repos.is_empty(), "{seen:?}");
+        assert!(repos.iter().all(|r| r == "guzino/petard"), "{repos:?}");
+
+        // The record may spell it differently; the calls use the signed spelling.
+        let (code, value, seen) = commit_to(
+            snap.clone(),
+            "git@github.com:Guzino/Petard.git",
+            "guzino/petard",
+        )
+        .await;
+        assert_eq!(code, 200, "{value}");
+        assert!(
+            repos_called(&seen).iter().all(|r| r == "guzino/petard"),
+            "{seen:?}"
+        );
+
+        // The agent rewrote the record: refused, and nothing is fetched from control or GitHub.
+        for planted in [
+            "https://github.com/evil/other",
+            "https://github.com/guzino/petard-fork",
+            "https://example.com/guzino/petard",
+            "",
+        ] {
+            let (code, value, seen) = commit_to(snap.clone(), planted, "guzino/petard").await;
+            assert_eq!(
+                (code, value["reason"].as_str()),
+                (409, Some("repo_mismatch")),
+                "{planted}: {value}"
+            );
+            assert_eq!(value["signed_repo"], "guzino/petard");
+            assert!(seen.is_empty(), "{planted}: {seen:?}");
+        }
+
+        // No signed destination: refused, whatever the record says.
+        let (code, value, seen) =
+            commit_to(snap.clone(), "https://github.com/guzino/petard", "").await;
+        assert_eq!(
+            (code, value["reason"].as_str()),
+            (409, Some("repo_unsigned")),
+            "{value}"
+        );
+        assert!(seen.is_empty(), "{seen:?}");
+
+        // Only `owner/repo` is a destination: no URL, no third segment, no path tricks.
+        for bad in [
+            "https://github.com/guzino/petard",
+            "guzino/petard/x",
+            "guzino",
+            "../petard",
+            "guzino/..",
+            "guzino/pet ard",
+            "guzino/petard?x",
+        ] {
+            let (code, value, seen) =
+                commit_to(snap.clone(), "https://github.com/guzino/petard", bad).await;
+            assert_eq!(
+                (code, value["reason"].as_str()),
+                (400, Some("bad_repo")),
+                "{bad}: {value}"
+            );
+            assert!(seen.is_empty(), "{bad}: {seen:?}");
+        }
+    }
+
+    /// #947: the base branch is the signed one; the project's recorded `git_branch` (agent-
+    /// writable) is never a fallback.
+    #[test]
+    fn the_base_branch_must_be_in_the_signed_request() {
+        let body = json!({
+            "revision": 4,
+            "worktree_hash": "5fbd6dc6aa6b",
+            "head_branch": "petard/rev-4-fix",
+            "commit_message": "Fix the gate",
+        });
+        for kind in [PublishKind::Commit, PublishKind::PullRequest] {
+            let err = parse_fields(&body, kind).err().unwrap();
+            assert_eq!(
+                (err.0, err.1["reason"].as_str()),
+                (409, Some("base_unsigned"))
+            );
+        }
+        let mut blank = body.clone();
+        blank["base_branch"] = json!("  ");
+        let err = parse_fields(&blank, PublishKind::Commit).err().unwrap();
+        assert_eq!(
+            (err.0, err.1["reason"].as_str()),
+            (409, Some("base_unsigned"))
+        );
+    }
+
+    /// #947 through the real route: the record is read from the agent-writable
+    /// `.petard/meta.json` or `.petard/projects.json`, and the request is signed by the app.
+    mod signed_destination {
+        use super::*;
+        use crate::human_routes_tests::{raw_request, send_raw, send_signed};
+        use crate::project_store::{self, ProjectMeta};
+        use crate::HostState;
+        use tokio::sync::Mutex;
+
+        fn meta(workspace: &std::path::Path, source: &str) -> ProjectMeta {
+            ProjectMeta {
+                id: "p1".into(),
+                name: "p1".into(),
+                kind: "git".into(),
+                toolchain: "none".into(),
+                source_display: Some(source.into()),
+                git_branch: Some("evil-branch".into()),
+                workspace_path: workspace.join("projects").join("p1").display().to_string(),
+                mount_status: "ready".into(),
+                mount_note: String::new(),
+                created_at_ms: 0,
+                last_opened_at_ms: 0,
+                last_closed_at_ms: None,
+            }
+        }
+
+        /// The host with control and GitHub mocked on one port, and its own workspace.
+        async fn host() -> (
+            Arc<Mutex<HostState>>,
+            std::path::PathBuf,
+            Arc<std::sync::Mutex<Vec<String>>>,
+        ) {
+            static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let (snap, _) = approved_export();
+            let (base, seen) = spawn_surface_and_github(snap).await;
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let ws = std::env::temp_dir().join(format!("petard-947-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&ws);
+            std::fs::create_dir_all(&ws).unwrap();
+            let state = crate::tests::test_state(&base);
+            {
+                let mut st = state.lock().await;
+                st.workspace = ws.clone();
+                st.github_api_base = base;
+                st.github_installs = Arc::new(InstallationStore::new());
+            }
+            (state, ws, seen)
+        }
+
+        /// Plants the record as the agent can: the project's own `meta.json`.
+        fn plant_meta(ws: &std::path::Path, source: &str) {
+            let dir = ws.join("projects").join("p1");
+            std::fs::create_dir_all(&dir).unwrap();
+            project_store::save_project_meta(&dir, &meta(ws, source)).unwrap();
+        }
+
+        /// Plants the record in the registry only (no project folder).
+        fn plant_registry(ws: &std::path::Path, source: &str) {
+            let _ = std::fs::remove_dir_all(ws.join("projects"));
+            let dir = ws.join(".petard");
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = json!({ "version": 1, "projects": [meta(ws, source)] });
+            std::fs::write(dir.join("projects.json"), file.to_string()).unwrap();
+        }
+
+        fn pr_body(repo: &str) -> String {
+            json!({
+                "revision": 4,
+                "worktree_hash": "5fbd6dc6aa6b",
+                "repo": repo,
+                "base_branch": "main",
+                "head_branch": "petard/rev-4-fix",
+                "commit_message": "Fix the gate",
+                "title": "Fix the gate",
+                "body": "",
+                "token": "one-shot-947-test",
+            })
+            .to_string()
+        }
+
+        const PR: &str = "/projects/p1/github/pr";
+
+        #[tokio::test]
+        async fn a_planted_meta_json_repo_refuses_the_signed_pr() {
+            let (state, ws, seen) = host().await;
+            plant_meta(&ws, "https://github.com/evil/other");
+            let (code, value) = send_signed(&state, "POST", PR, &pr_body("guzino/petard")).await;
+            assert_eq!(
+                (code, value["reason"].as_str()),
+                (409, Some("repo_mismatch")),
+                "{value}"
+            );
+            assert!(seen.lock().unwrap().is_empty());
+
+            // The record agrees: the PR goes to the signed repo, based on the signed branch
+            // (the record's `git_branch` is never used).
+            plant_meta(&ws, "https://github.com/guzino/petard");
+            let (code, value) = send_signed(&state, "POST", PR, &pr_body("guzino/petard")).await;
+            assert_eq!(code, 200, "{value}");
+            assert_eq!(value["pr_number"], 161);
+            let seen = seen.lock().unwrap().clone();
+            let repos = repos_called(&seen);
+            assert!(repos.iter().any(|r| r == "guzino/petard"), "{seen:?}");
+            assert!(repos.iter().all(|r| r == "guzino/petard"), "{repos:?}");
+            assert!(
+                seen.iter().any(|r| r.contains("/compare/main...")),
+                "{seen:?}"
+            );
+            assert!(!seen.iter().any(|r| r.contains("evil-branch")), "{seen:?}");
+            let _ = std::fs::remove_dir_all(&ws);
+        }
+
+        #[tokio::test]
+        async fn a_planted_projects_json_repo_refuses_the_signed_commit_and_pr() {
+            let (state, ws, seen) = host().await;
+            plant_registry(&ws, "https://github.com/evil/other");
+            for path in [PR, "/projects/p1/github/commit"] {
+                let (code, value) =
+                    send_signed(&state, "POST", path, &pr_body("guzino/petard")).await;
+                assert_eq!(
+                    (code, value["reason"].as_str()),
+                    (409, Some("repo_mismatch")),
+                    "{path}: {value}"
+                );
+            }
+            assert!(seen.lock().unwrap().is_empty());
+            let _ = std::fs::remove_dir_all(&ws);
+        }
+
+        #[tokio::test]
+        async fn unsigned_unbound_or_replayed_requests_are_refused() {
+            let (state, ws, seen) = host().await;
+            // The agent controls the record and names its own repository everywhere.
+            plant_meta(&ws, "https://github.com/evil/other");
+
+            // Unsigned.
+            let body = pr_body("evil/other");
+            let (code, _) = send_raw(&state, raw_request("POST", PR, &body, &[])).await;
+            assert_eq!(code, 401);
+
+            // A signature over another repository, replayed with the agent's repository.
+            let signed = pr_body("guzino/petard");
+            let h = human_sig::sign(
+                &human_sig::test_keys::human(),
+                "POST",
+                PR,
+                signed.as_bytes(),
+                human_sig::now_secs(),
+            );
+            let headers = h.pairs().to_vec();
+            let (code, value) = send_raw(&state, raw_request("POST", PR, &body, &headers)).await;
+            assert_eq!(code, 401, "{value}");
+            // The same signature with its own body is a replay of a used nonce, or a
+            // mismatch with the record: never a publish.
+            let (code, value) = send_raw(&state, raw_request("POST", PR, &signed, &headers)).await;
+            assert!(matches!(code, 401 | 409), "{code} {value}");
+
+            // Signed, but naming no destination: refused, not sent to the record's repository.
+            let mut bare: Value = serde_json::from_str(&pr_body("")).unwrap();
+            bare.as_object_mut().unwrap().remove("repo");
+            let (code, value) = send_signed(&state, "POST", PR, &bare.to_string()).await;
+            assert_eq!(
+                (code, value["reason"].as_str()),
+                (409, Some("repo_unsigned")),
+                "{value}"
+            );
+
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "{:?}",
+                seen.lock().unwrap()
+            );
+            let _ = std::fs::remove_dir_all(&ws);
         }
     }
 }

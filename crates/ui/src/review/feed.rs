@@ -879,6 +879,7 @@ pub fn post_commit_async(
     project_id: String,
     revision: u32,
     worktree_hash: String,
+    repo: String,
     base_branch: String,
     head_branch: String,
     commit_message: String,
@@ -893,6 +894,7 @@ pub fn post_commit_async(
                 &project_id,
                 revision,
                 &worktree_hash,
+                &repo,
                 &base_branch,
                 &head_branch,
                 &commit_message,
@@ -908,6 +910,7 @@ pub fn post_create_pr_async(
     project_id: String,
     revision: u32,
     worktree_hash: String,
+    repo: String,
     base_branch: String,
     head_branch: String,
     commit_message: String,
@@ -925,6 +928,7 @@ pub fn post_create_pr_async(
                 &project_id,
                 revision,
                 &worktree_hash,
+                &repo,
                 &base_branch,
                 &head_branch,
                 &commit_message,
@@ -938,10 +942,12 @@ pub fn post_create_pr_async(
         .ok();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn commit_outcome(
     project_id: &str,
     revision: u32,
     worktree_hash: &str,
+    repo: &str,
     base_branch: &str,
     head_branch: &str,
     commit_message: &str,
@@ -949,6 +955,7 @@ fn commit_outcome(
 ) -> ReviewMutationOutcome {
     let view = publish_view(project_id, revision, worktree_hash);
     let draft_fields = publish_draft(
+        repo,
         base_branch,
         head_branch,
         commit_message,
@@ -1002,6 +1009,7 @@ fn create_pr_outcome(
     project_id: &str,
     revision: u32,
     worktree_hash: &str,
+    repo: &str,
     base_branch: &str,
     head_branch: &str,
     commit_message: &str,
@@ -1012,6 +1020,7 @@ fn create_pr_outcome(
 ) -> ReviewMutationOutcome {
     let view = publish_view(project_id, revision, worktree_hash);
     let draft_fields = publish_draft(
+        repo,
         base_branch,
         head_branch,
         commit_message,
@@ -1069,7 +1078,9 @@ fn publish_view(project_id: &str, revision: u32, worktree_hash: &str) -> Project
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn publish_draft(
+    repo: &str,
     base_branch: &str,
     head_branch: &str,
     commit_message: &str,
@@ -1079,6 +1090,7 @@ fn publish_draft(
     update_existing: bool,
 ) -> crate::review::pr::PrDraft {
     crate::review::pr::PrDraft {
+        repo: repo.to_string(),
         base_branch: base_branch.to_string(),
         head_branch: head_branch.to_string(),
         commit_message: commit_message.to_string(),
