@@ -72,6 +72,7 @@ mod bp_plan;
 mod breakpoints;
 mod census;
 mod clone_process;
+mod clone_tgkill;
 mod cond_atoms;
 mod detach;
 mod dirty_pages;
