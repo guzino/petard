@@ -317,7 +317,7 @@ impl DebugSession {
         let signo = sig.as_i32();
         let info = value.map(|v| SigInfo::queued(signo, me, uid, v).raw());
         // A task in another thread group is named with its own tgid (#810).
-        let tgid = tid.map_or(pid, |t| super::attach_stop::tgid_for(pid, t));
+        let tgid = tid.map_or(pid, |t| slot.tgid_of_task(t));
         // SAFETY: plain integers, and `info` outlives the call.
         let rc = unsafe {
             match (tid, &info) {

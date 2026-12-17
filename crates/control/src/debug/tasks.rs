@@ -852,7 +852,10 @@ impl DebugSession {
     /// #810) is sent it with its own tgid: with the leader's, `tgkill` fails with ESRCH,
     /// read as an exiting task, and the child is never stopped.
     pub(super) fn send_own_sigstop(&mut self, leader: i32, tid: i32) -> Result<()> {
-        let tgid = super::attach_stop::tgid_for(leader, tid);
+        let tgid = match self.active_slot() {
+            Ok(slot) if slot.pid.as_raw() == leader => slot.tgid_of_task(tid),
+            _ => super::attach_stop::tgid_for(leader, tid),
+        };
         let wchan = read_wchan(tgid, tid);
         let r = unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, libc::SIGSTOP) };
         let failed = (r != 0).then(Errno::last);
@@ -1066,7 +1069,7 @@ impl DebugSession {
         let slot = self.active_slot()?;
         // A task in another thread group is prodded and sent its signals back with its own
         // tgid (#810).
-        let tgid = super::attach_stop::tgid_for(slot.pid.as_raw(), tid);
+        let tgid = slot.tgid_of_task(tid);
         let petard_pid = slot.tasks.petard_pid;
         let Some(task) = slot.tasks.get(tid) else {
             return Ok(false);

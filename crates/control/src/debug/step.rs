@@ -486,7 +486,7 @@ impl DebugSession {
             None => {
                 tracing::warn!(tid, "step over a syscall: no step trap came; stopping it");
                 // A task in another thread group is named with its own tgid (#810).
-                let tgid = super::attach_stop::tgid_for(self.active_slot()?.pid.as_raw(), tid);
+                let tgid = self.active_slot()?.tgid_of_task(tid);
                 // SAFETY: tgkill takes plain integers.
                 unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, libc::SIGSTOP) };
                 sent_stop = true;
@@ -694,7 +694,7 @@ impl DebugSession {
     fn stop_timed_out_step(&mut self, tid: i32) -> Result<()> {
         self.step_deadline = None;
         // A task in another thread group is named with its own tgid (#810).
-        let tgid = super::attach_stop::tgid_for(self.active_slot()?.pid.as_raw(), tid);
+        let tgid = self.active_slot()?.tgid_of_task(tid);
         // Where it waits, for `thread_summary`, as for a timed-out `continue`.
         let wchan = read_wchan(tgid, tid);
         // SAFETY: tgkill takes plain integers.
