@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Human Review projection: per-project baselines, live working tree, stored revisions,
-//! and the stale-approval guard. Approved revisions leave only through the git actions
-//! (commit / pull request), which read the frozen tree via `export_files`.
+//! and the stale-approval guard. Approved revisions leave only through the person's Export,
+//! which reads the frozen tree via `export_files`; Petard holds no VCS write credential.
 //! The newest `revs/rev-<N>` directory can be deleted. Earlier revisions stay.
 //!
 //! Layout under `/review/projects/<project_id>/`:
@@ -79,7 +79,7 @@ pub enum ProjectionStatus {
     Evolving,
     Proposed,
     /// `"exported"` is accepted from projection state saved before export was removed
-    /// (git actions are now the only way out); it reads back as approved.
+    /// earlier; it reads back as approved.
     #[serde(alias = "exported")]
     Approved,
     NeedsRevision,

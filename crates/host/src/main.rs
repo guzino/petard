@@ -5127,8 +5127,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                     "/projects", "/project", "/project/open", "/project/close", "/chat", "/chat/clear", "/chat/summarize", "/chat/answer",
                     "/workspace/list", "/workspace/read", "/workspace/write", "/index/status",
                     "/toolchains", "/exec_build", "/exec_test", "/run_binary", "/review/feedback",
-                    "/github/session", "/github/status", "/github/installation",
-                    "/projects/:id/github/commit", "/projects/:id/github/pr", "/projects/:id/github/pin", "/test/script"
+                    "/github/session", "/github/status", "/test/script"
                 ]
             }),
         ),

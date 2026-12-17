@@ -7044,6 +7044,7 @@ mod git_credential_tests {
         assert!(terminal_git_auth(&store, Some("https://gitlab.com/x/y"), &root).is_none());
     }
 
+    #[cfg(unix)]
     fn git(dir: &std::path::Path, args: &[&str]) {
         let out = std::process::Command::new("git")
             .arg("-C")
@@ -7055,6 +7056,7 @@ mod git_credential_tests {
         assert!(out.status.success(), "git {args:?}: {out:?}");
     }
 
+    #[cfg(unix)]
     fn head_of(bare: &std::path::Path) -> Option<String> {
         let out = std::process::Command::new("git")
             .arg("-C")
