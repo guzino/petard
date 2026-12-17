@@ -5,7 +5,7 @@
 //! confirmation forms, Approve rev N with 409 stale banner, Approved -> Export menu) and
 //! strictly scoped Review keyboard shortcuts (no single-key Approve shortcut).
 
-use crate::chat::palette::{paint_glyph_icon, GlyphIcon};
+use crate::chat::palette::{paint_glyph_icon, GlyphIcon, CODE_TEXT};
 use crate::icons;
 use crate::review::feed::{
     ConstraintAuthor, ConstraintKind, DiffScope, ProjectionStatus, ProjectionViewDto,
@@ -1208,16 +1208,18 @@ pub fn draw_publish_modal(
     let mut close_requested = false;
     let mut submit_requested = false;
 
-    let ready = if is_pr {
-        !state.pr_base.trim().is_empty()
-            && !state.pr_head.trim().is_empty()
-            && !state.pr_message.trim().is_empty()
-            && !state.pr_title.trim().is_empty()
-    } else {
-        !state.pr_base.trim().is_empty()
-            && !state.pr_head.trim().is_empty()
-            && !state.pr_message.trim().is_empty()
-    };
+    // No destination, no publish: the signed request must name the repository (#947).
+    let ready = !state.pr_repo.trim().is_empty()
+        && if is_pr {
+            !state.pr_base.trim().is_empty()
+                && !state.pr_head.trim().is_empty()
+                && !state.pr_message.trim().is_empty()
+                && !state.pr_title.trim().is_empty()
+        } else {
+            !state.pr_base.trim().is_empty()
+                && !state.pr_head.trim().is_empty()
+                && !state.pr_message.trim().is_empty()
+        };
 
     let ctrl_enter = ready
         && ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::Enter));
@@ -1299,6 +1301,8 @@ pub fn draw_publish_modal(
                                     ui.set_width(content_w);
                                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
 
+                                    draw_publish_destination(ui, t, state, is_pr);
+                                    ui.add_space(12.0);
                                     draw_publish_branch_fields(ui, t, state, content_w);
 
                                     ui.add_space(10.0);
@@ -1388,6 +1392,7 @@ pub fn draw_publish_modal(
                 project_id: view.project_id.clone(),
                 revision: view.revision,
                 worktree_hash: view.tree_hash.clone(),
+                repo: state.pr_repo.trim().to_string(),
                 base_branch: state.pr_base.trim().to_string(),
                 head_branch: state.pr_head.trim().to_string(),
                 commit_message: state.pr_message.clone(),
@@ -1401,6 +1406,7 @@ pub fn draw_publish_modal(
                 project_id: view.project_id.clone(),
                 revision: view.revision,
                 worktree_hash: view.tree_hash.clone(),
+                repo: state.pr_repo.trim().to_string(),
                 base_branch: state.pr_base.trim().to_string(),
                 head_branch: state.pr_head.trim().to_string(),
                 commit_message: state.pr_message.clone(),
@@ -1418,6 +1424,35 @@ pub fn draw_publish_modal(
 
 fn draw_field_label(ui: &mut Ui, t: &Tokens, text: &str) {
     ui.label(RichText::new(text).size(11.5).color(t.muted));
+}
+
+/// The destination, read-only: the repository is not a field the person edits here, it is
+/// the project's origin as it was when the sheet opened, and the signed request names
+/// exactly it (#947). The sentence below follows the branch fields as they are typed.
+fn draw_publish_destination(ui: &mut Ui, t: &Tokens, state: &ReviewViewState, is_pr: bool) {
+    draw_field_label(ui, t, "Repository");
+    ui.add_space(4.0);
+    let repo = state.pr_repo.trim();
+    let (shown, color) = if repo.is_empty() {
+        ("No GitHub repository", t.danger)
+    } else {
+        (repo, CODE_TEXT)
+    };
+    ui.label(RichText::new(shown).monospace().size(12.0).color(color));
+    ui.add_space(4.0);
+    ui.add(
+        egui::Label::new(
+            RichText::new(crate::review::pr::destination_text(
+                repo,
+                &state.pr_base,
+                &state.pr_head,
+                is_pr,
+            ))
+            .size(11.5)
+            .color(t.muted),
+        )
+        .wrap(),
+    );
 }
 
 fn draw_publish_branch_fields(
@@ -2456,6 +2491,149 @@ mod tests {
             !rects.iter().any(|rs| rs.fill == t.purple_deep),
             "no Steer control should keep the old purple_deep fill"
         );
+    }
+
+    /// #947: the sheet shows the destination repository read-only, in the shared typography
+    /// (muted field label, monospace `CODE_TEXT` value), says in words where the click
+    /// publishes, and the action carries the repository shown when the sheet opened, not
+    /// one a later poll of the (agent-writable) project record reports.
+    #[test]
+    fn publish_modal_shows_and_submits_the_destination_it_opened_with() {
+        fn texts(shapes: &[egui::epaint::Shape], out: &mut Vec<(String, Color32)>) {
+            for shape in shapes {
+                match shape {
+                    egui::epaint::Shape::Text(ts) => {
+                        let color = ts
+                            .galley
+                            .job
+                            .sections
+                            .first()
+                            .map(|s| s.format.color)
+                            .unwrap_or(Color32::TRANSPARENT);
+                        out.push((ts.galley.text().to_string(), color));
+                    }
+                    egui::epaint::Shape::Vec(v) => texts(v, out),
+                    _ => {}
+                }
+            }
+        }
+        fn frame(
+            ctx: &egui::Context,
+            t: &Tokens,
+            view: &ProjectionViewDto,
+            state: &mut ReviewViewState,
+            actions: &mut Vec<ReviewAction>,
+            submit: bool,
+        ) -> Vec<(String, Color32)> {
+            let mods = Modifiers::CTRL;
+            let events = if submit {
+                vec![egui::Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: mods,
+                }]
+            } else {
+                Vec::new()
+            };
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))),
+                    modifiers: if submit { mods } else { Modifiers::NONE },
+                    events,
+                    ..Default::default()
+                },
+                |ctx| draw_publish_modal(ctx, t, view, state, actions),
+            );
+            let shapes: Vec<_> = out.shapes.into_iter().map(|c| c.shape).collect();
+            let mut found = Vec::new();
+            texts(&shapes, &mut found);
+            found
+        }
+
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        crate::theme::apply(&ctx, &t);
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let mut view = view_at(4, ProjectionStatus::Approved);
+        view.project_id = "p-947".into();
+        view.tree_hash = "abc123".into();
+        view.provenance.summary = "Bind the destination".into();
+
+        for is_pr in [true, false] {
+            let mut state = ReviewViewState {
+                github_backed: true,
+                github_repo: "guzino/petard".into(),
+                default_base_branch: "main".into(),
+                ..Default::default()
+            };
+            if is_pr {
+                state.open_pr_form(&view);
+            } else {
+                state.open_commit_form(&view);
+            }
+            assert_eq!(state.pr_repo, "guzino/petard");
+            let mut actions = Vec::new();
+            let mut shown = Vec::new();
+            for _ in 0..3 {
+                shown = frame(&ctx, &t, &view, &mut state, &mut actions, false);
+            }
+            assert!(
+                shown
+                    .iter()
+                    .any(|(s, c)| s == "Repository" && *c == t.muted),
+                "muted field label: {shown:?}"
+            );
+            assert!(
+                shown
+                    .iter()
+                    .any(|(s, c)| s == "guzino/petard" && *c == CODE_TEXT),
+                "the repository in monospace CODE_TEXT: {shown:?}"
+            );
+            let sentence = crate::review::pr::destination_text(
+                "guzino/petard",
+                "main",
+                "petard/rev-4-bind-the-destination",
+                is_pr,
+            );
+            assert!(
+                shown.iter().any(|(s, _)| s.replace('\n', " ") == sentence),
+                "{sentence:?} in {shown:?}"
+            );
+
+            // The agent rewrites the project record while the sheet is open.
+            state.github_repo = "evil/other".into();
+            let _ = frame(&ctx, &t, &view, &mut state, &mut actions, true);
+            let repo = match actions.as_slice() {
+                [ReviewAction::CreatePr { repo, .. }] if is_pr => repo.clone(),
+                [ReviewAction::Commit { repo, .. }] if !is_pr => repo.clone(),
+                other => panic!("one publish action expected, got {} actions", other.len()),
+            };
+            assert_eq!(repo, "guzino/petard");
+        }
+
+        // No GitHub repository: the sheet says so and nothing can be submitted.
+        let mut state = ReviewViewState {
+            github_backed: true,
+            default_base_branch: "main".into(),
+            ..Default::default()
+        };
+        state.open_pr_form(&view);
+        let mut actions = Vec::new();
+        let mut shown = Vec::new();
+        for _ in 0..3 {
+            shown = frame(&ctx, &t, &view, &mut state, &mut actions, false);
+        }
+        assert!(
+            shown
+                .iter()
+                .any(|(s, c)| s == "No GitHub repository" && *c == t.danger),
+            "{shown:?}"
+        );
+        let _ = frame(&ctx, &t, &view, &mut state, &mut actions, true);
+        assert!(actions.is_empty(), "no destination, no publish");
+        assert!(state.pr_open);
     }
 
     #[test]

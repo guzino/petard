@@ -1124,13 +1124,14 @@ async fn dwz_report(base: &Path, root: &Path, bin: &str) -> (Value, Value, Strin
     (status, pair, missing)
 }
 
-/// #873: a dwz-compressed binary, whose `.gnu_debugaltlink` names the shared file dwz
-/// moved common DWARF to, shows that file in `debug_info_status`, and a type that is not
-/// in the binary is reported as possibly in the shared file, which is not loaded, rather
-/// than as missing. dwz is not in the image, so the link is added with objcopy;
-/// `dwz_output_names_its_shared_file` runs dwz itself where it is installed.
+/// #873: a `.gnu_debugaltlink` alone, as `objcopy --add-gnu-debugaltlink` or
+/// `--add-section` puts one in a binary whose DWARF never refers into the shared file (no
+/// `DW_FORM_GNU_ref_alt` / `DW_FORM_GNU_strp_alt` or sup forms), blames nothing on dwz:
+/// `debug_info_status` names no shared file and a miss is a plain miss, as for the same
+/// binary without the link. dwz is not in the image; `dwz_output_names_its_shared_file`
+/// runs it where it is installed, and `symbols::tests` cover DWARF with sup forms.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dwz_alt_link_is_shown_and_explains_misses() {
+async fn dwz_link_alone_blames_nothing_on_dwz() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let base = scratch("debug-873-dwz-link");
     let root = base.join("workspace").join("projects").join("p1");
@@ -1143,39 +1144,22 @@ async fn dwz_alt_link_is_shown_and_explains_misses() {
     let section = ".gnu_debugaltlink=altlink";
     let args = ["--add-section", section, "fixture", "dwzlinked"];
     assert!(try_run(&root, "objcopy", &args));
-    let shared = format!("{alt} (build-id {})", "5a".repeat(20));
 
-    let (status, pair, missing) = dwz_report(&base, &root, "dwzlinked").await;
-    assert_eq!(status["dwz_alt"], json!(shared), "{status}");
-    assert_eq!(status["has_types"], true, "{status}");
-    let note = text(&status["note"]);
-    assert!(
-        note.contains(&format!(
-            "dwz-compressed: types and names moved to the shared file {shared}"
-        )),
-        "{status}"
-    );
-    // What the binary holds itself still reads.
-    assert_eq!(pair["size"], 24, "{pair}");
-    assert!(
-        missing.contains("/p1/dwzlinked uses dwz, which is not supported")
-            && missing.contains(&format!("shared file {shared} (.gnu_debugaltlink)")),
-        "{missing}"
-    );
-
-    // The same binary without the link: no dwz field, note or wording.
-    let (status, pair, missing) = dwz_report(&base, &root, "fixture").await;
-    assert_eq!(status["dwz_alt"], Value::Null, "{status}");
-    assert!(
-        !text(&status["note"]).contains("dwz-compressed"),
-        "{status}"
-    );
-    assert_eq!(pair["size"], 24, "{pair}");
-    assert!(
-        missing.starts_with("no struct, union or typedef `only_in_shared`")
-            && !missing.contains("uses dwz"),
-        "{missing}"
-    );
+    for binary in ["dwzlinked", "fixture"] {
+        let (status, pair, missing) = dwz_report(&base, &root, binary).await;
+        assert_eq!(status["dwz_alt"], Value::Null, "{binary}: {status}");
+        assert_eq!(status["has_types"], true, "{binary}: {status}");
+        assert!(
+            !text(&status["note"]).contains("dwz-compressed"),
+            "{binary}: {status}"
+        );
+        assert_eq!(pair["size"], 24, "{binary}: {pair}");
+        assert!(
+            missing.starts_with("no struct, union or typedef `only_in_shared`")
+                && !missing.contains("uses dwz"),
+            "{binary}: {missing}"
+        );
+    }
 }
 
 /// #873: real dwz output (`dwz -m` over two copies of the fixture moves their common
