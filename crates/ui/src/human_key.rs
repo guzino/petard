@@ -177,6 +177,15 @@ pub fn signed(req: ureq::Request, body: &[u8]) -> ureq::Request {
     }
 }
 
+/// `evidence.json.sig` for an Export's evidence (#978), signed with the person's key.
+pub fn sign_evidence(evidence: &[u8]) -> Result<serde_json::Value, String> {
+    match KEY.get().map(|l| &l.key) {
+        Some(Ok(key)) => Ok(human_sig::sign_evidence(key, evidence)),
+        Some(Err(err)) => Err(format!("the signing key is not usable: {err}")),
+        None => Err("the signing key is not loaded".into()),
+    }
+}
+
 /// `send_json` for a human-only route: the body is serialized once, signed, sent, and the
 /// serialized copy is zeroed (it may carry a key or token). Same result as ureq's own calls.
 #[allow(clippy::result_large_err)]
