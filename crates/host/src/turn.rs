@@ -5433,50 +5433,20 @@ pub fn exec_test_args_summary(args: &Value) -> String {
     parts.join(", ")
 }
 
-/// Fresh GitHub credentials for one direct git network command.
-/// Fetch, pull, clone, ls-remote, and submodule ask for contents read.
-/// Push asks for contents write. A desktop session or host env token is
-/// unchanged by that scope. A mint error falls through to the host env.
-/// Nothing is stored in the sandbox.
-async fn terminal_git_auth(
-    session: Arc<crate::github_auth::DesktopSessionStore>,
-    installs: Arc<crate::github_auth::InstallationStore>,
-    api_base: &str,
-    project_id: Option<&str>,
+/// The GitHub read token for one direct git read of a GitHub repository (#979): `fetch`,
+/// `pull`, `clone`, `ls-remote` or `submodule`. It is the person's fine-grained read-only
+/// token or nothing; no other token, and no write scope, exists. A push never gets one:
+/// see [`terminal_git_credential`].
+fn terminal_git_auth(
+    store: &crate::github_auth::ReadTokenStore,
     source: Option<&str>,
     root: &std::path::Path,
-    push: bool,
 ) -> Option<crate::mount::CloneAuth> {
-    use crate::github_auth::{EnvFallbackProvider, GitHubTokenProvider, SessionThenEnv};
-
-    let parsed = source
-        .and_then(|value| crate::github_pr::parse_github_repo(value).ok())
-        .or_else(|| {
-            let url = origin_url(root)?;
-            crate::github_pr::parse_github_repo(&url).ok()
-        })?;
-    let (owner, repo) = parsed;
-    let provider = SessionThenEnv {
-        session,
-        installs,
-        api_base: api_base.to_string(),
-        env: crate::env_source::EnvSource::process(),
-    };
-    let scope = crate::github_auth::git_http_scope(push);
-    let token = match provider.resolve(project_id, &owner, &repo, scope).await {
-        Ok(Some(token)) => token,
-        Ok(None) => return None,
-        Err(_) => {
-            tracing::warn!("git installation token was not minted; trying the host env");
-            match EnvFallbackProvider::default()
-                .resolve(project_id, &owner, &repo, scope)
-                .await
-            {
-                Ok(Some(token)) => token,
-                _ => return None,
-            }
-        }
-    };
+    // Only a GitHub repository is sent the GitHub token.
+    source
+        .and_then(crate::github_repo::parse_github_repo)
+        .or_else(|| crate::github_repo::parse_github_repo(&origin_url(root)?))?;
+    let token = store.current()?;
     let secret = token.as_str().trim().to_string();
     drop(token);
     if secret.is_empty() {
@@ -5486,6 +5456,71 @@ async fn terminal_git_auth(
         username: "x-access-token".into(),
         token: secret,
     })
+}
+
+/// What a terminal command gets from Petard's GitHub credentials (#979).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalGitCredential {
+    /// Nothing: not a direct git network read.
+    None,
+    /// The read token: a direct `git fetch`, `pull`, `clone`, `ls-remote` or `submodule`.
+    Read,
+    /// Refused before it runs: a direct `git push`. Petard holds no write credential.
+    PushRefused,
+}
+
+fn terminal_git_credential(command: &str) -> TerminalGitCredential {
+    match crate::terminal::git_network_invocation(command) {
+        Some(git) if git.subcommand == "push" => TerminalGitCredential::PushRefused,
+        Some(_) => TerminalGitCredential::Read,
+        None => TerminalGitCredential::None,
+    }
+}
+
+/// Told to the agent with a push refused before it ran, or with any failed command that
+/// mentions one (#979).
+pub(crate) const PUSH_NOTE: &str = "Petard holds no GitHub write credential, so nothing \
+    in the sandbox can push. Changes leave the sandbox only through the person's Export of \
+    an approved revision: propose the change for review (`project`) instead of pushing.";
+
+/// A command that looks like it writes to a remote: `push`, `send-pack` or `gh pr create`
+/// / `gh pr merge`, as a word, in any spelling the shell may run (`sh -c "git push"`, an
+/// alias, `git -C x push`).
+fn mentions_push(command: &str) -> bool {
+    let lowered = command.to_ascii_lowercase();
+    let words: Vec<&str> = lowered
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    words
+        .iter()
+        .any(|w| matches!(*w, "push" | "send-pack" | "receive-pack"))
+        || words
+            .windows(3)
+            .any(|w| w[0] == "gh" && w[1] == "pr" && matches!(w[2], "create" | "merge"))
+}
+
+/// The refusal of a direct `git push`: it never runs, so it reaches no remote.
+fn push_refusal() -> Value {
+    json!({
+        "ok": false,
+        "error": "push_not_available",
+        "exit_code": Value::Null,
+        "stdout": "",
+        "stderr": "",
+        "note": PUSH_NOTE,
+    })
+}
+
+/// Adds [`PUSH_NOTE`] to a terminal result whose command mentions a push and did not
+/// succeed (failed, timed out or stopped at a credential prompt).
+fn note_failed_push(command: &str, out: &mut Value) {
+    let succeeded = out.get("exit_code").and_then(Value::as_i64) == Some(0);
+    if mentions_push(command) && !succeeded {
+        if let Some(map) = out.as_object_mut() {
+            map.insert("note".into(), json!(PUSH_NOTE));
+        }
+    }
 }
 
 fn origin_url(root: &std::path::Path) -> Option<String> {
@@ -5539,15 +5574,14 @@ async fn run_host_local_tool(
         return crate::web_fetch::run_tool(args).await;
     }
     if name == crate::github::TOOL_NAME {
-        let (session, installs, api_base) = {
+        let (store, api_base) = {
             let st = state.lock().await;
             (
-                Arc::clone(&st.github_session),
-                Arc::clone(&st.github_installs),
+                Arc::clone(&st.github_read_token),
                 st.github_api_base.clone(),
             )
         };
-        return crate::github::run_with_session(args, session, installs, &api_base).await;
+        return crate::github::run_with_read_token(args, store, &api_base).await;
     }
     let st = state.lock().await;
     let root = workspace_fs::require_project_root(st.project.as_ref())?;
@@ -5638,30 +5672,22 @@ async fn run_host_local_tool(
         }
         "terminal" => {
             let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            let network = crate::terminal::git_network_invocation(command);
-            let push = network.as_ref().is_some_and(|git| git.subcommand == "push");
-            let session = Arc::clone(&st.github_session);
-            let installs = Arc::clone(&st.github_installs);
-            let api_base = st.github_api_base.clone();
-            let project_id = st.project.as_ref().map(|p| p.id.clone());
+            let credential = terminal_git_credential(command);
+            if credential == TerminalGitCredential::PushRefused {
+                return Ok(push_refusal());
+            }
+            let store = Arc::clone(&st.github_read_token);
             let source = st.project.as_ref().and_then(|p| p.source.clone());
             let sessions = Arc::clone(&st.terminal_sessions);
             drop(st);
-            let auth = if network.is_some() {
-                terminal_git_auth(
-                    session,
-                    installs,
-                    &api_base,
-                    project_id.as_deref(),
-                    source.as_deref(),
-                    &root,
-                    push,
-                )
-                .await
-            } else {
-                None
+            let auth = match credential {
+                TerminalGitCredential::Read => terminal_git_auth(&store, source.as_deref(), &root),
+                _ => None,
             };
-            crate::terminal::run_tool(&root, args, auth.as_ref(), Some(&sessions)).await
+            let mut out =
+                crate::terminal::run_tool(&root, args, auth.as_ref(), Some(&sessions)).await?;
+            note_failed_push(command, &mut out);
+            Ok(out)
         }
         "terminal_input" => {
             let sessions = Arc::clone(&st.terminal_sessions);
@@ -6941,5 +6967,178 @@ mod needs_you_tests {
         assert!(!result.to_string().contains("hunter2"), "{result}");
         assert!(!session.detail(0).to_string().contains("hunter2"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// #979: Petard holds no GitHub write credential. A terminal push, in any spelling, gets
+/// none (a direct one is refused before it runs) and is told changes leave through Export;
+/// a direct git read of a GitHub repository gets the person's read token, and nothing else.
+#[cfg(test)]
+mod git_credential_tests {
+    use super::*;
+
+    const PUSHES: [&str; 9] = [
+        "git push origin main",
+        "git -C sub push origin HEAD:main",
+        "git -c alias.p=push p origin main",
+        "sh -c \"git push origin main\"",
+        "git remote set-url origin https://github.com/guzino/petard && git push",
+        "GIT_DIR=.git git push origin main",
+        "env GIT_ASKPASS=/tmp/a git push origin main",
+        "git send-pack https://github.com/guzino/petard main",
+        "gh pr create --fill",
+    ];
+
+    #[test]
+    fn no_push_spelling_gets_the_read_token() {
+        for command in PUSHES {
+            assert_ne!(
+                terminal_git_credential(command),
+                TerminalGitCredential::Read,
+                "{command}"
+            );
+            assert!(mentions_push(command), "{command}");
+        }
+        assert_eq!(
+            terminal_git_credential("git push origin main"),
+            TerminalGitCredential::PushRefused
+        );
+        assert_eq!(
+            terminal_git_credential("git -C sub push origin HEAD:main"),
+            TerminalGitCredential::PushRefused
+        );
+        for read in [
+            "git fetch origin",
+            "git pull --ff-only",
+            "git clone https://github.com/guzino/petard",
+            "git ls-remote origin",
+            "git submodule update --init",
+        ] {
+            assert_eq!(
+                terminal_git_credential(read),
+                TerminalGitCredential::Read,
+                "{read}"
+            );
+            assert!(!mentions_push(read), "{read}");
+        }
+        assert!(!mentions_push("cargo build --release"));
+        assert!(!mentions_push("echo pushover"));
+    }
+
+    /// The read token goes to a direct git read of a GitHub repository only, and is the
+    /// stored fine-grained token.
+    #[test]
+    fn a_git_read_of_a_github_repository_gets_the_read_token() {
+        let store = crate::github_auth::ReadTokenStore::new();
+        let root = std::env::temp_dir();
+        let github = Some("https://github.com/guzino/petard");
+        assert!(
+            terminal_git_auth(&store, github, &root).is_none(),
+            "no token yet"
+        );
+        let token = format!("github_pat_{}", "read_979");
+        store.set(&token, "guzino");
+        let auth = terminal_git_auth(&store, github, &root).expect("read token");
+        assert_eq!(auth.token, token);
+        assert_eq!(auth.username, "x-access-token");
+        assert!(terminal_git_auth(&store, Some("https://gitlab.com/x/y"), &root).is_none());
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    fn head_of(bare: &std::path::Path) -> Option<String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(bare)
+            .args(["rev-parse", "--verify", "-q", "refs/heads/main"])
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// A direct push is refused before it runs, even to a remote that needs no credential,
+    /// and a push the shell runs gets no token and is told about Export when it fails.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_terminal_push_is_refused_and_points_at_export() {
+        let base = std::env::temp_dir().join(format!("petard-979-push-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, bare) = (base.join("work"), base.join("remote.git"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&bare).unwrap();
+        git(&bare, &["init", "-q", "--bare"]);
+        git(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        git(&root, &["add", "a.txt"]);
+        git(
+            &root,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "a",
+            ],
+        );
+        git(&root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+
+        let state = crate::tests::test_state("http://127.0.0.1:1");
+        {
+            let mut st = state.lock().await;
+            let mut project = crate::tests::project("p979", &root);
+            project.source = Some("https://github.com/guzino/petard".into());
+            st.project = Some(project);
+            st.github_read_token
+                .set(&format!("github_pat_{}", "push_979"), "guzino");
+        }
+        for command in [
+            "git push origin HEAD:refs/heads/main",
+            &format!("git -C {} push origin HEAD:refs/heads/main", root.display()),
+        ] {
+            let out = run_host_local_tool(
+                &state,
+                "terminal",
+                &json!({ "command": command }),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(out["error"], "push_not_available", "{command}: {out}");
+            assert!(out["note"].as_str().unwrap().contains("Export"), "{out}");
+            assert_eq!(head_of(&bare), None, "{command} reached the remote");
+        }
+        // The shell runs this one, with no credential: it fails, and says why.
+        let command = "sh -c 'git push https://127.0.0.1:1/guzino/petard HEAD:main < /dev/null'";
+        let out = run_host_local_tool(
+            &state,
+            "terminal",
+            &json!({ "command": command }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_ne!(out["exit_code"], 0, "{out}");
+        assert!(
+            out["note"].as_str().unwrap_or("").contains("Export"),
+            "{out}"
+        );
+        assert!(!out.to_string().contains("push_979"), "{out}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

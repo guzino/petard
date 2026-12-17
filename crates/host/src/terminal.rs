@@ -6,10 +6,12 @@
 //! The command string is passed to the platform shell with no allowlist. The tool can be
 //! left unassigned in Facts; this module does not add a mutation gate.
 //!
-//! A single PATH `git fetch`, `pull`, `push`, `clone`, `ls-remote`, or `submodule`
-//! invocation is exec'd directly with a fresh ephemeral askpass. A path to
-//! another git, `--exec-path`, a shell line that only mentions those words, or
-//! a chained command does not receive the token. The process clears fsmonitor
+//! A single PATH `git fetch`, `pull`, `clone`, `ls-remote`, or `submodule` invocation of a
+//! GitHub repository is exec'd directly with a fresh ephemeral askpass that hands it the
+//! person's read-only GitHub token (#979). A path to another git, `--exec-path`, a shell
+//! line that only mentions those words, or a chained command does not receive it. A
+//! direct `git push` is refused before it runs (petard-host's `terminal` dispatch): Petard
+//! holds no write credential. The process clears fsmonitor
 //! and the hooks path, and ends with an empty credential helper. Every child gets
 //! only the environment [`crate::sandbox_env`] allows (toolchain variables, no secret,
 //! no Petard configuration: #772), and tool output is scrubbed.
@@ -36,7 +38,7 @@ pub fn tool_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_NAME,
-            "description": "Run a shell command in the sandbox VM and return stdout, stderr, and the exit code. Working directory defaults to the project root. Use it when you need a terminal. There is no command allowlist. A single git fetch, pull, push, clone, ls-remote, or submodule command uses the host GitHub session for that command. Stdin stays open: a command that stops on an input prompt returns waiting_for_input with a session_id, and you answer it with terminal_input. Redirect stdin (`< /dev/null`) for a command that should read nothing.",
+            "description": "Run a shell command in the sandbox VM and return stdout, stderr, and the exit code. Working directory defaults to the project root. Use it when you need a terminal. There is no command allowlist. A single git fetch, pull, clone, ls-remote, or submodule command of a GitHub repository uses the person's read-only GitHub token, when they added one. Nothing here can push: `git push` is refused, and changes leave the sandbox only through the person's Export of an approved revision. Stdin stays open: a command that stops on an input prompt returns waiting_for_input with a session_id, and you answer it with terminal_input. Redirect stdin (`< /dev/null`) for a command that should read nothing.",
             "parameters": {
                 "type": "object",
                 "properties": {

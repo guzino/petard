@@ -15,8 +15,6 @@ use tokio::net::TcpStream;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 /// Baseline capture copies or archives the project tree, so session gets longer.
 const SESSION_TIMEOUT: Duration = Duration::from_secs(15);
-/// Export snapshots scan the working tree and transfer up to 25 MiB of base64 files.
-const EXPORT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Where control's surface listens: `PETARD_SURFACE_URL`, else `:7410` on loopback.
 ///
@@ -335,36 +333,6 @@ pub async fn touch(base: &str, payload: &Value) -> Result<Value> {
         )
         .await?,
     )
-}
-
-/// Approved file snapshot from control. The VM reply has no GitHub token.
-#[cfg(test)]
-pub async fn fetch_export_files(
-    base: &str,
-    project_id: &str,
-    revision: u32,
-    worktree_hash: &str,
-) -> Result<Value> {
-    expect_ok(fetch_export_files_response(base, project_id, revision, worktree_hash).await?)
-}
-
-/// Approved revision view. The request carries no GitHub token.
-pub async fn fetch_review_view(base: &str, revision: u32) -> Result<(u16, Value)> {
-    let path = format!("/api/review?scope=cumulative&rev={revision}");
-    request_json(base, "GET", &path, None, SESSION_TIMEOUT, None).await
-}
-
-/// Approved file snapshot, including a non-2xx status. The request carries no GitHub token.
-pub async fn fetch_export_files_response(
-    base: &str,
-    project_id: &str,
-    revision: u32,
-    worktree_hash: &str,
-) -> Result<(u16, Value)> {
-    let path = format!(
-        "/review/revisions/{revision}/export-files?project_id={project_id}&worktree_hash={worktree_hash}"
-    );
-    request_json(base, "GET", &path, None, EXPORT_TIMEOUT, None).await
 }
 
 pub async fn fetch_constraints(base: &str) -> Result<ConstraintSet> {
@@ -1053,37 +1021,5 @@ mod tests {
         let base = super::test_support::closed_surface().await;
         assert!(fetch_constraints(&base).await.is_err());
         assert!(fetch_constraints("https://surface").await.is_err());
-    }
-
-    #[tokio::test]
-    async fn fetch_export_files_reads_the_vm_snapshot_without_a_token() {
-        let (base, mut seen) = fake_surface(|method, path| {
-            assert_eq!(method, "GET");
-            assert!(path.starts_with("/review/revisions/7/export-files?"));
-            assert!(path.contains("project_id=p1"));
-            assert!(path.contains("worktree_hash=5f0f6552049b"));
-            (
-                200,
-                r#"{"ok":true,"revision":7,"worktree_hash":"5f0f6552049b","files":[],"deleted":[]}"#
-                    .into(),
-            )
-        })
-        .await;
-        let body = fetch_export_files(&base, "p1", 7, "5f0f6552049b")
-            .await
-            .unwrap();
-        assert_eq!(body["revision"], 7);
-        assert!(body.get("token").is_none());
-        let (method, path, raw_body) = seen.recv().await.unwrap();
-        assert_eq!(method, "GET");
-        assert!(path.contains("/review/revisions/7/export-files"));
-        assert!(raw_body.is_empty());
-        let names: Vec<String> = crate::provider::host_local_tool_schemas()
-            .iter()
-            .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
-            .collect();
-        assert!(!names
-            .iter()
-            .any(|name| name == "export-files" || name == "create_pr" || name == "github_commit"));
     }
 }
