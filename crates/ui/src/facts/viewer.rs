@@ -202,34 +202,56 @@ pub fn draw_center_detail(
         });
 }
 
-/// Center view of a spawnable worker role: what it is for, its system-prompt guidance, and
-/// the tools it may call. Returns the id of a tool chip the user clicked.
 /// Role paragraphs come from multi-line string literals whose indentation survives as runs
-/// of spaces mid-sentence ("Lease            for this task"). Collapse runs inside a line to
-/// one space; leading indentation and fenced code keep their spacing (#993 m3).
+/// of spaces mid-sentence ("Lease            for this task"). Collapse such runs to one
+/// space in prose lines only (#993 m3). Kept as written: fenced code (backtick or `~~~`
+/// fences), indented code (4+ spaces or a tab), leading indentation, inline code spans, and
+/// a trailing Markdown hard break (two or more spaces at the end of a line).
 fn collapse_inner_space_runs(text: &str) -> std::borrow::Cow<'_, str> {
     if !text.contains("  ") {
         return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
-    let mut in_fence = false;
+    let mut fence: Option<&str> = None;
     for (i, line) in text.split('\n').enumerate() {
         if i > 0 {
             out.push('\n');
         }
         let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
+        let indent = &line[..line.len() - trimmed.len()];
+        let marker = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m));
+        match (fence, marker) {
+            (None, Some(m)) => {
+                fence = Some(m);
+                out.push_str(line);
+                continue;
+            }
+            (Some(open), Some(m)) if m == open => {
+                fence = None;
+                out.push_str(line);
+                continue;
+            }
+            (Some(_), _) => {
+                out.push_str(line);
+                continue;
+            }
+            (None, None) => {}
         }
-        if in_fence || trimmed.starts_with("```") {
+        let indented_code = indent.contains('\t') || indent.len() >= 4;
+        if indented_code || trimmed.is_empty() {
             out.push_str(line);
             continue;
         }
-        let indent = &line[..line.len() - trimmed.len()];
+        let body = trimmed.trim_end_matches(' ');
+        let trailing = &trimmed[body.len()..];
         out.push_str(indent);
         let mut prev_space = false;
-        for c in trimmed.chars() {
-            if c == ' ' {
+        let mut in_code = false;
+        for c in body.chars() {
+            if c == '`' {
+                in_code = !in_code;
+            }
+            if c == ' ' && !in_code {
                 if !prev_space {
                     out.push(' ');
                 }
@@ -239,10 +261,16 @@ fn collapse_inner_space_runs(text: &str) -> std::borrow::Cow<'_, str> {
                 prev_space = false;
             }
         }
+        // Two or more trailing spaces are a Markdown hard break.
+        if trailing.len() >= 2 {
+            out.push_str(trailing);
+        }
     }
     std::borrow::Cow::Owned(out)
 }
 
+/// Center view of a spawnable worker role: what it is for, its system-prompt guidance, and
+/// the tools it may call. Returns the id of a tool chip the user clicked.
 fn draw_agent_detail(
     ui: &mut Ui,
     t: &Tokens,
@@ -1051,6 +1079,34 @@ mod tests {
             collapse_inner_space_runs("  indented  a\n```\nx   y\n```"),
             "  indented a\n```\nx   y\n```"
         );
+    }
+
+    #[test]
+    fn space_collapse_touches_prose_only() {
+        // #993 batch 2: the m3 collapse also ate hard breaks, aligned indented code and
+        // `~~~` fences.
+        let cases = [
+            // A Markdown hard break (two trailing spaces) survives; the mid-line run does not.
+            ("first  line  \nsecond", "first line  \nsecond"),
+            // Indented code keeps its alignment.
+            (
+                "    let a   = 1;\n    let bb  = 2;",
+                "    let a   = 1;\n    let bb  = 2;",
+            ),
+            ("\tcol   col", "\tcol   col"),
+            // Tilde fences, and a backtick line inside one, are left alone.
+            (
+                "~~~\nx   y\n```\nz   w\n~~~\nafter  it",
+                "~~~\nx   y\n```\nz   w\n~~~\nafter it",
+            ),
+            // Inline code spans keep their spacing.
+            ("run  `a   b`  now", "run `a   b` now"),
+            // Plain prose runs collapse.
+            ("Lease            for this task.", "Lease for this task."),
+        ];
+        for (input, want) in cases {
+            assert_eq!(collapse_inner_space_runs(input), want, "input {input:?}");
+        }
     }
 
     #[test]
