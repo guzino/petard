@@ -2,8 +2,6 @@
 
 GitHub Actions runs [.github/workflows/ci.yml](../.github/workflows/ci.yml) on every pull request, every push to `main`, and a manual run (`workflow_dispatch`, "Run workflow" in the Actions tab). It has two jobs: the sandbox job (tests, fmt, clippy) and a gitleaks secret scan.
 
-A second workflow, [.github/workflows/release-image.yml](../.github/workflows/release-image.yml), runs only when a `v*` tag is pushed. It publishes the sandbox image to `ghcr.io/guzino/petard-control`; see [Publishing a release](quickstart.md#publishing-a-release).
-
 ## What runs
 
 1. Build the sandbox image from the `Dockerfile` target `ci`: the runtime base plus clang 14, without the release build. The image layers are cached with the buildx `gha` cache.
@@ -46,6 +44,10 @@ The "Test counts" step adds up every `test result:` line in each suite's log. It
 ## Cargo cache
 
 The cargo registry and the dependency artifacts in the target dir are kept as one cache entry. Its key is the Rust version plus a hash of `Cargo.lock` and the `Cargo.toml` files. There is no fallback key. After a dependency change, the first run builds all dependencies from scratch, which adds a few minutes. It does not restore an older target dir and add to it, so the entry cannot keep growing. Workspace crates are pruned before the save, so the entry holds only dependency artifacts. A run saves the entry only when the key was missing and both test suites compiled. GitHub evicts entries that are not used for 7 days.
+
+## Sandbox image release
+
+[release-image.yml](../.github/workflows/release-image.yml) runs only when a `v*` tag is pushed, never on a pull request or a branch push. It builds the sandbox image's default target for linux/amd64 and pushes it to `ghcr.io/guzino/petard-control`: `:X.Y.Z`, and `:latest` for a plain `vX.Y.Z` (a pre-release tag such as `v1.2.0-rc.1` leaves `:latest` alone). It signs in with the job's own `GITHUB_TOKEN` (`packages: write`) and uses no other secret. See [Publishing a release](quickstart.md#publishing-a-release).
 
 ## When a run does not start
 
