@@ -17,7 +17,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{connect, Message};
 
-const LOG_CAP: usize = 80;
+/// Console history: enough that Review and Chat evidence links still find their line after a
+/// long session (#984). The page draws only the rows in view.
+pub const LOG_CAP: usize = 5000;
 /// The socket read timeout; generation changes are noticed within one of these.
 const READ_TIMEOUT: Duration = Duration::from_secs(1);
 /// Read timeouts per idle tick (one tick = the old 8 s read timeout).
@@ -31,6 +33,30 @@ pub struct LogLine {
     pub tone: LogTone,
     /// The debugger op this line reports, for lines from `op_started` / `op_ended`.
     pub op: Option<LogOp>,
+}
+
+/// The Console log, shared copy-on-write so the per-frame `BusState` snapshot does not copy
+/// thousands of lines. Reads and pushes go through `Vec`.
+#[derive(Debug, Clone, Default)]
+pub struct LogBuf(Arc<Vec<LogLine>>);
+
+impl From<Vec<LogLine>> for LogBuf {
+    fn from(v: Vec<LogLine>) -> Self {
+        Self(Arc::new(v))
+    }
+}
+
+impl std::ops::Deref for LogBuf {
+    type Target = Vec<LogLine>;
+    fn deref(&self) -> &Vec<LogLine> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for LogBuf {
+    fn deref_mut(&mut self) -> &mut Vec<LogLine> {
+        Arc::make_mut(&mut self.0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +87,7 @@ pub struct BusState {
     pub connected: bool,
     pub snapshot_seen: bool,
     pub last_error: Option<String>,
-    pub logs: Vec<LogLine>,
+    pub logs: LogBuf,
     /// Note when host HTTP is up but WS is down (or offline).
     pub stub_note: Option<String>,
     /// Set whenever a newer `chat_state` WS pulse arrives.
@@ -92,7 +118,7 @@ impl Default for BusState {
             connected: false,
             snapshot_seen: false,
             last_error: Some("not connected".into()),
-            logs: default_boot_logs(),
+            logs: default_boot_logs().into(),
             stub_note: None,
             chat_dirty: false,
             latest_chat_rev: 0,
@@ -883,9 +909,8 @@ fn push_log(logs: &mut Vec<LogLine>, tag: &str, message: &str, tone: LogTone) {
 
 fn push_line(logs: &mut Vec<LogLine>, line: LogLine) {
     logs.push(line);
-    while logs.len() > LOG_CAP {
-        logs.remove(0);
-    }
+    let excess = logs.len().saturating_sub(LOG_CAP);
+    logs.drain(..excess);
 }
 
 fn wall_clock() -> String {
@@ -1146,5 +1171,20 @@ mod tests {
         assert_eq!(pulse2.rev, 2);
         assert_eq!(pulse2.session_id, "sess-2");
         assert_eq!(pulse2.agent_id, "worker-1");
+    }
+    // #984: a debugger console keeps a real history, so evidence links still find their line.
+    #[test]
+    fn console_log_keeps_hundreds_of_lines_and_caps_the_rest() {
+        let mut logs = Vec::new();
+        for i in 0..200 {
+            push_log(&mut logs, "[Agent]", &format!("line {i}"), LogTone::Ink);
+        }
+        assert_eq!(logs.len(), 200, "200 lines are all kept");
+        assert_eq!(logs[0].message, "line 0");
+        for i in 200..LOG_CAP + 50 {
+            push_log(&mut logs, "[Agent]", &format!("line {i}"), LogTone::Ink);
+        }
+        assert_eq!(logs.len(), LOG_CAP);
+        assert_eq!(logs[0].message, "line 50", "the oldest lines go first");
     }
 }

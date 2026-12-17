@@ -1853,6 +1853,153 @@ mod tests {
         }
     }
 
+    /// #984: forty revisions in a short window. The revision selector's popup stays on the
+    /// screen and the oldest revision can be scrolled to and picked.
+    #[test]
+    fn revision_selector_reaches_the_oldest_of_many_revisions_on_a_short_window() {
+        use crate::review::feed::RevisionBriefDto;
+        let mut view = sample_active_projection();
+        view.revision = 40;
+        view.history = (1..=40)
+            .map(|rev| RevisionBriefDto {
+                rev,
+                status: ProjectionStatus::Proposed,
+                additions: 3,
+                deletions: 1,
+                ..Default::default()
+            })
+            .collect();
+        for (docked_w, h) in [(DOCKED_MIN_WIDTH, 420.0_f32), (390.0, 360.0)] {
+            let ctx = egui::Context::default();
+            let t = Tokens::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, h));
+            let mut state = ReviewViewState {
+                dock: crate::dock::DockLayout {
+                    mode: ReviewMode::Docked,
+                    docked_width: docked_w,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let feed_slot = Arc::new(Mutex::new(ReviewFeedState {
+                projection: Some(view.clone()),
+                ..Default::default()
+            }));
+            crate::widgets::overlay_test::pick_last_dropdown_option(
+                screen,
+                "rev 40",
+                "rev 1 ",
+                |events| {
+                    ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            let _ = show_review_panel(ctx, &t, 60.0, false, &mut state, &feed_slot);
+                            egui::CentralPanel::default()
+                                .frame(Frame::NONE.fill(Color32::TRANSPARENT))
+                                .show(ctx, |_| {});
+                        },
+                    )
+                },
+            );
+            assert_eq!(
+                feed_slot.lock().unwrap().query.rev,
+                Some(1),
+                "{docked_w}x{h}: picking the oldest revision asks for it"
+            );
+        }
+    }
+
+    /// #984: twenty terminal sessions in a short, narrow dock (also at 1.5x zoom) keep the
+    /// prompt and the secret input inside the dock's island.
+    #[test]
+    fn terminal_answer_stays_inside_the_dock_with_twenty_sessions() {
+        use crate::terminal_tab::{SessionSummary, Transcript};
+        for ppp in [1.0_f32, 1.5] {
+            for docked_w in [320.0_f32, 390.0] {
+                let ctx = egui::Context::default();
+                ctx.set_pixels_per_point(ppp);
+                let t = Tokens::default();
+                let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 600.0));
+                let mut state = ReviewViewState {
+                    dock: crate::dock::DockLayout {
+                        mode: ReviewMode::Docked,
+                        docked_width: docked_w,
+                        active: crate::dock::DockTab::Terminal,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut sessions: Vec<SessionSummary> = (1..20)
+                    .map(|i| SessionSummary {
+                        id: format!("t{i}"),
+                        command: format!("cargo test -p crate-{i}"),
+                        exit_code: Some(0),
+                        started_unix_ms: i,
+                        ..Default::default()
+                    })
+                    .collect();
+                sessions.push(SessionSummary {
+                    id: "t20".into(),
+                    command: "ssh-add".into(),
+                    running: true,
+                    waiting_for_input: true,
+                    needs_human: Some("secret".into()),
+                    prompt: Some("Enter passphrase:".into()),
+                    ..Default::default()
+                });
+                state.terminal.sessions = sessions;
+                state.terminal.selected = Some("t20".into());
+                let mut tr = Transcript::default();
+                tr.push("stdout", "loading key\nEnter passphrase:");
+                state.terminal.transcripts.insert("t20".into(), tr);
+                let feed_slot = Arc::new(Mutex::new(ReviewFeedState::default()));
+                let mut out = None;
+                for _ in 0..3 {
+                    out = Some(ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            let _ = show_review_panel(ctx, &t, 60.0, false, &mut state, &feed_slot);
+                            egui::CentralPanel::default()
+                                .frame(Frame::NONE.fill(Color32::TRANSPARENT))
+                                .show(ctx, |_| {});
+                        },
+                    ));
+                }
+                let out = out.unwrap();
+                let island = crate::widgets::overlay_test::shapes(&out)
+                    .into_iter()
+                    .find_map(|s| match s {
+                        egui::epaint::Shape::Rect(r)
+                            if r.fill == t.bg_island && r.rect.width() > 100.0 =>
+                        {
+                            Some(r.rect)
+                        }
+                        _ => None,
+                    })
+                    .expect("the terminal island is painted");
+                let texts = crate::widgets::overlay_test::clipped_texts(&out);
+                for want in ["Waiting for input", "Secret (hidden, not kept)", "Send"] {
+                    let r = texts
+                        .iter()
+                        .find(|(_, _, s)| s.starts_with(want))
+                        .unwrap_or_else(|| panic!("{ppp}x {docked_w}: `{want}` not painted"))
+                        .0;
+                    assert!(
+                        island.expand(0.5).contains_rect(r),
+                        "{ppp}x {docked_w}: `{want}` at {r:?} lies outside the island {island:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn narrow_review_header_buttons_never_overlap() {
         // The dock strip (tab, Expand, Collapse) and the review header row never overlap,

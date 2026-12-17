@@ -1119,16 +1119,26 @@ fn draw_header_strip(
                 ];
                 shell::themed_segmented_control(ui, t, "memory_view_mode", &mut state.mode, &modes);
 
-                if layout.tier != MemoryTier::Compact {
-                    let rail_btn = small_toggle_btn(ui, t, "[", state.rail_open)
-                        .on_hover_text("Toggle Address Space rail ([)");
-                    if rail_btn.clicked() {
-                        state.rail_open = !state.rail_open;
-                    }
+                if layout.tier != MemoryTier::Compact
+                    && panel_toggle_btn(
+                        ui,
+                        t,
+                        "Toggle Address Space rail",
+                        "[",
+                        true,
+                        state.rail_open,
+                    )
+                {
+                    state.rail_open = !state.rail_open;
                 }
-                let drawer_btn = small_toggle_btn(ui, t, "]", state.drawer_open)
-                    .on_hover_text("Toggle Value & Provenance drawer (])");
-                if drawer_btn.clicked() {
+                if panel_toggle_btn(
+                    ui,
+                    t,
+                    "Toggle Value & Provenance drawer",
+                    "]",
+                    false,
+                    state.drawer_open,
+                ) {
                     state.drawer_open = !state.drawer_open;
                 }
             },
@@ -2170,37 +2180,22 @@ fn drawer_action_btn(
     resp.clicked()
 }
 
-/// Width of the `[` / `]` panel toggles in the header cluster.
-const TOGGLE_BTN_W: f32 = 24.0;
-
-/// Fill and glyph colour of a `[` / `]` panel toggle: selected-pill violet when the panel is
-/// open, the kit control fill otherwise.
-fn toggle_btn_colors(t: &Tokens, active: bool, hovered: bool) -> (Color32, Color32) {
-    match (active, hovered) {
-        (true, _) => (shell::CONTROL_SELECTED_BG, palette::VIOLET_TEXT),
-        (false, true) => (shell::CONTROL_HOVER_BG, t.ink),
-        (false, false) => (shell::CONTROL_BG, t.muted),
-    }
-}
-
-fn small_toggle_btn(ui: &mut Ui, t: &Tokens, label: &str, active: bool) -> egui::Response {
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(TOGGLE_BTN_W, CONTROL_HEIGHT), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let hovered = resp.hovered();
-        let (fill, ink) = toggle_btn_colors(t, active, hovered);
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(shell::CONTROL_RADIUS), fill);
-        shell::paint_control_border(ui, rect, hovered, resp.has_focus());
-        ui.painter().text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            label,
-            egui::FontId::monospace(11.0),
-            ink,
-        );
-    }
-    resp.on_hover_cursor(CursorIcon::PointingHand)
+/// A panel toggle in the header cluster: the kit icon button with the vector panel icon
+/// (`left` for the Address Space rail, right for the drawer), filled while the panel is open.
+/// `key` is the keyboard shortcut named in the tooltip. Returns whether it was clicked.
+fn panel_toggle_btn(
+    ui: &mut Ui,
+    t: &Tokens,
+    label: &str,
+    key: &str,
+    left: bool,
+    open: bool,
+) -> bool {
+    shell::themed_icon_button(ui, t, label, true, |p, c, ink| {
+        icons::panel_toggle(p, c, left, open, ink);
+    })
+    .on_hover_text(format!("Shortcut: {key}"))
+    .clicked()
 }
 
 fn lifecycle_colors(t: &Tokens, lc: &MemoryLifecycle) -> (Color32, Color32) {
@@ -3708,6 +3703,128 @@ mod tests {
         assert_eq!(state.goto_input, "0x40", "typing is never overwritten");
     }
 
+    /// #984: one row per forked child. Forty targets on a short window: the target picker's
+    /// popup stays on the screen and the last child can be scrolled to and picked.
+    #[test]
+    fn target_picker_reaches_the_last_of_many_targets_on_a_short_window() {
+        let targets: Vec<crate::memory::api::TargetDto> = (1..=40)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "target_id": format!("pid:{}", 1000 + i),
+                    "pid": 1000 + i,
+                    "program": format!("worker-{i}"),
+                    "state": "stopped",
+                }))
+                .unwrap()
+            })
+            .collect();
+        let model = MemoryModel {
+            live: Some(LiveView {
+                target: Some(targets[0].clone()),
+                targets,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let t = Tokens::default();
+        for (w, h) in [(360.0_f32, 300.0_f32), (520.0, 420.0)] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+            let mut state = MemoryViewState::default();
+            crate::widgets::overlay_test::pick_last_dropdown_option(
+                screen,
+                "pid 1001",
+                "pid 1040",
+                |events| {
+                    ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default()
+                                .frame(Frame::NONE.fill(t.bg_deep))
+                                .show(ctx, |ui| {
+                                    ui.add_space(40.0);
+                                    draw_target_picker(ui, &t, &model, &mut state, w - 16.0);
+                                });
+                        },
+                    )
+                },
+            );
+            assert_eq!(state.chosen_target.as_deref(), Some("pid:1040"), "{w}x{h}");
+        }
+    }
+
+    /// #984: the rail and drawer toggles are vector icon buttons with accessible names.
+    #[test]
+    fn panel_toggles_are_labeled_icon_buttons() {
+        let (feed, _) = stopped_feed();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let t = Tokens::default();
+        let model = live_model(&feed);
+        let mut state = MemoryViewState::default();
+        let mut out = None;
+        for _ in 0..2 {
+            out = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1152.0, 720.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE.fill(t.bg_deep))
+                        .show(ctx, |ui| {
+                            let _ = draw_memory_panel_live(
+                                ui,
+                                &t,
+                                &model,
+                                &mut state,
+                                12.0,
+                                Some(&feed),
+                            );
+                        });
+                },
+            ));
+        }
+        let out = out.unwrap();
+        let labels = palette::accessible_labels(&out);
+        for want in [
+            "Toggle Address Space rail",
+            "Toggle Value & Provenance drawer",
+        ] {
+            assert!(labels.iter().any(|l| l == want), "{want}: {labels:?}");
+        }
+        // No text is painted on the toggles: the icons are vectors.
+        let buttons: Vec<Rect> = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .map(|u| {
+                u.nodes
+                    .iter()
+                    .filter(|(_, n)| n.label().is_some_and(|l| l.starts_with("Toggle ")))
+                    .filter_map(|(_, n)| n.bounds())
+                    .map(|b| {
+                        Rect::from_min_max(
+                            Pos2::new(b.x0 as f32, b.y0 as f32),
+                            Pos2::new(b.x1 as f32, b.y1 as f32),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(buttons.len(), 2);
+        for (r, _, text) in crate::widgets::overlay_test::clipped_texts(&out) {
+            assert!(
+                !buttons.iter().any(|b| b.intersects(r)),
+                "text {text:?} painted on a panel toggle"
+            );
+        }
+    }
+
     #[test]
     fn memory_controls_use_the_chat_control_language() {
         let t = Tokens::default();
@@ -3721,17 +3838,6 @@ mod tests {
             assert_ne!(fill, Some(t.purple.gamma_multiply(0.18)));
             assert_ne!(fill, Some(t.bg_elevated));
         }
-        // `[` / `]` panel toggles: selected-pill violet when open, kit control fills otherwise.
-        assert_eq!(
-            toggle_btn_colors(&t, true, false),
-            (shell::CONTROL_SELECTED_BG, palette::VIOLET_TEXT)
-        );
-        assert_eq!(toggle_btn_colors(&t, false, false).0, shell::CONTROL_BG);
-        assert_eq!(
-            toggle_btn_colors(&t, false, true).0,
-            shell::CONTROL_HOVER_BG
-        );
-
         // Go-to row: kit icon buttons, then a CONTROL_HEIGHT kit input and "Go" button.
         let (feed, _) = stopped_feed();
         let ctx = egui::Context::default();

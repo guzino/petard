@@ -648,6 +648,9 @@ pub struct TitlebarLayout {
     pub show_sandbox_label: bool,
     pub show_connection_label: bool,
     pub center_chips: bool,
+    /// The sandbox and connection icons before Settings; dropped (after the name) only when a
+    /// small window at high UI zoom leaves no drag gap otherwise.
+    pub show_status_chips: bool,
     pub left_w: f32,
     pub center_w: f32,
     pub right_w: f32,
@@ -721,10 +724,6 @@ pub fn right_zone_rects(bar: Rect) -> RightZone {
     }
 }
 
-fn approx_text_w(text: &str, font_size: f32) -> f32 {
-    text.chars().count() as f32 * font_size * 0.56
-}
-
 /// Width of the icon cluster on the left: the menu, then (Workspace only) the navigation
 /// group: sidebar toggle, Back and Forward.
 fn left_cluster_w(entry: bool) -> f32 {
@@ -735,6 +734,11 @@ fn left_cluster_w(entry: bool) -> f32 {
     w
 }
 
+/// The centered app icon and `Petard` name (6 characters at 14 pt, about 0.56 em each).
+const WORDMARK_W: f32 = LOGO_SLOT + LOGO_GAP + 6.0 * 14.0 * 0.56;
+/// The sandbox + connection icon pair and the group gap before Settings.
+const STATUS_PAIR_W: f32 = TOOL_BTN + TOOL_PAIR_GAP + TOOL_BTN + GROUP_GAP;
+
 /// Upper bound for the project + repo identity cluster.
 const PROJECT_CLUSTER_MAX_W: f32 = 460.0;
 
@@ -744,9 +748,20 @@ pub fn compute_layout(model: &TitlebarModel, total_w: f32) -> TitlebarLayout {
     let t = tier(total_w);
     let right_w = RIGHT_ZONE_W;
     let left_w = left_cluster_w(model.entry);
-    let center_w = LOGO_SLOT + LOGO_GAP + approx_text_w("Petard", 14.0);
-    let chips_w = TOOL_BTN + TOOL_PAIR_GAP + TOOL_BTN + GROUP_GAP;
-    let free = (total_w - left_w - center_w - chips_w - right_w - 16.0).max(0.0);
+    let free_with =
+        |center_w: f32, chips_w: f32| total_w - left_w - center_w - chips_w - right_w - 16.0;
+    // The window's minimum size follows UI zoom, but the bar can still be narrower for a
+    // moment (or on a small screen): the centered name goes first, then the status pair,
+    // so there is always somewhere to drag the window (#984).
+    let show_wordmark = free_with(WORDMARK_W, STATUS_PAIR_W) >= MIN_DRAG_GAP;
+    let center_w = if show_wordmark { WORDMARK_W } else { 0.0 };
+    let show_status_chips = free_with(center_w, STATUS_PAIR_W) >= MIN_DRAG_GAP;
+    let chips_w = if show_status_chips {
+        STATUS_PAIR_W
+    } else {
+        0.0
+    };
+    let free = free_with(center_w, chips_w).max(0.0);
     // The identity cluster only borrows what is left after the drag gap floor, and never
     // crosses into the centered wordmark.
     let half_left = (total_w * 0.5 - center_w * 0.5 - 12.0 - left_w - GROUP_GAP).max(0.0);
@@ -760,12 +775,13 @@ pub fn compute_layout(model: &TitlebarModel, total_w: f32) -> TitlebarLayout {
     let drag_gap = free - project_max_w;
     TitlebarLayout {
         tier: t,
-        show_wordmark: true,
+        show_wordmark,
         show_project_meta: false,
         project_max_w,
         show_sandbox_label: false,
         show_connection_label: false,
         center_chips: false,
+        show_status_chips,
         left_w,
         center_w,
         right_w,
@@ -1074,7 +1090,7 @@ pub fn show(
 
     // Muted vector icons like every other title-bar button. Their state is a calm
     // attention dot, shown only when something needs a look; the tooltip has the details.
-    if sb_rect.left() > left_end_x + 4.0 {
+    if layout.show_status_chips && sb_rect.left() > left_end_x + 4.0 {
         let sb_badge = model.sandbox_badge();
         if tool_icon_button(
             ui,
@@ -1608,13 +1624,35 @@ mod tests {
         };
         let model = TitlebarModel::from_state(&snap, &ir, &bus, ReviewMode::Docked, false, false);
 
-        for w in [760.0_f32, 899.0, 900.0, 1279.0, 1280.0] {
-            let l = compute_layout(&model, w);
-            assert!(
-                l.drag_gap >= MIN_DRAG_GAP - 0.5,
-                "width {w} violated MIN_DRAG_GAP: got {}",
-                l.drag_gap
-            );
+        // 760 px windows at 1.25x and 1.5x UI zoom leave 608 and about 507 pt (#984).
+        for w in [
+            760.0_f32,
+            899.0,
+            900.0,
+            1279.0,
+            1280.0,
+            760.0 / 1.25,
+            760.0 / 1.5,
+        ] {
+            for m in [&model, &model.clone().on_entry()] {
+                let l = compute_layout(m, w);
+                assert!(
+                    l.drag_gap >= MIN_DRAG_GAP - 0.5,
+                    "width {w} violated MIN_DRAG_GAP: got {}",
+                    l.drag_gap
+                );
+                if l.show_wordmark {
+                    // The name (kept centered where it can be) fits between the left cluster
+                    // plus the identity cluster and the status pair before the right zone.
+                    let chips_w = TOOL_BTN + TOOL_PAIR_GAP + TOOL_BTN + GROUP_GAP;
+                    let (lo, hi) = (l.left_w + l.project_max_w, w - l.right_w - chips_w);
+                    assert!(
+                        hi - lo >= l.center_w,
+                        "width {w}: the {} pt wordmark does not fit in {lo}..{hi}",
+                        l.center_w
+                    );
+                }
+            }
         }
     }
 
