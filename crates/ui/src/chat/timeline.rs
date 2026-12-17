@@ -830,10 +830,8 @@ fn summarize_round_tools(steps: &[&ChatToolStep]) -> Option<String> {
                     }
                 }
             }
-            name if !name.is_empty() => {
-                if !other_names.iter().any(|s| s == name) {
-                    other_names.push(name.to_string());
-                }
+            name if !name.is_empty() && !other_names.iter().any(|s| s == name) => {
+                other_names.push(name.to_string());
             }
             _ => {}
         }
@@ -2237,6 +2235,26 @@ mod tests {
             "output_preview": "{\"bytes\":\"9090\"}"
         }))
         .unwrap()
+    }
+
+    /// Pins the catch-all arm of `summarize_round_tools` that #998 folded into its match guard:
+    /// unknown tool names are listed once each, in first-seen order, and empty names are skipped.
+    #[test]
+    fn round_summary_lists_each_other_tool_once_in_first_seen_order() {
+        let steps: Vec<ChatToolStep> = ["read_memory", "", "set_breakpoint", "read_memory"]
+            .iter()
+            .map(|name| serde_json::from_value(serde_json::json!({ "name": name })).unwrap())
+            .collect();
+        let refs: Vec<&ChatToolStep> = steps.iter().collect();
+        assert_eq!(
+            summarize_round_tools(&refs).as_deref(),
+            Some("Using read_memory, set_breakpoint")
+        );
+        let blank: Vec<ChatToolStep> = vec![serde_json::from_value(serde_json::json!({})).unwrap()];
+        assert_eq!(
+            summarize_round_tools(&blank.iter().collect::<Vec<_>>()),
+            None
+        );
     }
 
     #[test]
