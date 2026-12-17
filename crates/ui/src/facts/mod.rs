@@ -244,8 +244,11 @@ impl FactsViewState {
     }
 }
 
-impl Default for FactsViewState {
-    fn default() -> Self {
+impl FactsViewState {
+    /// State seeded with the built-in sample index, for layout tests only. A workspace starts
+    /// empty so a failed feed shows its Offline or Error state, never sample rows (#993).
+    #[cfg(test)]
+    pub fn fixture() -> Self {
         let index = model::sample_fixture_index();
         let selected = index
             .items
@@ -254,6 +257,16 @@ impl Default for FactsViewState {
         Self {
             index,
             selected,
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for FactsViewState {
+    fn default() -> Self {
+        Self {
+            index: FactsIndexDto::default(),
+            selected: None,
             kind_filter: FactsKindFilter::All,
             source_filter: FactsSourceFilter::All,
             state_filter: FactsStateFilter::All,
@@ -1109,10 +1122,17 @@ fn draw_header_island(
             draw_search(ui, &mut state.search_query, search_w);
             draw_dropdowns(ui, state);
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-            draw_kind_chips(ui, state);
-        });
+        // One row that scrolls sideways: wrapping left "Tools" alone on a second row and
+        // cost body height at 1024 (#993 m1).
+        egui::ScrollArea::horizontal()
+            .id_salt("facts_kind_chips")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    draw_kind_chips(ui, state);
+                });
+            });
     }
 
     if state.kind_filter == FactsKindFilter::Group(FactsGroup::Tools) {
@@ -1381,7 +1401,7 @@ mod tests {
 
     #[test]
     fn wide_tier_renders_four_borderless_islands_with_exact_silk_gutters() {
-        let mut state = FactsViewState::default();
+        let mut state = FactsViewState::fixture();
         let (rep, islands, lines) = run_facts(1280.0, 800.0, 1.0, &mut state);
         assert_eq!(rep.tier, Some(FactsTier::Wide));
         assert_eq!(
@@ -1416,7 +1436,7 @@ mod tests {
 
     #[test]
     fn medium_tier_renders_three_borderless_islands_without_overflow() {
-        let mut state = FactsViewState::default();
+        let mut state = FactsViewState::fixture();
         let (rep, islands, lines) = run_facts(960.0, 720.0, 1.0, &mut state);
         assert_eq!(rep.tier, Some(FactsTier::Medium));
         assert_eq!(
@@ -1442,7 +1462,7 @@ mod tests {
             for detail_open in [false, true] {
                 let mut state = FactsViewState {
                     compact_detail_open: detail_open,
-                    ..Default::default()
+                    ..FactsViewState::fixture()
                 };
                 let (rep, islands, lines) = run_facts(w, h, zoom, &mut state);
                 assert_eq!(rep.tier, Some(FactsTier::Compact));
@@ -1726,7 +1746,7 @@ mod tests {
             selected: Some(FactsSelection::McpServer(
                 "mcp:cursor:.cursor/mcp.json:github".into(),
             )),
-            ..Default::default()
+            ..FactsViewState::fixture()
         };
         for (w, h, zoom) in [
             (1280.0, 800.0, 1.0),
@@ -1755,7 +1775,7 @@ mod tests {
         let mut offline_state = FactsViewState {
             index: FactsIndexDto::default(),
             selected: None,
-            ..Default::default()
+            ..FactsViewState::fixture()
         };
         let (_rep, islands, lines) =
             run_facts_with(1280.0, 800.0, 1.0, &mut offline_state, Some(&offline_feed));
@@ -1765,6 +1785,91 @@ mod tests {
             "offline mode paints header + status island"
         );
         assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn kind_chips_stay_on_one_row_in_a_narrow_facts_panel() {
+        // #993 m1: at a 1024 window the Facts panel is ~450 pt wide and "Tools" wrapped to
+        // a second row on its own.
+        const CHIPS: [&str; 7] = [
+            "All",
+            "Guidelines",
+            "Rules",
+            "Commands",
+            "Agents",
+            "Docs",
+            "Tools",
+        ];
+        for w in [340.0, 450.0, 600.0, 740.0] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let t = Tokens::default();
+            let mut state = FactsViewState::fixture();
+            let mut out = None;
+            for _ in 0..2 {
+                out = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, 640.0))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| {
+                                draw_facts_panel_live(ui, &t, &mut state, None);
+                            });
+                    },
+                ));
+            }
+            let out = out.unwrap();
+            let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+            let tops: Vec<(String, f64)> = nodes
+                .iter()
+                .filter_map(|(_, n)| {
+                    let label = n.label()?;
+                    let b = n.bounds()?;
+                    CHIPS.contains(&label).then(|| (label.to_string(), b.y0))
+                })
+                .collect();
+            for chip in CHIPS {
+                assert!(
+                    tops.iter().any(|(l, _)| l == chip),
+                    "w={w}: chip {chip} missing"
+                );
+            }
+            let first = tops[0].1;
+            assert!(
+                tops.iter().all(|(_, y)| (y - first).abs() < 0.5),
+                "w={w}: chips wrapped: {tops:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_workspace_shows_the_feed_status_not_sample_rows_when_facts_fail() {
+        // #993 B1: the workspace's Facts state used to start from the built-in sample index,
+        // so an offline or failing /api/facts listed made-up guidelines and rules as real.
+        for status in [None, Some(404u16), Some(500u16)] {
+            let api = Arc::new(MockFactsApi::default());
+            if let Some(code) = status {
+                api.reply("/api/facts", code, r#"{"error":"boom"}"#);
+            }
+            let feed = FactsLiveFeed::new(api, Spawner::Inline, None, "proj-b1".into());
+            let mut state = FactsViewState::default();
+            assert!(state.index.is_empty(), "a workspace starts with no Facts");
+            assert!(state.selected.is_none());
+            let (rep, islands, _) = run_facts_with(1280.0, 800.0, 1.0, &mut state, Some(&feed));
+            assert!(state.index.is_empty(), "status {status:?}: rows appeared");
+            assert_eq!(
+                islands.len(),
+                2,
+                "status {status:?}: header + status island, not the index"
+            );
+            assert!(
+                rep.left_rect.is_none(),
+                "status {status:?}: index list drawn"
+            );
+        }
     }
 
     #[test]
@@ -2118,7 +2223,7 @@ mod tests {
     #[test]
     fn scoped_ctrl_n_shortcut_opens_new_fact_draft_and_respects_modal_guard() {
         let t = Tokens::default();
-        let mut state = FactsViewState::default();
+        let mut state = FactsViewState::fixture();
         assert!(state.new_draft.is_none());
 
         let ctrl_n_input = || {
@@ -2207,7 +2312,7 @@ mod tests {
 
     #[test]
     fn close_guard_warns_on_unsaved_facts_drafts_and_editor_renders_without_overflow() {
-        let mut state = FactsViewState::default();
+        let mut state = FactsViewState::fixture();
         assert_eq!(state.dirty_draft_count(), 0);
         let first_item = state.index.items[0].clone();
         let mut draft = FactDraft::from_item(&first_item);
@@ -2286,7 +2391,7 @@ mod tests {
 
         let mut state = FactsViewState {
             index,
-            ..Default::default()
+            ..FactsViewState::fixture()
         };
         state.selected = Some(FactsSelection::Agent("agent:researcher".into()));
         let ctx = egui::Context::default();
@@ -2420,7 +2525,7 @@ mod tests {
             "controls carry the 1 pt chat border"
         );
 
-        let state = FactsViewState::default();
+        let state = FactsViewState::fixture();
         let item = state
             .index
             .items
@@ -2447,7 +2552,7 @@ mod tests {
     fn header_and_index_list_use_chat_control_kit() {
         use crate::shell::{ACCENT, CONTROL_BG, CONTROL_SELECTED_BG};
         let t = Tokens::default();
-        let mut state = FactsViewState::default();
+        let mut state = FactsViewState::fixture();
         let rects = painted_rects(1000.0, |ui, t| {
             let mut actions = Vec::new();
             draw_header_island(ui, t, &mut state, false, &mut actions);

@@ -8,7 +8,7 @@ use super::layout::{
     CardKind, EdgeRoute, LaidCard, LaidGraph, RouteGeometry, HEADER_H, PRIMARY_H, ROW_H,
 };
 use super::{ChromeAction, Highlight, IrViewState, ViewTransform};
-use crate::icons;
+use crate::icons::{self, ChevronDir};
 use crate::theme::Tokens;
 use eframe::egui::{
     self, text::LayoutJob, Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Galley, Id,
@@ -16,10 +16,6 @@ use eframe::egui::{
     StrokeKind, TextFormat, Ui, Vec2,
 };
 use eframe::epaint::{text::TextWrapping, CubicBezierShape};
-use egui_material_icons::icons::{
-    ICON_ADD, ICON_CHEVRON_RIGHT, ICON_EXPAND_MORE, ICON_FULLSCREEN, ICON_INFO, ICON_LOCK,
-    ICON_LOCK_OPEN, ICON_REMOVE,
-};
 use std::sync::Arc;
 
 const CARD_FILL: Color32 = Color32::from_rgb(0x10, 0x13, 0x1C);
@@ -101,6 +97,12 @@ fn accent_for(t: &Tokens, class: &str) -> Color32 {
     } else {
         t.purple
     }
+}
+
+/// Structural edges (a module containing its processes) are not data or memory flow: they
+/// paint as neutral hairlines and get their own legend entry (#993 M2).
+pub(crate) fn is_structural_edge(kind: &str) -> bool {
+    kind == "contains"
 }
 
 fn flow_color(t: &Tokens, flow: &str) -> Color32 {
@@ -232,7 +234,8 @@ fn paint_group_frame(
         painter,
         t.cyan,
         collapse,
-        ICON_EXPAND_MORE,
+        Some(ChevronDir::Down),
+        "",
         FontId::proportional(scaled_font(12.0, zoom)),
         1.0,
     );
@@ -307,7 +310,7 @@ fn paint_card(
 
     let header_top = rect.top() + 8.0 * zoom;
     let pill_font = FontId::proportional(scaled_font(9.5, zoom));
-    let badge_w = pill_size(&content, &display.badge, &pill_font, zoom).x;
+    let badge_w = pill_size(&content, None, &display.badge, &pill_font, zoom).x;
     let badge_rect = Rect::from_min_size(
         Pos2::new(rect.right() - pad - badge_w, header_top),
         Vec2::new(badge_w, 14.0 * zoom),
@@ -316,6 +319,7 @@ fn paint_card(
         &content,
         accent,
         badge_rect,
+        None,
         &display.badge,
         pill_font.clone(),
         alpha,
@@ -354,8 +358,8 @@ fn paint_card(
     }
 
     let corner_text = corner_chip_text(card);
-    let corner_rect = corner_text.as_ref().map(|text| {
-        let size = pill_size(&content, text, &pill_font, zoom);
+    let corner_rect = corner_text.as_ref().map(|(icon, text)| {
+        let size = pill_size(&content, *icon, text, &pill_font, zoom);
         let default = Rect::from_min_size(
             Pos2::new(
                 rect.right() - pad - size.x,
@@ -387,39 +391,58 @@ fn paint_card(
         );
     }
 
-    if let (Some(text), Some(chip)) = (corner_text, corner_rect) {
-        paint_pill(&content, accent, chip, &text, pill_font, alpha);
+    if let (Some((icon, text)), Some(chip)) = (corner_text, corner_rect) {
+        paint_pill(&content, accent, chip, icon, &text, pill_font, alpha);
     }
 }
 
 /// Corner chip: expand/collapse affordance for memory groups, otherwise the display tag.
-fn corner_chip_text(card: &LaidCard) -> Option<String> {
+fn corner_chip_text(card: &LaidCard) -> Option<(Option<ChevronDir>, String)> {
     match &card.kind {
         CardKind::MemoryGroup {
             member_ids,
             expanded,
             ..
         } => {
-            let icon = if *expanded {
-                ICON_EXPAND_MORE
+            let dir = if *expanded {
+                ChevronDir::Down
             } else {
-                ICON_CHEVRON_RIGHT
+                ChevronDir::Right
             };
-            Some(format!("{icon} {}", member_ids.len()))
+            Some((Some(dir), member_ids.len().to_string()))
         }
-        CardKind::Node => card.display.tag.clone(),
+        CardKind::Node => card.display.tag.clone().map(|tag| (None, tag)),
     }
 }
 
-fn pill_size(painter: &Painter, text: &str, font: &FontId, zoom: f32) -> Vec2 {
-    let galley = painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE);
-    Vec2::new(galley.size().x + 10.0 * zoom, 14.0 * zoom)
+/// Width a vector chevron takes inside a pill, gap included.
+fn pill_icon_w(font: &FontId, text: &str) -> f32 {
+    let icon = font.size * 0.75;
+    if text.is_empty() {
+        icon
+    } else {
+        icon + font.size * 0.3
+    }
 }
 
+fn pill_size(
+    painter: &Painter,
+    icon: Option<ChevronDir>,
+    text: &str,
+    font: &FontId,
+    zoom: f32,
+) -> Vec2 {
+    let galley = painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE);
+    let icon_w = icon.map_or(0.0, |_| pill_icon_w(font, text));
+    Vec2::new(galley.size().x + icon_w + 10.0 * zoom, 14.0 * zoom)
+}
+
+/// A tag pill; `icon` paints a vector chevron before the text (#993 M6: no font glyphs).
 fn paint_pill(
     painter: &Painter,
     accent: Color32,
     rect: Rect,
+    icon: Option<ChevronDir>,
     text: &str,
     font: FontId,
     alpha: f32,
@@ -431,13 +454,18 @@ fn paint_pill(
         Stroke::new(1.0_f32, accent.gamma_multiply(0.45 * alpha)),
         StrokeKind::Inside,
     );
-    let galley = painter.layout_no_wrap(
-        text.to_owned(),
-        font,
-        mix(accent, Color32::WHITE, 0.4).gamma_multiply(alpha),
-    );
+    let ink = mix(accent, Color32::WHITE, 0.4).gamma_multiply(alpha);
+    let icon_w = icon.map_or(0.0, |_| pill_icon_w(&font, text));
+    let icon_size = font.size * 0.75;
+    let galley = painter.layout_no_wrap(text.to_owned(), font, ink);
+    let content_w = icon_w + galley.size().x;
+    let left = rect.center().x - content_w * 0.5;
+    if let Some(dir) = icon {
+        let c = Pos2::new(left + icon_size * 0.5, rect.center().y);
+        icons::paint_chevron(painter, c, dir, icon_size, ink);
+    }
     painter.galley(
-        rect.center() - galley.size() * 0.5,
+        Pos2::new(left + icon_w, rect.center().y - galley.size().y * 0.5),
         galley,
         Color32::PLACEHOLDER,
     );
@@ -541,12 +569,20 @@ fn paint_route(
     emphasis: EdgeEmphasis,
 ) {
     let zoom = xf.zoom;
-    let color = flow_color(t, &route.flow);
+    let structural = is_structural_edge(&route.kind);
+    let color = if structural {
+        t.muted
+    } else {
+        flow_color(t, &route.flow)
+    };
     let arrow_len = (9.0 * zoom).clamp(4.0, 10.0);
-    let (alpha, width) = match emphasis {
-        EdgeEmphasis::Normal => (0.85, (1.6 * zoom).clamp(1.0, 2.4)),
-        EdgeEmphasis::Incident => (1.0, (2.2 * zoom).clamp(1.4, 3.0)),
-        EdgeEmphasis::Faded => (FADED_EDGE_ALPHA, (1.6 * zoom).clamp(1.0, 2.4)),
+    let (alpha, width) = match (structural, emphasis) {
+        (true, EdgeEmphasis::Normal) => (0.3, 1.0),
+        (true, EdgeEmphasis::Incident) => (0.8, (1.6 * zoom).clamp(1.0, 2.2)),
+        (true, EdgeEmphasis::Faded) => (FADED_EDGE_ALPHA * 0.5, 1.0),
+        (false, EdgeEmphasis::Normal) => (0.85, (1.6 * zoom).clamp(1.0, 2.4)),
+        (false, EdgeEmphasis::Incident) => (1.0, (2.2 * zoom).clamp(1.4, 3.0)),
+        (false, EdgeEmphasis::Faded) => (FADED_EDGE_ALPHA, (1.6 * zoom).clamp(1.0, 2.4)),
     };
 
     let (mut path, tip, dir) = match &route.geometry {
@@ -683,8 +719,13 @@ pub fn draw_header(
                 .color(title_color(t, t.purple))
                 .extra_letter_spacing(0.8),
         );
-        ui.label(icons::glyph(ICON_INFO, 15.0, t.muted))
-            .on_hover_ui(|ui| graph_help(ui, t));
+        let (info, info_resp) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+        icons::paint_info(ui.painter(), info.center(), 13.0, t.muted);
+        info_resp
+            .on_hover_ui(|ui| graph_help(ui, t))
+            .widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "How to read the graph")
+            });
 
         let past = g.hidden_past_processes;
         if past > 0 {
@@ -702,7 +743,8 @@ pub fn draw_header(
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let has_derived = g.routes.iter().any(|r| r.derived);
-            paint_legend(ui, t, has_derived);
+            let has_structural = g.routes.iter().any(|r| is_structural_edge(&r.kind));
+            paint_legend(ui, t, has_derived, has_structural);
         });
     });
     action
@@ -729,7 +771,11 @@ fn graph_help(ui: &mut Ui, t: &Tokens) {
     );
 }
 
-fn paint_legend(ui: &mut Ui, t: &Tokens, has_derived: bool) {
+fn legend_entries(
+    t: &Tokens,
+    has_derived: bool,
+    has_structural: bool,
+) -> Vec<(Color32, &'static str, bool)> {
     let mut entries = vec![
         (t.purple, "Data Flow", false),
         (t.cyan, "Memory Flow", false),
@@ -737,6 +783,14 @@ fn paint_legend(ui: &mut Ui, t: &Tokens, has_derived: bool) {
     if has_derived {
         entries.push((t.cyan, "Derived", true));
     }
+    if has_structural {
+        entries.push((t.muted, "Contains", false));
+    }
+    entries
+}
+
+fn paint_legend(ui: &mut Ui, t: &Tokens, has_derived: bool, has_structural: bool) {
+    let entries = legend_entries(t, has_derived, has_structural);
     let font = FontId::proportional(11.5);
     let row_h = 15.0;
     let swatch_w = 20.0;
@@ -861,13 +915,21 @@ fn segmented_zoom_bar(ui: &mut Ui, t: &Tokens, view: &IrViewState) -> Option<Chr
         StrokeKind::Inside,
     );
 
+    // With no cards there is nothing to zoom, fit or lock (#993 m5).
+    let enabled = !view.layout.cards.is_empty();
     let mut action = None;
     let mut x = bar.left();
     for (i, (segment, w)) in segments.iter().enumerate() {
         let rect = Rect::from_min_size(Pos2::new(x, bar.top()), Vec2::new(*w, height));
-        let resp = ui
-            .interact(rect, ui.id().with(("ir_zoom_bar", i)), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
+        let sense = if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let mut resp = ui.interact(rect, ui.id().with(("ir_zoom_bar", i)), sense);
+        if enabled {
+            resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+        }
         let inner_r = crate::shell::CONTROL_RADIUS - 1;
         let corner = CornerRadius {
             nw: if i == 0 { inner_r } else { 0 },
@@ -881,62 +943,36 @@ fn segmented_zoom_bar(ui: &mut Ui, t: &Tokens, view: &IrViewState) -> Option<Chr
         } else if resp.hovered() {
             painter.rect_filled(rect.shrink(1.0), corner, crate::shell::CONTROL_HOVER_BG);
         }
-        let (label, font, color, tip, chrome) = match segment {
-            FooterSegment::Lock => (
-                if view.locked {
-                    ICON_LOCK
-                } else {
-                    ICON_LOCK_OPEN
-                }
-                .to_string(),
-                FontId::proportional(14.0),
-                if view.locked {
-                    crate::chat::palette::VIOLET_TEXT
-                } else {
-                    t.muted
-                },
-                if view.locked {
-                    "Unlock layout (L)"
-                } else {
-                    "Lock layout (L)"
-                },
-                ChromeAction::ToggleLock,
-            ),
-            FooterSegment::ZoomOut => (
-                ICON_REMOVE.to_string(),
-                FontId::proportional(14.0),
-                t.muted,
-                "Zoom out (-)",
-                ChromeAction::ZoomOut,
-            ),
-            FooterSegment::ZoomIn => (
-                ICON_ADD.to_string(),
-                FontId::proportional(14.0),
-                t.muted,
-                "Zoom in (+)",
-                ChromeAction::ZoomIn,
-            ),
-            FooterSegment::Fit => (
-                ICON_FULLSCREEN.to_string(),
-                FontId::proportional(14.0),
-                t.muted,
-                "Fit graph to view (F)",
-                ChromeAction::FitAll,
-            ),
-            FooterSegment::Reset100 => (
-                format!("{}%", (view.xf.zoom * 100.0).round() as i32),
-                FontId::monospace(11.5),
-                t.ink,
-                "Reset to 100% (0)",
-                ChromeAction::Reset100,
-            ),
+        let color = match segment {
+            _ if !enabled => t.muted.gamma_multiply(0.4),
+            FooterSegment::Lock if view.locked => crate::chat::palette::VIOLET_TEXT,
+            FooterSegment::Reset100 => t.ink,
+            _ => t.muted,
         };
-        let galley = painter.layout_no_wrap(label, font, color);
-        painter.galley(
-            rect.center() - galley.size() * 0.5,
-            galley,
-            Color32::PLACEHOLDER,
-        );
+        let (tip, chrome) = match segment {
+            FooterSegment::Lock if view.locked => ("Unlock layout (L)", ChromeAction::ToggleLock),
+            FooterSegment::Lock => ("Lock layout (L)", ChromeAction::ToggleLock),
+            FooterSegment::ZoomOut => ("Zoom out (-)", ChromeAction::ZoomOut),
+            FooterSegment::ZoomIn => ("Zoom in (+)", ChromeAction::ZoomIn),
+            FooterSegment::Fit => ("Fit graph to view (F)", ChromeAction::FitAll),
+            FooterSegment::Reset100 => ("Reset to 100% (0)", ChromeAction::Reset100),
+        };
+        // Vector icons, never icon-font glyphs (#993 M6).
+        let c = rect.center();
+        match segment {
+            FooterSegment::Lock => icons::paint_lock(&painter, c, view.locked, color),
+            FooterSegment::ZoomOut => icons::paint_minus(&painter, c, color),
+            FooterSegment::ZoomIn => icons::paint_plus(&painter, c, color),
+            FooterSegment::Fit => icons::paint_fit(&painter, c, color),
+            FooterSegment::Reset100 => {
+                let galley = painter.layout_no_wrap(
+                    format!("{}%", (view.xf.zoom * 100.0).round() as i32),
+                    FontId::monospace(11.5),
+                    color,
+                );
+                painter.galley(c - galley.size() * 0.5, galley, Color32::PLACEHOLDER);
+            }
+        }
         if i + 1 < segments.len() {
             painter.line_segment(
                 [
@@ -946,7 +982,8 @@ fn segmented_zoom_bar(ui: &mut Ui, t: &Tokens, view: &IrViewState) -> Option<Chr
                 Stroke::new(1.0_f32, crate::shell::CONTROL_BORDER),
             );
         }
-        if resp.on_hover_text(tip).clicked() {
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tip));
+        if resp.on_hover_text(tip).clicked() && enabled {
             action = Some(chrome);
         }
         x += w;
@@ -1371,7 +1408,7 @@ fn badge(ui: &mut Ui, accent: Color32, text: &str) {
         .painter()
         .layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x + 10.0, 15.0), Sense::hover());
-    paint_pill(ui.painter(), accent, rect, text, font, 1.0);
+    paint_pill(ui.painter(), accent, rect, None, text, font, 1.0);
 }
 
 /// Full-width row that highlights on hover and reports a click.
@@ -1492,6 +1529,98 @@ mod tests {
         assert!(place_popover(card_at(c.right() + 50.0, 200.0), popover_size(), c).is_none());
         assert!(place_popover(card_at(c.left() - 400.0, 200.0), popover_size(), c).is_none());
         assert!(place_popover(card_at(300.0, c.bottom() + 10.0), popover_size(), c).is_none());
+    }
+
+    fn painted_edge_colors(kind: &str) -> Vec<Color32> {
+        use crate::ir_graph::layout::{EdgeRoute, LaidGraph, RouteGeometry};
+        let t = Tokens::default();
+        let graph = LaidGraph {
+            routes: vec![EdgeRoute {
+                id: "e1".into(),
+                kind: kind.into(),
+                from_card: "a".into(),
+                to_card: "b".into(),
+                flow: "logic".into(),
+                derived: false,
+                geometry: RouteGeometry::Polyline(vec![
+                    Pos2::new(10.0, 10.0),
+                    Pos2::new(200.0, 10.0),
+                    Pos2::new(200.0, 150.0),
+                ]),
+            }],
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let out = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let painter = ui.painter_at(Rect::from_min_size(Pos2::ZERO, Vec2::splat(400.0)));
+                paint_graph(
+                    &painter,
+                    &t,
+                    &graph,
+                    &ViewTransform::default(),
+                    &crate::ir_graph::Highlight::default(),
+                );
+            });
+        });
+        let mut colors = Vec::new();
+        for cs in out.shapes {
+            match cs.shape {
+                Shape::Path(p) => {
+                    if let egui::epaint::ColorMode::Solid(c) = p.stroke.color {
+                        if p.stroke.width > 0.0 && c != Color32::TRANSPARENT {
+                            colors.push(c);
+                        }
+                    }
+                    if p.fill != Color32::TRANSPARENT {
+                        colors.push(p.fill);
+                    }
+                }
+                Shape::LineSegment { stroke, .. } => colors.push(stroke.color),
+                _ => {}
+            }
+        }
+        colors
+    }
+
+    fn channel_spread(c: Color32) -> u8 {
+        let [r, g, b, _] = c.to_array();
+        r.max(g).max(b) - r.min(g).min(b)
+    }
+
+    #[test]
+    fn contains_edges_paint_as_neutral_hairlines_not_data_flow() {
+        // #993 M2: 134 module-contains-process edges painted as purple Data Flow.
+        let flow = painted_edge_colors("data_flow");
+        assert!(!flow.is_empty(), "a data edge paints");
+        assert!(
+            flow.iter().any(|c| channel_spread(*c) > 60),
+            "data edges stay purple"
+        );
+
+        let contains = painted_edge_colors("contains");
+        assert!(!contains.is_empty(), "a contains edge still paints");
+        for c in &contains {
+            assert!(
+                channel_spread(*c) <= 40,
+                "contains edge painted in an accent colour: {c:?}"
+            );
+        }
+
+        let t = Tokens::default();
+        let labels: Vec<_> = legend_entries(&t, false, true)
+            .iter()
+            .map(|e| e.1)
+            .collect();
+        assert!(
+            labels.contains(&"Contains"),
+            "legend names the structural edges"
+        );
+        let labels: Vec<_> = legend_entries(&t, false, false)
+            .iter()
+            .map(|e| e.1)
+            .collect();
+        assert!(!labels.contains(&"Contains"));
     }
 
     #[test]
