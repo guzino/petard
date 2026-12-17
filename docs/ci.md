@@ -61,7 +61,7 @@ The Rust version is the same `RUST_VERSION` as in `ci.yml` and the `Dockerfile`,
 
 **When it runs, and what it costs.** macOS minutes cost ten times Linux minutes, and Windows minutes cost twice as much.
 
-- **Pull requests:** Linux and Windows only, and only when `crates/ui/**`, `crates/host/**`, `Cargo.lock`, `Cargo.toml` or `desktop.yml` changed. A PR that touches none of them does not start the workflow.
+- **Pull requests:** Linux and Windows only, and only when `crates/ui/**`, `crates/host/**`, `Cargo.lock`, `Cargo.toml` or `desktop.yml` changed. A PR that touches none of them does not start the workflow. A PR that changes `desktop.yml` itself also runs macOS, so a workflow change is proven on all three OSes before it merges. A small `plan` job on Linux picks the OSes from the PR's merge commit.
 - **Push to `main`:** all three OSes, with the same path filter.
 - **`v*` tag or manual run** (`workflow_dispatch`): all three OSes.
 - **Limits:** each job times out after 60 minutes. A newer push to a PR cancels the older run.

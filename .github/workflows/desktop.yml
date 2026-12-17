@@ -38,20 +38,51 @@ env:
   # Must match RUST_VERSION in Dockerfile and ci.yml; part of the cargo cache key.
   RUST_VERSION: "1.91.1"
   CARGO_INCREMENTAL: "0"
-  CARGO_TERM_COLOR: always
 
 defaults:
   run:
     shell: bash
 
 jobs:
+  # The OSes to test. macOS minutes cost 10x: it runs on pushes to main, tags and manual
+  # runs, and on a PR only when the PR changes this workflow (which must work there too).
+  plan:
+    name: plan (OS matrix)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      os: ${{ steps.os.outputs.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ github.event_name == 'pull_request' }}
+        with:
+          persist-credentials: false
+          # The PR's merge commit and its parents: HEAD^1 is the base.
+          fetch-depth: 2
+
+      - name: Choose the OSes
+        id: os
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          all='["ubuntu-latest","windows-latest","macos-latest"]'
+          os=$all
+          if [ "$EVENT" = pull_request ]; then
+            changed=$(git diff --name-only HEAD^1 HEAD)
+            echo "$changed"
+            if ! grep -qx '.github/workflows/desktop.yml' <<< "$changed"; then
+              os='["ubuntu-latest","windows-latest"]'
+            fi
+          fi
+          echo "os=$os" | tee -a "$GITHUB_OUTPUT"
+
   test:
     name: petard-ui and petard-host (${{ matrix.os }})
-    # macOS minutes cost 10x: it runs on pushes to main, tags and manual runs, not on PRs.
+    needs: plan
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","macos-latest"]') }}
+        os: ${{ fromJSON(needs.plan.outputs.os) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:

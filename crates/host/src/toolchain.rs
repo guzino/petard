@@ -96,7 +96,15 @@ fn program_on_path(program: &str, path: Option<&std::ffi::OsStr>) -> bool {
     let Some(path) = path else {
         return false;
     };
-    std::env::split_paths(path).any(|dir| is_executable_file(&dir.join(program)))
+    // Windows finds `go` as `go.exe` (or another PATHEXT extension) (#790).
+    const WINDOWS_EXTS: &[&str] = &["exe", "cmd", "bat", "com"];
+    std::env::split_paths(path).any(|dir| {
+        is_executable_file(&dir.join(program))
+            || (cfg!(windows)
+                && WINDOWS_EXTS
+                    .iter()
+                    .any(|ext| is_executable_file(&dir.join(format!("{program}.{ext}")))))
+    })
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -2213,6 +2221,8 @@ mod tests {
                 ])
                 .current_dir(self.path(cwd))
                 .env_remove("CARGO_TARGET_DIR")
+                // Plain text to compare with, whatever the caller's CARGO_TERM_COLOR.
+                .env("CARGO_TERM_COLOR", "never")
                 .output()
                 .unwrap_or_else(|err| {
                     panic!(
@@ -3351,6 +3361,14 @@ mod tests {
         let empty = std::ffi::OsString::from(dir.as_os_str());
         assert!(!program_on_path("go", Some(&empty)));
         assert!(!program_on_path("go", None));
+        // Windows: `go.exe` is `go` (#790).
+        #[cfg(windows)]
+        {
+            fs::write(dir.join("go.exe"), "").unwrap();
+            assert!(program_on_path("go", Some(&empty)));
+            fs::remove_file(dir.join("go.exe")).unwrap();
+            assert!(!program_on_path("go", Some(&empty)));
+        }
         fs::write(dir.join("go"), "#!/bin/sh\n").unwrap();
         #[cfg(unix)]
         {
