@@ -8,8 +8,10 @@
 //!   The active agent is a raised violet-tinted segment that glides between tabs. Each tab
 //!   leads with a calm status glyph (yellow rotating arc while running, green dot ready, gray
 //!   ring idle, rose dot on error);
-//!   inactive tabs stay quiet with a faint hover wash and a hover-revealed `×`. A ghost `+`
-//!   segment docks at the end of the track.
+//!   inactive tabs stay quiet with a faint hover wash and a hover-revealed `×`. Tabs that do
+//!   not fit fold into an overflow segment (a count and a chevron) whose menu picks one; the
+//!   active tab always stays in the track. A ghost `+` segment can dock at the end of the
+//!   track (`HeaderModel::new_agent`, off for now).
 //! - Right: restrained, high-contrast `New Chat` and `Export` floating pill controls.
 
 use super::layout::{self, Tier};
@@ -32,6 +34,8 @@ pub(crate) const SEG_PAD_X: f32 = 9.0;
 const GLYPH_W: f32 = 16.0;
 const CLOSE_W: f32 = 18.0;
 const MAX_TAB_W: f32 = 248.0;
+/// The overflow segment: folded-tab count and a chevron.
+const MORE_W: f32 = 38.0;
 /// Seconds for the active indicator to glide between tabs.
 pub(crate) const INDICATOR_ANIM_S: f32 = 0.16;
 /// Concentric radii: track `8`, inner segments `8 - TRACK_PAD`.
@@ -146,6 +150,9 @@ pub struct HeaderModel {
     pub tabs: Vec<AgentTabItem>,
     /// A chat popup (file viewer, image, trace) is open over the page: tab keys stay off.
     pub popup_open: bool,
+    /// Show the `+` segment that opens a local agent tab. Off until such tabs have a backend
+    /// (#982): what is typed there would go to the coordinator.
+    pub new_agent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -328,6 +335,35 @@ fn text_width(ui: &Ui, text: &str, size: f32) -> f32 {
     })
 }
 
+/// Indices of the tabs drawn in a track `room` wide, in order: all of them when they fit;
+/// otherwise the leading ones that fit beside the overflow segment, with the `active` tab
+/// taking the last place when it would be folded.
+fn fold_tabs(widths: &[f32], active: Option<usize>, room: f32) -> Vec<usize> {
+    let span = |idx: &[usize]| {
+        idx.iter().map(|&i| widths[i]).sum::<f32>() + SEG_GAP * idx.len().saturating_sub(1) as f32
+    };
+    let all: Vec<usize> = (0..widths.len()).collect();
+    if span(&all) <= room {
+        return all;
+    }
+    let room = room - MORE_W - SEG_GAP;
+    let mut shown: Vec<usize> = Vec::new();
+    for i in all {
+        shown.push(i);
+        if span(&shown) > room {
+            shown.pop();
+            break;
+        }
+    }
+    if let Some(a) = active.filter(|a| !shown.contains(a)) {
+        while !shown.is_empty() && span(&shown) + SEG_GAP + widths[a] > room {
+            shown.pop();
+        }
+        shown.push(a);
+    }
+    shown
+}
+
 fn mono_width(ui: &Ui, text: &str, size: f32) -> f32 {
     ui.fonts(|f| {
         f.layout_no_wrap(text.to_string(), FontId::monospace(size), Color32::WHITE)
@@ -408,8 +444,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         title_w: f32,
     }
     let seg_h = PILL_H - TRACK_PAD * 2.0;
-    let mut layouts: Vec<TabLayout<'_>> = Vec::new();
-    let mut sx = rect.left() + TRACK_PAD;
+    let mut measured: Vec<(&AgentTabItem, String, f32, f32)> = Vec::with_capacity(tabs.len());
     for tab in tabs {
         let role_w = if tab.role.is_empty() {
             0.0
@@ -430,20 +465,44 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         let title_w = text_width(ui, &title, 12.5);
         let seg_w =
             (SEG_PAD_X + GLYPH_W + title_w + role_w + dbg_w + close_w + SEG_PAD_X).min(MAX_TAB_W);
-        let seg = Rect::from_center_size(Pos2::new(sx + seg_w * 0.5, cy), Vec2::new(seg_w, seg_h));
-        if seg.left() >= left_clip.right() {
-            break;
-        }
+        measured.push((tab, title, title_w, seg_w));
+    }
+    // Tabs that do not fit before the buttons fold into an overflow menu (#982); the active
+    // tab always keeps its place in the track.
+    let add_w = if m.new_agent { seg_h + SEG_GAP } else { 0.0 };
+    let room = left_clip.right() - rect.left() - TRACK_PAD * 2.0 - add_w;
+    let tab_widths: Vec<f32> = measured.iter().map(|(_, _, _, w)| *w).collect();
+    let shown = fold_tabs(
+        &tab_widths,
+        measured.iter().position(|(t, ..)| t.active),
+        room,
+    );
+    let hidden: Vec<&AgentTabItem> = measured
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !shown.contains(i))
+        .map(|(_, (tab, ..))| *tab)
+        .collect();
+    let mut layouts: Vec<TabLayout<'_>> = Vec::with_capacity(shown.len());
+    let mut sx = rect.left() + TRACK_PAD;
+    for &i in &shown {
+        let (tab, title, title_w, seg_w) = &measured[i];
+        let seg = Rect::from_center_size(Pos2::new(sx + seg_w * 0.5, cy), Vec2::new(*seg_w, seg_h));
         layouts.push(TabLayout {
             tab,
             rect: seg,
-            title,
-            title_w,
+            title: title.clone(),
+            title_w: *title_w,
         });
         sx = seg.right() + SEG_GAP;
     }
+    let more_seg = (!hidden.is_empty()).then(|| {
+        let r = Rect::from_min_size(Pos2::new(sx, cy - seg_h * 0.5), Vec2::new(MORE_W, seg_h));
+        sx = r.right() + SEG_GAP;
+        r
+    });
     let add_seg = Rect::from_min_size(Pos2::new(sx, cy - seg_h * 0.5), Vec2::splat(seg_h));
-    let show_add = add_seg.right() + TRACK_PAD <= left_clip.right();
+    let show_add = m.new_agent && add_seg.right() + TRACK_PAD <= left_clip.right();
     let track_right = if show_add {
         add_seg.right()
     } else {
@@ -652,6 +711,68 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         if let Some(id) = take_tab_cycle_key(ui).and_then(|back| cycle_tab(tabs, back)) {
             action = Some(HeaderAction::SelectTab(id));
         }
+    }
+
+    // Overflow segment: how many tabs are folded, and a menu to pick one of them.
+    if let Some(more) = more_seg {
+        let more_resp = ui
+            .interact(
+                more.intersect(left_clip),
+                ui.id().with("agent_tabs_more"),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(format!("{} more agent tabs", hidden.len()));
+        more_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "More agent tabs")
+        });
+        crate::shell::paint_row_focus(ui, &more_resp);
+        let popup_id = ui.id().with("agent_tabs_more_menu");
+        let open = ui.memory(|mem| mem.is_popup_open(popup_id));
+        if more_resp.hovered() || open {
+            p.rect_filled(more, R_SEG, SEG_HOVER_BG);
+        }
+        let ink = if more_resp.hovered() || open {
+            palette::TEXT_PRIMARY
+        } else {
+            palette::TEXT_MUTED
+        };
+        p.text(
+            Pos2::new(more.left() + 8.0, cy),
+            Align2::LEFT_CENTER,
+            hidden.len().to_string(),
+            FontId::proportional(12.0),
+            ink,
+        );
+        icons::paint_chevron(
+            &p,
+            Pos2::new(more.right() - 10.0, cy),
+            icons::ChevronDir::Down,
+            7.0,
+            ink,
+        );
+        if more_resp.clicked() {
+            ui.memory_mut(|mem| mem.toggle_popup(popup_id));
+        }
+        egui::popup_below_widget(
+            ui,
+            popup_id,
+            &more_resp,
+            egui::PopupCloseBehavior::CloseOnClick,
+            |ui| {
+                ui.set_min_width(crate::widgets::MENU_MIN_W);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                for tab in &hidden {
+                    if crate::shell::themed_menu_item(
+                        ui,
+                        t,
+                        crate::shell::MenuItem::new(&tab.title),
+                    ) {
+                        action = Some(HeaderAction::SelectTab(tab.id.clone()));
+                    }
+                }
+            },
+        );
     }
 
     // 2. Ghost `+` segment docked at the end of the track.
@@ -1394,5 +1515,145 @@ mod tests {
             (x_when_inactive - x_when_active).abs() < 0.5,
             "Agent #2 width must not shift when active changes: x_inactive={x_when_inactive} x_active={x_when_active}"
         );
+    }
+
+    /// Runs one header frame on `ctx` at `width`; returns the output, the action and the rects.
+    fn header_frame(
+        ctx: &egui::Context,
+        frame: u32,
+        width: f32,
+        m: &HeaderModel,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, Option<HeaderAction>, Vec<Rect>) {
+        let t = Tokens::default();
+        let mut action = None;
+        let mut rects = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                time: Some(f64::from(frame) / 60.0),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 400.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| (action, rects) = show(ui, &t, m));
+            },
+        );
+        (out, action, rects)
+    }
+
+    fn primary_click(pos: Pos2) -> [Vec<egui::Event>; 2] {
+        let ev = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        [
+            vec![egui::Event::PointerMoved(pos), ev(true)],
+            vec![ev(false)],
+        ]
+    }
+
+    fn painted_text_rect(out: &egui::FullOutput, text: &str) -> Option<Rect> {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(ts) if ts.galley.text() == text => {
+                Some(ts.galley.rect.translate(ts.pos.to_vec2()))
+            }
+            _ => None,
+        })
+    }
+
+    fn accessible_center(out: &egui::FullOutput, label: &str) -> Option<Pos2> {
+        let update = out.platform_output.accesskit_update.as_ref()?;
+        update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .and_then(|(_, n)| n.bounds())
+            .map(|b| Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+    }
+
+    /// #982 M1: tabs past the right-hand buttons fold into an overflow menu. The active tab
+    /// is always drawn inside the track, and every other tab can be picked from the menu.
+    #[test]
+    fn overflowing_tabs_keep_the_active_tab_drawn_and_reach_the_rest_from_a_menu() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut tabs = vec![tab("primary", AgentTabStatus::Ok, false, false)];
+        for i in 1..=7 {
+            tabs.push(tab(
+                &format!("researcher-{i}"),
+                AgentTabStatus::Ok,
+                i == 7,
+                true,
+            ));
+        }
+        let m = HeaderModel {
+            session_label: "petard".into(),
+            reachable: true,
+            has_project: true,
+            tabs: tabs.clone(),
+            ..Default::default()
+        };
+        let mut frame = 0;
+        let mut next = |events: Vec<egui::Event>| {
+            frame += 1;
+            header_frame(&ctx, frame, 900.0, &m, events)
+        };
+        next(Vec::new());
+        let (out, _, rects) = next(Vec::new());
+        let buttons_left = rects.iter().map(|r| r.left()).fold(f32::INFINITY, f32::min);
+        let active = painted_text_rect(&out, "researcher-7").expect("the active tab is drawn");
+        assert!(
+            active.right() <= buttons_left,
+            "the active tab sits left of the buttons: {active:?} vs {buttons_left}"
+        );
+        let more = accessible_center(&out, "More agent tabs").expect("an overflow control");
+        let hidden: Vec<&AgentTabItem> = tabs
+            .iter()
+            .filter(|tab| painted_text_rect(&out, &tab.title).is_none())
+            .collect();
+        assert!(!hidden.is_empty(), "900 px cannot fit eight tabs");
+        for tab in hidden {
+            let [down, up] = primary_click(more);
+            next(down);
+            next(up);
+            let (out, _, _) = next(Vec::new());
+            let row = accessible_center(&out, &tab.title)
+                .unwrap_or_else(|| panic!("{} is not in the overflow menu", tab.title));
+            let [down, up] = primary_click(row);
+            let mut picked = next(down).1;
+            picked = next(up).1.or(picked);
+            assert_eq!(picked, Some(HeaderAction::SelectTab(tab.id.clone())));
+            next(Vec::new());
+        }
+    }
+
+    /// #982 M2: agent tabs have no backend yet, so the track ends without a `+` segment.
+    #[test]
+    fn the_track_has_no_new_agent_segment() {
+        let ctx = egui::Context::default();
+        let m = HeaderModel {
+            session_label: "petard".into(),
+            reachable: true,
+            has_project: true,
+            tabs: three_tabs(),
+            ..Default::default()
+        };
+        let mut frame = 0;
+        let (out, _, _) = header_frame(&ctx, frame, 900.0, &m, Vec::new());
+        let last = painted_text_rect(&out, "agent-tab-3").expect("third tab");
+        let mut x = last.right();
+        while x < last.right() + 140.0 {
+            for events in primary_click(Pos2::new(x, last.center().y)) {
+                frame += 1;
+                let (_, action, _) = header_frame(&ctx, frame, 900.0, &m, events);
+                assert_ne!(action, Some(HeaderAction::NewAgentTab), "a `+` at x {x}");
+            }
+            x += 4.0;
+        }
     }
 }

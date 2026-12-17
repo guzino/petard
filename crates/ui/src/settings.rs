@@ -60,8 +60,9 @@ pub const PROJECT_TOOLCHAINS: &[&str] = &[
     "go-stable",
 ];
 
-/// Providers the Settings model row can apply. Anything else falls back to `stub`.
-pub const MODEL_PROVIDERS: &[&str] = &["stub", "scripted", "openai", "xai", "openrouter", "gemini"];
+/// Providers the Settings model row can apply. Anything else falls back to `stub`. The
+/// host's `scripted` test provider is left out: it is gated on the host's environment (#982).
+pub const MODEL_PROVIDERS: &[&str] = &["stub", "openai", "xai", "openrouter", "gemini"];
 
 pub const MODEL_ROUNDS_MAX: u32 = 64;
 
@@ -1014,6 +1015,19 @@ mod tests {
             s.projects.default_toolchain = bad.into();
             assert_eq!(s.clamp().projects.default_toolchain, "none", "{bad}");
         }
+    }
+
+    /// #982: the scripted test provider is env-gated on the host; Settings never offers it,
+    /// and a saved `scripted` falls back to `stub`.
+    #[test]
+    fn settings_never_offer_or_keep_the_scripted_provider() {
+        assert!(
+            !MODEL_PROVIDERS.contains(&"scripted"),
+            "{MODEL_PROVIDERS:?}"
+        );
+        let mut s = UiSettings::default();
+        s.model.provider = "scripted".into();
+        assert_eq!(s.clamp().model.provider, "stub");
     }
 
     #[test]

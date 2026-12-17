@@ -82,8 +82,11 @@ pub enum ChatAction {
     RejectGate,
     /// Inline gate band: show the pending write in Memory.
     InspectGate,
-    /// Open Human Review diff view (optionally focused on a file path).
-    OpenDiff(Option<String>),
+    /// Open the dock's Review tab, on revision `rev` when given, focused on `path` when given.
+    OpenDiff {
+        rev: Option<u32>,
+        path: Option<String>,
+    },
     /// Switch to Console view (optionally flashing a specific op_id).
     OpenConsole(Option<String>),
     /// Middle-clicked address chip: queue it in Memory, stay on this page (#295).
@@ -95,8 +98,8 @@ pub enum ChatAction {
     QueueConsole(String),
     /// Open Settings modal.
     OpenSettings,
-    /// Dispatch fast-path rebuild & launch target.
-    RebuildAndLaunch,
+    /// Show the dock's Terminal tab (a run waits on a terminal prompt).
+    OpenTerminal,
     /// Show a global toast notification.
     #[allow(dead_code)]
     Toast(String),
@@ -133,6 +136,9 @@ pub struct ChatViewState {
     posted_turn_error: Option<String>,
     /// A lost connection was posted to the bottom bar; cleared once the host answers again.
     posted_offline: bool,
+    /// Finished worker tabs the person closed, with the length of that worker's chat then;
+    /// one that runs again, or whose chat grows, comes back.
+    closed_workers: std::collections::HashMap<String, usize>,
 }
 
 impl ChatViewState {
@@ -213,6 +219,12 @@ pub fn draw_agents_page(
             target.path,
             target.line,
         ));
+    }
+    if chat.failed_answer.is_some() {
+        let failed = slot.lock().ok().and_then(|mut g| g.failed_answer.take());
+        if let Some(call_id) = failed {
+            ask::answer_failed(&mut view.stream.ask_drafts, &call_id);
+        }
     }
     if chat.rejected_draft.is_some() || chat.steer_notice.is_some() {
         let (rejected, steer_notice, rejected_attachments) = slot
@@ -316,11 +328,21 @@ pub fn draw_agents_page(
     let composer_total_h = metrics.box_h + composer::extra_chrome_height(&view.composer);
     let gate_h = gate_card::reserved_height(page.run, col_w);
     let queue_h = view.queue.reserved_height();
-    let notice_h = if view.notice.is_some() {
-        layout::NOTICE_H
-    } else {
-        0.0
-    };
+    // The notice wraps inside the column (`/help` lists every chat chord).
+    let notice_w = (col_w - 12.0).max(40.0);
+    let notice_h = view.notice.as_deref().map_or(0.0, |note| {
+        let h = ui.fonts(|f| {
+            f.layout(
+                note.to_string(),
+                egui::FontId::proportional(NOTICE_SIZE),
+                palette::TEXT_MUTED,
+                notice_w,
+            )
+            .size()
+            .y
+        });
+        (h + 4.0).max(layout::NOTICE_H)
+    });
     view.stream.live_agents = page.run.map(|r| r.agents.clone()).unwrap_or_default();
     view.stream.active_model_label = page.model_label.clone();
 
@@ -380,7 +402,16 @@ pub fn draw_agents_page(
     }];
     let live_agents: &[crate::transport::AgentRunSummary] =
         page.run.map(|r| r.agents.as_slice()).unwrap_or(&[]);
-    tabs.extend(worker_tabs(live_agents, &chat.workers, &view.active_tab_id));
+    let workers = worker_tabs(
+        live_agents,
+        &chat.workers,
+        &view.active_tab_id,
+        &view.closed_workers,
+    );
+    // A closed worker shown again runs again (or has a new task): its tab stays this time.
+    view.closed_workers
+        .retain(|id, _| !workers.iter().any(|tab| &tab.id == id));
+    tabs.extend(workers);
     for extra in &view.extra_tabs {
         tabs.push(header::AgentTabItem {
             id: extra.id.clone(),
@@ -414,14 +445,15 @@ pub fn draw_agents_page(
         active_workers,
         tabs,
         popup_open: view.active_popup.is_some(),
+        // Local agent tabs have no backend yet (#982).
+        new_agent: false,
     };
     // 1. Multi-Agent Top Bar inside the top edge of the `#08090D` well.
     let header_action = region(ui, top_bar_rect, 0.0, |ui| header::show(ui, t, &hm).0);
     match header_action {
         Some(header::HeaderAction::InitChat) | Some(header::HeaderAction::New) => {
             client::start_new_chat(Arc::clone(slot));
-            view.stream = stream::StreamState::default();
-            view.active_tab_id = "primary".into();
+            reset_for_new_chat(view);
         }
         Some(header::HeaderAction::Export) => {
             ui.ctx().copy_text(client::export_markdown(&chat.messages));
@@ -431,18 +463,8 @@ pub fn draw_agents_page(
         Some(header::HeaderAction::SelectTab(id)) => {
             view.active_tab_id = id;
         }
-        Some(header::HeaderAction::CloseTab(id)) => {
-            view.extra_tabs.retain(|tab| tab.id != id);
-            if view.active_tab_id == id {
-                view.active_tab_id = "primary".into();
-            }
-        }
-        Some(header::HeaderAction::CloseTabs(ids)) => {
-            view.extra_tabs.retain(|tab| !ids.contains(&tab.id));
-            if ids.contains(&view.active_tab_id) {
-                view.active_tab_id = "primary".into();
-            }
-        }
+        Some(header::HeaderAction::CloseTab(id)) => close_tabs(view, &[id], &chat.workers),
+        Some(header::HeaderAction::CloseTabs(ids)) => close_tabs(view, &ids, &chat.workers),
         Some(header::HeaderAction::CopyAgentId(id)) => {
             ui.ctx().copy_text(id);
             view.post(ActivityKind::Done, "Copied agent id");
@@ -638,8 +660,9 @@ pub fn draw_agents_page(
                 view.active_tab_id = agent_id;
             }
             stream::StreamAction::OpenDiff(path) => {
-                actions.push(ChatAction::OpenDiff(path));
+                actions.push(ChatAction::OpenDiff { rev: None, path });
             }
+            stream::StreamAction::OpenTerminal => actions.push(ChatAction::OpenTerminal),
             stream::StreamAction::OpenAttachment(meta) => {
                 // A workspace text file opens in the file viewer; anything else (images,
                 // uploaded files) opens the attachment preview.
@@ -684,8 +707,14 @@ pub fn draw_agents_page(
                 });
             }
             stream::StreamAction::RebuildAndLaunch => {
-                view.post(ActivityKind::Info, "Rebuilding and launching");
-                actions.push(ChatAction::RebuildAndLaunch);
+                send_quick(
+                    composer::REBUILD_PROMPT.to_string(),
+                    ready,
+                    busy,
+                    turn_id,
+                    view,
+                    slot,
+                );
             }
             stream::StreamAction::Toast(msg) => {
                 view.post(ActivityKind::Done, msg);
@@ -734,8 +763,11 @@ pub fn draw_agents_page(
                         (!op_id.is_empty()).then_some(op_id),
                     ));
                 }
-                stream::StreamDeepLink::ReviewRev(_) => {
-                    actions.push(ChatAction::OpenDiff(None));
+                stream::StreamDeepLink::ReviewRev(rev) => {
+                    actions.push(ChatAction::OpenDiff {
+                        rev: Some(rev),
+                        path: None,
+                    });
                 }
                 stream::StreamDeepLink::MemoryAddr { .. } => {
                     // Push back so main.rs routes MemoryAddr to exact address!
@@ -806,6 +838,8 @@ pub fn draw_agents_page(
             busy,
             question_open,
             ready,
+            not_ready_hint: not_ready_hint(chat),
+            to_coordinator: view.active_tab_id != "primary",
             model_label: page.model_label.clone(),
             model_tooltip: page.model_tooltip.clone(),
             controls: page.controls.clone(),
@@ -863,24 +897,13 @@ pub fn draw_agents_page(
             actions.push(ChatAction::OpenContext);
         }
         if let Some(prompt) = out.quick_send.clone() {
-            view.active_tab_id = "primary".into();
-            if !ready {
-                view.post(ActivityKind::Warn, "Start a chat session first");
-            } else if busy {
-                match turn_id {
-                    Some(tid) => client::steer(Arc::clone(slot), prompt, tid.to_string()),
-                    None => {
-                        view.queue.push(&prompt);
-                        view.post(ActivityKind::Info, "Queued for the next turn");
-                    }
-                }
-            } else {
-                view.stream.request_jump();
-                client::send_message(Arc::clone(slot), prompt);
-            }
+            send_quick(prompt, ready, busy, turn_id, view, slot);
         }
         if out.open_diff {
-            actions.push(ChatAction::OpenDiff(None));
+            actions.push(ChatAction::OpenDiff {
+                rev: None,
+                path: None,
+            });
         }
         if out.open_console {
             actions.push(ChatAction::OpenConsole(None));
@@ -899,12 +922,30 @@ pub fn draw_agents_page(
             );
         }
         if let Some(cmd) = out.command {
-            run_slash_command(cmd, page, busy, view, slot, ui.ctx(), &mut actions);
+            run_slash_command(
+                cmd,
+                page,
+                (busy, ready, turn_id),
+                view,
+                slot,
+                ui.ctx(),
+                &mut actions,
+            );
         }
         if let Some(note) = view.notice.as_deref() {
             ui.horizontal(|ui| {
                 ui.add_space(side_pad + 12.0);
-                ui.label(RichText::new(note).color(palette::TEXT_MUTED).size(11.0));
+                ui.allocate_ui(Vec2::new(notice_w, notice_h), |ui| {
+                    ui.set_max_width(notice_w);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(note)
+                                .color(palette::TEXT_MUTED)
+                                .size(NOTICE_SIZE),
+                        )
+                        .wrap(),
+                    );
+                });
             });
         }
         out
@@ -1035,7 +1076,7 @@ fn capitalize_first(s: &str) -> String {
 fn run_slash_command(
     cmd: popover::SlashCommand,
     page: &ChatPage<'_>,
-    busy: bool,
+    (busy, ready, turn_id): (bool, bool, Option<&str>),
     view: &mut ChatViewState,
     slot: &Arc<Mutex<ChatState>>,
     ctx: &egui::Context,
@@ -1044,12 +1085,19 @@ fn run_slash_command(
     use popover::SlashCommand as C;
     view.notice = None;
     match cmd {
-        C::Rebuild => {
-            view.post(ActivityKind::Info, "Rebuilding and launching");
-            actions.push(ChatAction::RebuildAndLaunch);
-        }
+        C::Rebuild => send_quick(
+            composer::REBUILD_PROMPT.to_string(),
+            ready,
+            busy,
+            turn_id,
+            view,
+            slot,
+        ),
         C::Diff => {
-            actions.push(ChatAction::OpenDiff(None));
+            actions.push(ChatAction::OpenDiff {
+                rev: None,
+                path: None,
+            });
         }
         C::Console => {
             actions.push(ChatAction::OpenConsole(None));
@@ -1065,7 +1113,7 @@ fn run_slash_command(
         }
         C::New => {
             client::start_new_chat(Arc::clone(slot));
-            view.stream = stream::StreamState::default();
+            reset_for_new_chat(view);
         }
         C::Stop if busy && page.stop_enabled => {
             actions.push(ChatAction::Stop);
@@ -1083,6 +1131,78 @@ fn run_slash_command(
         }
         C::Help => view.notice = Some(chat_help_text()),
     }
+}
+
+/// Text size of the notice under the composer.
+const NOTICE_SIZE: f32 = 11.0;
+
+/// Why the composer is off: the host is offline, the project is still mounting, or no chat
+/// session is open.
+fn not_ready_hint(chat: &ChatState) -> &'static str {
+    let mounting = chat
+        .project
+        .as_ref()
+        .is_some_and(|p| !p.id.is_empty() && p.mount_status == "pending");
+    if !chat.reachable {
+        "Host offline, reconnecting..."
+    } else if mounting {
+        "Project mounting, one moment..."
+    } else {
+        composer::NO_SESSION_HINT
+    }
+}
+
+/// Sends a canned prompt (the Rebuild and Pull & Clean pills, `/rebuild`, a build strip's
+/// Launch) to the coordinator: steered into a running turn, queued when there is no turn id
+/// to steer, else sent.
+fn send_quick(
+    prompt: String,
+    ready: bool,
+    busy: bool,
+    turn_id: Option<&str>,
+    view: &mut ChatViewState,
+    slot: &Arc<Mutex<ChatState>>,
+) {
+    view.active_tab_id = "primary".into();
+    if !ready {
+        view.post(ActivityKind::Warn, "Start a chat session first");
+    } else if busy {
+        match turn_id {
+            Some(tid) => client::steer(Arc::clone(slot), prompt, tid.to_string()),
+            None => {
+                view.queue.push(&prompt);
+                view.post(ActivityKind::Info, "Queued for the next turn");
+            }
+        }
+    } else {
+        view.stream.request_jump();
+        client::send_message(Arc::clone(slot), prompt);
+    }
+}
+
+/// Closes the tabs `ids`; closing the active one shows the primary tab.
+fn close_tabs(
+    view: &mut ChatViewState,
+    ids: &[String],
+    chats: &std::collections::BTreeMap<String, Vec<client::ChatMessage>>,
+) {
+    view.extra_tabs.retain(|tab| !ids.contains(&tab.id));
+    // Header tabs are closable only when finished, and the primary tab never is.
+    for id in ids.iter().filter(|id| *id != "primary") {
+        let len = chats.get(id).map_or(0, Vec::len);
+        view.closed_workers.insert(id.clone(), len);
+    }
+    if ids.contains(&view.active_tab_id) {
+        view.active_tab_id = "primary".into();
+    }
+}
+
+/// What the page drops when a new chat starts: the stream state, and any worker tab (the
+/// new chat starts on the primary tab, from the header's New Chat or `/new`).
+fn reset_for_new_chat(view: &mut ChatViewState) {
+    view.stream = stream::StreamState::default();
+    view.active_tab_id = "primary".into();
+    view.closed_workers.clear();
 }
 
 /// One-line summary of the chat chords from the shortcut registry.
@@ -1266,7 +1386,28 @@ pub fn answer_intent(intent: ComposerIntent, question_open: bool) -> ComposerInt
 
 /// Tabs for spawned agents: every agent the run reports now (live status), then every agent
 /// that has a chat from earlier in this conversation, so a finished agent keeps its tab.
+/// A finished agent's tab can be closed (#982); a closed tab stays hidden until that agent
+/// runs again or its chat grows.
 fn worker_tabs(
+    live: &[crate::transport::AgentRunSummary],
+    chats: &std::collections::BTreeMap<String, Vec<client::ChatMessage>>,
+    active: &str,
+    closed: &std::collections::HashMap<String, usize>,
+) -> Vec<header::AgentTabItem> {
+    let mut tabs = all_worker_tabs(live, chats, active);
+    for tab in &mut tabs {
+        tab.closable = matches!(
+            tab.status,
+            header::AgentTabStatus::Ok | header::AgentTabStatus::Err
+        );
+    }
+    tabs.retain(|tab| {
+        !tab.closable || closed.get(&tab.id) != Some(&chats.get(&tab.id).map_or(0, Vec::len))
+    });
+    tabs
+}
+
+fn all_worker_tabs(
     live: &[crate::transport::AgentRunSummary],
     chats: &std::collections::BTreeMap<String, Vec<client::ChatMessage>>,
     active: &str,
@@ -1344,7 +1485,7 @@ mod tests {
         );
         chats.insert("verifier-1".to_string(), Vec::new());
 
-        let tabs = worker_tabs(&live, &chats, "researcher-1");
+        let tabs = worker_tabs(&live, &chats, "researcher-1", &Default::default());
         let ids: Vec<&str> = tabs.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -1356,6 +1497,86 @@ mod tests {
         assert_eq!(tabs[1].role, "researcher");
         assert!(tabs[1].active);
         assert!(!tabs[0].active);
+    }
+
+    /// #982 M1: a finished worker's tab can be closed; it comes back if that agent runs again.
+    #[test]
+    fn finished_worker_tabs_close_and_come_back_when_the_agent_runs_again() {
+        let msg = |role: &str, status: &str| client::ChatMessage {
+            role: role.into(),
+            status: Some(status.into()),
+            ..client::ChatMessage::default()
+        };
+        let mut chats = std::collections::BTreeMap::new();
+        chats.insert(
+            "researcher-1".to_string(),
+            vec![msg("user", "final"), msg("assistant", "final")],
+        );
+        chats.insert(
+            "editor-1".to_string(),
+            vec![msg("user", "final"), msg("assistant", "running")],
+        );
+        let none = std::collections::HashMap::new();
+        let tabs = worker_tabs(&[], &chats, "primary", &none);
+        let closable = |tabs: &[header::AgentTabItem], id: &str| {
+            tabs.iter().find(|t| t.id == id).map(|t| t.closable)
+        };
+        assert_eq!(closable(&tabs, "researcher-1"), Some(true), "finished");
+        assert_eq!(closable(&tabs, "editor-1"), Some(false), "still running");
+
+        let closed: std::collections::HashMap<String, usize> =
+            [("researcher-1".to_string(), 2)].into();
+        let tabs = worker_tabs(&[], &chats, "primary", &closed);
+        assert_eq!(
+            closable(&tabs, "researcher-1"),
+            None,
+            "closed tabs stay closed"
+        );
+
+        let mut grown = chats.clone();
+        grown
+            .get_mut("researcher-1")
+            .unwrap()
+            .extend([msg("user", "final"), msg("assistant", "final")]);
+        let tabs = worker_tabs(&[], &grown, "primary", &closed);
+        assert_eq!(
+            closable(&tabs, "researcher-1"),
+            Some(true),
+            "a closed worker given a new task is back"
+        );
+
+        let live = vec![crate::transport::AgentRunSummary {
+            agent_id: "researcher-1".into(),
+            role: "researcher".into(),
+            status: "running".into(),
+            ..Default::default()
+        }];
+        let tabs = worker_tabs(&live, &chats, "primary", &closed);
+        assert_eq!(
+            closable(&tabs, "researcher-1"),
+            Some(false),
+            "a closed worker that runs again is back"
+        );
+
+        // Closing a worker tab through the page hides it and falls back to the primary tab.
+        let mut view = ChatViewState {
+            active_tab_id: "researcher-1".into(),
+            ..Default::default()
+        };
+        close_tabs(&mut view, &["researcher-1".to_string()], &chats);
+        assert_eq!(view.active_tab_id, "primary");
+        assert_eq!(view.closed_workers.get("researcher-1"), Some(&2));
+    }
+
+    /// #982: `/new` puts the page back on the primary tab, as the header's New Chat does.
+    #[test]
+    fn a_new_chat_returns_to_the_primary_tab() {
+        let mut view = ChatViewState {
+            active_tab_id: "researcher-1".into(),
+            ..Default::default()
+        };
+        reset_for_new_chat(&mut view);
+        assert_eq!(view.active_tab_id, "primary");
     }
     use crate::transport::RunSnapshot;
 
@@ -1613,6 +1834,217 @@ mod tests {
         (actions, used)
     }
 
+    /// One page frame; returns the actions and every painted text with its rect.
+    fn page_texts(
+        ctx: &egui::Context,
+        size: Vec2,
+        chat: &ChatState,
+        view: &mut ChatViewState,
+        events: Vec<egui::Event>,
+    ) -> (Vec<ChatAction>, Vec<(String, egui::Rect)>) {
+        let t = Tokens::default();
+        let slot = Arc::new(Mutex::new(chat.clone()));
+        let mut draft = String::new();
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let page = ChatPage {
+                        chat,
+                        run: None,
+                        mode_enabled: true,
+                        mode_tooltip: String::new(),
+                        stop_enabled: true,
+                        model_label: "grok-4".into(),
+                        model_tooltip: String::new(),
+                        target_label: None,
+                        controls: composer::ComposerControls::default(),
+                        mentions: Vec::new(),
+                    };
+                    actions = draw_agents_page(ui, &t, &page, view, &mut draft, &slot, false);
+                });
+            },
+        );
+        let texts = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(ts) => Some((
+                    ts.galley.text().to_string(),
+                    ts.galley.rect.translate(ts.pos.to_vec2()),
+                )),
+                _ => None,
+            })
+            .collect();
+        (actions, texts)
+    }
+
+    /// #982 M5: `/rebuild` and a build strip's Launch send the Rebuild pill's prompt (busy
+    /// with no turn id to steer, so it waits in the queue) instead of a toast.
+    #[test]
+    fn slash_rebuild_and_launch_send_the_rebuild_prompt() {
+        let ctx = egui::Context::default();
+        let chat = ready_chat(true);
+        let mut view = ChatViewState::default();
+        let mut draft = String::new();
+        let size = Vec2::new(1152.0, 760.0);
+        page_frame(&ctx, size, &chat, None, &mut view, &mut draft, true, vec![]);
+        page_frame(
+            &ctx,
+            size,
+            &chat,
+            None,
+            &mut view,
+            &mut draft,
+            false,
+            vec![egui::Event::Text("/rebuild".into())],
+        );
+        assert!(view.composer.popover.is_open());
+        page_frame(
+            &ctx,
+            size,
+            &chat,
+            None,
+            &mut view,
+            &mut draft,
+            false,
+            vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        let queued = |view: &ChatViewState| {
+            view.queue
+                .items()
+                .filter(|i| i.text == composer::REBUILD_PROMPT)
+                .count()
+        };
+        assert_eq!(queued(&view), 1, "/rebuild sends the pill's prompt");
+
+        view.queue.clear();
+        view.stream
+            .push_action(stream::StreamAction::RebuildAndLaunch);
+        page_frame(
+            &ctx,
+            size,
+            &chat,
+            None,
+            &mut view,
+            &mut draft,
+            false,
+            vec![],
+        );
+        assert_eq!(queued(&view), 1, "Launch sends it too");
+    }
+
+    /// #982 M6: a `rev N` chip opens Review on that revision.
+    #[test]
+    fn a_revision_chip_opens_review_on_that_revision() {
+        let ctx = egui::Context::default();
+        let chat = ready_chat(false);
+        let mut view = ChatViewState::default();
+        let mut draft = String::new();
+        view.stream
+            .push_deep_link(stream::StreamDeepLink::ReviewRev(3));
+        let (actions, _) = page_frame(
+            &ctx,
+            Vec2::new(1152.0, 760.0),
+            &chat,
+            None,
+            &mut view,
+            &mut draft,
+            false,
+            vec![],
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                ChatAction::OpenDiff {
+                    rev: Some(3),
+                    path: None
+                }
+            )),
+            "{actions:?}"
+        );
+    }
+
+    /// #982 M2: on a worker's tab the composer says where its messages go.
+    #[test]
+    fn a_worker_tab_composer_says_messages_go_to_the_coordinator() {
+        let ctx = egui::Context::default();
+        let mut chat = ready_chat(false);
+        let worker = client::ChatMessage {
+            role: "assistant".into(),
+            text: "Read the allocator.".into(),
+            status: Some("final".into()),
+            ..client::ChatMessage::default()
+        };
+        chat.workers.insert("researcher-1".into(), vec![worker]);
+        let size = Vec2::new(1152.0, 760.0);
+        let mut view = ChatViewState::default();
+        page_texts(&ctx, size, &chat, &mut view, vec![]);
+        let (_, texts) = page_texts(&ctx, size, &chat, &mut view, vec![]);
+        let label = "Messages go to the coordinator";
+        assert!(
+            !texts.iter().any(|(s, _)| s.contains(label)),
+            "not on primary"
+        );
+        view.active_tab_id = "researcher-1".into();
+        page_texts(&ctx, size, &chat, &mut view, vec![]);
+        let (_, texts) = page_texts(&ctx, size, &chat, &mut view, vec![]);
+        assert!(
+            texts.iter().any(|(s, _)| s.contains(label)),
+            "{:?}",
+            texts.iter().map(|(s, _)| s).collect::<Vec<_>>()
+        );
+    }
+
+    /// #982: `/help` wraps inside the column instead of running off the page.
+    #[test]
+    fn help_wraps_inside_the_page() {
+        for size in [Vec2::new(1152.0, 760.0), Vec2::new(686.0, 700.0)] {
+            let ctx = egui::Context::default();
+            let chat = ready_chat(false);
+            let mut view = ChatViewState {
+                notice: Some(chat_help_text()),
+                ..Default::default()
+            };
+            page_texts(&ctx, size, &chat, &mut view, vec![]);
+            let (_, texts) = page_texts(&ctx, size, &chat, &mut view, vec![]);
+            let help = texts
+                .iter()
+                .find(|(s, _)| s.contains("Ctrl+Enter"))
+                .map(|(_, r)| *r)
+                .expect("the help notice is painted");
+            assert!(
+                help.right() <= size.x + 0.5 && help.bottom() <= size.y + 0.5,
+                "{size:?}: {help:?}"
+            );
+        }
+    }
+
+    /// #982: the composer's hint says why it is off: offline, or a project still mounting.
+    #[test]
+    fn the_not_ready_hint_names_offline_and_mounting() {
+        let offline = ChatState {
+            reachable: false,
+            offline_error: Some("http://127.0.0.1:7410/api/chat: Connection Failed".into()),
+            ..ready_chat(false)
+        };
+        let painted = painted_text(&offline);
+        assert!(painted.contains("Host offline"), "{painted}");
+        assert!(!painted.contains("Start a chat session to message the agent"));
+
+        let mut mounting = ready_chat(false);
+        mounting.project.as_mut().unwrap().kind = "upload".into();
+        mounting.project.as_mut().unwrap().mount_status = "pending".into();
+        let painted = painted_text(&mounting);
+        assert!(painted.contains("Project mounting"), "{painted}");
+        assert!(!painted.contains("Start a chat session to message the agent"));
+    }
+
     fn painted_text(chat: &ChatState) -> String {
         let ctx = egui::Context::default();
         let t = Tokens::default();
@@ -1793,7 +2225,7 @@ mod tests {
             !painted.contains("Init Chat"),
             "a mounting project is never replaced by a sandbox"
         );
-        assert!(painted.contains("Start a chat session"));
+        assert!(painted.contains("Project mounting"), "{painted}");
     }
 
     fn ready_chat(busy: bool) -> ChatState {

@@ -812,6 +812,15 @@ pub fn show_full_change_set(feed: &mut ReviewFeedState, rev: Option<u32>) {
     feed.query_dirty = true;
 }
 
+/// Points the review pane at stored revision `rev` in the current scope (chat's `rev N`
+/// chips, #982).
+pub fn show_revision(feed: &mut ReviewFeedState, rev: u32) {
+    if feed.query.rev != Some(rev) {
+        feed.query.rev = Some(rev);
+        feed.query_dirty = true;
+    }
+}
+
 const NO_FINGERPRINT: &str =
     "Not approved: petard-control did not report the tree's fingerprint (update the stack)";
 

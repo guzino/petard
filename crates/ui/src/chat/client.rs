@@ -588,6 +588,9 @@ pub struct ChatState {
     pub rejected_attachments: Option<Vec<OutgoingAttachment>>,
     /// One-line outcome of a steer the composer should show (taken once).
     pub steer_notice: Option<String>,
+    /// The `ask_user` call whose answer did not reach the host; its card takes Submit
+    /// again (taken once, #982).
+    pub failed_answer: Option<String>,
     /// The host is summarizing the chat; sending waits for it.
     pub compacting: bool,
     /// Why the last summarize failed, as the host reports it.
@@ -1748,6 +1751,9 @@ pub fn answer_question(slot: Arc<Mutex<ChatState>>, call_id: String, answers: Va
                 Err(e) => Some(format!("Answer not sent: {e}")),
             };
             if let Ok(mut g) = slot.lock() {
+                if error.is_some() {
+                    g.failed_answer = Some(call_id);
+                }
                 g.action_error = error;
             }
             refresh_chat(&slot);

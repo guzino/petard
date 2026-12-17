@@ -3126,10 +3126,11 @@ impl PetardApp {
                     }
                 }
                 chat::ChatAction::InspectGate => inspect_pending_write(ws, &self.run_store),
-                chat::ChatAction::OpenDiff(_path) => {
-                    if self.review_view.dock.mode == ReviewMode::Collapsed {
-                        self.review_view.reopen_from_collapsed();
+                chat::ChatAction::OpenDiff { rev, path } => {
+                    if let (Some(rev), Ok(mut feed)) = (rev, self.review_feed.lock()) {
+                        review::feed::show_revision(&mut feed, rev);
                     }
+                    self.review_view.open_diff(rev, path);
                 }
                 chat::ChatAction::OpenConsole(op_id) => {
                     if let Some(id) = op_id {
@@ -3169,14 +3170,8 @@ impl PetardApp {
                     let cur = self.settings.get();
                     self.settings_modal.open_to(SettingsCategory::Run, &cur);
                 }
-                chat::ChatAction::RebuildAndLaunch => {
-                    activity::post(
-                        ctx,
-                        activity::Activity::new(
-                            activity::ActivityKind::Info,
-                            "Rebuild & Launch queued — run from agent or Console",
-                        ),
-                    );
+                chat::ChatAction::OpenTerminal => {
+                    self.review_view.dock.open_tab(dock::DockTab::Terminal);
                 }
                 chat::ChatAction::Toast(msg) => {
                     activity::post(
