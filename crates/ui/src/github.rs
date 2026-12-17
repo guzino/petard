@@ -307,9 +307,30 @@ pub fn parse_gh_repo_list_json(
     Ok(repos)
 }
 
+/// The `gh` program every GitHub CLI call runs. The e2e harness points it at a path that
+/// does not exist, so a scenario never runs the developer's real `gh` (#980).
+static GH_PROGRAM: std::sync::RwLock<Option<std::ffi::OsString>> = std::sync::RwLock::new(None);
+
+/// Overrides the `gh` program for this process; `None` restores `gh` on `PATH`.
+pub(crate) fn set_gh_program(program: Option<std::ffi::OsString>) {
+    if let Ok(mut g) = GH_PROGRAM.write() {
+        *g = program;
+    }
+}
+
+/// A `Command` for the `gh` CLI (or the override).
+pub(crate) fn gh_command() -> Command {
+    let program = GH_PROGRAM
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(|| "gh".into());
+    Command::new(program)
+}
+
 /// Checks local `gh` CLI authentication status on `github.com`.
 pub fn check_gh_auth_status() -> GhAuthStatus {
-    let mut cmd = Command::new("gh");
+    let mut cmd = gh_command();
     cmd.args(["auth", "status", "--hostname", "github.com"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -336,7 +357,7 @@ pub fn list_repos(
     current_login: Option<&str>,
 ) -> Result<Vec<GithubRepo>, String> {
     let args = build_gh_repo_list_args(limit, owner)?;
-    let mut cmd = Command::new("gh");
+    let mut cmd = gh_command();
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

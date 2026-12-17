@@ -26,6 +26,48 @@ pub fn parse_github_repo(source: &str) -> Option<(String, String)> {
     (segment_ok(&owner) && segment_ok(&repo)).then_some((owner, repo))
 }
 
+/// Whether `host` is GitHub in any spelling git would still reach it by: any case, a
+/// trailing dot, a default port (`:443`, `:80`, `:22`), a `www.` prefix, or a subdomain of
+/// `github.com`. The read-token rule keys on this, so no spelling slips a classic token
+/// past it (#1000 review).
+pub fn is_github_host(host: &str) -> bool {
+    let mut h = host.trim().to_ascii_lowercase();
+    if let Some(at) = h.rfind('@') {
+        h = h[at + 1..].to_string();
+    }
+    if h.starts_with('[') {
+        // An IPv6 literal is never a GitHub name.
+        return false;
+    }
+    if let Some((name, port)) = h.rsplit_once(':') {
+        if port.chars().all(|c| c.is_ascii_digit()) {
+            h = name.to_string();
+        }
+    }
+    let h = h.trim_end_matches('.');
+    h == "github.com" || h.ends_with(".github.com")
+}
+
+/// The host of a clone URL or remote: `scheme://[user@]host[:port]/...`, or the scp form
+/// `user@host:path`. `None` when there is none.
+pub fn url_host(url: &str) -> Option<String> {
+    let url = url.trim();
+    if let Some((_, rest)) = url.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        return (!host.is_empty()).then(|| host.to_string());
+    }
+    // scp-like `git@github.com:owner/repo`.
+    let (before, _) = url.split_once(':')?;
+    let host = before.rsplit_once('@').map_or(before, |(_, h)| h);
+    (!host.is_empty() && !host.contains('/')).then(|| host.to_string())
+}
+
+/// Whether a clone URL or remote points at GitHub, in any host spelling.
+pub fn is_github_url(url: &str) -> bool {
+    parse_github_repo(url).is_some() || url_host(url).is_some_and(|h| is_github_host(&h))
+}
+
 fn split_owner_repo(path: &str) -> Option<(String, String)> {
     let path = path.trim().trim_matches('/');
     let mut parts = path.split('/');
@@ -54,6 +96,35 @@ fn segment_ok(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_github_host_spelling_is_github() {
+        for host in [
+            "github.com",
+            "GitHub.com",
+            "GITHUB.COM",
+            "www.github.com",
+            "github.com:443",
+            "github.com.",
+            "github.com.:443",
+            "x-access-token:t@GitHub.com",
+            "gist.github.com",
+        ] {
+            assert!(super::is_github_host(host), "{host}");
+        }
+        for host in [
+            "gitlab.com",
+            "github.com.evil.example",
+            "notgithub.com",
+            "[::1]",
+            "",
+        ] {
+            assert!(!super::is_github_host(host), "{host}");
+        }
+        assert!(super::is_github_url("git@GitHub.com:o/r.git"));
+        assert!(super::is_github_url("HTTPS://www.GitHub.com./o/r"));
+        assert!(!super::is_github_url("https://gitlab.com/o/r"));
+    }
+
     use super::*;
 
     #[test]

@@ -85,16 +85,32 @@ fn split_url(raw: &str) -> Result<(&str, &str, &str), String> {
     Ok((userinfo, host, path))
 }
 
+/// Whether `host` is GitHub in any spelling git still reaches it by: any case, a trailing
+/// dot, a port, `www.` or another subdomain of `github.com`. Matches petard-host's rule, so
+/// the read-token check covers every spelling (#1000 review).
+pub fn is_github_host(host: &str) -> bool {
+    let mut h = host.trim().to_ascii_lowercase();
+    if h.starts_with('[') {
+        return false;
+    }
+    if let Some((name, port)) = h.rsplit_once(':') {
+        if port.chars().all(|c| c.is_ascii_digit()) {
+            h = name.to_string();
+        }
+    }
+    let h = h.trim_end_matches('.');
+    h == "github.com" || h.ends_with(".github.com")
+}
+
 /// Checks a clone URL the way the sandbox does, so most mistakes show before the request.
 pub fn parse_clone_url(raw: &str) -> Result<CloneUrl, String> {
     let (userinfo, host, path) = split_url(raw)?;
-    let host_name = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
     let last = path.rsplit('/').next().unwrap_or(path);
     let derived: String = last.trim_end_matches(".git").chars().take(64).collect();
     Ok(CloneUrl {
         clean: format!("https://{host}/{path}"),
         has_credentials: !userinfo.is_empty(),
-        github: host_name == "github.com" || host_name == "www.github.com",
+        github: is_github_host(host),
         derived_name: if derived.is_empty() {
             "repo".into()
         } else {
@@ -618,6 +634,32 @@ mod tests {
 
     /// #979: a github.com URL carries only a fine-grained read token; any other token in
     /// it is dropped and the clone refused, so it never reaches petard-host.
+    /// #1000 review: every spelling of github.com is a GitHub clone here too.
+    #[test]
+    fn every_github_host_spelling_takes_the_read_token_rule() {
+        for raw in [
+            "https://github.com/o/r",
+            "https://GitHub.com/o/r",
+            "https://GITHUB.COM/o/r",
+            "https://www.github.com/o/r",
+            "https://github.com:443/o/r",
+            "https://github.com./o/r",
+            "https://www.GitHub.com.:443/o/r",
+        ] {
+            assert!(parse_clone_url(raw).unwrap().github, "{raw}");
+            let token = format!("ghp_{}", "x".repeat(20));
+            let mut f = CloneFlow::new();
+            f.set_url(&raw.replacen("://", &format!("://{token}@"), 1));
+            assert!(f.submit().is_none(), "{raw}: a classic token was taken");
+        }
+        for raw in [
+            "https://gitlab.com/o/r",
+            "https://github.com.evil.example/o/r",
+        ] {
+            assert!(!parse_clone_url(raw).unwrap().github, "{raw}");
+        }
+    }
+
     #[test]
     fn github_urls_take_only_a_fine_grained_token() {
         for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "plain"] {

@@ -23,6 +23,13 @@ const DEFAULT_BARRIER_MS: u64 = 30_000;
 const MAX_BARRIER_MS: u64 = 600_000;
 /// Recorded rounds kept for `GET /test/script/inputs`; the oldest go first.
 const MAX_ROUNDS_KEPT: usize = 500;
+/// Bytes of recorded input kept (JSON size of the messages and tool names); the oldest
+/// rounds go first, so `/inputs` never answers more than this.
+const MAX_INPUT_BYTES: usize = 8 << 20;
+/// One round's messages above this are not kept, only their size.
+const MAX_ROUND_BYTES: usize = 2 << 20;
+/// Worker roles a strict script may address (`<role>-<n>`, as `next_worker_id` names them).
+const WORKER_ROLES: [&str; 4] = ["debugger", "researcher", "editor", "verifier"];
 
 /// What a barrier step waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -89,8 +96,14 @@ fn default_status() -> u16 {
 pub struct ScriptRound {
     pub index: usize,
     pub agent: String,
+    /// Empty when the round's messages were larger than the per-round cap.
     pub messages: Vec<ChatMsg>,
     pub tools: Vec<String>,
+    /// The JSON size of messages that were too large to keep.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub messages_omitted_bytes: Option<usize>,
+    #[serde(skip)]
+    bytes: usize,
 }
 
 #[derive(Default)]
@@ -103,7 +116,46 @@ struct Inner {
     signalled: BTreeMap<ScriptEvent, u64>,
     consumed: BTreeMap<ScriptEvent, u64>,
     rounds: VecDeque<ScriptRound>,
+    rounds_bytes: usize,
+    /// Rounds recorded but no longer kept (the round or byte cap), since the last
+    /// `clear_inputs`.
+    dropped_rounds: usize,
     next_round: usize,
+}
+
+impl Inner {
+    fn front_barrier(
+        &self,
+        agent: &str,
+        shared: &Mutex<VecDeque<ScriptStep>>,
+    ) -> Option<Option<ScriptBarrier>> {
+        match self.agents.get(agent) {
+            Some(queue) => queue.front().map(|s| s.wait_for),
+            None => shared
+                .lock()
+                .ok()
+                .and_then(|q| q.front().map(|s| s.wait_for)),
+        }
+    }
+
+    fn pop(&mut self, agent: &str, shared: &Mutex<VecDeque<ScriptStep>>) -> Option<ScriptStep> {
+        match self.agents.get_mut(agent) {
+            Some(queue) => queue.pop_front(),
+            None => shared.lock().ok().and_then(|mut q| q.pop_front()),
+        }
+    }
+
+    /// Uses one occurrence of `event` not yet used by another barrier.
+    fn take_event(&mut self, event: ScriptEvent) -> bool {
+        let seen = self.signalled.get(&event).copied().unwrap_or(0);
+        let used = self.consumed.entry(event).or_default();
+        if seen > *used {
+            *used += 1;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Shared by every clone of a [`ModelConfig`], so the coordinator, its workers and the
@@ -133,66 +185,89 @@ impl ScriptControl {
 
     /// Records one model round's input.
     pub fn record(&self, agent: &str, messages: &[ChatMsg], tools: Vec<String>) {
+        let size = serde_json::to_vec(messages).map(|v| v.len()).unwrap_or(0);
+        let (messages, omitted) = if size > MAX_ROUND_BYTES {
+            (Vec::new(), Some(size))
+        } else {
+            (messages.to_vec(), None)
+        };
+        let bytes = if omitted.is_some() { 0 } else { size }
+            + tools.iter().map(|t| t.len() + 3).sum::<usize>()
+            + agent.len()
+            + 64;
         let mut g = self.lock();
         let index = g.next_round;
         g.next_round += 1;
+        g.rounds_bytes += bytes;
         g.rounds.push_back(ScriptRound {
             index,
             agent: agent.to_string(),
-            messages: messages.to_vec(),
+            messages,
             tools,
+            messages_omitted_bytes: omitted,
+            bytes,
         });
-        while g.rounds.len() > MAX_ROUNDS_KEPT {
-            g.rounds.pop_front();
+        while g.rounds.len() > MAX_ROUNDS_KEPT || g.rounds_bytes > MAX_INPUT_BYTES {
+            let Some(old) = g.rounds.pop_front() else {
+                break;
+            };
+            g.rounds_bytes -= old.bytes;
+            g.dropped_rounds += 1;
         }
     }
 
     /// The next step for `agent`: its own queue when one was loaded for it, else `shared`.
-    /// `Err` when the script ran out in strict mode.
-    pub fn next_step(
+    /// A step with a barrier stays queued until one occurrence of its event is there, then
+    /// is taken with it in one step, so a turn stopped or timed out while it waits uses up
+    /// nothing. `Err` when the script ran out in strict mode, or the barrier timed out.
+    pub async fn take_step(
         &self,
         agent: &str,
         shared: &Mutex<VecDeque<ScriptStep>>,
     ) -> Result<Option<ScriptStep>> {
-        let mut g = self.lock();
-        let step = match g.agents.get_mut(agent) {
-            Some(queue) => queue.pop_front(),
-            None => shared.lock().ok().and_then(|mut q| q.pop_front()),
-        };
-        if step.is_none() && g.strict {
-            if !g.exhausted.iter().any(|a| a == agent) {
-                g.exhausted.push(agent.to_string());
-            }
-            return Err(anyhow!(
-                "scripted provider: the script for {agent} ran out (strict mode)"
-            ));
-        }
-        Ok(step)
-    }
-
-    /// Waits for one occurrence of `barrier.event` not yet used by another barrier.
-    pub async fn wait(&self, barrier: ScriptBarrier) -> Result<()> {
-        let ms = barrier
-            .timeout_ms
-            .unwrap_or(DEFAULT_BARRIER_MS)
-            .min(MAX_BARRIER_MS);
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+        let mut waiting: Option<(ScriptBarrier, tokio::time::Instant)> = None;
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
                 let mut g = self.lock();
-                let seen = g.signalled.get(&barrier.event).copied().unwrap_or(0);
-                let used = g.consumed.entry(barrier.event).or_default();
-                if seen > *used {
-                    *used += 1;
-                    return Ok(());
+                match g.front_barrier(agent, shared) {
+                    None => {
+                        if g.strict {
+                            if !g.exhausted.iter().any(|a| a == agent) {
+                                g.exhausted.push(agent.to_string());
+                            }
+                            return Err(anyhow!(
+                                "scripted provider: the script for {agent} ran out (strict mode)"
+                            ));
+                        }
+                        return Ok(None);
+                    }
+                    Some(None) => return Ok(g.pop(agent, shared)),
+                    Some(Some(barrier)) => {
+                        if g.take_event(barrier.event) {
+                            return Ok(g.pop(agent, shared));
+                        }
+                        if waiting.is_none_or(|(b, _)| b != barrier) {
+                            let ms = barrier
+                                .timeout_ms
+                                .unwrap_or(DEFAULT_BARRIER_MS)
+                                .min(MAX_BARRIER_MS);
+                            let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+                            waiting = Some((barrier, deadline));
+                        }
+                    }
                 }
             }
+            let (barrier, deadline) = waiting.expect("set above");
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                let ms = barrier
+                    .timeout_ms
+                    .unwrap_or(DEFAULT_BARRIER_MS)
+                    .min(MAX_BARRIER_MS);
                 return Err(anyhow!(
-                    "scripted provider: no {} within {ms} ms (barrier step)",
+                    "scripted provider: no {} within {ms} ms (barrier step; the step stays queued)",
                     barrier.event.as_str()
                 ));
             }
@@ -200,7 +275,9 @@ impl ScriptControl {
     }
 
     /// Loads `steps` for `agent` (`None`: the shared queue). `reset` clears that queue; with
-    /// no agent it clears every queue, the events and the exhausted list too.
+    /// no agent it clears every queue, the event counts and the exhausted list too. Every
+    /// load drops events not yet used by a barrier, so nothing from an earlier scenario
+    /// releases a barrier of this one.
     fn load(
         &self,
         shared: &Mutex<VecDeque<ScriptStep>>,
@@ -209,6 +286,7 @@ impl ScriptControl {
         reset: bool,
     ) {
         let mut g = self.lock();
+        g.consumed = g.signalled.clone();
         match agent {
             Some(agent) => {
                 let queue = g.agents.entry(agent.to_string()).or_default();
@@ -232,6 +310,10 @@ impl ScriptControl {
                 }
             }
         }
+        drop(g);
+        // A round waiting at a barrier looks at the queue again: the step it waited on
+        // may be gone or another.
+        self.notify.notify_waiters();
     }
 
     fn status(&self, shared: &Mutex<VecDeque<ScriptStep>>) -> Value {
@@ -266,6 +348,7 @@ impl ScriptControl {
             "exhausted": g.exhausted,
             "events": events,
             "recorded_rounds": g.next_round,
+            "dropped_rounds": g.dropped_rounds,
         })
     }
 
@@ -278,16 +361,44 @@ impl ScriptControl {
             .collect()
     }
 
+    /// Starts a fresh record: the rounds, their byte count and the dropped count. Round
+    /// indexes keep counting, so a round is never confused with one from before the clear.
     fn clear_inputs(&self) {
-        self.lock().rounds.clear();
+        let mut g = self.lock();
+        g.rounds.clear();
+        g.rounds_bytes = 0;
+        g.dropped_rounds = 0;
     }
 
     fn set_strict(&self, strict: bool) {
         self.lock().strict = strict;
     }
+
+    fn is_strict(&self) -> bool {
+        self.lock().strict
+    }
+
+    fn agent_queues(&self) -> Vec<String> {
+        self.lock().agents.keys().cloned().collect()
+    }
 }
 
-/// An agent name a script may address: the primary, or a worker id like `explorer-1`.
+/// An agent a strict script may address: `primary`, or `<role>-<n>` for a worker role
+/// (`researcher-1`, `editor-2`, …), the ids petard-host gives workers.
+fn known_agent(agent: &str) -> bool {
+    if agent == PRIMARY {
+        return true;
+    }
+    agent.rsplit_once('-').is_some_and(|(role, n)| {
+        WORKER_ROLES.contains(&role)
+            && !n.is_empty()
+            && !n.starts_with('0')
+            && n.len() <= 9
+            && n.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// An agent name a script may address: the primary, or a worker id like `researcher-1`.
 fn agent_name(raw: &str) -> Option<&str> {
     let raw = raw.trim();
     (!raw.is_empty()
@@ -328,6 +439,37 @@ pub fn post_script(model: &mut ModelConfig, body: &Value) -> (u16, Value) {
     };
     let flag = |key: &str| body.get(key).and_then(Value::as_bool);
     let reset = flag("reset").unwrap_or(true);
+    // Strict mode refuses a queue no agent would ever take (#983): checked before anything
+    // changes, for this load and for the queues left loaded after it, when strict is or
+    // turns on. A reset without `agent` clears every agent queue; one with `agent` only
+    // that agent's, which this load fills again.
+    if flag("strict").unwrap_or_else(|| model.script_ctl.is_strict()) {
+        let kept = if reset && agent.is_none() {
+            Vec::new()
+        } else {
+            model.script_ctl.agent_queues()
+        };
+        let mut unknown: Vec<String> = kept
+            .into_iter()
+            .chain(agent.clone())
+            .filter(|a| !known_agent(a))
+            .collect();
+        unknown.sort();
+        unknown.dedup();
+        if !unknown.is_empty() {
+            return (
+                400,
+                json!({
+                    "ok": false,
+                    "error": format!(
+                        "unknown agent {}: strict mode takes `primary` or a worker id such as `researcher-1` (roles: {})",
+                        unknown.join(", "),
+                        WORKER_ROLES.join(", ")
+                    ),
+                }),
+            );
+        }
+    }
     if flag("activate").unwrap_or(true) {
         model.kind = crate::provider::ProviderKind::Scripted;
         model.label = "scripted".to_string();
@@ -358,7 +500,11 @@ pub fn get_inputs(model: &ModelConfig, query: &str) -> (u16, Value) {
         }
     }
     let rounds = model.script_ctl.inputs(agent.as_deref());
-    (200, json!({ "ok": true, "rounds": rounds }))
+    let dropped = model.script_ctl.lock().dropped_rounds;
+    (
+        200,
+        json!({ "ok": true, "rounds": rounds, "dropped_rounds": dropped }),
+    )
 }
 
 /// The OpenAI-style reply a live provider would send for `step` (`finish_reason`
@@ -401,57 +547,81 @@ mod tests {
         }
     }
 
-    #[test]
-    fn each_agent_takes_its_own_queue_and_others_share_one() {
+    fn barrier(event: ScriptEvent, ms: u64, text: &str) -> ScriptStep {
+        ScriptStep {
+            text: Some(text.into()),
+            wait_for: Some(ScriptBarrier {
+                event,
+                timeout_ms: Some(ms),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn each_agent_takes_its_own_queue_and_others_share_one() {
         let ctl = ScriptControl::default();
         let shared = Mutex::new(VecDeque::new());
         ctl.load(&shared, None, vec![step("s1"), step("s2")], true);
-        ctl.load(&shared, Some("explorer-1"), vec![step("e1")], true);
-        let text = |a: &str| ctl.next_step(a, &shared).unwrap().and_then(|s| s.text);
-        assert_eq!(text("explorer-1").as_deref(), Some("e1"));
+        ctl.load(&shared, Some("researcher-1"), vec![step("e1")], true);
+        let text = |a: &'static str| {
+            let ctl = &ctl;
+            let shared = &shared;
+            async move { ctl.take_step(a, shared).await.unwrap().and_then(|s| s.text) }
+        };
+        assert_eq!(text("researcher-1").await.as_deref(), Some("e1"));
         assert_eq!(
-            text("explorer-1"),
+            text("researcher-1").await,
             None,
             "its own queue, never the shared one"
         );
-        assert_eq!(text(PRIMARY).as_deref(), Some("s1"));
-        assert_eq!(text("builder-1").as_deref(), Some("s2"));
-        assert_eq!(text(PRIMARY), None);
+        assert_eq!(text(PRIMARY).await.as_deref(), Some("s1"));
+        assert_eq!(text("editor-1").await.as_deref(), Some("s2"));
+        assert_eq!(text(PRIMARY).await, None);
         // Strict: running out fails, and says which agent.
         ctl.set_strict(true);
         let err = ctl
-            .next_step("explorer-1", &shared)
+            .take_step("researcher-1", &shared)
+            .await
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("explorer-1") && err.contains("strict"),
+            err.contains("researcher-1") && err.contains("strict"),
             "{err}"
         );
-        assert!(ctl.next_step(PRIMARY, &shared).is_err());
+        assert!(ctl.take_step(PRIMARY, &shared).await.is_err());
         assert_eq!(
             ctl.status(&shared)["exhausted"],
-            json!(["explorer-1", PRIMARY])
+            json!(["researcher-1", PRIMARY])
         );
         // A reset of everything clears agent queues and the exhausted list, not strict.
         ctl.load(&shared, None, vec![step("again")], true);
         assert_eq!(ctl.status(&shared)["exhausted"], json!([]));
-        assert_eq!(text("explorer-1").as_deref(), Some("again"));
-        assert!(ctl.next_step(PRIMARY, &shared).is_err());
+        assert_eq!(text("researcher-1").await.as_deref(), Some("again"));
+        assert!(ctl.take_step(PRIMARY, &shared).await.is_err());
     }
 
     #[tokio::test]
     async fn a_barrier_waits_for_its_event_and_times_out_without_it() {
         let ctl = Arc::new(ScriptControl::default());
-        let barrier = |event| ScriptBarrier {
-            event,
-            timeout_ms: Some(2_000),
-        };
-        // An event that came first is used by the next barrier, once.
+        let shared = Arc::new(Mutex::new(VecDeque::new()));
+        ctl.load(
+            &shared,
+            None,
+            vec![
+                barrier(ScriptEvent::Steer, 2_000, "after steer"),
+                barrier(ScriptEvent::ReviewDecision, 2_000, "after review"),
+                barrier(ScriptEvent::Steer, 30, "never"),
+            ],
+            true,
+        );
+        // An event that came after the load and before the round is used by it, once.
         ctl.signal(ScriptEvent::Steer);
-        ctl.wait(barrier(ScriptEvent::Steer)).await.unwrap();
+        let s = ctl.take_step(PRIMARY, &shared).await.unwrap().unwrap();
+        assert_eq!(s.text.as_deref(), Some("after steer"));
         let waiter = {
-            let ctl = Arc::clone(&ctl);
-            tokio::spawn(async move { ctl.wait(barrier(ScriptEvent::ReviewDecision)).await })
+            let (ctl, shared) = (Arc::clone(&ctl), Arc::clone(&shared));
+            tokio::spawn(async move { ctl.take_step(PRIMARY, &shared).await })
         };
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!waiter.is_finished());
@@ -460,19 +630,102 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!waiter.is_finished());
         ctl.signal(ScriptEvent::ReviewDecision);
-        waiter.await.unwrap().unwrap();
-        // Used up: the next one times out, naming the event.
+        let s = waiter.await.unwrap().unwrap().unwrap();
+        assert_eq!(s.text.as_deref(), Some("after review"));
+        // Used up: the next one times out, naming the event, and keeps its step.
         let err = ctl
-            .wait(ScriptBarrier {
-                event: ScriptEvent::Steer,
-                timeout_ms: Some(30),
-            })
+            .take_step(PRIMARY, &shared)
             .await
             .unwrap_err()
             .to_string();
         assert!(err.contains("steer") && err.contains("30 ms"), "{err}");
-        // The answer signalled above is still there for an answer barrier.
-        ctl.wait(barrier(ScriptEvent::Answer)).await.unwrap();
+        assert_eq!(ctl.status(&shared)["pending_steps"], 1);
+        ctl.signal(ScriptEvent::Steer);
+        let s = ctl.take_step(PRIMARY, &shared).await.unwrap().unwrap();
+        assert_eq!(s.text.as_deref(), Some("never"));
+    }
+
+    /// #983 follow-up: a turn stopped while its round waits at a barrier uses up nothing:
+    /// the step is still first, and the event it waits for is still unused.
+    #[tokio::test]
+    async fn a_cancelled_barrier_wait_keeps_its_step() {
+        let ctl = Arc::new(ScriptControl::default());
+        let shared = Arc::new(Mutex::new(VecDeque::new()));
+        ctl.load(
+            &shared,
+            None,
+            vec![
+                barrier(ScriptEvent::ReviewDecision, 5_000, "decided"),
+                step("next"),
+            ],
+            true,
+        );
+        let waiter = {
+            let (ctl, shared) = (Arc::clone(&ctl), Arc::clone(&shared));
+            tokio::spawn(async move { ctl.take_step(PRIMARY, &shared).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        waiter.abort();
+        let _ = waiter.await;
+        assert_eq!(ctl.status(&shared)["pending_steps"], 2);
+        ctl.signal(ScriptEvent::ReviewDecision);
+        let s = ctl.take_step(PRIMARY, &shared).await.unwrap().unwrap();
+        assert_eq!(s.text.as_deref(), Some("decided"));
+        assert_eq!(
+            ctl.status(&shared)["events"]["review_decision"]["consumed"],
+            1
+        );
+    }
+
+    /// #983 follow-up: events left over from an earlier scenario never release a barrier
+    /// of the next one: every load drops events no barrier has used.
+    #[tokio::test]
+    async fn a_load_drops_unused_events() {
+        let ctl = ScriptControl::default();
+        let shared = Mutex::new(VecDeque::new());
+        ctl.signal(ScriptEvent::ReviewDecision);
+        ctl.signal(ScriptEvent::Steer);
+        ctl.load(
+            &shared,
+            None,
+            vec![barrier(ScriptEvent::ReviewDecision, 30, "x")],
+            false,
+        );
+        assert!(ctl.take_step(PRIMARY, &shared).await.is_err());
+        ctl.load(
+            &shared,
+            Some("editor-1"),
+            vec![barrier(ScriptEvent::Steer, 30, "y")],
+            true,
+        );
+        assert!(ctl.take_step("editor-1", &shared).await.is_err());
+        let status = ctl.status(&shared);
+        assert_eq!(status["events"]["steer"]["signalled"], 1);
+        assert_eq!(status["pending_steps"], 2);
+    }
+
+    /// A round waiting at a barrier sees a new load at once: a reset that replaces the
+    /// barrier step with a plain one answers it without waiting out the timeout.
+    #[tokio::test]
+    async fn a_waiting_round_sees_a_new_load() {
+        let ctl = Arc::new(ScriptControl::default());
+        let shared = Arc::new(Mutex::new(VecDeque::new()));
+        ctl.load(
+            &shared,
+            None,
+            vec![barrier(ScriptEvent::Steer, 10_000, "held")],
+            true,
+        );
+        let waiter = {
+            let (ctl, shared) = (Arc::clone(&ctl), Arc::clone(&shared));
+            tokio::spawn(async move { ctl.take_step(PRIMARY, &shared).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let t0 = std::time::Instant::now();
+        ctl.load(&shared, None, vec![step("plain")], true);
+        let s = waiter.await.unwrap().unwrap().unwrap();
+        assert_eq!(s.text.as_deref(), Some("plain"));
+        assert!(t0.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
@@ -528,19 +781,87 @@ mod tests {
     fn inputs_are_kept_per_agent_and_bounded() {
         let ctl = ScriptControl::default();
         for i in 0..(MAX_ROUNDS_KEPT + 3) {
-            let agent = if i % 2 == 0 { PRIMARY } else { "explorer-1" };
+            let agent = if i % 2 == 0 { PRIMARY } else { "researcher-1" };
             ctl.record(agent, &[ChatMsg::assistant_text("x")], vec!["t".into()]);
         }
         let all = ctl.inputs(None);
         assert_eq!(all.len(), MAX_ROUNDS_KEPT);
         assert_eq!(all[0].index, 3);
+        assert_eq!(ctl.lock().dropped_rounds, 3);
         assert!(ctl
-            .inputs(Some("explorer-1"))
+            .inputs(Some("researcher-1"))
             .iter()
-            .all(|r| r.agent == "explorer-1"));
-        assert_eq!(agent_name("explorer-1"), Some("explorer-1"));
+            .all(|r| r.agent == "researcher-1"));
+        assert_eq!(agent_name("researcher-1"), Some("researcher-1"));
         assert_eq!(agent_name("a b"), None);
         assert_eq!(agent_name("../x"), None);
+    }
+
+    /// #983 follow-up: the recorded inputs are capped in bytes, not only in rounds: a round
+    /// above the per-round cap keeps only its size, and the oldest rounds go first so the
+    /// whole record (and so `/inputs`) stays under the total cap.
+    #[test]
+    fn inputs_are_capped_in_bytes() {
+        let ctl = ScriptControl::default();
+        let huge = "x".repeat(MAX_ROUND_BYTES + 1);
+        ctl.record(PRIMARY, &[ChatMsg::assistant_text(&huge)], vec![]);
+        let r = &ctl.inputs(None)[0];
+        assert!(r.messages.is_empty());
+        assert!(r.messages_omitted_bytes.unwrap() > MAX_ROUND_BYTES);
+        let big = "y".repeat(MAX_ROUND_BYTES / 2);
+        for _ in 0..40 {
+            ctl.record(PRIMARY, &[ChatMsg::assistant_text(&big)], vec![]);
+        }
+        let kept = ctl.inputs(None);
+        let size = serde_json::to_vec(&kept).unwrap().len();
+        assert!(size <= MAX_INPUT_BYTES, "{size}");
+        assert!(kept.len() < 41 && ctl.lock().dropped_rounds == 41 - kept.len());
+        assert_eq!(kept.last().unwrap().index, 40);
+    }
+
+    /// #999 review: `clear_inputs` reset the rounds but not their byte count, so phantom
+    /// bytes piled up across clears until every new round was evicted on arrival.
+    #[test]
+    fn clearing_inputs_starts_a_fresh_byte_count() {
+        let ctl = ScriptControl::default();
+        let mib = "z".repeat(1 << 20);
+        for _ in 0..7 {
+            ctl.record(PRIMARY, &[ChatMsg::assistant_text(&mib)], vec![]);
+        }
+        ctl.clear_inputs();
+        assert_eq!(ctl.lock().rounds_bytes, 0);
+        for _ in 0..3 {
+            ctl.record(PRIMARY, &[ChatMsg::assistant_text(&mib)], vec![]);
+        }
+        let kept = ctl.inputs(None);
+        assert_eq!(kept.len(), 3);
+        assert_eq!(kept[0].index, 7, "indexes keep counting across a clear");
+        assert_eq!(ctl.lock().dropped_rounds, 0);
+    }
+
+    #[test]
+    fn strict_mode_knows_primary_and_worker_ids_only() {
+        for ok in [
+            "primary",
+            "researcher-1",
+            "editor-12",
+            "debugger-3",
+            "verifier-9",
+        ] {
+            assert!(known_agent(ok), "{ok}");
+        }
+        for bad in [
+            "explorer-1",
+            "researcher",
+            "researcher-0",
+            "researcher-01",
+            "editor-x",
+            "coordinator-1",
+            "Primary",
+            "researcher-1-2",
+        ] {
+            assert!(!known_agent(bad), "{bad}");
+        }
     }
 }
 
@@ -663,16 +984,62 @@ mod http_tests {
             200
         );
         let (code, out) = post(json!({
-            "agent": "explorer-1", "reset": false, "steps": [{ "text": "e1" }]
+            "agent": "researcher-1", "reset": false, "steps": [{ "text": "e1" }]
         }))
         .await;
         assert_eq!(code, 200, "{out}");
-        assert_eq!(out["agent_steps"]["explorer-1"], 1);
+        assert_eq!(out["agent_steps"]["researcher-1"], 1);
         assert_eq!(out["pending_steps"], 2);
         assert_eq!(post(json!({ "agent": "../x", "steps": [] })).await.0, 400);
+        // Strict mode refuses an agent id no worker ever has; nothing is loaded.
+        let (code, out) =
+            post(json!({ "agent": "explorer-1", "reset": false, "steps": [{ "text": "x" }] }))
+                .await;
+        assert_eq!(code, 400, "{out}");
+        assert!(
+            out["error"].as_str().unwrap().contains("explorer-1"),
+            "{out}"
+        );
+        assert!(get_status(&st.lock().await.model)["agent_steps"]
+            .get("explorer-1")
+            .is_none());
+        // Strict checks the queues left after this load's reset (#999 review): an unknown
+        // queue a full reset clears does not refuse the load.
+        {
+            let g = st.lock().await;
+            g.model
+                .script_ctl
+                .load(&g.model.script_queue, Some("explorer-1"), vec![], false);
+            g.model
+                .script_ctl
+                .load(&g.model.script_queue, Some("bad-agent"), vec![], false);
+        }
+        let (code, out) = post(json!({
+            "agent": "researcher-1", "reset": true, "strict": true, "steps": [{ "text": "e1" }]
+        }))
+        .await;
+        assert_eq!(code, 400, "a reset of one agent keeps the others: {out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("unknown agent bad-agent, explorer-1:"),
+            "sorted, once each: {out}"
+        );
+        let (code, out) =
+            post(json!({ "reset": true, "strict": true, "steps": [{ "text": "p1" }] })).await;
+        assert_eq!(code, 200, "{out}");
+        assert!(get_status(&st.lock().await.model)["agent_steps"]
+            .get("explorer-1")
+            .is_none());
+        let (code, out) = post(json!({
+            "agent": "researcher-1", "reset": false, "steps": [{ "text": "e1" }]
+        }))
+        .await;
+        assert_eq!(code, 200, "{out}");
         let cfg = st.lock().await.model.clone();
         let msg = |t: &str| vec![provider::ChatMsg::assistant_text(t)];
-        let worker = cfg.for_script_agent("explorer-1");
+        let worker = cfg.for_script_agent("researcher-1");
         let out = provider::chat_completions(&worker, &msg("w"), &[])
             .await
             .unwrap();
@@ -685,17 +1052,17 @@ mod http_tests {
         let err = provider::chat_completions(&worker, &msg("w2"), &[])
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("explorer-1"), "{err}");
+        assert!(err.to_string().contains("researcher-1"), "{err}");
         assert!(provider::chat_completions(&cfg, &msg("p2"), &[])
             .await
             .is_err());
         let (_, status) = call(&st, "GET", "/test/script", Some("tok-983"), "").await;
-        assert_eq!(status["exhausted"], json!(["explorer-1", "primary"]));
+        assert_eq!(status["exhausted"], json!(["researcher-1", "primary"]));
         assert_eq!(status["strict"], true);
         let (_, inputs) = call(
             &st,
             "GET",
-            "/test/script/inputs?agent=explorer-1",
+            "/test/script/inputs?agent=researcher-1",
             Some("tok-983"),
             "",
         )
@@ -760,7 +1127,8 @@ mod http_tests {
             .await
             .unwrap_err());
         assert!(
-            e.contains("timed out") && t0.elapsed() >= Duration::from_millis(20),
+            e.contains("timed out after 3 attempts")
+                && t0.elapsed() >= Duration::from_millis(3 * 20 + 2 * 250),
             "{e}"
         );
         let e = err(provider::chat_completions(&cfg, &msg, &[])
@@ -777,5 +1145,27 @@ mod http_tests {
             .to_string();
         assert!(serde_json::from_str::<Value>(&args).is_err(), "{args}");
         assert!(args.starts_with("{\"path"), "{args}");
+    }
+
+    /// #983 follow-up: the opt-in comes from the environment only. A signed `POST /model`
+    /// cannot switch the scripted provider on, and switching away does not switch it off.
+    #[test]
+    fn the_opt_in_is_env_only() {
+        let mut off = disabled();
+        let err = off
+            .apply_public(&json!({ "provider": "scripted" }))
+            .unwrap_err();
+        assert!(err.contains("PETARD_SCRIPTED_PROVIDER"), "{err}");
+        assert!(!off.scripted_enabled());
+        assert_eq!(off.kind, provider::ProviderKind::Stub);
+        let mut on = ModelConfig::scripted(vec![]);
+        on.apply_public(&json!({ "provider": "stub" })).unwrap();
+        assert!(on.scripted_enabled(), "switching away keeps the env opt-in");
+        on.apply_public(&json!({ "provider": "scripted" })).unwrap();
+        assert_eq!(on.kind, provider::ProviderKind::Scripted);
+        // Only the opt-in enables the routes, never the provider kind.
+        let mut kind_only = disabled();
+        kind_only.kind = provider::ProviderKind::Scripted;
+        assert!(!kind_only.scripted_enabled());
     }
 }

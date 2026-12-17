@@ -313,6 +313,8 @@ struct Boot {
     recents_path: Option<PathBuf>,
     /// Where saved model API keys live; `None` keeps typed keys for this window only.
     key_store: Option<Arc<dyn key_store::KeyStore>>,
+    /// The desktop `./workspace` folder Open Project maps into; `None` imports as a copy.
+    workspace_root: Option<PathBuf>,
 }
 
 struct PetardApp {
@@ -465,6 +467,7 @@ impl PetardApp {
         let boot = Boot {
             recents_path: settings_path().map(|p| p.with_file_name(entry::recents::FILE_NAME)),
             key_store: key_store::os_store(),
+            workspace_root: entry::flows::local::workspace_root_from_env(),
         };
         Self::with_boot(cc, settings, settings_notice, intent, boot)
     }
@@ -606,7 +609,7 @@ impl PetardApp {
             reopen_toast: None,
             flow: None,
             flow_entered: false,
-            workspace_root: entry::flows::local::workspace_root_from_env(),
+            workspace_root: boot.workspace_root,
             create_result: Arc::new(Mutex::new(None)),
             create_inflight: Arc::new(AtomicBool::new(false)),
             create_cancel: Arc::new(AtomicBool::new(false)),

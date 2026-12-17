@@ -1689,7 +1689,9 @@ fn clone_credential(
     given: Option<mount::CloneAuth>,
     read_token: &github_auth::ReadTokenStore,
 ) -> std::result::Result<Option<mount::CloneAuth>, String> {
-    if github_repo::parse_github_repo(clean_url).is_none() {
+    // Any spelling git still reaches GitHub by (case, trailing dot, port, `www.`) takes
+    // the read-token rule (#1000 review).
+    if !github_repo::is_github_url(clean_url) {
         return Ok(given);
     }
     if let Some(given) = given {
@@ -5289,6 +5291,64 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod clone_credential_tests {
     use super::*;
+
+    /// #1000 review (tester's p1000 probe): every spelling of github.com git still reaches
+    /// takes the read-token rule: a classic token is refused and the stored read token is
+    /// used, never a GitHub token sent past the check.
+    #[test]
+    fn p1000_clone_credential_host_spellings() {
+        let classic = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+        let spellings = [
+            "https://github.com/octo/r.git",
+            "https://GitHub.com/octo/r.git",
+            "https://GITHUB.COM/octo/r.git",
+            "https://www.github.com/octo/r.git",
+            "https://github.com:443/octo/r.git",
+            "https://github.com./octo/r.git",
+            "HTTPS://github.com/octo/r.git",
+            "https://github.com/octo/r.git/",
+            "https://github.com//octo/r.git",
+            "https://github.com/octo/r.git?x=1",
+        ];
+        let store = github_auth::ReadTokenStore::new();
+        for kind in ["github", "clone"] {
+            for raw in spellings {
+                let with_tok = raw.replacen("://", &format!("://x-access-token:{classic}@"), 1);
+                let parsed = if kind == "github" {
+                    mount::validate_github_url(&with_tok)
+                } else {
+                    mount::validate_clone_url(&with_tok)
+                };
+                let Ok(parsed) = parsed else {
+                    continue; // refused outright: no clone, no token
+                };
+                let r = clone_credential(&parsed.clean_url, parsed.inline_auth, &store);
+                assert!(
+                    r.is_err(),
+                    "kind={kind} {raw} (clean {}): a classic token was taken",
+                    parsed.clean_url
+                );
+            }
+        }
+        let fine = format!("github_pat_11AAAAAAA0{}", "b".repeat(60));
+        store.set(&fine, "octo");
+        for kind in ["github", "clone"] {
+            for raw in spellings {
+                let parsed = if kind == "github" {
+                    mount::validate_github_url(raw)
+                } else {
+                    mount::validate_clone_url(raw)
+                };
+                let Ok(parsed) = parsed else { continue };
+                let r = clone_credential(&parsed.clean_url, None, &store).unwrap();
+                assert_eq!(
+                    r.map(|a| a.token.clone()),
+                    Some(fine.clone()),
+                    "kind={kind} {raw}: the read token is not used"
+                );
+            }
+        }
+    }
 
     fn given(token: &str) -> Option<mount::CloneAuth> {
         Some(mount::CloneAuth {

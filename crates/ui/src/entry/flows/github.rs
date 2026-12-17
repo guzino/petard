@@ -583,6 +583,72 @@ mod tests {
     }
 
     #[test]
+    fn the_github_sheet_grows_past_its_spinner_and_keeps_the_search_field_inside() {
+        // #993 M4: at 1024 the sheet kept the height of its first (spinner) pass, about
+        // 90 pt, and the search field's text was painted below the sheet's border.
+        let mut f = GithubFlow::new();
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(1).unwrap());
+        let t = Tokens::default();
+        let env = FlowEnv::test();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 640.0));
+        let frame = |f: &mut GithubFlow| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    sheet::show(ctx, &t, "github", "Connect GitHub", false, |ui| {
+                        f.show(ui, &t, &env)
+                    });
+                },
+            )
+        };
+        for _ in 0..12 {
+            frame(&mut f);
+        }
+        f.on_status(signed_in());
+        // The first pass after the status arrives, then a settled one.
+        for pass in 0..2 {
+            let out = frame(&mut f);
+            let rects = sheet::rect_shapes(&out.shapes);
+            let panel = rects
+                .iter()
+                .filter(|r| r.fill.to_opaque() == shell::SHELL_BG.to_opaque())
+                .map(|r| r.rect)
+                .reduce(|a, b| if a.area() >= b.area() { a } else { b })
+                .expect("sheet panel");
+            assert!(
+                panel.height() > 160.0,
+                "pass {pass}: the sheet is {panel:?}"
+            );
+            let mut search = None;
+            for c in &out.shapes {
+                if let egui::epaint::Shape::Text(ts) = &c.shape {
+                    let r = egui::Rect::from_min_size(ts.pos, ts.galley.size());
+                    let seen = r.intersect(c.clip_rect);
+                    if seen.is_positive() {
+                        assert!(
+                            panel.expand(0.5).contains_rect(seen),
+                            "pass {pass}: {:?} painted at {seen:?}, outside the sheet {panel:?}",
+                            ts.galley.text()
+                        );
+                    }
+                    if ts.galley.text() == "Search repositories" {
+                        search = Some(seen);
+                    }
+                }
+            }
+            let search = search.expect("search hint painted");
+            assert!(
+                search.is_positive() && search.height() > 8.0,
+                "pass {pass}: the search field is clipped away: {search:?}"
+            );
+        }
+    }
+
+    #[test]
     fn manual_form_uses_kit_inputs_and_has_no_token_field() {
         let mut f = GithubFlow::new();
         f.on_status(GhAuthStatus::GhNotInstalled);

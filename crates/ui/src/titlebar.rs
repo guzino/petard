@@ -1392,6 +1392,10 @@ fn tool_icon_button(
         };
         paint_icon(ui.painter(), rect.center(), color);
     }
+    // The icon's name is the tooltip's first line ("Connection: Offline"), so its state
+    // reaches assistive tech as text, not only as a coloured dot (#993 M1).
+    let name = tooltip.lines().next().unwrap_or(tooltip);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
     resp.on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(tooltip)
 }
