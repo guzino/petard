@@ -141,6 +141,9 @@ pub fn themed_text_input(
             ),
     );
 
+    // The edit's accessible name is its placeholder (#993 M1); it shows no other label.
+    name_text_edit(ui.ctx(), edit_id, opts.placeholder);
+
     let mut cleared = false;
     let mut clear_rect = None;
     if show_clear {
@@ -197,6 +200,18 @@ pub fn themed_text_input(
         clear_rect,
         cleared,
     }
+}
+
+/// Gives a frameless kit `TextEdit` (which paints its hint, not a label) an accessible name.
+pub(crate) fn name_text_edit(ctx: &egui::Context, edit_id: Id, name: &str) {
+    if name.is_empty() {
+        return;
+    }
+    ctx.accesskit_node_builder(edit_id, |node| {
+        if node.label().is_none() {
+            node.set_label(name);
+        }
+    });
 }
 
 /// Islands-themed switch with checkbox semantics (`checked` toggles on click or Space/Enter).
@@ -298,6 +313,8 @@ pub fn themed_toggle(
         }
     }
 
+    let on = *checked;
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, label));
     resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     resp
 }
@@ -473,6 +490,15 @@ pub fn themed_segmented_control<T: Copy + PartialEq>(
             let mut resp = ui
                 .interact(seg_rect, seg_id, Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
+            let enabled = ui.is_enabled();
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::SelectableLabel,
+                    enabled,
+                    selected,
+                    opt.label,
+                )
+            });
             if let Some(tip) = opt.tooltip {
                 resp = resp.on_hover_text(tip);
             } else if use_short && chosen_labels[idx] != opt.label {
@@ -594,6 +620,10 @@ pub fn themed_dropdown(
         .iter()
         .find(|o| o.value == selected.as_str())
         .map_or(selected.as_str(), |o| o.label);
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, enabled, current_label)
+    });
 
     let radius = CornerRadius::same(CONTROL_RADIUS);
     if ui.is_rect_visible(rect) {
@@ -663,6 +693,14 @@ pub fn themed_dropdown(
                                     .interact(row_rect, popup_id.with(idx), Sense::click())
                                     .on_hover_cursor(CursorIcon::PointingHand);
                                 let is_sel = selected.as_str() == opt.value;
+                                row_resp.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::WidgetType::SelectableLabel,
+                                        true,
+                                        is_sel,
+                                        opt.label,
+                                    )
+                                });
                                 if is_sel && reveal {
                                     ui.scroll_to_rect(row_rect, Some(Align::Center));
                                 }
@@ -982,6 +1020,7 @@ pub fn themed_button_with_icon(
         }
     }
 
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     if enabled {
         resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     }
@@ -1776,6 +1815,7 @@ pub fn themed_ghost_button_with_icon(
                 .text(rect.center(), Align2::CENTER_CENTER, label, font, ink);
         }
     }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     if enabled {
         resp.on_hover_cursor(CursorIcon::PointingHand)
     } else {
@@ -2440,6 +2480,106 @@ pub(crate) mod overlay_test {
 mod tests {
     use super::*;
     use eframe::egui::{Event, PointerButton, RawInput};
+
+    #[test]
+    fn every_kit_control_is_named_in_the_accessibility_tree() {
+        // #993 M1: kit buttons, ghost buttons, toggles, segments, dropdowns and text fields
+        // painted with no AccessKit node, so e2e and screen readers could not find them.
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let t = Tokens::default();
+        let mut on = true;
+        let mut seg = 1u8;
+        let mut pick = "all".to_string();
+        let mut text = String::new();
+        let mut query = String::new();
+        let mut out = None;
+        for _ in 0..2 {
+            out = Some(ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    themed_primary_button(ui, &t, "Create", true);
+                    themed_secondary_button(ui, &t, "Cancel", false);
+                    themed_danger_button(ui, &t, "Delete", true);
+                    themed_button_with_icon(
+                        ui,
+                        &t,
+                        Some(KitIcon::Plus),
+                        "New",
+                        ButtonVariant::Secondary,
+                        true,
+                    );
+                    themed_ghost_button(ui, &t, "Rescan", true);
+                    themed_disclosure(ui, &t, "Details", false);
+                    themed_toggle(ui, &t, "wrap", &mut on, "Wrap lines");
+                    themed_segmented_control(
+                        ui,
+                        &t,
+                        "seg",
+                        &mut seg,
+                        &[SegmentOption::new(0, "Mine"), SegmentOption::new(1, "Org")],
+                    );
+                    themed_dropdown(
+                        ui,
+                        &t,
+                        "src",
+                        &mut pick,
+                        &[
+                            DropdownOption::new("all", "All sources"),
+                            DropdownOption::new("repo", "Repository"),
+                        ],
+                        160.0,
+                    );
+                    themed_text_input(
+                        ui,
+                        &t,
+                        "name",
+                        &mut text,
+                        TextInputOptions::new("Project name", 200.0),
+                    );
+                    crate::shell::themed_search_input(
+                        ui,
+                        &t,
+                        "q",
+                        &mut query,
+                        "Search facts",
+                        200.0,
+                    );
+                });
+            }));
+        }
+        let update = out.unwrap().platform_output.accesskit_update.unwrap();
+        let find = |name: &str| {
+            update
+                .nodes
+                .iter()
+                .map(|(_, n)| n)
+                .find(|n| n.label() == Some(name))
+                .unwrap_or_else(|| {
+                    let names: Vec<_> =
+                        update.nodes.iter().filter_map(|(_, n)| n.label()).collect();
+                    panic!("no node named {name:?}; named: {names:?}")
+                })
+        };
+        use egui::accesskit::{Role, Toggled};
+        for name in ["Create", "Cancel", "Delete", "New", "Rescan", "Details"] {
+            assert_eq!(find(name).role(), Role::Button, "{name}");
+        }
+        assert!(
+            find("Cancel").is_disabled(),
+            "a disabled kit button says so"
+        );
+        assert!(!find("Create").is_disabled());
+        assert_eq!(find("Wrap lines").toggled(), Some(Toggled::True));
+        assert_eq!(
+            find("Org").toggled(),
+            Some(Toggled::True),
+            "the chosen segment"
+        );
+        assert_eq!(find("Mine").toggled(), Some(Toggled::False));
+        assert_eq!(find("All sources").role(), Role::ComboBox);
+        assert_eq!(find("Project name").role(), Role::TextInput);
+        assert_eq!(find("Search facts").role(), Role::TextInput);
+    }
 
     #[test]
     fn field_text_sits_in_the_middle_of_text_and_search_fields() {

@@ -800,6 +800,9 @@ const FIT_WHOLE_MIN_ZOOM: f32 = 0.5;
 const NEIGHBOURHOOD_ZOOM: f32 = 0.85;
 /// The smallest zoom the initial view takes to keep its bottom edge off a card.
 const MIN_NEIGHBOURHOOD_ZOOM: f32 = 0.7;
+/// Screen width, from the canvas's left edge, of the footer's status chip ("Graph updated
+/// Ns ago") and the space around it: no card is cut by the canvas's bottom edge above it.
+pub(crate) const STATUS_CHIP_ZONE: f32 = 240.0;
 
 /// The view a graph opens at. A graph up to about twice the canvas is fitted whole. A larger
 /// one opens at a readable zoom centred on the focus card and the cards it links to, with the
@@ -909,33 +912,37 @@ fn neighbourhood_view(
             })
             .collect()
     };
-    let y_spans = spans_in(left, left + view.x, true);
-    let top = clear_edges(
-        axis(
-            bounds.top(),
-            bounds.bottom(),
-            focus.top(),
-            focus.bottom(),
-            hood.center().y,
-            view.y,
-        ),
+    let top = axis(
+        bounds.top(),
+        bounds.bottom(),
+        focus.top(),
+        focus.bottom(),
+        hood.center().y,
         view.y,
-        &y_spans,
-        (focus.top(), focus.bottom()),
-        (bounds.top() - pad, bounds.bottom() + pad),
-        pad,
     );
     let x_spans = spans_in(top, top + view.y, false);
     left = clear_edges(
         left,
         view.x,
         &x_spans,
+        &[],
         (focus.left(), focus.right()),
         (bounds.left() - pad, bounds.right() + pad),
         pad,
     );
+    // Cards over the footer's status chip, at the canvas's bottom-left.
+    let chip_zone = spans_in(left, left + STATUS_CHIP_ZONE / zoom, true);
+    let top = clear_edges(
+        top,
+        view.y,
+        &spans_in(left, left + view.x, true),
+        &chip_zone,
+        (focus.top(), focus.bottom()),
+        (bounds.top() - pad, bounds.bottom() + pad),
+        pad,
+    );
     let bottom = top + view.y;
-    let bottom_clear = !spans_in(left, left + view.x, true)
+    let bottom_clear = !chip_zone
         .iter()
         .any(|&(lo, hi)| lo < bottom - 0.5 && bottom + 0.5 < hi);
     let xf = ViewTransform {
@@ -946,21 +953,23 @@ fn neighbourhood_view(
 }
 
 /// Moves a view's `start` on one axis, as little as it can, so neither edge cuts a card
-/// (`spans`), the far edge first. The focus card stays whole and the view inside `limits`
+/// (`spans`): the far edge over `far_first` first, then the far edge, then the near one. The focus card stays whole and the view inside `limits`
 /// (when the graph is larger than the view); if no move manages that, `start` stays.
 fn clear_edges(
     start: f32,
     span: f32,
     spans: &[(f32, f32)],
+    far_first: &[(f32, f32)],
     focus: (f32, f32),
     limits: (f32, f32),
     pad: f32,
 ) -> f32 {
-    let cuts = |edge: f32| {
+    let cut = |spans: &[(f32, f32)], edge: f32| {
         spans
             .iter()
             .any(|&(lo, hi)| lo < edge - 0.5 && edge + 0.5 < hi)
     };
+    let cuts = |edge: f32| cut(spans, edge);
     let fits_focus = |s: f32| {
         let (f_lo, f_hi) = focus;
         // A focus card taller than the view only needs its near edge.
@@ -985,7 +994,7 @@ fn clear_edges(
         .into_iter()
         .filter(|&s| s == start || (fits_focus(s) && in_limits(s)))
         .min_by(|&a, &b| {
-            let key = |s: f32| (cuts(s + span), cuts(s));
+            let key = |s: f32| (cut(far_first, s + span), cuts(s + span), cuts(s));
             key(a)
                 .cmp(&key(b))
                 .then((a - start).abs().total_cmp(&(b - start).abs()))
@@ -1853,15 +1862,15 @@ mod tests {
             .filter(|r| r.is_positive())
             .map(|r| r.area())
             .sum();
-        eprintln!("PROBE {what}: zoom {:.2} cover {:.0}%", xf.zoom, covered * 100.0 / canvas.area());
         assert!(
-            covered >= canvas.area() * 0.0,
+            covered >= canvas.area() * 0.15,
             "{what}: cards cover only {:.0}% of the canvas",
             covered * 100.0 / canvas.area()
         );
         for c in &graph.cards {
             let r = screen(&xf, c.rect);
-            let in_x = r.right() > canvas.left() + 0.5 && r.left() < canvas.right() - 0.5;
+            let in_x = r.right() > canvas.left() + 0.5
+                && r.left() < canvas.left() + STATUS_CHIP_ZONE - 0.5;
             assert!(
                 !(in_x && r.top() < canvas.bottom() - 0.5 && r.bottom() > canvas.bottom() + 0.5),
                 "{what}: {} cut by the bottom edge, beside the status chip: {r:?}",
