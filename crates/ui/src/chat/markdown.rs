@@ -240,6 +240,11 @@ impl WorkspaceFileIndex {
         //    `/workspace/projects/<id>/src/a.c` that maps onto a file in this workspace.
         let posix_abs = base_raw.starts_with('/');
         if base_path.is_absolute() || posix_abs || windows_drive_rest(&base_raw).is_some() {
+            // `/workspace/../etc/passwd` climbs out of where it claims to be: no tag, on
+            // any OS (on Linux and macOS the file it names exists).
+            if base_raw.split(['/', '\\']).any(|seg| seg == "..") {
+                return None;
+            }
             if base_path.is_file() {
                 return Some((base_raw, line));
             }

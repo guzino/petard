@@ -690,7 +690,7 @@ fn plan_user_regs(
     Ok(regs)
 }
 
-fn write_user_regs(pid: Pid, regs: &libc::user_regs_struct) -> Result<()> {
+pub(super) fn write_user_regs(pid: Pid, regs: &libc::user_regs_struct) -> Result<()> {
     let iov = libc::iovec {
         iov_base: regs as *const libc::user_regs_struct as *mut libc::c_void,
         iov_len: std::mem::size_of_val(regs),

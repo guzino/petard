@@ -9,7 +9,7 @@
 
 services:
   control:
-    image: petard-control:phase4
+    image: ghcr.io/guzino/petard-control:${PETARD_IMAGE_TAG:-latest}
     ports:
       - "127.0.0.1:7400:7400"
       - "127.0.0.1:7410:7410"

@@ -144,12 +144,32 @@ impl DebugSession {
         let Ok(slot) = self.active_slot_mut() else {
             return false;
         };
+        // A task in a thread group of its own (a `clone(CLONE_VM)` child kept as a task,
+        // #810) ends that group at most: its `exit_group` or fatal signal is not the
+        // target's, so the target's exit is neither reported nor claimed, and the
+        // target's threads are not taken for killed. It ends as a thread does.
+        if slot.tasks.get(tid).is_some_and(|t| t.other_tgid.is_some()) {
+            let report = match slot.stop_at_exit {
+                StopAtExit::Threads => true,
+                StopAtExit::Process | StopAtExit::Never => false,
+            };
+            if let Some(t) = slot.tasks.get_mut(tid) {
+                t.sigstop_pending = false;
+                t.exit_seen = true;
+                t.group_exit = false;
+            }
+            return report;
+        }
         let last_thread = slot
             .tasks
             .tids()
             .into_iter()
             .filter(|t| *t != tid)
-            .all(|t| slot.tasks.get(t).is_some_and(|x| x.exit_seen));
+            .all(|t| {
+                slot.tasks
+                    .get(t)
+                    .is_some_and(|x| x.exit_seen || x.other_tgid.is_some())
+            });
         let signaled = libc::WIFSIGNALED(status);
         let ends_process = signaled || syscall == Some(ExitSyscall::Group) || last_thread;
         let own_exit = syscall == Some(ExitSyscall::Thread);
@@ -257,13 +277,26 @@ impl DebugSession {
     /// threads still sit in their ptrace stops; killed with the process (`exit_group`,
     /// a fatal signal), they were woken out of them by the kill. The last traced thread
     /// of a process whose leader exited before the attach ends it either way (#593).
+    ///
+    /// A task in a thread group of its own (a `clone(CLONE_VM)` child kept as a task,
+    /// or a thread of one, #810) takes at most that group with it, never the target:
+    /// its death is a lone exit here, whatever killed it. Nor does such a task, killed
+    /// out of its stop with its own group, say that the target is dying.
     pub(super) fn group_dying_after(&self, tid: i32, status: WaitStatus) -> bool {
+        let other_group =
+            |s: &TargetSlot, t: i32| s.tasks.get(t).is_some_and(|x| x.other_tgid.is_some());
+        if self.active_slot().is_ok_and(|s| other_group(s, tid)) {
+            return false;
+        }
         if matches!(status, WaitStatus::Signaled(..)) || self.process_end(tid, status).is_some() {
             return true;
         }
         self.active_slot().is_ok_and(|s| {
             s.tasks.tids().into_iter().any(|t| {
-                t != tid && s.tasks.get(t).is_some_and(|x| x.stopped) && task_state(t) != Some('t')
+                t != tid
+                    && !other_group(s, t)
+                    && s.tasks.get(t).is_some_and(|x| x.stopped)
+                    && task_state(t) != Some('t')
             })
         })
     }
@@ -273,8 +306,12 @@ impl DebugSession {
     /// out, as an `execve` in another thread also kills with it on older kernels.
     pub(super) fn note_thread_death(&mut self, tid: i32, status: WaitStatus) -> Result<()> {
         let tasks = &mut self.active_slot_mut()?.tasks;
+        // A task in a thread group of its own took only that group with it (#810).
+        let other_group = tasks.get(tid).is_some_and(|t| t.other_tgid.is_some());
         tasks.remove(tid);
-        if matches!(status, WaitStatus::Signaled(_, sig, _) if sig != Signal::SIGKILL) {
+        if !other_group
+            && matches!(status, WaitStatus::Signaled(_, sig, _) if sig != Signal::SIGKILL)
+        {
             tasks.note_group_killed(status);
         }
         Ok(())
