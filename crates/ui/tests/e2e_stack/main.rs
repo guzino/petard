@@ -15,9 +15,7 @@
 //! See docs/ci.md (Layer 2).
 
 mod stack;
-#[path = "../e2e/support/mod.rs"]
-#[allow(dead_code)]
-mod support;
+mod ui;
 
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
@@ -26,21 +24,22 @@ use serde_json::{json, Value};
 use stack::Stack;
 use std::time::Duration;
 
-const SIZE: support::WindowSize = support::MEDIUM;
+/// The e2e medium window, in points (1440x900 at scale 1).
+const SIZE: egui::Vec2 = egui::vec2(1440.0, 900.0);
 const UI_WAIT: Duration = Duration::from_secs(60);
 const FILE: &str = "scripted_fix.c";
 const CONTENT: &str = "int bound(int n) { return n < 8 ? n : 8; }\n";
 
 /// The real app at [`SIZE`], talking to `stack`, its first status poll answered.
 fn app_for(stack: &Stack) -> Harness<'static, E2eApp> {
-    support::fake_host::park_pollers();
+    ui::park_pollers();
     let url = stack.url();
     let mut h = Harness::builder()
-        .with_size(SIZE.points())
-        .with_pixels_per_point(SIZE.scale)
+        .with_size(SIZE)
+        .with_pixels_per_point(1.0)
         .with_step_dt(1.0 / 30.0)
         .build_eframe(move |cc| E2eApp::for_stack(cc, &url));
-    support::step_until(&mut h, UI_WAIT, "the sandbox online", |h| {
+    ui::step_until(&mut h, UI_WAIT, "the sandbox online", |h| {
         let r = h.state().readiness();
         r != "Connecting to sandbox" && !r.to_lowercase().contains("offline")
     });
@@ -50,15 +49,15 @@ fn app_for(stack: &Stack) -> Harness<'static, E2eApp> {
 /// The enabled button whose name contains `text`, clicked.
 fn click(h: &mut Harness<'_, E2eApp>, text: &str, what: &str) {
     let wanted = text.to_string();
-    support::step_until(h, UI_WAIT, what, |h| {
-        h.query_all_by(|n| support::name(n).contains(&wanted))
+    ui::step_until(h, UI_WAIT, what, |h| {
+        h.query_all_by(|n| ui::name(n).contains(&wanted))
             .any(|n| format!("{:?}", n.role()) == "Button" && !n.is_disabled())
     });
-    h.query_all_by(|n| support::name(n).contains(&wanted))
+    h.query_all_by(|n| ui::name(n).contains(&wanted))
         .find(|n| format!("{:?}", n.role()) == "Button" && !n.is_disabled())
-        .unwrap_or_else(|| panic!("no {text:?} button; tree: {:?}", support::labels(h)))
+        .unwrap_or_else(|| panic!("no {text:?} button; tree: {:?}", ui::labels(h)))
         .click();
-    support::settle(h, 6);
+    ui::settle(h, 6);
 }
 
 /// The host's active project, once there is one.
@@ -70,13 +69,13 @@ fn active_project(stack: &Stack) -> Option<Value> {
 /// From the start screen, New Project > Create, as a person would: the app opens the new
 /// chat project in its workspace.
 fn create_project(stack: &Stack, h: &mut Harness<'_, E2eApp>) -> Value {
-    support::step_until(h, UI_WAIT, "the start screen", |h| {
+    ui::step_until(h, UI_WAIT, "the start screen", |h| {
         h.state().on_entry_screen()
     });
     click(h, "New Project", "New Project enabled");
     // The sheet opens with a default name and toolchain: Create as offered.
     click(h, "Create", "the Create button");
-    support::step_until(h, UI_WAIT, "the new project's workspace", |h| {
+    ui::step_until(h, UI_WAIT, "the new project's workspace", |h| {
         h.state().in_workspace()
     });
     stack.wait(UI_WAIT, "the project on the host", active_project)
@@ -84,7 +83,7 @@ fn create_project(stack: &Stack, h: &mut Harness<'_, E2eApp>) -> Value {
 
 /// Types `text` into the chat composer and sends it with Enter.
 fn send_chat(h: &mut Harness<'_, E2eApp>, text: &str) {
-    support::step_until(h, UI_WAIT, "the chat composer", |h| {
+    ui::step_until(h, UI_WAIT, "the chat composer", |h| {
         h.query_all_by(|n| format!("{:?}", n.role()) == "MultilineTextInput")
             .any(|n| !n.is_disabled())
     });
@@ -98,13 +97,13 @@ fn send_chat(h: &mut Harness<'_, E2eApp>, text: &str) {
         })
         .expect("composer");
     composer.focus();
-    support::settle(h, 2);
+    ui::settle(h, 2);
     h.input_mut()
         .events
         .push(egui::Event::Text(text.to_string()));
-    support::settle(h, 2);
+    ui::settle(h, 2);
     h.press_key(egui::Key::Enter);
-    support::settle(h, 4);
+    ui::settle(h, 4);
 }
 
 /// The model's recorded inputs for the main agent.
@@ -146,15 +145,15 @@ fn wait_stepping<T>(
 #[test]
 #[ignore = "Layer 2: starts a sandbox container; see docs/ci.md"]
 fn l2_01_new_project_from_the_start_screen() {
-    let _serial = support::serial();
+    let _serial = ui::serial();
     let stack = Stack::start();
     let mut h = app_for(&stack);
     let project = create_project(&stack, &mut h);
     assert_eq!(project["kind"], "chat", "{project}");
     let name = project["name"].as_str().unwrap_or_default().to_string();
     assert!(!name.is_empty(), "{project}");
-    support::step_until(&mut h, UI_WAIT, "the project name in the workspace", |h| {
-        h.query_all_by(|n| support::name(n).contains(&name))
+    ui::step_until(&mut h, UI_WAIT, "the project name in the workspace", |h| {
+        h.query_all_by(|n| ui::name(n).contains(&name))
             .next()
             .is_some()
     });
@@ -165,7 +164,7 @@ fn l2_01_new_project_from_the_start_screen() {
 #[test]
 #[ignore = "Layer 2: starts a sandbox container; see docs/ci.md"]
 fn l2_02_a_scripted_chat_turn_with_a_tool_call() {
-    let _serial = support::serial();
+    let _serial = ui::serial();
     let stack = Stack::start();
     let mut h = app_for(&stack);
     create_project(&stack, &mut h);
@@ -179,8 +178,8 @@ fn l2_02_a_scripted_chat_turn_with_a_tool_call() {
         turn_over(s).filter(|_| primary_rounds(s).len() == 2)
     });
     assert_eq!(end["status"], "idle", "{end}");
-    support::step_until(&mut h, UI_WAIT, "the reply in the chat", |h| {
-        h.query_all_by(|n| support::name(n).contains("Wrote scripted_fix.c."))
+    ui::step_until(&mut h, UI_WAIT, "the reply in the chat", |h| {
+        h.query_all_by(|n| ui::name(n).contains("Wrote scripted_fix.c."))
             .next()
             .is_some()
     });
@@ -208,7 +207,7 @@ fn l2_02_a_scripted_chat_turn_with_a_tool_call() {
 #[test]
 #[ignore = "Layer 2: starts a sandbox container; see docs/ci.md"]
 fn l2_03_a_proposal_approved_in_review_reaches_the_agent() {
-    let _serial = support::serial();
+    let _serial = ui::serial();
     let stack = Stack::start();
     let mut h = app_for(&stack);
     let project = create_project(&stack, &mut h);
@@ -224,7 +223,7 @@ fn l2_03_a_proposal_approved_in_review_reaches_the_agent() {
           "text": "Approved; done." },
     ]));
     send_chat(&mut h, "Clamp the bound and propose it.");
-    support::step_until(&mut h, UI_WAIT, "revision 1 in Review", |h| {
+    ui::step_until(&mut h, UI_WAIT, "revision 1 in Review", |h| {
         h.state().review_loaded().is_some_and(|(rev, _)| rev == 1)
     });
     // The turn waits at the barrier for the decision.
@@ -234,7 +233,7 @@ fn l2_03_a_proposal_approved_in_review_reaches_the_agent() {
         "{held}"
     );
     // A screen that does not show the whole change set asks to show it first.
-    if h.query_all_by(|n| support::name(n).contains("Show full change set to approve"))
+    if h.query_all_by(|n| ui::name(n).contains("Show full change set to approve"))
         .next()
         .is_some()
     {
