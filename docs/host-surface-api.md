@@ -650,7 +650,7 @@ Refusals are `409 {"ok": false, "reason": "...", "error": "..."}`: `approval_mis
 - `409 repo_unsigned`: the signed body has no `repo`;
 - `400 bad_repo`: `repo` is not exactly `owner/repo` (no URL, no `.git`, no third segment);
 - `409 repo_unpinned`: no repository is pinned for this project;
-- `409 repo_unpinned_mismatch` (with `signed_repo`, `pinned_repo` and `recorded_repo`, logged to `petard_host::audit`): the signed repository is not the pin, or the record names another repository than the pin, or none;
+- `409 repo_unpinned_mismatch` (with `signed_repo`, `pinned_repo` and `recorded_repo`, logged to `petard_host::audit`): the signed repository is not the pin, or the record names another GitHub repository than the pin. A record that names no GitHub repository (a local or uploaded project, or a record the agent deleted) does not block a pinned publish: the pin is the trusted value and the record only adds a near-miss check, so refusing would only let the agent stop publishes;
 - `409 base_unsigned`: the signed body has no `base_branch`;
 - `401`: the body was changed after signing, for example a captured request replayed with another `repo`.
 

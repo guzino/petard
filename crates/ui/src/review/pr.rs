@@ -67,21 +67,17 @@ pub fn same_repo(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
 }
 
-/// The danger line the sheet shows when the project record (agent-writable) does not name
-/// the pinned repository (#965); petard-host refuses the publish then. `None` when they agree.
+/// The danger line the sheet shows when the project record (agent-writable) names another
+/// GitHub repository than the pin (#965); petard-host refuses the publish then. `None` when
+/// they agree, or when the record names no GitHub repository: the pin alone decides then.
 pub fn record_warning(pinned: &str, record: &str) -> Option<String> {
     let pinned = pinned.trim();
     let record = record.trim();
-    if pinned.is_empty() || same_repo(pinned, record) {
+    if pinned.is_empty() || record.is_empty() || same_repo(pinned, record) {
         return None;
     }
-    let named = if record.is_empty() {
-        "no GitHub repository".to_string()
-    } else {
-        record.to_string()
-    };
     Some(format!(
-        "The project record names {named}, not the pinned {pinned}. Petard will not publish until they agree."
+        "The project record names {record}, not the pinned {pinned}. Petard will not publish until they agree."
     ))
 }
 
@@ -417,8 +413,9 @@ mod tests {
             Some("The project record names guzino/petard-, not the pinned guzino/petard. Petard will not publish until they agree.")
         );
         assert_eq!(
-            record_warning("guzino/petard", "").as_deref(),
-            Some("The project record names no GitHub repository, not the pinned guzino/petard. Petard will not publish until they agree.")
+            record_warning("guzino/petard", ""),
+            None,
+            "no record: the pin decides"
         );
         assert_eq!(
             pin_request("guzino/petard", " ")["base_branch"],

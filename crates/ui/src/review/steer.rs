@@ -2713,6 +2713,12 @@ mod tests {
             submit(&ctx, &t, &view, &mut state, &mut actions);
             assert!(actions.is_empty(), "a mismatched record blocks the publish");
 
+            // A record naming no GitHub repository (local, uploaded or deleted) does not
+            // warn: the pin decides.
+            state.record_repo = String::new();
+            let shown = settle(&ctx, &t, &view, &mut state, &mut actions);
+            assert!(!shown.iter().any(|(_, c, _)| *c == t.danger), "{shown:?}");
+
             // A case variant of the pin is the same repository: no warning, and the
             // action carries the pin as shown.
             state.record_repo = "Guzino/Petard".into();

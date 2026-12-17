@@ -354,7 +354,8 @@ struct Fields {
 /// person pinned for this project (#965), which petard-host keeps in memory where the agent
 /// cannot change it. The project record (`source`) comes from `.petard/meta.json` or
 /// `.petard/projects.json`, which the agent can rewrite, so it is only compared: when it
-/// names another repository than the pin, or none, the publish is refused. Owner and name
+/// names another GitHub repository than the pin, the publish is refused; when it names
+/// none, the pin alone decides. Owner and name
 /// compare without case, as GitHub does. Checked before a token is resolved or anything is
 /// fetched. Returns the pinned spelling.
 fn bound_repo(
@@ -396,9 +397,12 @@ fn bound_repo(
     let recorded_full = recorded
         .and_then(|source| parse_github_repo(source).ok())
         .map(|(o, r)| format!("{o}/{r}"));
+    // The pin is the trusted value; the record only adds a near-miss check. A record that
+    // names no GitHub repository (a local or uploaded project, or one the agent deleted)
+    // does not block a pinned publish: refusing would only let the agent stop publishes.
     let record_agrees = recorded_full
         .as_deref()
-        .is_some_and(|r| same_repo(r, &pin.repo));
+        .is_none_or(|r| same_repo(r, &pin.repo));
     if !same_repo(&signed_full, &pin.repo) || !record_agrees {
         tracing::warn!(
             target: "petard_host::audit",
@@ -3314,8 +3318,7 @@ mod tests {
             "https://github.com/guzino/petard-",
             "https://github.com/guzino/petrad",
             "https://github.com/evil/other",
-            "https://example.com/guzino/petard",
-            "",
+            "git@github.com:evil/other.git",
         ] {
             let (code, value, seen) = commit_to(
                 snap.clone(),
@@ -3331,6 +3334,23 @@ mod tests {
             );
             assert_eq!(value["pinned_repo"], "guzino/petard");
             assert!(seen.is_empty(), "{planted}: {seen:?}");
+        }
+
+        // A record that names no GitHub repository (local, uploaded, or deleted by the
+        // agent) does not block a pinned publish: the pin decides, and it is used.
+        for none in ["", "upload (12 bytes)", "https://example.com/guzino/petard"] {
+            let (code, value, seen) =
+                commit_to(snap.clone(), none, "guzino/petard", Some("guzino/petard")).await;
+            assert_eq!(code, 200, "{none:?}: {value}");
+            let repos = repos_called(&seen);
+            assert!(!repos.is_empty(), "{seen:?}");
+            assert!(repos.iter().all(|r| r == "guzino/petard"), "{repos:?}");
+            // Without a pin the same record is still refused.
+            let (code, value, _) = commit_to(snap.clone(), none, "guzino/petard", None).await;
+            assert_eq!(
+                (code, value["reason"].as_str()),
+                (409, Some("repo_unpinned"))
+            );
         }
 
         // The person was shown (and signed) a near miss that is not the pin: refused.
