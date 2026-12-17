@@ -145,6 +145,45 @@ pub fn registry_path(workspace: &Path) -> PathBuf {
     workspace.join(".petard").join("projects.json")
 }
 
+/// Largest project file (`meta.json`, `projects.json`, `chat.json`, review `state.json`)
+/// read here.
+const MAX_STORE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Reads a project file the agent can write (#970). It is opened without blocking and read
+/// only when it is a regular file of at most [`MAX_STORE_FILE_BYTES`]: a FIFO planted as
+/// `meta.json` would otherwise hang the read, and callers such as the pin route read under
+/// the host-state lock, so one hang would stall every route that takes it.
+pub(crate) fn read_store_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() > MAX_STORE_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} is larger than {MAX_STORE_FILE_BYTES} bytes",
+                path.display()
+            ),
+        ));
+    }
+    let mut raw = String::new();
+    file.take(MAX_STORE_FILE_BYTES).read_to_string(&mut raw)?;
+    Ok(raw)
+}
+
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
@@ -162,7 +201,7 @@ pub fn save_project_meta(project_dir: &Path, meta: &ProjectMeta) -> Result<()> {
 
 pub fn load_project_meta(project_dir: &Path) -> Result<ProjectMeta> {
     let path = meta_path(project_dir);
-    let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let raw = read_store_file(&path).with_context(|| format!("read {}", path.display()))?;
     serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))
 }
 
@@ -189,7 +228,7 @@ pub fn save_project_chat(project_dir: &Path, chat: &[ChatMessage]) -> Result<()>
 
 pub fn load_project_chat(project_dir: &Path) -> Vec<ChatMessage> {
     let path = chat_path(project_dir);
-    let Ok(raw) = fs::read_to_string(&path) else {
+    let Ok(raw) = read_store_file(&path) else {
         return Vec::new();
     };
     serde_json::from_str::<Vec<ChatMessage>>(&raw).unwrap_or_default()
@@ -213,7 +252,7 @@ fn count_review_revs(workspace: &Path, project_id: &str) -> u32 {
         .join("projects")
         .join(project_id)
         .join("state.json");
-    let Ok(raw) = fs::read_to_string(state_path) else {
+    let Ok(raw) = read_store_file(&state_path) else {
         return 0;
     };
     serde_json::from_str::<serde_json::Value>(&raw)
@@ -225,7 +264,7 @@ fn count_review_revs(workspace: &Path, project_id: &str) -> u32 {
 
 fn read_registry(workspace: &Path) -> Vec<ProjectMeta> {
     let path = registry_path(workspace);
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok(raw) = read_store_file(&path) else {
         return Vec::new();
     };
     serde_json::from_str::<RegistryFile>(&raw)
@@ -436,6 +475,40 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// #970: a FIFO the agent plants as `meta.json` or `projects.json` is refused without
+    /// blocking, so `find_project` (which the pin route runs under the host-state lock)
+    /// answers at once. A regression hangs the read; the thread's timeout turns that into
+    /// a failure.
+    #[cfg(unix)]
+    #[test]
+    fn planted_fifos_are_refused_without_blocking() {
+        use nix::sys::stat::Mode;
+        let ws = scratch("fifo");
+        let pdir = ws.join("projects").join("p1");
+        fs::create_dir_all(pdir.join(".petard")).unwrap();
+        fs::create_dir_all(ws.join(".petard")).unwrap();
+        nix::unistd::mkfifo(&meta_path(&pdir), Mode::S_IRWXU).unwrap();
+        nix::unistd::mkfifo(&registry_path(&ws), Mode::S_IRWXU).unwrap();
+        nix::unistd::mkfifo(&chat_path(&pdir), Mode::S_IRWXU).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (w, d) = (ws.clone(), pdir.clone());
+        std::thread::spawn(move || {
+            let found = find_project(&w, "p1").map(|f| f.is_none());
+            let meta = load_project_meta(&d).is_err();
+            let chat = load_project_chat(&d).is_empty();
+            let _ = tx.send((found.ok(), meta, chat));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a planted FIFO blocked the read");
+        assert_eq!(got, (Some(true), true, true));
+        assert!(
+            read_store_file(&pdir.join(".petard")).is_err(),
+            "a directory"
+        );
+        let _ = fs::remove_dir_all(&ws);
     }
 
     #[test]

@@ -1659,7 +1659,7 @@ fn remember_pr(dir: &Path, revision: u32, published: &Value) -> Result<()> {
         return Ok(());
     }
     let path = dir.join(".petard").join("github_prs.json");
-    let mut current: Value = std::fs::read_to_string(&path)
+    let mut current: Value = crate::project_store::read_store_file(&path)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_else(|| json!({}));
