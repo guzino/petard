@@ -812,6 +812,21 @@ pub fn show_full_change_set(feed: &mut ReviewFeedState, rev: Option<u32>) {
     feed.query_dirty = true;
 }
 
+/// Points the review pane at stored revision `rev` in the current scope (chat's `rev N`
+/// chips, #982). `false`, and the pane left as it is, when the history on screen does not
+/// hold `rev` (deleted, or another review's).
+pub fn show_revision(feed: &mut ReviewFeedState, rev: u32) -> bool {
+    let known = feed
+        .projection
+        .as_ref()
+        .is_none_or(|v| v.history.iter().any(|h| h.rev == rev));
+    if known && feed.query.rev != Some(rev) {
+        feed.query.rev = Some(rev);
+        feed.query_dirty = true;
+    }
+    known
+}
+
 const NO_FINGERPRINT: &str =
     "Not approved: petard-control did not report the tree's fingerprint (update the stack)";
 

@@ -314,6 +314,10 @@ pub struct ComposerModel<'a> {
     pub question_open: bool,
     /// Host reachable with an active chat project.
     pub ready: bool,
+    /// Why the composer is off while `!ready` (offline, mounting, no session).
+    pub not_ready_hint: &'static str,
+    /// A worker's tab is open: what is typed still goes to the coordinator (#982).
+    pub to_coordinator: bool,
     pub model_label: String,
     pub model_tooltip: String,
     pub controls: ComposerControls,
@@ -510,9 +514,14 @@ pub fn truncate_to_width(ui: &Ui, text: &str, size: f32, max_w: f32) -> String {
     "...".into()
 }
 
+/// The composer's hint with no chat session open.
+pub const NO_SESSION_HINT: &str = "Start a chat session to message the agent";
+
 fn hint_text(m: &ComposerModel<'_>) -> &'static str {
     if !m.ready {
-        "Start a chat session to message the agent"
+        m.not_ready_hint
+    } else if m.to_coordinator {
+        "Messages go to the coordinator, not this agent"
     } else if m.busy && m.question_open {
         "Answer the question above, or type a reply (Enter sends it)"
     } else if m.busy {
@@ -1467,7 +1476,7 @@ Click for the breakdown in the Context tab.",
         let resp = square_button(ui, r, "agents_send", enabled).on_hover_text(if enabled {
             "Send (Enter)"
         } else if !m.ready {
-            "Start a chat session first"
+            m.not_ready_hint
         } else {
             "Type a message to send"
         });
@@ -1924,6 +1933,8 @@ mod tests {
             busy,
             question_open: false,
             ready: true,
+            not_ready_hint: NO_SESSION_HINT,
+            to_coordinator: false,
             model_label: "grok-4-0709-very-long-model-name".into(),
             model_tooltip: String::new(),
             controls: ComposerControls {

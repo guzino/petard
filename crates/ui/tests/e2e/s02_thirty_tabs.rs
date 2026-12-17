@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! S02: 30 agent tabs (the Coordinator plus 29 spawned agents the host reports) in the Agents
-//! page's tab strip. The selected tab is on screen; every tab can be reached, here with
-//! Ctrl+PageDown, and each one it selects is on screen; the strip's tabs never overlap.
+//! page's tab strip. The selected tab is on screen; every tab can be reached, with
+//! Ctrl+PageDown and from the overflow menu the tabs that do not fit fold into (#982), and
+//! each one selected is on screen; the strip's tabs never overlap, and it has no `+`.
 
 use crate::support::{self, fake_host::FakeHost, fixtures, WindowSize};
 use egui_kittest::Harness;
@@ -55,6 +56,84 @@ fn the_selected_tab_shows(size: WindowSize) {
     );
     let overlaps = support::overlaps(&h, strip);
     assert!(overlaps.is_empty(), "overlapping tabs: {overlaps:#?}");
+    assert!(
+        support::button_bounds(&h, "New Agent").is_none(),
+        "agent tabs have no backend yet, so the strip has no `+` (#982)"
+    );
+}
+
+/// Moves the pointer to `at` and clicks the primary button there.
+fn click_at(h: &mut Harness<'_, E2eApp>, at: egui::Pos2) {
+    let button = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    h.input_mut().events.push(button(true));
+    h.step();
+    h.input_mut().events.push(button(false));
+    h.step();
+    support::settle(h, 6);
+}
+
+/// Every folded tab is picked from the overflow menu with the pointer, scrolling the menu
+/// when the row is below its edge, and the picked tab is then on screen.
+fn every_tab_is_reachable_from_the_overflow_menu(size: WindowSize) {
+    let _serial = support::serial();
+    let (_host, mut h) = with_tabs(size);
+    let mut folded = 0;
+    for i in 1..=SPAWNED {
+        let want = worker(i);
+        if on_screen(&h, size, &want) {
+            continue;
+        }
+        folded += 1;
+        let more = support::button_bounds(&h, "More agent tabs")
+            .unwrap_or_else(|| panic!("{want} is folded but there is no overflow control"));
+        click_at(&mut h, more.center());
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size.points());
+        let mut row = None;
+        for _ in 0..40 {
+            let Some(r) = support::button_bounds(&h, &want) else {
+                break;
+            };
+            if r.top() > more.bottom() && r.center().y < screen.bottom() - 50.0 {
+                row = Some(r);
+                break;
+            }
+            let anchor = egui::pos2(r.center().x, more.bottom() + 60.0);
+            let down = r.top() > more.bottom();
+            support::wheel(
+                &mut h,
+                anchor,
+                egui::vec2(0.0, if down { -40.0 } else { 40.0 }),
+                false,
+            );
+        }
+        let row = row.unwrap_or_else(|| {
+            panic!(
+                "{want} is not in the overflow menu on screen; tree: {:?}",
+                support::labels(&h)
+            )
+        });
+        click_at(&mut h, row.center());
+        assert_eq!(
+            h.state().active_agent_tab().as_deref(),
+            Some(want.as_str()),
+            "picking {want} in the overflow menu selects it"
+        );
+        assert!(
+            on_screen(&h, size, &want),
+            "{want} is on screen once picked"
+        );
+    }
+    assert!(
+        folded > 0 || size.points().x > 2000.0,
+        "30 tabs fold at {}",
+        size.tag()
+    );
 }
 
 fn every_tab_is_reachable(size: WindowSize) {
@@ -97,19 +176,31 @@ fn s02_selected_tab_shows_at_2560x1440_2x() {
 }
 
 #[test]
-#[ignore = "bug: the agent tab strip drops tabs that do not fit (no scroll, no overflow menu, and the + goes too); Ctrl+PageDown selects them off screen"]
 fn s02_every_tab_reachable_at_1024x640() {
     every_tab_is_reachable(support::SMALL);
 }
 
 #[test]
-#[ignore = "bug: the agent tab strip drops tabs that do not fit (no scroll, no overflow menu, and the + goes too); Ctrl+PageDown selects them off screen"]
 fn s02_every_tab_reachable_at_1440x900() {
     every_tab_is_reachable(support::MEDIUM);
 }
 
 #[test]
-#[ignore = "bug: the agent tab strip drops tabs that do not fit (no scroll, no overflow menu, and the + goes too); Ctrl+PageDown selects them off screen"]
 fn s02_every_tab_reachable_at_2560x1440_2x() {
     every_tab_is_reachable(support::LARGE_HIDPI);
+}
+
+#[test]
+fn s02_every_tab_reachable_from_the_menu_at_1024x640() {
+    every_tab_is_reachable_from_the_overflow_menu(support::SMALL);
+}
+
+#[test]
+fn s02_every_tab_reachable_from_the_menu_at_1440x900() {
+    every_tab_is_reachable_from_the_overflow_menu(support::MEDIUM);
+}
+
+#[test]
+fn s02_every_tab_reachable_from_the_menu_at_2560x1440_2x() {
+    every_tab_is_reachable_from_the_overflow_menu(support::LARGE_HIDPI);
 }

@@ -621,6 +621,8 @@ fn draw_open_review_body(
         });
     } else {
         let units = build_change_units(&view.files);
+        let history: Vec<u32> = view.history.iter().map(|h| h.rev).collect();
+        state.apply_diff_focus(view.revision, &history, &units);
         if state.active_unit_id.is_none() {
             state.active_unit_id = units.first().map(|u| u.id.clone());
         }
