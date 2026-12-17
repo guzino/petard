@@ -701,16 +701,15 @@ fn blocked_reason(pid: i32, tid: i32, blocked: blocked::BlockedOn) -> StopReason
         }
     };
     // Not "never": a signal from outside the wait (an alarm, a timer, a kill) may still
-    // end it (#821).
+    // end it (#821, owner's wording).
     StopReason {
         kind: "blocked_on_stopped_target".into(),
         signal: Some("SIGSTOP".into()),
         tid: Some(tid),
         note: Some(format!(
-            "pid {pid} is waiting ({}) for {held} stopped: this continue would not \
-             return unless a signal (an alarm, a timer, a kill) ends the wait. \
-             select_target {child} and continue or detach it, then select_target {pid} \
-             and continue",
+            "pid {pid} is waiting ({}) for {held} stopped: blocked on a held child; \
+             only a signal or a timer can end this wait. select_target {child} and \
+             continue or detach it, then select_target {pid} and continue",
             blocked.syscall
         )),
         blocked_on: Some(blocked),
