@@ -443,6 +443,47 @@ impl GitBase {
         Some(None)
     }
 
+    /// Collects the base tree's symlinks, submodules and `.gitignore` files (#1011).
+    fn collect_rules(
+        &mut self,
+        oid: &str,
+        dir: &str,
+        depth: usize,
+        out: &mut BaseRules,
+    ) -> Option<()> {
+        if depth > 256 {
+            return None;
+        }
+        for entry in self.tree(oid)? {
+            let name = String::from_utf8(entry.name.clone()).ok()?;
+            if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+                return None;
+            }
+            let path = if dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{dir}/{name}")
+            };
+            match entry.mode.as_str() {
+                "40000" => self.collect_rules(&entry.oid, &path, depth + 1, out)?,
+                "120000" => {
+                    let target = self.object(&entry.oid, "blob", MAX_OBJECT_BYTES)?;
+                    out.links.insert(path, target);
+                }
+                "160000" => {
+                    out.gitlinks.push(path);
+                }
+                "100644" | "100755" if name == ".gitignore" => {
+                    let rules = self.object(&entry.oid, "blob", MAX_OBJECT_BYTES)?;
+                    out.ignores.push((dir.to_string(), rules));
+                }
+                "100644" | "100755" => {}
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
     fn tree(&mut self, oid: &str) -> Option<Vec<TreeEntry>> {
         if let Some(entries) = self.trees.get(oid) {
             return Some(entries.clone());
@@ -549,6 +590,31 @@ pub fn write_base_tree(root: &Path, commit: &str, dest: &Path) -> Option<()> {
     let written = GitBase::open_with(root, commit, None).and_then(|mut base| base.write_all(dest));
     extend_budget(started.elapsed());
     written
+}
+
+/// What of a base commit's tree decides how its working tree is reviewed (#1011): its
+/// symlinks (path and target), its submodules, and its `.gitignore` files (directory and
+/// bytes). Every object is verified.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BaseRules {
+    pub links: std::collections::BTreeMap<String, Vec<u8>>,
+    pub gitlinks: Vec<String>,
+    pub ignores: Vec<(String, Vec<u8>)>,
+}
+
+/// [`BaseRules`] of commit `commit`. `None` when an object cannot be read or verified.
+/// Like [`write_base_tree`] it reads the whole tree (no blob but the links and
+/// `.gitignore` files), so it has no overall limit and does not count against the
+/// running view's git budget.
+pub fn base_rules(root: &Path, commit: &str) -> Option<BaseRules> {
+    let started = Instant::now();
+    let rules = GitBase::open_with(root, commit, None).and_then(|mut base| {
+        let mut out = BaseRules::default();
+        let tree = base.root_tree.clone();
+        base.collect_rules(&tree, "", 0, &mut out).map(|()| out)
+    });
+    extend_budget(started.elapsed());
+    rules
 }
 
 /// The first line of a commit object's message.

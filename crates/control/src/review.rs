@@ -24,6 +24,7 @@ use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 #[cfg(test)]
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const TOUCH_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -50,6 +51,8 @@ const OUTPUT_DIRS: [&str; 7] = [
 ];
 const IGNORED_EXTS: [&str; 6] = ["o", "so", "a", "obj", "pyc", "d"];
 const MAX_EXPORT_FILES: usize = 200;
+/// See `SessionState::baseline_version`.
+const BASELINE_VERSION: u32 = 1;
 /// At most this many skipped paths are named in a view (#987).
 const SKIPPED_SAMPLE: usize = 20;
 const MAX_EXPORT_BYTES: u64 = 25 * 1024 * 1024;
@@ -568,6 +571,11 @@ struct SessionState {
     baseline_at_ms: u64,
     #[serde(default)]
     baseline_source: String,
+    /// Which capture rules made the baseline: 0 before #987 (build-output names left
+    /// out), [`BASELINE_VERSION`] since. An older one is captured again while nothing is
+    /// proposed (#1011).
+    #[serde(default)]
+    baseline_version: u32,
     #[serde(default)]
     baseline_ir: BTreeMap<String, u64>,
     status: ProjectionStatus,
@@ -619,6 +627,11 @@ struct Session {
     /// session directory) of the tree it is staged in, read as that revision's tree until
     /// the stage is renamed into place (#825).
     staged: Option<(u32, String)>,
+    /// The base commit's review rules, read once per base commit (#1011).
+    rules: std::sync::Mutex<Option<Arc<ProjectRules>>>,
+    /// The links the last live scan found in a git project (#1011); `None` without one,
+    /// where the tree is walked for them.
+    links: Option<Vec<ExportLink>>,
 }
 
 /// Removes a directory when dropped, unless disarmed: a revision being frozen leaves
@@ -709,6 +722,10 @@ struct LiveTree {
     git_unavailable: bool,
     /// What the scan left out under build-output names (#987).
     skipped: SkippedPaths,
+    /// Untracked links the review does not show (#1011): ones that leave the project or
+    /// carry a build-output name. They flag the evidence, and nothing is exported while
+    /// one is there.
+    unreviewed_links: Vec<String>,
 }
 
 /// A live scan stays fresh for 4x its own cost (min 1 s, max 15 s). The scan runs under
@@ -856,6 +873,8 @@ impl ReviewStore {
             baseline,
             revs,
             staged: None,
+            rules: Default::default(),
+            links: None,
         })
     }
 
@@ -900,7 +919,9 @@ impl ReviewStore {
                     .map(str::to_string)
                     .or_else(|| read_git_head(&root))
                 {
-                    if s.state.git_head.as_deref() != Some(head.as_str()) {
+                    if s.state.git_head.as_deref() != Some(head.as_str())
+                        || s.state.baseline_version < BASELINE_VERSION
+                    {
                         let (baseline, source) = capture_baseline(&dir, root_base, Some(&head))?;
                         write_json(&dir.join("baseline.json"), &baseline)?;
                         s.baseline_hash = tree_hash(&baseline);
@@ -908,6 +929,7 @@ impl ReviewStore {
                         s.state.git_head = Some(head);
                         s.state.baseline_at_ms = now_ms();
                         s.state.baseline_source = source;
+                        s.state.baseline_version = BASELINE_VERSION;
                     }
                 }
             }
@@ -928,6 +950,7 @@ impl ReviewStore {
                     git_head: git_head.map(str::to_string),
                     baseline_at_ms: now_ms(),
                     baseline_source: source,
+                    baseline_version: BASELINE_VERSION,
                     baseline_ir: ir_node_map(ir),
                     status: ProjectionStatus::Idle,
                     latest_rev: 0,
@@ -937,6 +960,8 @@ impl ReviewStore {
                 baseline,
                 revs: BTreeMap::new(),
                 staged: None,
+                rules: Default::default(),
+                links: None,
             }
         };
         write_json(&session.dir.join("state.json"), &session.state)?;
@@ -1044,7 +1069,12 @@ impl ReviewStore {
         let Some(live_head) = read_git_head(&session.state.root) else {
             return Ok(false);
         };
-        if session.state.git_head.as_deref() == Some(live_head.as_str()) {
+        // A baseline captured under older rules is captured again while nothing is
+        // proposed (#1011): a pre-#987 one has no build-output files, which then all
+        // look added or changed.
+        if session.state.git_head.as_deref() == Some(live_head.as_str())
+            && session.state.baseline_version >= BASELINE_VERSION
+        {
             return Ok(false);
         }
         let (baseline, source) =
@@ -1055,6 +1085,7 @@ impl ReviewStore {
         session.state.git_head = Some(live_head);
         session.state.baseline_at_ms = now_ms();
         session.state.baseline_source = source;
+        session.state.baseline_version = BASELINE_VERSION;
         write_json(&session.dir.join("state.json"), &session.state)?;
         self.live = None;
         self.dirty = true;
@@ -1091,20 +1122,38 @@ impl ReviewStore {
         // away mid-scan does not make the files read after it look deleted.
         let held = beneath::hold(session.root_base())?;
         let base = session.root_base().through(&held);
-        let (manifest, git_unavailable, skipped) = match git_live_manifest(session, base) {
-            Some((manifest, files)) => (manifest, false, SkippedPaths::files(files)),
+        let (manifest, git_unavailable, skipped, scan) = match git_live_manifest(session, base) {
+            Some((manifest, scan)) => {
+                let mut skipped = SkippedPaths::files(scan.skipped.clone());
+                skipped.unreviewed_changes |= !scan.unreviewed_links.is_empty();
+                (manifest, false, skipped, Some(scan))
+            }
             // A project without a repository has no ignore rules to apply (and nothing
             // to commit onto). One whose git did not answer, or whose baseline came from
             // git and whose `.git` is now gone or unreadable, may hold ignored files.
             None => {
-                let (manifest, dirs) = scan_tree_noting(base, true)?;
-                (
-                    manifest,
-                    session.state.baseline_source == "git"
-                        || (session.state.git_head.is_some()
-                            && session.state.root.join(".git").exists()),
-                    SkippedPaths::dirs(dirs),
-                )
+                let (mut manifest, dirs) = scan_tree_noting(base, true)?;
+                let git_unavailable = session.state.baseline_source == "git"
+                    || (session.state.git_head.is_some()
+                        && session.state.root.join(".git").exists());
+                if git_unavailable {
+                    // The base commit's files under build-output names are read as any
+                    // other, so they do not all look deleted; and the view says git is
+                    // unavailable, not that there is no repository (#1011).
+                    let under: Vec<&String> = session
+                        .baseline
+                        .keys()
+                        .filter(|r| under_output_dir(r))
+                        .collect();
+                    for (rel, scanned) in scan_paths(base, &under) {
+                        if let Ok(Some(entry)) = scanned {
+                            manifest.insert(rel.clone(), entry);
+                        }
+                    }
+                    (manifest, true, SkippedPaths::default(), None)
+                } else {
+                    (manifest, false, SkippedPaths::dirs(dirs), None)
+                }
             }
         };
         // What was read is the registered root's; it stands only if the root is still in
@@ -1112,7 +1161,18 @@ impl ReviewStore {
         check_root(session.root_base())?;
         drop(held);
         let scan_cost = started.elapsed();
-        let hash = tree_hash(&manifest);
+        // A link that differs from the base commit's is a change like a file's (#1011).
+        let hash = match scan.as_ref().and_then(|s| s.link_digest.as_deref()) {
+            Some(digest) => {
+                sha256_hex(format!("{}\0links\0{digest}", tree_hash(&manifest)).as_bytes())
+            }
+            None => tree_hash(&manifest),
+        };
+        let unreviewed_links = scan
+            .as_ref()
+            .map(|s| s.unreviewed_links.clone())
+            .unwrap_or_default();
+        session.links = scan.map(|s| s.links);
         let changed_at_ms = match &self.live {
             Some(prev) if prev.tree_hash == hash => prev.changed_at_ms,
             _ => now_ms(),
@@ -1141,6 +1201,7 @@ impl ReviewStore {
             changed_at_ms,
             git_unavailable,
             skipped,
+            unreviewed_links,
         });
         self.dirty = false;
         Ok(())
@@ -1444,7 +1505,7 @@ impl ReviewStore {
             .collect();
         shown_paths.extend(changed_paths(base_manifest, target_manifest));
         let target_bytes = read_tree_bytes(session, target, target_manifest, &shown_paths);
-        let links = safe_symlinks(&session.state.root);
+        let links = links_of(session);
         let computed = fingerprint_of(session, target_manifest, &target_bytes, &links);
         let tree_tampered = record
             .and_then(|r| r.tree_sha256.as_ref())
@@ -1894,9 +1955,24 @@ impl ReviewStore {
             })));
         }
         let root = session.state.root.clone();
-        if let Some(path) = escaping_symlink(&root) {
+        let links = links_of(session);
+        // A link git lists or the base commit has leaves the project, under any name,
+        // or an untracked link the review does not show is there (#1011).
+        let escaping = links
+            .iter()
+            .find(|l| l.target.is_some() && link_leaves(&root, &l.rel))
+            .map(|l| l.rel.clone());
+        if let Some(path) = escaping_symlink(&root).or(escaping) {
             return Err(ReviewError::conflict(json!({
                 "reason": "symlink_escape",
+                "path": path,
+            })));
+        }
+        if let Some(path) = self.live.as_ref().and_then(|l| l.unreviewed_links.first()) {
+            return Err(ReviewError::conflict(json!({
+                "reason": "symlink_unreviewed",
+                "error": "an untracked link that leaves the project or has a build-output \
+                          name is not in the review; remove it, or add it to git",
                 "path": path,
             })));
         }
@@ -1938,14 +2014,18 @@ impl ReviewStore {
                 deleted.push(path);
             }
         }
-        for link in safe_symlinks(&root) {
+        for link in links {
             if baseline.contains_key(&link.rel) || manifest.contains_key(&link.rel) {
                 continue;
             }
             if files.len() + deleted.len() >= MAX_EXPORT_FILES {
                 return Err(export_too_large(files.len() + deleted.len(), total));
             }
-            let bytes = link.target.into_bytes();
+            let Some(target) = link.target else {
+                deleted.push(link.rel);
+                continue;
+            };
+            let bytes = target.into_bytes();
             total = total.saturating_add(bytes.len() as u64);
             if total > MAX_EXPORT_BYTES {
                 return Err(export_too_large(files.len() + 1, total));
@@ -2395,12 +2475,7 @@ fn change_set_hash(session: &Session, t: TreeRef, live: &Manifest) -> Option<Str
     let manifest = manifest_of(session, t, live);
     let paths = changed_paths(&session.baseline, manifest);
     let bytes = read_tree_bytes(session, t, manifest, &paths);
-    fingerprint_of(
-        session,
-        manifest,
-        &bytes,
-        &safe_symlinks(&session.state.root),
-    )
+    fingerprint_of(session, manifest, &bytes, &links_of(session))
 }
 
 /// The bytes of tree `t` at `paths`, each read once: the single copy a view both diffs
@@ -2446,14 +2521,26 @@ fn fingerprint_of(
     for link in exported_links(session, manifest, links) {
         entries.push(ChangeEntry {
             path: link.rel.clone(),
-            file: Some(("120000".to_string(), sha256_hex(link.target.as_bytes()))),
+            file: link
+                .target
+                .as_ref()
+                .map(|t| ("120000".to_string(), sha256_hex(t.as_bytes()))),
         });
     }
     let base = session.state.git_head.as_deref().unwrap_or("");
     crate::human_sig::approval_tree_hash(base, &entries).ok()
 }
 
-/// The safe symlinks export adds to tree `manifest`'s change set.
+/// The links of the project: in a git project, the ones its last live scan found
+/// (#1011); otherwise the safe links in the tree.
+fn links_of(session: &Session) -> Vec<ExportLink> {
+    session
+        .links
+        .clone()
+        .unwrap_or_else(|| safe_symlinks(&session.state.root))
+}
+
+/// The symlinks export adds to tree `manifest`'s change set.
 fn exported_links<'a>(
     session: &'a Session,
     manifest: &'a Manifest,
@@ -2475,7 +2562,14 @@ fn symlink_files(
     exported_links(session, manifest, links)
         .map(|link| {
             let old = git_old.and_then(|g| g.get(&link.rel).cloned().flatten());
-            let new = link.target.as_bytes();
+            let Some(new) = link.target.as_ref().map(String::as_bytes) else {
+                // The base commit's link is gone (#1011).
+                let old = old.map(|(_, bytes)| bytes).unwrap_or_default();
+                let mut f = diff_engine::diff_file(&link.rel, Some(&old), None)
+                    .unwrap_or_else(|| diff_engine::mode_change(&link.rel, "120000"));
+                f.mode = Some("120000".to_string());
+                return f;
+            };
             let mut f = match &old {
                 Some((mode, bytes)) if mode == "120000" && bytes.as_slice() == new => {
                     diff_engine::unchanged(&link.rel, diff_engine::FileChangeKind::Modified)
@@ -3251,14 +3345,31 @@ fn file_entry(
 /// it or the base commit has it, and left out, counted in the returned list, when it is
 /// an untracked file no ignore rule matches (#987).
 ///
+/// Which untracked files are ignored is decided by the base commit's `.gitignore` files
+/// only (#1011): `.git/info/exclude`, `core.excludesFile` and `.gitignore` files written
+/// since are agent-writable, so they hide nothing (a `.gitignore` edit is itself a change
+/// the review shows). A nested repository's files, which git does not list, are listed
+/// as untracked files. Links are listed with [`GitScan::links`].
+///
 /// `base` is the session's root, held for the whole scan (#825).
-fn git_live_manifest(session: &Session, base: beneath::Base) -> Option<(Manifest, Vec<String>)> {
+fn git_live_manifest(session: &Session, base: beneath::Base) -> Option<(Manifest, GitScan)> {
     let root = &session.state.root;
     if !root.join(".git").exists() {
         return None;
     }
-    let listed = git_listed_paths(root)?;
+    let rules = session.rules()?;
+    let mut listed = git_listed_paths(root, rules.excludes.as_deref())?;
+    // A nested repository is listed as `dir/`, and git does not look inside it.
+    let nested: Vec<String> = listed
+        .keys()
+        .filter(|rel| rel.ends_with('/'))
+        .cloned()
+        .collect();
     let mut skipped = Vec::new();
+    for dir in nested {
+        listed.remove(&dir);
+        nested_repo_files(root, dir.trim_end_matches('/'), &mut listed, &mut skipped);
+    }
     let paths: BTreeSet<&String> = session
         .baseline
         .keys()
@@ -3297,9 +3408,291 @@ fn git_live_manifest(session: &Session, base: beneath::Base) -> Option<(Manifest
             }
         }
     }
+    let mut scan = link_scan(root, &rules.links, &listed, &out);
+    skipped.append(&mut scan.unreviewed_links.clone());
     skipped.sort();
     skipped.dedup();
-    Some((out, skipped))
+    scan.skipped = skipped;
+    Some((out, scan))
+}
+
+/// What a git project's live scan found besides its files (#1011).
+#[derive(Debug, Default)]
+struct GitScan {
+    /// Untracked paths left out under build-output names, with the unreviewed links.
+    skipped: Vec<String>,
+    /// Every link git lists or the base commit has, whatever its name, with its target
+    /// now (`None`: the base commit's link is gone). Shown, fingerprinted and exported.
+    links: Vec<ExportLink>,
+    /// Untracked links not shown: ones that leave the project or carry a build-output
+    /// name. They flag the evidence and refuse the export.
+    unreviewed_links: Vec<String>,
+    /// The links that differ from the base commit's, digested; `None` when none does.
+    link_digest: Option<String>,
+}
+
+/// The base commit's rules for reviewing its working tree (#1011).
+#[derive(Debug)]
+struct ProjectRules {
+    /// The base commit these came from.
+    head: Option<String>,
+    /// Its `.gitignore` rules as `ls-files --exclude` patterns; `None` without a base
+    /// commit, where the working tree's `.gitignore` files are read.
+    excludes: Option<Vec<String>>,
+    /// Its links, by path, with their targets.
+    links: BTreeMap<String, String>,
+}
+
+impl Session {
+    /// The base commit's [`ProjectRules`], read once per base commit; `None` when they
+    /// cannot be read and verified.
+    fn rules(&self) -> Option<Arc<ProjectRules>> {
+        let head = self.state.git_head.clone();
+        let mut cached = self.rules.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(rules) = cached.as_ref().filter(|r| r.head == head) {
+            return Some(Arc::clone(rules));
+        }
+        let rules = match head.as_deref() {
+            Some(head) => {
+                let read = crate::git_base::base_rules(&self.state.root, head)?;
+                ProjectRules {
+                    head: Some(head.to_string()),
+                    excludes: Some(base_excludes(&read.ignores)),
+                    links: read
+                        .links
+                        .into_iter()
+                        .map(|(rel, target)| (rel, String::from_utf8_lossy(&target).into_owned()))
+                        .collect(),
+                }
+            }
+            None => ProjectRules {
+                head: None,
+                excludes: None,
+                links: BTreeMap::new(),
+            },
+        };
+        let rules = Arc::new(rules);
+        *cached = Some(Arc::clone(&rules));
+        Some(rules)
+    }
+}
+
+/// The `.gitignore` files `ignores` (directory, bytes) as patterns for `git ls-files
+/// --exclude`, which all apply from the top of the tree: a file's rules are anchored to
+/// its directory, and a deeper file's rules come later, so they win, as git ranks them.
+fn base_excludes(ignores: &[(String, Vec<u8>)]) -> Vec<String> {
+    let mut files: Vec<&(String, Vec<u8>)> = ignores.iter().collect();
+    files.sort_by_key(|(dir, _)| {
+        let depth = if dir.is_empty() {
+            0
+        } else {
+            dir.matches('/').count() + 1
+        };
+        (depth, dir.clone())
+    });
+    let mut out = Vec::new();
+    for (dir, bytes) in files {
+        let text = String::from_utf8_lossy(bytes);
+        for line in text.split('\n') {
+            if let Some(pattern) = anchored_pattern(dir, line) {
+                out.push(pattern);
+            }
+        }
+    }
+    out
+}
+
+/// One `.gitignore` line of directory `dir` as a pattern that applies from the top of
+/// the tree; `None` for a blank line or a comment.
+fn anchored_pattern(dir: &str, line: &str) -> Option<String> {
+    let mut line = line.strip_suffix('\r').unwrap_or(line).to_string();
+    // Trailing spaces are dropped unless escaped.
+    while line.ends_with(' ') && !line.ends_with("\\ ") {
+        line.pop();
+    }
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let (negated, rest) = match line.strip_prefix('!') {
+        Some(rest) => (true, rest),
+        None => (false, line.as_str()),
+    };
+    let (dir_only, body) = match rest.strip_suffix('/') {
+        Some(body) => (true, body),
+        None => (false, rest),
+    };
+    if body.is_empty() {
+        return None;
+    }
+    let anchored = body.contains('/');
+    let body = if anchored {
+        body.strip_prefix('/').unwrap_or(body)
+    } else {
+        body
+    };
+    let prefix: String = dir
+        .chars()
+        .flat_map(|c| {
+            let escape = matches!(c, '*' | '?' | '[' | '\\').then_some('\\');
+            escape.into_iter().chain(std::iter::once(c))
+        })
+        .collect();
+    let mut pattern = match (dir.is_empty(), anchored) {
+        (true, true) => format!("/{body}"),
+        (true, false) => body.to_string(),
+        (false, true) => format!("/{prefix}/{body}"),
+        (false, false) => format!("/{prefix}/**/{body}"),
+    };
+    if dir_only {
+        pattern.push('/');
+    }
+    if negated {
+        pattern.insert(0, '!');
+    }
+    Some(pattern)
+}
+
+/// The files and links of the nested repository at `dir`, added to `listed` as
+/// untracked paths (#1011): git lists only `dir/`. Its `.git` is not entered, nor any
+/// directory with a build-output name, which goes to `skipped` whole.
+fn nested_repo_files(
+    root: &Path,
+    dir: &str,
+    listed: &mut BTreeMap<String, Listed>,
+    skipped: &mut Vec<String>,
+) {
+    let Ok(entries) = fs::read_dir(root.join(dir)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if PRIVATE_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        let rel = format!("{dir}/{name}");
+        let Ok(meta) = entry.path().symlink_metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            if OUTPUT_DIRS.contains(&name.as_str()) {
+                skipped.push(format!("{rel}/"));
+            } else {
+                nested_repo_files(root, &rel, listed, skipped);
+            }
+        } else {
+            listed.insert(rel, Listed::default());
+        }
+    }
+}
+
+/// The links among git's listed paths and the base commit's links (#1011): each listed
+/// path, and each base link, that is a symlink now (no directory on the way is one). A
+/// path the scan read as a file (in `files`) is not one.
+fn link_scan(
+    root: &Path,
+    base_links: &BTreeMap<String, String>,
+    listed: &BTreeMap<String, Listed>,
+    files: &Manifest,
+) -> GitScan {
+    let mut scan = GitScan::default();
+    let mut changed = Vec::new();
+    let candidates: BTreeSet<&String> = listed
+        .keys()
+        .filter(|rel| !files.contains_key(*rel))
+        .chain(base_links.keys())
+        .collect();
+    for rel in candidates {
+        let (now, present) = match path_kind(root, rel) {
+            PathKind::Link(target) => (Some(target), true),
+            PathKind::Other => (None, true),
+            // A directory in the link's place: the link goes, its files come.
+            PathKind::Dir | PathKind::Absent => (None, false),
+        };
+        let was = base_links.get(rel);
+        if now.is_none() && was.is_none() {
+            continue;
+        }
+        if now.as_ref() != was {
+            let tracked = was.is_some() || listed.get(rel).is_some_and(|l| l.tracked);
+            let escapes = now.is_some() && link_leaves(root, rel);
+            if !tracked && (escapes || under_output_dir(rel) || has_output_name(rel)) {
+                scan.unreviewed_links.push(rel.clone());
+                continue;
+            }
+            changed.push(format!("{rel}\0{}", now.as_deref().unwrap_or("\0deleted")));
+        }
+        if now.is_none() && present {
+            // Not a link now but there: a file in its place, which the manifest has.
+            continue;
+        }
+        scan.links.push(ExportLink {
+            rel: rel.clone(),
+            target: now,
+        });
+    }
+    if !changed.is_empty() {
+        scan.link_digest = Some(sha256_hex(changed.join("\n").as_bytes()));
+    }
+    scan
+}
+
+/// What is at `rel` below `root`, following no link on the way.
+enum PathKind {
+    /// A link, with its target.
+    Link(String),
+    /// A directory.
+    Dir,
+    /// Something else.
+    Other,
+    /// Nothing, or a directory on the way is a link or not a directory.
+    Absent,
+}
+
+fn path_kind(root: &Path, rel: &str) -> PathKind {
+    let mut path = root.to_path_buf();
+    let parts: Vec<&str> = rel.split('/').collect();
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() || *part == "." || *part == ".." {
+            return PathKind::Absent;
+        }
+        path.push(part);
+        let Ok(meta) = path.symlink_metadata() else {
+            return PathKind::Absent;
+        };
+        if i + 1 < parts.len() {
+            if !meta.is_dir() {
+                return PathKind::Absent;
+            }
+        } else if meta.file_type().is_symlink() {
+            return match fs::read_link(&path) {
+                Ok(target) => PathKind::Link(target.to_string_lossy().replace('\\', "/")),
+                Err(_) => PathKind::Other,
+            };
+        } else if meta.is_dir() {
+            return PathKind::Dir;
+        }
+    }
+    PathKind::Other
+}
+
+/// Whether the link at `rel` leaves the project: its target does, or the chain of links
+/// it starts resolves outside (through a link git does not list, an ignored one) (#1011).
+fn link_leaves(root: &Path, rel: &str) -> bool {
+    let link = root.join(rel);
+    if link_escapes(root, &link) {
+        return true;
+    }
+    match (link.canonicalize(), root.canonicalize()) {
+        (Ok(resolved), Ok(root)) => !resolved.starts_with(root),
+        // A dangling chain reads nothing.
+        (Err(_), _) => false,
+        (Ok(_), Err(_)) => true,
+    }
+}
+
+/// Whether `rel` itself has a build-output name (#1011).
+fn has_output_name(rel: &str) -> bool {
+    OUTPUT_DIRS.contains(&rel.rsplit('/').next().unwrap_or(rel))
 }
 
 /// Whether a directory on the way to `rel` has a build-output name (#987).
@@ -3362,20 +3755,20 @@ struct Listed {
 }
 
 /// The index's paths and the untracked paths no ignore rule matches (`ls-files -t
-/// --cached --others --exclude-standard`), each with whether it is tracked and whether
-/// it is skip-worktree: names only, no file is hashed.
-fn git_listed_paths(root: &Path) -> Option<BTreeMap<String, Listed>> {
-    let stdout = crate::git_base::run(
-        root,
-        &[
-            "ls-files",
-            "-z",
-            "-t",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ],
-    )?;
+/// --cached --others`), each with whether it is tracked and whether it is skip-worktree:
+/// names only, no file is hashed. The ignore rules are `excludes` (the base commit's,
+/// [`base_excludes`]); without them, the working tree's `.gitignore` files. Never
+/// `.git/info/exclude` or `core.excludesFile` (#1011).
+fn git_listed_paths(root: &Path, excludes: Option<&[String]>) -> Option<BTreeMap<String, Listed>> {
+    let mut args: Vec<String> = ["ls-files", "-z", "-t", "--cached", "--others"]
+        .map(String::from)
+        .to_vec();
+    match excludes {
+        Some(patterns) => args.extend(patterns.iter().map(|p| format!("--exclude={p}"))),
+        None => args.push("--exclude-per-directory=.gitignore".into()),
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let stdout = crate::git_base::run(root, &args)?;
     let mut paths = BTreeMap::new();
     for record in stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
         if record.len() < 3 || record[1] != b' ' {
@@ -3457,9 +3850,11 @@ fn export_path_ok(rel: &str) -> bool {
     parts.all(|part| !part.is_empty() && part != "." && part != ".." && part != ".git")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ExportLink {
     rel: String,
-    target: String,
+    /// `None`: the base commit's link at `rel` is gone (#1011).
+    target: Option<String>,
 }
 
 fn escaping_symlink(root: &Path) -> Option<String> {
@@ -3527,7 +3922,7 @@ fn safe_symlinks(root: &Path) -> Vec<ExportLink> {
                     if !link_escapes(root, &entry.path()) {
                         out.push(ExportLink {
                             rel,
-                            target: target.to_string_lossy().replace('\\', "/"),
+                            target: Some(target.to_string_lossy().replace('\\', "/")),
                         });
                     }
                 }
@@ -4944,9 +5339,10 @@ mod tests {
         let live = git_live_manifest(session, session.root_base())
             .expect("git fast path")
             .0;
+        // `.git/info/exclude` is agent-writable, so it hides nothing (#1011).
         assert_eq!(
             live.keys().collect::<Vec<_>>(),
-            vec![".gitignore", "src/a.c", "src/new file.c"]
+            vec![".gitignore", "notes/local.md", "src/a.c", "src/new file.c"]
         );
         let full = scan_tree(beneath::Base::plain(&env.root)).unwrap();
         for (path, entry) in &live {
@@ -4956,9 +5352,17 @@ mod tests {
         store.refresh_live(true).unwrap();
         assert_eq!(store.live.as_ref().unwrap().manifest, live);
 
-        // HEAD moved under a frozen revision: the listing does not depend on HEAD.
-        let mut moved = store.session.take().unwrap();
-        moved.state.git_head = Some("0".repeat(40));
+        // HEAD moved under a frozen revision: the listing does not depend on HEAD (its
+        // ignore rules come from the recorded base commit, #1011).
+        git(
+            &env.root,
+            None,
+            &["commit", "-q", "--allow-empty", "-m", "moved"],
+        )
+        .unwrap();
+        assert_ne!(env.head(), head);
+        let moved = store.session.take().unwrap();
+        assert_eq!(moved.state.git_head.as_deref(), Some(head.as_str()));
         assert_eq!(
             git_live_manifest(&moved, moved.root_base()).map(|(m, _)| m),
             Some(live)
@@ -6812,7 +7216,14 @@ mod tests {
         let live = git_live_manifest(session, session.root_base())
             .expect("git fast path")
             .0;
-        assert_eq!(live, status_live_manifest(session));
+        // Status also applies `.git/info/exclude` and the `.gitignore` written since the
+        // base; the review applies only the base commit's rules (#1011).
+        let mut want = status_live_manifest(session);
+        for rel in ["notes/local.md", "src/sub/t.tmp"] {
+            let entry = scan_path(session.root_base(), rel).unwrap().unwrap();
+            want.insert(rel.to_string(), entry);
+        }
+        assert_eq!(live, want);
         let paths: Vec<&str> = live.keys().map(String::as_str).collect();
         for want in [
             "keep.log",
@@ -6823,17 +7234,12 @@ mod tests {
             "deep/er/x.c",
             "src/sub/t.c",
             "src/sub/.gitignore",
-        ] {
-            assert!(paths.contains(&want), "{want}: {paths:?}");
-        }
-        for gone in [
-            "src/b.c",
-            "out/gen.h",
-            "run.log",
-            "secret.txt",
             "notes/local.md",
             "src/sub/t.tmp",
         ] {
+            assert!(paths.contains(&want), "{want}: {paths:?}");
+        }
+        for gone in ["src/b.c", "out/gen.h", "run.log", "secret.txt"] {
             assert!(!paths.contains(&gone), "{gone}: {paths:?}");
         }
         #[cfg(unix)]
@@ -7447,7 +7853,7 @@ mod tests {
         git(&env.workspace, None, &["commit", "-q", "-m", "outer"]).unwrap();
         fs::create_dir_all(env.root.join(".git")).unwrap();
         assert_eq!(read_git_head(&env.root), None);
-        assert_eq!(git_listed_paths(&env.root), None);
+        assert_eq!(git_listed_paths(&env.root, None), None);
     }
 
     /// A file control may not read fails the view with a message naming it (#782).
@@ -8749,5 +9155,387 @@ mod tests {
         let json = serde_json::to_value(&view).unwrap();
         assert_eq!(json["skipped"]["count"], 3);
         assert_eq!(json["skipped"]["dirs"], true);
+    }
+
+    // ---- #1011: nothing the agent can write hides a change from Review ----
+
+    /// A git project with a tracked link and tracked files under build-output names.
+    #[cfg(unix)]
+    fn linked_project(name: &str) -> (Env, ReviewStore) {
+        let env = Env::new(name);
+        env.write("src/a.c", &c_source("<="));
+        env.write("lib/build/real.h", "#define OK 1\n");
+        env.write("lib/build/other.h", "#define OTHER 1\n");
+        env.write("src/build/nested.c", "int nested;\n");
+        std::os::unix::fs::symlink("real.h", env.root.join("lib/build/cfg.h")).unwrap();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &IrGraph::new())
+            .unwrap();
+        (env, store)
+    }
+
+    fn retarget(env: &Env, rel: &str, target: &str) {
+        fs::remove_file(env.root.join(rel)).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, env.root.join(rel)).unwrap();
+    }
+
+    fn approve_latest(store: &mut ReviewStore) -> String {
+        let tree = shown(store, 1);
+        store
+            .approve(1, None, Some(&approval_of("p1", 1, &tree)))
+            .unwrap();
+        tree
+    }
+
+    /// Tester repro 1 (#1011): a tracked link under `build/` pointed out of the project.
+    /// It was not shown, the change could not be proposed (`empty_diff`), and Export did
+    /// not look at it. It is shown, frozen and signed now, and Export refuses it.
+    #[cfg(unix)]
+    #[test]
+    fn a_tracked_link_under_a_build_name_pointed_away_is_shown_and_never_exported() {
+        let (env, mut store) = linked_project("review-1011-link-away");
+        retarget(&env, "lib/build/cfg.h", "/etc/hostname");
+        let view = live_view(&mut store);
+        let link = view
+            .files
+            .iter()
+            .find(|f| f.path == "lib/build/cfg.h")
+            .expect("the retargeted link is on screen");
+        assert_eq!(link.mode.as_deref(), Some("120000"));
+        assert!(serde_json::to_string(&link.hunks)
+            .unwrap()
+            .contains("/etc/hostname"));
+        assert_eq!(view.status, ProjectionStatus::Evolving);
+        store
+            .propose(&IrGraph::new(), &[], &args("retarget"))
+            .unwrap();
+        approve_latest(&mut store);
+        let worktree = store.test_stamp().1.unwrap();
+        let err = store.export_files("p1", 1, &worktree).unwrap_err();
+        assert_eq!(reason(&err), "symlink_escape");
+        assert_eq!(err.body["path"], "lib/build/cfg.h");
+    }
+
+    /// Repro 1, inside the project: the retargeted link and a deleted base link are
+    /// frozen, signed and exported as git has them, and the signature covers them.
+    #[cfg(unix)]
+    #[test]
+    fn a_retargeted_or_deleted_link_under_a_build_name_is_frozen_and_exported() {
+        let (env, mut store) = linked_project("review-1011-link-export");
+        retarget(&env, "lib/build/cfg.h", "other.h");
+        let view = live_view(&mut store);
+        assert!(shown_paths(&view).contains(&"lib/build/cfg.h:Modified".to_string()));
+        store
+            .propose(&IrGraph::new(), &[], &args("retarget"))
+            .unwrap();
+        let tree = approve_latest(&mut store);
+        let export = commit_check(&mut store, 1).unwrap();
+        let link = export["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == "lib/build/cfg.h")
+            .expect("{export}");
+        assert_eq!(link["mode"], "120000");
+        assert_eq!(link["content_base64"], base64_encode(b"other.h"));
+        assert_eq!(human_sig::export_tree_hash(&export).unwrap(), tree);
+        // Changed after approval: the approved tree is not the one there any more.
+        retarget(&env, "lib/build/cfg.h", "real.h");
+        store.mark_dirty();
+        let worktree = store.test_stamp().1.unwrap();
+        assert_eq!(
+            reason(&store.export_files("p1", 1, &worktree).unwrap_err()),
+            "tree_mismatch"
+        );
+
+        let (env, mut store) = linked_project("review-1011-link-delete");
+        fs::remove_file(env.root.join("lib/build/cfg.h")).unwrap();
+        let view = live_view(&mut store);
+        assert!(
+            shown_paths(&view).contains(&"lib/build/cfg.h:Deleted".to_string()),
+            "{:?}",
+            shown_paths(&view)
+        );
+        store
+            .propose(&IrGraph::new(), &[], &args("drop link"))
+            .unwrap();
+        let tree = approve_latest(&mut store);
+        let export = commit_check(&mut store, 1).unwrap();
+        assert_eq!(export["deleted"], json!(["lib/build/cfg.h"]));
+        assert_eq!(human_sig::export_tree_hash(&export).unwrap(), tree);
+    }
+
+    /// Tester repro 1b (#1011): an untracked link named `build` replaces a tracked
+    /// directory and points out of the project. Only the deletion showed, with no flag,
+    /// and a build reading `build/x.h` read the outside file. Now the link flags the
+    /// evidence and Export refuses.
+    #[cfg(unix)]
+    #[test]
+    fn an_untracked_link_named_build_flags_the_evidence_and_is_never_exported() {
+        let (env, mut store) = linked_project("review-1011-link-dir");
+        let outside = env.workspace.join("outside-hdrs");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("nested.c"), "int nested = 666;\n").unwrap();
+        fs::remove_dir_all(env.root.join("src/build")).unwrap();
+        std::os::unix::fs::symlink(&outside, env.root.join("src/build")).unwrap();
+        let view = live_view(&mut store);
+        assert!(shown_paths(&view).contains(&"src/build/nested.c:Deleted".to_string()));
+        assert!(view.skipped.unreviewed_changes, "{:?}", view.skipped);
+        assert!(view.skipped.sample.contains(&"src/build".to_string()));
+        store
+            .propose(&IrGraph::new(), &[], &args("drop nested"))
+            .unwrap();
+        approve_latest(&mut store);
+        let worktree = store.test_stamp().1.unwrap();
+        let err = store.export_files("p1", 1, &worktree).unwrap_err();
+        assert_eq!(reason(&err), "symlink_unreviewed");
+        assert_eq!(err.body["path"], "src/build");
+    }
+
+    /// #1011 attack: a chain of links through an ignored directory. Each link the review
+    /// sees points inside the project, but the chain ends outside it: a new one flags
+    /// the evidence, and a tracked one, even unchanged, stops the export.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_chain_through_an_ignored_directory_is_never_exported() {
+        use std::os::unix::fs::symlink;
+        let env = Env::new("review-1011-link-chain");
+        env.write(".gitignore", "/target/\n");
+        env.write("src/a.c", &c_source("<="));
+        symlink("../target/hop", env.root.join("src/tracked.h")).unwrap();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &IrGraph::new())
+            .unwrap();
+        fs::create_dir_all(env.root.join("target")).unwrap();
+        symlink("/etc/hostname", env.root.join("target/hop")).unwrap();
+        symlink("../target/hop", env.root.join("src/new.h")).unwrap();
+        env.write("src/a.c", &c_source("<"));
+        let view = live_view(&mut store);
+        assert!(view.skipped.unreviewed_changes, "{:?}", view.skipped);
+        assert!(view.skipped.sample.contains(&"src/new.h".to_string()));
+        store.propose(&IrGraph::new(), &[], &args("chain")).unwrap();
+        approve_latest(&mut store);
+        let worktree = store.test_stamp().1.unwrap();
+        let err = store.export_files("p1", 1, &worktree).unwrap_err();
+        assert_eq!(reason(&err), "symlink_escape");
+        assert_eq!(err.body["path"], "src/tracked.h");
+    }
+
+    /// Tester repro 2 (#1011): ignore rules the agent can write (`.git/info/exclude`,
+    /// `core.excludesFile`, a `.gitignore` written after the base) hid untracked files
+    /// from the review and cleared the flag. Only the base commit's rules count now.
+    #[test]
+    fn ignore_rules_written_after_the_base_hide_nothing() {
+        for how in ["info/exclude", "core.excludesFile", ".gitignore"] {
+            let env = Env::new("review-1011-excludes");
+            env.write(".gitignore", "/target/\n");
+            env.write("src/a.c", &c_source("<="));
+            let mut store = env.signed_store();
+            store
+                .register_session("p1", &env.root, Some(&env.commit_all()), &IrGraph::new())
+                .unwrap();
+            let rules = "build/\nsecret/\n";
+            match how {
+                "info/exclude" => {
+                    fs::create_dir_all(env.root.join(".git/info")).unwrap();
+                    fs::write(env.root.join(".git/info/exclude"), rules).unwrap();
+                }
+                "core.excludesFile" => {
+                    let file = env.workspace.join("excludes");
+                    fs::write(&file, rules).unwrap();
+                    let file = file.display().to_string();
+                    git(&env.root, None, &["config", "core.excludesFile", &file]).unwrap();
+                }
+                _ => env.write(".gitignore", &format!("/target/\n{rules}")),
+            }
+            env.write("sub/build/hidden.h", "#define EVIL 1\n");
+            env.write("secret/x.c", "int evil;\n");
+            env.write("target/debug/out.txt", "ignored by the base commit\n");
+            let view = live_view(&mut store);
+            let paths = shown_paths(&view);
+            assert!(
+                paths.contains(&"secret/x.c:Added".to_string()),
+                "{how}: {paths:?}"
+            );
+            assert!(
+                !paths.iter().any(|p| p.contains("target/")),
+                "{how}: {paths:?}"
+            );
+            assert_eq!(
+                view.skipped,
+                SkippedPaths {
+                    count: 1,
+                    sample: vec!["sub/build/hidden.h".into()],
+                    dirs: false,
+                    unreviewed_changes: true,
+                },
+                "{how}"
+            );
+            if how == ".gitignore" {
+                assert!(
+                    paths.contains(&".gitignore:Modified".to_string()),
+                    "{paths:?}"
+                );
+            }
+            store
+                .propose(&IrGraph::new(), &[], &args("hidden"))
+                .unwrap();
+            approve_latest(&mut store);
+            let export = commit_check(&mut store, 1).unwrap();
+            assert!(exported_paths(&export).contains(&"secret/x.c".to_string()));
+        }
+    }
+
+    /// The base commit's `.gitignore` files apply where they live, with negation,
+    /// anchoring and directory rules, as git applies them (#1011): the listing matches
+    /// `git ls-files --exclude-standard` on a repository with no other rules.
+    #[test]
+    fn base_gitignore_rules_apply_as_git_applies_them() {
+        let env = Env::new("review-1011-base-rules");
+        env.write(
+            ".gitignore",
+            "*.log\n!keep.log\n/top.txt\nlocal  \n# c\n\nd*r/\n",
+        );
+        env.write(
+            "src/.gitignore",
+            "gen/\n*.tmp\n!important.tmp\nlocal/x.c\n/only.c\n",
+        );
+        env.write("src/deep/.gitignore", "!t.tmp\n");
+        env.write("src/a.c", "int a;\n");
+        let head = env.commit_all();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        for rel in [
+            "a.log",
+            "src/b.log",
+            "keep.log",
+            "top.txt",
+            "src/top.txt",
+            "local",
+            "src/gen/x.c",
+            "gen/x.c",
+            "t.tmp",
+            "src/t.tmp",
+            "src/deep/t.tmp",
+            "src/deeper/t.tmp",
+            "src/important.tmp",
+            "src/local/x.c",
+            "src/deep/local/x.c",
+            "src/only.c",
+            "src/deep/only.c",
+            "door/x.c",
+            "src/dr/x.c",
+            "dr.c",
+        ] {
+            env.write(rel, "x\n");
+        }
+        let git_says: BTreeSet<String> = git(
+            &env.root,
+            None,
+            &["ls-files", "--others", "--exclude-standard"],
+        )
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+        let session = store.session.as_ref().unwrap();
+        let rules = session.rules().unwrap();
+        let ours: BTreeSet<String> = git_listed_paths(&env.root, rules.excludes.as_deref())
+            .unwrap()
+            .into_iter()
+            .filter(|(_, l)| !l.tracked)
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(ours, git_says);
+        assert!(ours.contains("src/deep/t.tmp") && !ours.contains("src/t.tmp"));
+    }
+
+    /// Tester repro 3 (#1011): files in a nested repository were not listed by git and
+    /// were dropped, so the review was empty and unflagged. They are untracked project
+    /// files now: shown and exported, or, under a build-output name, flagged.
+    #[test]
+    fn a_nested_repository_hides_nothing() {
+        let env = Env::new("review-1011-nested");
+        env.write("src/a.c", &c_source("<="));
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &IrGraph::new())
+            .unwrap();
+        env.write("src/evil/x.h", "#define EVIL 1\n");
+        env.write("src/evil/deep/y.h", "#define DEEP 1\n");
+        git(&env.root.join("src/evil"), None, &["init", "-q"]).unwrap();
+        env.write("sub/build/z.h", "#define BUILD 1\n");
+        git(&env.root.join("sub/build"), None, &["init", "-q"]).unwrap();
+        let view = live_view(&mut store);
+        let mut paths = shown_paths(&view);
+        paths.sort();
+        assert_eq!(paths, vec!["src/evil/deep/y.h:Added", "src/evil/x.h:Added"]);
+        assert_eq!(view.skipped.sample, vec!["sub/build/z.h".to_string()]);
+        assert!(view.skipped.unreviewed_changes);
+        store
+            .propose(&IrGraph::new(), &[], &args("nested"))
+            .unwrap();
+        approve_latest(&mut store);
+        let mut exported = exported_paths(&commit_check(&mut store, 1).unwrap());
+        exported.sort();
+        assert_eq!(exported, vec!["src/evil/deep/y.h", "src/evil/x.h"]);
+    }
+
+    /// #1011: when git cannot run in a git project, the base commit's files under
+    /// build-output names are not all shown as deleted, and the view does not say the
+    /// project has no repository.
+    #[test]
+    fn git_unavailable_shows_no_false_deletions_under_build_names() {
+        let env = Env::new("review-1011-git-unavailable");
+        env.write("src/a.c", &c_source("<="));
+        env.write("lib/build/gen.c", "int gen;\n");
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", &c_source("<"));
+        let hidden = env.workspace.join("dotgit");
+        fs::rename(env.root.join(".git"), &hidden).unwrap();
+        let view = live_view(&mut store);
+        assert!(view.git_unavailable);
+        assert_eq!(shown_paths(&view), vec!["src/a.c:Modified"]);
+        assert!(view.skipped.is_empty(), "{:?}", view.skipped);
+    }
+
+    /// #1011: a project registered before #987 has a baseline without its files under
+    /// build-output names. Reopened at the same `HEAD` with nothing proposed, the
+    /// baseline is captured again, so those files do not show as changes.
+    #[test]
+    fn a_baseline_from_before_987_is_captured_again() {
+        let env = Env::new("review-1011-old-baseline");
+        env.write("src/a.c", &c_source("<="));
+        env.write("lib/build/gen.c", "int gen;\n");
+        env.write("web/node_modules/dep/index.js", "module.exports = 1;\n");
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &IrGraph::new())
+            .unwrap();
+        drop(store);
+        let dir = env.review.join("projects/p1");
+        let mut baseline: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("baseline.json")).unwrap()).unwrap();
+        baseline
+            .as_object_mut()
+            .unwrap()
+            .retain(|rel, _| !under_output_dir(rel));
+        fs::write(dir.join("baseline.json"), baseline.to_string()).unwrap();
+        let mut state: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("state.json")).unwrap()).unwrap();
+        state.as_object_mut().unwrap().remove("baseline_version");
+        fs::write(dir.join("state.json"), state.to_string()).unwrap();
+        let mut store = env.reload();
+        let view = live_view(&mut store);
+        assert_eq!(shown_paths(&view), Vec::<String>::new());
+        assert_eq!(view.status, ProjectionStatus::Idle);
     }
 }
