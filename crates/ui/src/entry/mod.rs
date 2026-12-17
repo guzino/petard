@@ -349,6 +349,7 @@ fn actions_column(
         FontId::proportional(11.0),
         t.muted,
     );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     if enabled && resp.clicked() {
         out.push(EntryAction::NewProject);
     }
@@ -407,6 +408,7 @@ fn action_row(
     } else {
         resp.on_hover_text(busy_reason)
     };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, a.title));
     let p = ui.painter();
     if enabled && resp.hovered() {
         p.rect_filled(rect, CornerRadius::same(ROW_RADIUS), HOVER_FILL);
@@ -492,6 +494,9 @@ fn compact_action_grid(
             } else {
                 resp.on_hover_text(busy_reason)
             };
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, a.title)
+            });
             let p = ui.painter();
             if enabled && resp.hovered() {
                 p.rect_filled(cell, CornerRadius::same(ROW_RADIUS), HOVER_FILL);

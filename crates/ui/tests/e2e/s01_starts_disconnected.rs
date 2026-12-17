@@ -10,8 +10,9 @@ use egui_kittest::Harness;
 use petard_ui::e2e_support::E2eApp;
 use std::time::Duration;
 
-fn offline_app(size: WindowSize) -> Harness<'static, E2eApp> {
-    let mut h = support::app_at(size, &fake_host::dead_url());
+fn offline_app(size: WindowSize) -> (fake_host::DeadHost, Harness<'static, E2eApp>) {
+    let dead = fake_host::dead_url();
+    let mut h = support::app_at(size, &dead.url());
     support::step_until(
         &mut h,
         Duration::from_secs(10),
@@ -19,12 +20,12 @@ fn offline_app(size: WindowSize) -> Harness<'static, E2eApp> {
         |h| h.state().readiness() != "Connecting to sandbox",
     );
     support::settle(&mut h, 10);
-    h
+    (dead, h)
 }
 
 fn starts_disconnected(size: WindowSize) {
     let _serial = support::serial();
-    let h = offline_app(size);
+    let (_dead, h) = offline_app(size);
     assert!(h.state().on_entry_screen(), "the start screen shows");
     assert!(!h.state().in_workspace());
     assert_eq!(h.state().readiness(), "Sandbox offline - start the stack");
@@ -45,7 +46,7 @@ fn starts_disconnected(size: WindowSize) {
 /// they are unavailable.
 fn offline_state_is_announced(size: WindowSize) {
     let _serial = support::serial();
-    let h = offline_app(size);
+    let (_dead, h) = offline_app(size);
     let names = support::labels(&h);
     assert!(
         names.iter().any(|n| n.to_lowercase().contains("offline")),
@@ -74,19 +75,16 @@ fn s01_starts_disconnected_at_2560x1440_2x() {
 }
 
 #[test]
-#[ignore = "bug: the offline state is an unnamed icon and dot, and the start-screen actions have no AccessKit names"]
 fn s01_offline_state_is_announced_at_1024x640() {
     offline_state_is_announced(support::SMALL);
 }
 
 #[test]
-#[ignore = "bug: the offline state is an unnamed icon and dot, and the start-screen actions have no AccessKit names"]
 fn s01_offline_state_is_announced_at_1440x900() {
     offline_state_is_announced(support::MEDIUM);
 }
 
 #[test]
-#[ignore = "bug: the offline state is an unnamed icon and dot, and the start-screen actions have no AccessKit names"]
 fn s01_offline_state_is_announced_at_2560x1440_2x() {
     offline_state_is_announced(support::LARGE_HIDPI);
 }

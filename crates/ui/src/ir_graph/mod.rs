@@ -520,11 +520,16 @@ fn publish_card_nodes(ctx: &egui::Context, view: &IrViewState, canvas_rect: Rect
     }
 }
 
+/// The surface answered, but has no IR snapshot for this project (`404`).
+pub(crate) fn is_no_snapshot(err: &str) -> bool {
+    err.contains("status code 404")
+}
+
 /// The empty canvas text and, for a failed fetch, the raw error for its tooltip.
 fn empty_state_text(err: Option<&str>) -> (String, Option<String>) {
     match err {
         None => (EMPTY_IR_TEXT.into(), None),
-        Some(e) if e.contains("status code 404") => (
+        Some(e) if is_no_snapshot(e) => (
             "No IR snapshot for this project yet".into(),
             Some(e.to_string()),
         ),
@@ -533,6 +538,24 @@ fn empty_state_text(err: Option<&str>) -> (String, Option<String>) {
             Some(e.to_string()),
         ),
     }
+}
+
+/// The canvas rect, each card's screen rect by id, and the focus card's id.
+#[doc(hidden)]
+pub type CanvasSnapshot = (Rect, Vec<(String, Rect)>, Option<String>);
+
+/// What the IR canvas shows, for the e2e seam: the canvas rect, every card's screen rect by
+/// id, and the focus card's id. `None` before the canvas has drawn a graph.
+#[doc(hidden)]
+pub fn canvas_snapshot(view: &IrViewState) -> Option<CanvasSnapshot> {
+    let canvas = view.last_canvas_rect?;
+    let cards = view
+        .layout
+        .cards
+        .iter()
+        .map(|c| (c.id.clone(), view.xf.rect_to_screen(c.rect)))
+        .collect();
+    Some((canvas, cards, view.layout.focus_card_id.clone()))
 }
 
 pub fn draw_ir_panel(
@@ -2199,6 +2222,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_footer_status_on_an_ir_404_agrees_with_the_canvas() {
+        // #993 batch 2: the canvas said there was no snapshot yet while the footer chip said
+        // "IR offline".
+        let feed = IrFeedState {
+            last_error: Some("http://127.0.0.1:57616/api/ir: status code 404".into()),
+            ..IrFeedState::default()
+        };
+        let (texts, _) = render_ir(&feed, false);
+        assert!(
+            texts.iter().any(|t| t == "No IR snapshot yet"),
+            "footer chip: {texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t == "IR offline"), "{texts:?}");
+        // A surface that does not answer is still offline.
+        let feed = IrFeedState {
+            last_error: Some("error sending request for url (http://127.0.0.1:9/api/ir)".into()),
+            ..IrFeedState::default()
+        };
+        let (texts, _) = render_ir(&feed, false);
+        assert!(texts.iter().any(|t| t == "IR offline"), "{texts:?}");
     }
 
     #[test]
