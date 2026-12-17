@@ -241,35 +241,65 @@ fn rustc_temps_stay_in_project(root: &Path, output: &str) -> Result<()> {
     let mut prefix = clean.file_stem().unwrap_or_default().to_os_string();
     prefix.push(".");
     let dir = clean.parent().unwrap_or(Path::new(""));
-    links_below_stay_in_project(root, dir, false, &|name| {
+    let wanted = |name: &std::ffi::OsStr| {
         name.as_encoded_bytes()
             .starts_with(prefix.as_encoded_bytes())
-    })
+    };
+    check_links_below(root, dir, false, LinkRule::Out(&wanted))
 }
 
-/// Entries [`links_below_stay_in_project`] reads before it refuses: a cargo `target` of a
+/// Entries [`check_links_below`] reads before it refuses: a cargo `target` of a
 /// large workspace holds some 10^5.
 const MAX_WALK_ENTRIES: usize = 1_000_000;
 
+/// Which links [`check_links_below`] refuses.
+enum LinkRule<'a> {
+    /// Links, among the entries whose name the filter accepts, that lead out of the
+    /// project (through any number of hops), dangling or not.
+    Out(&'a dyn Fn(&std::ffi::OsStr) -> bool),
+    /// Every link (or junction), wherever it leads, but cargo's own: an uplifted
+    /// `<name>.dSYM` directory on macOS, a link to `<relative path>` that stays in the
+    /// project. Following in-project links would leave what lies behind them unwalked
+    /// (#954).
+    AnyButCargos,
+}
+
 /// Refuses when a link below `dir` (relative to `root`; itself checked as an output path)
-/// leads out of the project, dangling or not: a tool writing below `dir` would follow it
-/// (#954). Walked without following links, into subdirectories when `recursive`; only
-/// entries whose name `wanted` accepts are checked. A missing `dir` passes.
-fn links_below_stay_in_project(
-    root: &Path,
-    dir: &Path,
-    recursive: bool,
-    wanted: &dyn Fn(&std::ffi::OsStr) -> bool,
-) -> Result<()> {
+/// breaks `rule`: a tool writing below `dir` would follow it (#954). Walked without
+/// following links, into subdirectories when `recursive`. Fails closed: a directory or
+/// entry that cannot be read is refused, as a link could hide behind it; a missing `dir`
+/// passes.
+fn check_links_below(root: &Path, dir: &Path, recursive: bool, rule: LinkRule) -> Result<()> {
     check_beneath(root, dir)
         .with_context(|| format!("`{}` leads outside the project", dir.display()))?;
+    if matches!(rule, LinkRule::AnyButCargos) {
+        match root.join(dir).symlink_metadata() {
+            Ok(m) if m.file_type().is_symlink() => bail!(
+                "`{}` is a link; Petard builds only into a real directory there (#954)",
+                dir.display()
+            ),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => bail!("cannot check `{}` for links: {e}", dir.display()),
+        }
+    }
+    let unreadable = |rel: &Path, e: std::io::Error| {
+        anyhow!(
+            "cannot read `{}` to check it for links out of the project: {e}; fix its \
+             permissions or remove it, and build again",
+            rel.display()
+        )
+    };
     let mut todo = vec![dir.to_path_buf()];
     let mut seen = 0usize;
     while let Some(rel) = todo.pop() {
-        let Ok(entries) = std::fs::read_dir(root.join(&rel)) else {
-            continue;
+        let entries = match std::fs::read_dir(root.join(&rel)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(unreadable(&rel, e)),
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = entry.map_err(|e| unreadable(&rel, e))?;
             seen += 1;
             if seen > MAX_WALK_ENTRIES {
                 bail!(
@@ -278,14 +308,27 @@ fn links_below_stay_in_project(
                     dir.display()
                 );
             }
-            let Ok(ft) = entry.file_type() else { continue };
             let name = entry.file_name();
             let child = rel.join(&name);
+            let ft = entry.file_type().map_err(|e| unreadable(&child, e))?;
             if ft.is_symlink() {
-                if wanted(&name) {
-                    check_beneath(root, &child).with_context(|| {
-                        format!("the link {} leads outside the project", child.display())
-                    })?;
+                match &rule {
+                    LinkRule::Out(wanted) => {
+                        if wanted(&name) {
+                            check_beneath(root, &child).with_context(|| {
+                                format!("the link {} leads outside the project", child.display())
+                            })?;
+                        }
+                    }
+                    LinkRule::AnyButCargos => {
+                        if !is_cargo_dsym_link(root, &child) {
+                            bail!(
+                                "the link {} is in cargo's target directory, where cargo \
+                                 makes none (but a macOS `.dSYM`): remove it and build again",
+                                child.display()
+                            );
+                        }
+                    }
                 }
             } else if recursive && ft.is_dir() {
                 todo.push(child);
@@ -293,6 +336,20 @@ fn links_below_stay_in_project(
         }
     }
     Ok(())
+}
+
+/// The link cargo makes when it uplifts a directory (`cargo_util::paths::link_or_copy`,
+/// in practice macOS's `<bin>.dSYM`): named `*.dSYM`, its text a relative path down from
+/// the link's directory (`deps/<bin>-<hash>.dSYM`), and resolved inside the project.
+/// Not walked through: what it names lies below `target`, which is walked itself.
+fn is_cargo_dsym_link(root: &Path, rel: &Path) -> bool {
+    let named = rel
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("dSYM"));
+    let down = std::fs::read_link(root.join(rel)).is_ok_and(|t| {
+        t.components().count() > 0 && t.components().all(|c| matches!(c, Component::Normal(_)))
+    });
+    named && down && check_beneath(root, rel).is_ok()
 }
 
 /// `start` joined with `rel` the way the OS resolves it: `..` climbs from where the walk
@@ -1305,8 +1362,13 @@ fn ensure_cargo_workspace_in_project(project_root: &Path) -> Result<()> {
     // Cargo writes everywhere below `target` (CARGO_BUILD_TARGET_DIR): a link there, at
     // any depth, leading out of the project, dangling or not, would put the build
     // outside (#954).
-    links_below_stay_in_project(project_root, Path::new("target"), true, &|_| true)
-        .context("cargo's target directory")?;
+    check_links_below(
+        project_root,
+        Path::new("target"),
+        true,
+        LinkRule::AnyButCargos,
+    )
+    .context("cargo's target directory")?;
     let Ok(root) = canonical(project_root) else {
         return Ok(());
     };
@@ -1916,9 +1978,12 @@ async fn rust_single_file_test(
     let out_dir = resolve_in_project(project_root, ".petard/exec-test")?;
     // Petard's own directory, where rustc writes its outputs and temporaries: no link in
     // it may lead out (#954).
-    links_below_stay_in_project(project_root, Path::new(".petard/exec-test"), false, &|_| {
-        true
-    })?;
+    check_links_below(
+        project_root,
+        Path::new(".petard/exec-test"),
+        false,
+        LinkRule::Out(&|_| true),
+    )?;
     let stem = obj_stem(&source);
     let edition = || ["--edition".to_string(), "2021".to_string()];
     match req.kind {
@@ -3988,7 +4053,7 @@ mod output_links {
     }
 
     /// Cargo writes everywhere below `target` and to `Cargo.lock`: a link out at any
-    /// depth there is refused before cargo runs; links that stay in are not.
+    /// depth there is refused before cargo runs, and so is any other link there.
     #[cfg(unix)]
     #[test]
     fn links_out_below_target_and_the_lock_are_refused() {
@@ -4009,21 +4074,32 @@ mod output_links {
             let link = root.join(rel);
             fs::create_dir_all(link.parent().unwrap()).unwrap();
             symlink(outside.join("dbg"), &link).unwrap();
-            let err = ensure_cargo_workspace_in_project(&root).unwrap_err();
-            assert!(
-                format!("{err:#}").contains("leads outside"),
-                "{rel}: {err:#}"
-            );
+            ensure_cargo_workspace_in_project(&root).unwrap_err();
             // Dangling: the same.
             fs::remove_dir_all(outside.join("dbg")).unwrap();
             ensure_cargo_workspace_in_project(&root).unwrap_err();
-            // A link that stays in the project is cargo's to follow.
+            // A link that stays in the project is refused too: what lies behind it is
+            // not walked. Here a link out does: `elsewhere/deps` (#954 round 3).
             fs::remove_file(&link).unwrap();
             fs::create_dir_all(root.join("elsewhere")).unwrap();
+            symlink(outside.join("x"), root.join("elsewhere").join("deps")).unwrap();
             symlink(root.join("elsewhere"), &link).unwrap();
+            let err = ensure_cargo_workspace_in_project(&root).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("cargo's target"),
+                "{rel}: {err:#}"
+            );
+            fs::remove_file(&link).unwrap();
             ensure_cargo_workspace_in_project(&root).unwrap();
             let _ = fs::remove_dir_all(&base);
         }
+        // `target` itself a link, even one that stays in the project.
+        let (base, root, _outside) = layout("targetlink");
+        cargo_package(&root);
+        fs::create_dir_all(root.join("tgt")).unwrap();
+        symlink("tgt", root.join("target")).unwrap();
+        ensure_cargo_workspace_in_project(&root).unwrap_err();
+        let _ = fs::remove_dir_all(&base);
         let (base, root, outside) = layout("lock");
         cargo_package(&root);
         ensure_cargo_workspace_in_project(&root).unwrap();
@@ -4031,6 +4107,68 @@ mod output_links {
         let err = ensure_cargo_workspace_in_project(&root).unwrap_err();
         assert!(format!("{err:#}").contains("Cargo.lock"), "{err:#}");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Cargo's one link: macOS's uplifted `<bin>.dSYM`, relative and down into `deps`.
+    /// Anything else named `.dSYM` is refused.
+    #[cfg(unix)]
+    #[test]
+    fn only_cargos_dsym_link_is_accepted_under_target() {
+        use std::os::unix::fs::symlink;
+        let (base, root, outside) = layout("dsym");
+        cargo_package(&root);
+        let debug = root.join("target/debug");
+        fs::create_dir_all(debug.join("deps/p-0123abcd.dSYM/Contents")).unwrap();
+        symlink("deps/p-0123abcd.dSYM", debug.join("p.dSYM")).unwrap();
+        ensure_cargo_workspace_in_project(&root).unwrap();
+        for (name, to) in [
+            ("q.dSYM", outside.join("q.dSYM")),
+            ("r.dSYM", PathBuf::from("../../elsewhere")),
+            ("s.dSYM", debug.join("deps/p-0123abcd.dSYM")),
+            ("t.dSYMx", PathBuf::from("deps/p-0123abcd.dSYM")),
+        ] {
+            symlink(&to, debug.join(name)).unwrap();
+            ensure_cargo_workspace_in_project(&root).unwrap_err();
+            fs::remove_file(debug.join(name)).unwrap();
+        }
+        // Behind the accepted link, `deps` is walked as itself.
+        symlink(
+            outside.join("o"),
+            debug.join("deps/p-0123abcd.dSYM/Contents/x"),
+        )
+        .unwrap();
+        ensure_cargo_workspace_in_project(&root).unwrap_err();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A directory under `target` that cannot be read could hide a link: refused, not
+    /// skipped (#954 round 3). Root with CAP_DAC_OVERRIDE reads it anyway: skipped then.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_under_target_is_refused() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        for (i, (link, locked)) in [
+            ("target/debug/deps", "target/debug"),
+            ("target/debug", "target"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (base, root, outside) = layout(&format!("unread{i}"));
+            cargo_package(&root);
+            fs::create_dir_all(root.join(link).parent().unwrap()).unwrap();
+            symlink(outside.join("x"), root.join(link)).unwrap();
+            let locked = root.join(locked);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o311)).unwrap();
+            if fs::read_dir(&locked).is_ok() {
+                eprintln!("{} still readable (privileged): skipped", locked.display());
+            } else {
+                let err = ensure_cargo_workspace_in_project(&root).unwrap_err();
+                assert!(format!("{err:#}").contains("cannot read"), "{err:#}");
+            }
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 
     /// rustc writes temporaries named from the output's stem beside it, and its outputs
@@ -4059,9 +4197,9 @@ mod output_links {
         rustc_temps_stay_in_project(&root, "sub/app2").unwrap();
         fs::create_dir_all(root.join(".petard/exec-test")).unwrap();
         let exec_test = Path::new(".petard/exec-test");
-        links_below_stay_in_project(&root, exec_test, false, &|_| true).unwrap();
+        check_links_below(&root, exec_test, false, LinkRule::Out(&|_| true)).unwrap();
         symlink(outside.join("t"), root.join(".petard/exec-test/x-tests")).unwrap();
-        links_below_stay_in_project(&root, exec_test, false, &|_| true).unwrap_err();
+        check_links_below(&root, exec_test, false, LinkRule::Out(&|_| true)).unwrap_err();
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -4103,6 +4241,14 @@ mod output_links {
         fs::create_dir_all(root.join("target")).unwrap();
         junction(&root.join("target").join("debug"), &outside.join("dbg"));
         ensure_cargo_workspace_in_project(&root).unwrap_err();
+        // An in-project hop, then a junction out behind it (round 3).
+        fs::remove_dir(root.join("target").join("debug")).unwrap();
+        fs::create_dir_all(root.join("elsewhere")).unwrap();
+        junction(&root.join("elsewhere").join("deps"), &outside.join("x"));
+        junction(&root.join("target").join("debug"), &root.join("elsewhere"));
+        ensure_cargo_workspace_in_project(&root).unwrap_err();
+        fs::remove_dir(root.join("target").join("debug")).unwrap();
+        ensure_cargo_workspace_in_project(&root).unwrap();
         stays(&root, "jdang_in\\x");
         // A file symlink needs the privilege (CI runners have it; a desktop may not).
         if std::os::windows::fs::symlink_file(outside.join("ef.exe"), root.join("ef.exe")).is_ok() {
