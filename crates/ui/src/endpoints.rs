@@ -104,7 +104,19 @@ fn authority(base: &str) -> &str {
     base.split_once("://").map(|(_, a)| a).unwrap_or(base)
 }
 
-static ENDPOINTS: LazyLock<RwLock<Endpoints>> = LazyLock::new(|| RwLock::new(Endpoints::default()));
+/// Where the lib tests' pollers and workers point until a test configures something else: a
+/// port nothing listens on, so `cargo test -p petard-ui` never reaches a real stack running
+/// on the developer's machine (#980).
+#[cfg(test)]
+pub(crate) const TEST_DEAD_SURFACE: &str = "http://127.0.0.1:9";
+
+static ENDPOINTS: LazyLock<RwLock<Endpoints>> = LazyLock::new(|| {
+    #[cfg(test)]
+    let initial = Endpoints::new(TEST_DEAD_SURFACE, None);
+    #[cfg(not(test))]
+    let initial = Endpoints::default();
+    RwLock::new(initial)
+});
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 pub fn current() -> Endpoints {

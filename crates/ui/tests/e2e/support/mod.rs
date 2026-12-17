@@ -229,7 +229,9 @@ pub fn adapter() -> Option<&'static str> {
                         .cloned()
                         .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
                         .unwrap_or_else(|| "unknown".into());
-                    eprintln!("[e2e] wgpu: no adapter ({why}); snapshot steps will be skipped");
+                    announce(&format!(
+                        "[e2e] wgpu: no adapter ({why}); snapshot steps will be skipped"
+                    ));
                     None
                 }
             }
@@ -250,12 +252,22 @@ fn updating_snapshots() -> bool {
 /// Snapshots the window as `<name>-<size>-<os>.png` under `crates/ui/tests/snapshots/`.
 /// Software rasterizers differ between OSes, so each OS has its own images.
 ///
+/// Writes `line` straight to the process's stderr. libtest captures `eprintln!` output of
+/// passing tests, so a skip printed that way only showed with `--nocapture`; a direct write
+/// is not captured and shows on every run.
+pub fn announce(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
 /// Prints a `SNAPSHOT SKIPPED` line instead, never a silent pass, when there is no wgpu
 /// adapter or no image for this OS yet. `UPDATE_SNAPSHOTS=1` writes new images.
 pub fn snapshot(h: &mut Harness<'_, E2eApp>, name: &str, size: WindowSize) {
     let full = format!("{name}-{}-{}", size.tag(), std::env::consts::OS);
     if adapter().is_none() {
-        eprintln!("[e2e] SNAPSHOT SKIPPED {full}: no wgpu adapter on this machine");
+        announce(&format!(
+            "[e2e] SNAPSHOT SKIPPED {full}: no wgpu adapter on this machine"
+        ));
         return;
     }
     let dir = std::path::PathBuf::from(
@@ -264,10 +276,10 @@ pub fn snapshot(h: &mut Harness<'_, E2eApp>, name: &str, size: WindowSize) {
     .join("tests")
     .join("snapshots");
     if !updating_snapshots() && !dir.join(format!("{full}.png")).is_file() {
-        eprintln!(
+        announce(&format!(
             "[e2e] SNAPSHOT SKIPPED {full}: no image for {} yet; UPDATE_SNAPSHOTS=1 writes it",
             std::env::consts::OS
-        );
+        ));
         return;
     }
     let options = SnapshotOptions::new().output_path(dir);

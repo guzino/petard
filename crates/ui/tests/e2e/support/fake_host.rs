@@ -8,8 +8,10 @@
 //! WebSocket handshake and then stays quiet. Anything without a route gets `404 {}`, and
 //! every request is recorded so a scenario can show what the app asked for.
 //!
-//! The app reaches it through `petard_ui::e2e_support::point_at`, the same endpoint switch
-//! Settings > Connection uses.
+//! The app reaches it through `petard_ui::e2e_support::E2eApp::new`, which puts the URL in the
+//! in-memory Connection settings, the same place Settings > Connection writes it. `start`
+//! registers the bound address with `e2e_support::register_fake_host`; `E2eApp::new` refuses
+//! any other surface.
 
 use serde_json::Value;
 use std::collections::HashMap;
@@ -34,6 +36,7 @@ impl FakeHost {
     pub fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake host");
         let addr = listener.local_addr().expect("fake host addr");
+        petard_ui::e2e_support::register_fake_host(&format!("http://{addr}"));
         let routes = Arc::new(Mutex::new(Routes::new()));
         let log = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -90,12 +93,15 @@ impl Drop for FakeHost {
     }
 }
 
-/// A port nothing listens on: bound, then released.
+/// A port nothing listens on: bound, then released. Registered like a fake host, since it is
+/// an address this test process picked, never a real stack's.
 pub fn dead_url() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
     drop(listener);
-    format!("http://{addr}")
+    let url = format!("http://{addr}");
+    petard_ui::e2e_support::register_fake_host(&url);
+    url
 }
 
 fn serve(stream: TcpStream, routes: &Mutex<Routes>, log: &Mutex<Vec<String>>, stop: &AtomicBool) {

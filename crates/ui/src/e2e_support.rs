@@ -17,6 +17,59 @@ use crate::endpoints::{self, Endpoints};
 use crate::settings::SettingsStore;
 use crate::{readiness, Boot, PetardApp};
 use eframe::egui;
+use std::sync::Mutex;
+
+/// Surfaces the scenario's own fake hosts are listening on, as `http://127.0.0.1:<port>`.
+static FAKE_HOSTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The ports of a real stack (`petard-control`, `petard-host`); never an e2e surface.
+const REAL_STACK_PORTS: [u16; 2] = [7410, 7420];
+
+/// Records `surface` as a fake host this test process started, so [`E2eApp::new`] accepts
+/// it. The fake host calls this with the address it bound.
+pub fn register_fake_host(surface: &str) {
+    if let Ok(mut hosts) = FAKE_HOSTS.lock() {
+        let s = surface.trim_end_matches('/').to_string();
+        if !hosts.contains(&s) {
+            hosts.push(s);
+        }
+    }
+}
+
+/// Why `surface` may not be an e2e surface, or `Ok` for a registered fake host on a
+/// loopback IP literal away from the real stack's ports.
+fn check_surface(surface: &str, fake_hosts: &[String]) -> Result<(), String> {
+    let wanted = Endpoints::new(surface, None);
+    let base = surface.trim_end_matches('/');
+    if wanted.surface_base() != base {
+        return Err(format!("{surface:?} is not a valid surface URL"));
+    }
+    let authority = wanted.surface_authority();
+    let (host, port) = authority
+        .rsplit_once(':')
+        .ok_or_else(|| format!("{surface:?} has no port"))?;
+    let port: u16 = port
+        .parse()
+        .map_err(|_| format!("{surface:?} has no numeric port"))?;
+    if REAL_STACK_PORTS.contains(&port) {
+        return Err(format!("{surface:?} is a real Petard stack port"));
+    }
+    if !matches!(host, "127.0.0.1" | "[::1]") {
+        return Err(format!("{surface:?} is not a loopback IP literal"));
+    }
+    if !fake_hosts.iter().any(|h| h == base) {
+        return Err(format!("{surface:?} is not a fake host this test started"));
+    }
+    Ok(())
+}
+
+/// Process-wide isolation every scenario gets: the GitHub CLI calls go to a program that does
+/// not exist, so the GitHub sheet sees "gh not installed" instead of the developer's own `gh`
+/// login, repositories and token.
+fn isolate_process() {
+    let missing = std::env::temp_dir().join(format!("petard-e2e-no-gh-{}", std::process::id()));
+    crate::github::set_gh_program(Some(missing.into_os_string()));
+}
 
 /// The app under test.
 pub struct E2eApp {
@@ -27,15 +80,16 @@ impl E2eApp {
     /// The app talking to `surface` (`http://127.0.0.1:<port>`), with no direct-host fallback.
     ///
     /// # Panics
-    /// If `surface` is not a valid surface URL: the app would fall back to the default
-    /// `127.0.0.1:7410`, which may be a real, running stack.
+    /// Unless `surface` is a fake host registered with [`register_fake_host`], on a loopback
+    /// IP literal and off the real stack's ports 7410 and 7420: an invalid URL would fall back
+    /// to `127.0.0.1:7410`, which may be a real, running stack.
     pub fn new(cc: &eframe::CreationContext<'_>, surface: &str) -> Self {
+        let fake_hosts = FAKE_HOSTS.lock().map(|h| h.clone()).unwrap_or_default();
+        if let Err(why) = check_surface(surface, &fake_hosts) {
+            panic!("refusing e2e surface: {why}");
+        }
+        isolate_process();
         let wanted = Endpoints::new(surface, None);
-        assert_eq!(
-            wanted.surface_base(),
-            surface.trim_end_matches('/'),
-            "e2e surface must be a valid URL"
-        );
         let (mut settings, notice) = SettingsStore::open(None);
         settings.update(|s| {
             s.connection.surface_url = surface.to_string();
@@ -47,6 +101,8 @@ impl E2eApp {
         let boot = Boot {
             recents_path: None,
             key_store: None,
+            // Pinned, so Open Project reads the same on every machine and in snapshots.
+            workspace_root: None,
         };
         Self {
             app: PetardApp::with_boot(cc, settings, notice, LaunchIntent::default(), boot),
@@ -132,5 +188,53 @@ impl eframe::App for E2eApp {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.app.update(ctx, frame);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_registered_loopback_fake_host_off_the_stack_ports_is_accepted() {
+        let fakes = vec![
+            "http://127.0.0.1:51234".to_string(),
+            "http://[::1]:51235".to_string(),
+        ];
+        assert!(check_surface("http://127.0.0.1:51234", &fakes).is_ok());
+        assert!(check_surface("http://127.0.0.1:51234/", &fakes).is_ok());
+        assert!(check_surface("http://[::1]:51235", &fakes).is_ok());
+        for refused in [
+            "http://127.0.0.1:7410",
+            "http://127.0.0.1:7420",
+            "http://localhost:7410",
+            "http://localhost:7420",
+            "http://[::1]:7410",
+            "http://[::1]:7420",
+            "http://localhost:51234",
+            "http://127.0.0.1:51299",
+            "http://10.0.0.5:51234",
+            "http://example.com:51234",
+            "not a url",
+            "",
+        ] {
+            assert!(
+                check_surface(refused, &fakes).is_err(),
+                "{refused} accepted"
+            );
+        }
+        // The real stack's ports stay refused even if someone registers them.
+        let bad = vec!["http://127.0.0.1:7410".to_string()];
+        assert!(check_surface("http://127.0.0.1:7410", &bad).is_err());
+    }
+
+    #[test]
+    fn scenarios_never_run_the_real_gh() {
+        isolate_process();
+        assert_eq!(
+            crate::github::check_gh_auth_status(),
+            crate::github::GhAuthStatus::GhNotInstalled
+        );
+        crate::github::set_gh_program(None);
     }
 }

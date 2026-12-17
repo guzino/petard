@@ -94,6 +94,8 @@ The coverage inventory, with each surface and action mapped to its scenario, is 
 - It completes the `/ws` WebSocket handshake and then sends nothing.
 - Any other request gets `404 {}`. The fake host records every request.
 - The app reaches it through its Connection settings, the same seam a person uses. A scenario never reaches a real stack on `127.0.0.1:7410`.
+- `E2eApp::new` refuses any surface that is not a fake host this test process started (`FakeHost::start` and `dead_url` register their addresses), that is not a loopback IP literal, or that is on 7410 or 7420.
+- Every scenario also runs `gh` as a program that does not exist, so the GitHub sheet shows "not installed" and never the developer's own login, repositories or token. Open Project's `./workspace` root is pinned to none, so its text is the same on every machine.
 
 Scenarios run one at a time, because the endpoint switch is process-wide.
 
@@ -103,7 +105,7 @@ Scenarios run one at a time, because the endpoint switch is process-wide.
 
 - Snapshots are rendered with kittest's wgpu renderer. They are stored as `crates/ui/tests/snapshots/<name>-<size>-<os>.png`, one set per OS, because software rasterizers differ.
 - A snapshot passes when at most 0.05% of its pixels differ. dify's per-pixel threshold already ignores anti-aliasing noise.
-- When there is no wgpu adapter, or no image for this OS yet, the step prints `[e2e] SNAPSHOT SKIPPED <name>: <reason>` and the rest of the scenario still runs. The test log's first e2e line names the adapter: `[e2e] wgpu adapter: …` or `[e2e] wgpu: no adapter (…)`. `PETARD_E2E_NO_WGPU=1` turns the renderer off.
+- When there is no wgpu adapter, or no image for this OS yet, the step prints `[e2e] SNAPSHOT SKIPPED <name>: <reason>` and the rest of the scenario still runs. The line goes straight to stderr, so it shows on a normal run, not only with `--nocapture`. The test log's first e2e line names the adapter: `[e2e] wgpu adapter: …` or `[e2e] wgpu: no adapter (…)`. `PETARD_E2E_NO_WGPU=1` turns the renderer off.
 - **Windows:** WARP, "Microsoft Basic Render Driver" (DX12, CPU), is built into Windows. Snapshots are checked in for it.
 - **Linux sandbox image and the test VM:** no Vulkan ICD and no Mesa (lavapipe or llvmpipe) are installed, so snapshot steps are skipped there.
 
