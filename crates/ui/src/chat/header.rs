@@ -595,6 +595,16 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
             )
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(tip_parts.join(" · "));
+        // AccessKit name and selection, so assistive tech and the e2e harness (#980) can find
+        // each tab.
+        tab_resp.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                true,
+                tab.active,
+                &tab.title,
+            )
+        });
         crate::shell::paint_row_focus(ui, &tab_resp);
 
         let ccy = seg.center().y;
@@ -793,8 +803,12 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
                 // Many folded tabs scroll inside the screen instead of running past it.
                 let max_h = (ui.ctx().screen_rect().bottom() - more_resp.rect.bottom() - 48.0)
                     .max(PILL_H * 2.0);
+                // The popup's first (sizing) pass caps it at egui's default area height;
+                // a long list still takes the room down to the screen's edge.
+                let rows_h = hidden.len() as f32 * (PILL_H + 1.0);
                 egui::ScrollArea::vertical()
                     .max_height(max_h)
+                    .min_scrolled_height(rows_h.min(max_h))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
@@ -822,6 +836,8 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
             )
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text("New Agent");
+        add_resp
+            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "New Agent"));
         crate::shell::paint_row_focus(ui, &add_resp);
         let add_hovered = add_resp.hovered();
         if add_hovered {
@@ -1738,12 +1754,11 @@ mod tests {
                 }
             }
         }
-        let first_row = accessible_center(&out, "worker-1")
-            .or_else(|| {
-                m.tabs
-                    .iter()
-                    .find_map(|t| accessible_center(&out, &t.title).filter(|p| p.y > more.y + 10.0))
-            })
+        // A menu row (the track's tabs carry the same names, so look below the track).
+        let first_row = m
+            .tabs
+            .iter()
+            .find_map(|t| accessible_center(&out, &t.title).filter(|p| p.y > more.y + 10.0))
             .expect("a menu row");
         let mut row = None;
         for _ in 0..40 {

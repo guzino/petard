@@ -10,9 +10,18 @@ authors.workspace = true
 repository.workspace = true
 description = "Petard native desktop shell (egui) — R0 chrome talking to surface/host APIs"
 
+[lib]
+name = "petard_ui"
+path = "src/lib.rs"
+
 [[bin]]
 name = "petard-ui"
 path = "src/main.rs"
+
+# Headless UI scenarios (#980): `cargo test -p petard-ui --test e2e`.
+[[test]]
+name = "e2e"
+path = "tests/e2e/main.rs"
 
 [dependencies]
 # Rendered through wgpu (DX12 on Windows), not glow/WGL: on hybrid Intel+NVIDIA laptops the
@@ -54,3 +63,8 @@ raw-window-handle = "0.6"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
 # eframe builds wgpu without default features; enable the DX12 backend the shell renders with.
 wgpu = { version = "24", default-features = false, features = ["dx12"] }
+
+[dev-dependencies]
+# End-to-end UI scenarios (#980): drives the app headless through AccessKit; the wgpu
+# renderer takes snapshots where an adapter exists. Test-only.
+egui_kittest = { version = "0.31", features = ["eframe", "snapshot", "wgpu"] }
