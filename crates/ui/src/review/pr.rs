@@ -341,8 +341,8 @@ mod tests {
         assert!(commit.get("token").is_none());
         assert!(!format!("{draft:?}").contains("ghp_"));
         assert!(github_repo("https://github.com/guzino/petard.git").is_some());
-        assert!(!github_repo("https://user:ghp_secret@github.com/guzino/petard.git").is_some());
-        assert!(!github_repo("https://example.com/guzino/petard").is_some());
+        assert!(github_repo("https://user:ghp_secret@github.com/guzino/petard.git").is_none());
+        assert!(github_repo("https://example.com/guzino/petard").is_none());
     }
 
     /// #947: both requests carry the `owner/repo` the sheet showed, inside the body the app
