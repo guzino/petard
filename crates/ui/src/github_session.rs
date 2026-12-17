@@ -93,7 +93,7 @@ pub fn take_connect_offer(
 
 /// Runs `gh auth token`. The token stays in RAM and is not written anywhere.
 pub fn fetch_gh_auth_token() -> Result<TransientToken, String> {
-    let mut cmd = Command::new("gh");
+    let mut cmd = github::gh_command();
     cmd.args(["auth", "token", "--hostname", "github.com"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

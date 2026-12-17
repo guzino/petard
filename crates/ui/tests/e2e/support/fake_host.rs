@@ -8,15 +8,18 @@
 //! WebSocket handshake and then stays quiet. Anything without a route gets `404 {}`, and
 //! every request is recorded so a scenario can show what the app asked for.
 //!
-//! The app reaches it through `petard_ui::e2e_support::point_at`, the same endpoint switch
-//! Settings > Connection uses.
+//! The app reaches it through `petard_ui::e2e_support::E2eApp::new`, which puts the URL in the
+//! in-memory Connection settings, the same place Settings > Connection writes it. `start`
+//! registers the bound address with `e2e_support::register_fake_host` and dropping the host
+//! unregisters it; `E2eApp::new` refuses any other surface, so a URL kept past its host's
+//! life cannot reach whatever binds the port next.
 
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// Routes are matched on the path without its query string.
@@ -27,17 +30,21 @@ pub struct FakeHost {
     routes: Arc<Mutex<Routes>>,
     log: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
+    accept: Option<std::thread::JoinHandle<()>>,
 }
 
 impl FakeHost {
     /// Starts serving `/health`; add the rest with [`FakeHost::route`].
     pub fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake host");
+        let socket = reserve_port();
+        socket.listen(128).expect("listen fake host");
+        let listener: TcpListener = socket.into();
         let addr = listener.local_addr().expect("fake host addr");
+        petard_ui::e2e_support::register_fake_host(&format!("http://{addr}"));
         let routes = Arc::new(Mutex::new(Routes::new()));
         let log = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
-        {
+        let accept = {
             let (routes, log, stop) = (routes.clone(), log.clone(), stop.clone());
             std::thread::Builder::new()
                 .name("e2e-fake-host".into())
@@ -53,13 +60,14 @@ impl FakeHost {
                             .spawn(move || serve(stream, &routes, &log, &stop));
                     }
                 })
-                .expect("spawn fake host");
-        }
+                .expect("spawn fake host")
+        };
         let host = Self {
             addr,
             routes,
             log,
             stop,
+            accept: Some(accept),
         };
         host.route(
             "/health",
@@ -84,18 +92,142 @@ impl FakeHost {
 
 impl Drop for FakeHost {
     fn drop(&mut self) {
+        petard_ui::e2e_support::unregister_fake_host(&self.url());
         self.stop.store(true, Ordering::Release);
-        // Wake the accept loop so it sees `stop`.
+        // Wake the accept loop so it sees `stop`, then wait for it to close the listener.
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+        if let Some(accept) = self.accept.take() {
+            let _ = accept.join();
+        }
     }
 }
 
-/// A port nothing listens on: bound, then released.
-pub fn dead_url() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    drop(listener);
-    format!("http://{addr}")
+/// A fresh `127.0.0.1` port, bound and not yet listening. No other socket can bind the same
+/// address while this one lives: none of ours sets `SO_REUSEADDR`, and on Windows
+/// `SO_EXCLUSIVEADDRUSE` also refuses a second socket that does.
+fn reserve_port() -> socket2::Socket {
+    use socket2::{Domain, Socket, Type};
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None).expect("socket");
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            setsockopt, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+        };
+        let on: i32 = 1;
+        // SAFETY: a live socket handle, and a pointer to an i32 of the length passed.
+        let rc = unsafe {
+            setsockopt(
+                socket.as_raw_socket() as usize,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                (&on as *const i32).cast(),
+                std::mem::size_of::<i32>() as i32,
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "SO_EXCLUSIVEADDRUSE: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let any: SocketAddr = "127.0.0.1:0".parse().expect("addr");
+    socket.bind(&any.into()).expect("bind");
+    socket
+}
+
+/// A `127.0.0.1` port that accepts every connection and closes it unanswered, until dropped.
+///
+/// It listens rather than only holding the port: with nothing listening, Windows retries a
+/// loopback connect for about two seconds, and a listener someone else opened on the port
+/// meanwhile (a wildcard bind, which Windows allows next to ours) would take it. A listener
+/// of ours on `127.0.0.1` is the more specific bind, so loopback connections always reach it.
+struct Sink {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    accept: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Sink {
+    fn start() -> Self {
+        let socket = reserve_port();
+        socket.listen(128).expect("listen");
+        let listener: TcpListener = socket.into();
+        let addr = listener.local_addr().expect("addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let accept = {
+            let stop = stop.clone();
+            std::thread::Builder::new()
+                .name("e2e-dead-host".into())
+                .spawn(move || {
+                    for stream in listener.incoming() {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        drop(stream);
+                    }
+                })
+                .expect("spawn dead host")
+        };
+        Self {
+            addr,
+            stop,
+            accept: Some(accept),
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+        if let Some(accept) = self.accept.take() {
+            let _ = accept.join();
+        }
+    }
+}
+
+/// The surface the app's pollers move to when a scenario's app or host goes away
+/// (`e2e_support::set_parking_surface`): a [`Sink`] kept for the life of the test process, so
+/// a poller that outlives its scenario only ever meets a closed connection.
+pub fn park_pollers() {
+    static PARKING: OnceLock<Sink> = OnceLock::new();
+    let sink = PARKING.get_or_init(Sink::start);
+    petard_ui::e2e_support::set_parking_surface(&sink.url());
+}
+
+/// A surface that never answers, for as long as the handle lives: every connection is
+/// closed unanswered, so the app sees the sandbox offline at once. It is registered like a
+/// fake host, since it is an address this test process picked, never a real stack's.
+/// Dropping it unregisters the URL and moves the app's pollers off it before the port is
+/// released.
+pub struct DeadHost {
+    url: String,
+    _sink: Sink,
+}
+
+impl DeadHost {
+    pub fn url(&self) -> String {
+        self.url.clone()
+    }
+}
+
+impl Drop for DeadHost {
+    fn drop(&mut self) {
+        petard_ui::e2e_support::unregister_fake_host(&self.url);
+    }
+}
+
+pub fn dead_url() -> DeadHost {
+    let sink = Sink::start();
+    let url = sink.url();
+    petard_ui::e2e_support::register_fake_host(&url);
+    DeadHost { url, _sink: sink }
 }
 
 fn serve(stream: TcpStream, routes: &Mutex<Routes>, log: &Mutex<Vec<String>>, stop: &AtomicBool) {
@@ -165,4 +297,168 @@ fn serve(stream: TcpStream, routes: &Mutex<Routes>, log: &Mutex<Vec<String>>, st
         payload.len()
     );
     let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::support::{self, MEDIUM};
+
+    /// Binds `addr` for someone else, retrying while the old socket finishes closing.
+    fn rebind(addr: SocketAddr) -> Option<TcpListener> {
+        for _ in 0..50 {
+            if let Ok(l) = TcpListener::bind(addr) {
+                return Some(l);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        None
+    }
+
+    #[test]
+    fn a_dropped_fake_hosts_url_is_refused_even_when_its_port_is_reused() {
+        let _serial = support::serial();
+        let host = FakeHost::start();
+        let (url, addr) = (host.url(), host.addr);
+        drop(host);
+        // Someone else's listener on the old port, when the OS lets one bind it.
+        let _foreign = rebind(addr);
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let opened = std::panic::catch_unwind(|| support::app_at(MEDIUM, &url));
+        std::panic::set_hook(prev);
+        let why = match opened {
+            Ok(_) => panic!("E2eApp::new accepted {url} after its fake host was dropped"),
+            Err(e) => e
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default(),
+        };
+        assert!(
+            why.contains("not a fake host this test started"),
+            "refused for another reason: {why}"
+        );
+    }
+
+    /// Someone else's socket on `at`, with or without `SO_REUSEADDR`, that listens.
+    fn foreign_socket(at: SocketAddr, reuse: bool) -> std::io::Result<TcpListener> {
+        let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+        if reuse {
+            s.set_reuse_address(true)?;
+        }
+        s.bind(&at.into())?;
+        s.listen(16)?;
+        Ok(s.into())
+    }
+
+    /// Connects to `addr` a few times; then the number of connections `foreign` accepted.
+    fn stolen_by(foreign: &TcpListener, addr: SocketAddr) -> usize {
+        for _ in 0..5 {
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(500));
+        }
+        foreign.set_nonblocking(true).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        std::iter::from_fn(|| foreign.accept().ok()).count()
+    }
+
+    /// No foreign socket on `addr`'s port, loopback or wildcard, plain or `SO_REUSEADDR`,
+    /// gets a connection meant for `addr`. Windows lets a wildcard bind share the port; it
+    /// must still never take a `127.0.0.1` connection.
+    fn assert_port_not_shared(addr: SocketAddr, what: &str) {
+        let any = SocketAddr::new("0.0.0.0".parse().unwrap(), addr.port());
+        for (at, reuse) in [(addr, false), (addr, true), (any, false), (any, true)] {
+            match foreign_socket(at, reuse) {
+                Err(_) => {}
+                Ok(_) if at == addr => {
+                    panic!("{at} (SO_REUSEADDR {reuse}) could be bound while {what} runs")
+                }
+                Ok(foreign) => assert_eq!(
+                    stolen_by(&foreign, addr),
+                    0,
+                    "{at} (SO_REUSEADDR {reuse}) took connections meant for {what}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn a_dead_urls_port_is_held_and_answers_nothing_while_in_use() {
+        let dead = dead_url();
+        let addr: SocketAddr = dead.url().trim_start_matches("http://").parse().unwrap();
+        assert_port_not_shared(addr, "the dead host");
+        let mut c = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let _ = c.write_all(b"GET /health HTTP/1.1\r\n\r\n");
+        let mut buf = [0u8; 16];
+        assert!(
+            matches!(c.read(&mut buf), Ok(0) | Err(_)),
+            "the dead host answered"
+        );
+    }
+
+    #[test]
+    fn a_fake_hosts_port_cannot_be_shared_while_it_runs() {
+        let host = FakeHost::start();
+        assert_port_not_shared(host.addr, "the fake host");
+    }
+
+    /// Counts the connections a foreign listener on `at` accepts in `window`.
+    fn connections_to(at: SocketAddr, window: Duration) -> Option<usize> {
+        let listener = (0..60).find_map(|_| {
+            foreign_socket(at, false)
+                .map_err(|_| std::thread::sleep(Duration::from_millis(50)))
+                .ok()
+        })?;
+        listener.set_nonblocking(true).unwrap();
+        let (mut n, mut keep) = (0, Vec::new());
+        let start = std::time::Instant::now();
+        while start.elapsed() < window {
+            if let Ok((c, _)) = listener.accept() {
+                n += 1;
+
+                keep.push(c);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Some(n)
+    }
+
+    #[test]
+    fn pollers_never_reach_a_released_port_after_the_scenario_ends() {
+        let _serial = support::serial();
+        let mut checked = 0;
+        for live in [true, false] {
+            let (url, holder): (String, Box<dyn std::any::Any>) = if live {
+                let host = FakeHost::start();
+                host.route("/api/host/status", crate::support::fixtures::host_status(0));
+                (host.url(), Box::new(host))
+            } else {
+                let dead = dead_url();
+                (dead.url(), Box::new(dead))
+            };
+            let mut h = support::app_at(MEDIUM, &url);
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_secs(2) {
+                h.step();
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            // The order a scenario's locals drop in: the harness, then the host.
+            drop(h);
+            drop(holder);
+            let addr: SocketAddr = url.trim_start_matches("http://").parse().unwrap();
+            let Some(n) = connections_to(addr, Duration::from_secs(4)) else {
+                continue; // the OS kept the port; nothing can reach a listener there
+            };
+            assert_eq!(
+                n, 0,
+                "{url} (live host {live}): pollers reached the released port"
+            );
+            checked += 1;
+        }
+        assert!(
+            checked > 0,
+            "no released port could be bound again to check"
+        );
+    }
 }
