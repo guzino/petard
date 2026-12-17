@@ -51,6 +51,9 @@ impl FakeHost {
                 .spawn(move || {
                     for stream in listener.incoming() {
                         if stop.load(Ordering::Acquire) {
+                            if let Ok(s) = &stream {
+                                close_without_time_wait(s);
+                            }
                             break;
                         }
                         let Ok(stream) = stream else { continue };
@@ -137,7 +140,7 @@ fn reserve_port() -> socket2::Socket {
     socket
 }
 
-/// A `127.0.0.1` port that accepts every connection and closes it unanswered, until dropped.
+/// A `127.0.0.1` port that accepts every connection and resets it unanswered, until dropped.
 ///
 /// It listens rather than only holding the port: with nothing listening, Windows retries a
 /// loopback connect for about two seconds, and a listener someone else opened on the port
@@ -162,10 +165,12 @@ impl Sink {
                 .name("e2e-dead-host".into())
                 .spawn(move || {
                     for stream in listener.incoming() {
+                        if let Ok(s) = &stream {
+                            close_without_time_wait(s);
+                        }
                         if stop.load(Ordering::Acquire) {
                             break;
                         }
-                        drop(stream);
                     }
                 })
                 .expect("spawn dead host")
@@ -230,6 +235,15 @@ pub fn dead_url() -> DeadHost {
     DeadHost { url, _sink: sink }
 }
 
+/// Closes `stream` with a reset, so no `TIME_WAIT` stays on our port after it is released.
+///
+/// The side that closes a TCP connection first keeps `TIME_WAIT` on its address for a minute,
+/// and on Linux that blocks a later bind of the port. The scenario's sockets must leave the port
+/// free, so a scenario's port can be bound again to check that nothing still connects to it.
+fn close_without_time_wait(stream: &TcpStream) {
+    let _ = socket2::SockRef::from(stream).set_linger(Some(Duration::ZERO));
+}
+
 fn serve(stream: TcpStream, routes: &Mutex<Routes>, log: &Mutex<Vec<String>>, stop: &AtomicBool) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut peek = [0u8; 8];
@@ -251,6 +265,7 @@ fn serve(stream: TcpStream, routes: &Mutex<Routes>, log: &Mutex<Vec<String>>, st
                     Err(_) => break,
                 }
             }
+            close_without_time_wait(ws.get_ref());
         }
         return;
     }
@@ -297,6 +312,11 @@ fn serve(stream: TcpStream, routes: &Mutex<Routes>, log: &Mutex<Vec<String>>, st
         payload.len()
     );
     let _ = stream.flush();
+    // `Connection: close`: let the client close first, so its end keeps the `TIME_WAIT`.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    let mut rest = [0u8; 64];
+    while matches!(stream.read(&mut rest), Ok(n) if n > 0) {}
+    close_without_time_wait(&stream);
 }
 
 #[cfg(test)]
@@ -406,10 +426,11 @@ mod tests {
     /// Counts the connections a foreign listener on `at` accepts in `window`; `None` if the port
     /// can't be bound again within about 3 s.
     ///
-    /// On Linux the listener sets `SO_REUSEADDR`, so a `TIME_WAIT` left on the released port by
-    /// the scenario's own connections doesn't block the rebind. That proves no less: Linux still
-    /// refuses the bind while any other socket listens on or is bound to the port. Windows keeps
-    /// a plain bind, because there `SO_REUSEADDR` could share a port that is still in use.
+    /// On Linux the listener sets `SO_REUSEADDR`, so a stray `TIME_WAIT` on the released port
+    /// doesn't block the rebind (the fake hosts reset their connections so they leave none).
+    /// That proves no less: Linux still refuses the bind while any other socket listens on or is
+    /// bound to the port. Windows keeps a plain bind, because there `SO_REUSEADDR` could share a
+    /// port that is still in use.
     fn connections_to(at: SocketAddr, window: Duration) -> Option<usize> {
         let listener = (0..60).find_map(|_| {
             foreign_socket(at, cfg!(not(windows)))
