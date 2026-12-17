@@ -915,10 +915,10 @@ Preview payloads are capped at 4 KiB (`proposed_hex` truncated to 8192 hex chars
 Other body fields (#983), all optional:
 
 - `agent`: load the steps into one agent's own queue: `"primary"` (the main turn) or a worker id such as `"researcher-1"` (letters, digits, `-`, `_`, at most 64). An agent with its own queue takes only from it; every other agent takes from the shared queue (no `agent`). `reset` with an `agent` empties that agent's queue only; `reset` without one empties the shared queue, every agent queue, the strict-mode `exhausted` list and the event counts.
-- `strict`: `true` makes a model round with no step left fail the turn (`scripted provider: the script for <agent> ran out (strict mode)`) and adds the agent to `exhausted`; `false` returns to the default, a plain `"scripted provider: script complete"` reply. It stays as set until changed. In strict mode an `agent` must be `primary` or a worker id as petard-host names workers, `<role>-<n>` with role `debugger`, `researcher`, `editor` or `verifier` (`researcher-1`); any other name, in this load or among the queues already loaded when strict turns on, is refused with `400` and nothing changes, since no agent would ever take that queue.
+- `strict`: `true` makes a model round with no step left fail the turn (`scripted provider: the script for <agent> ran out (strict mode)`) and adds the agent to `exhausted`; `false` returns to the default, a plain `"scripted provider: script complete"` reply. It stays as set until changed. In strict mode an `agent` must be `primary` or a worker id as petard-host names workers, `<role>-<n>` with role `debugger`, `researcher`, `editor` or `verifier` (`researcher-1`); any other name, in this load or among the queues still loaded after this load's `reset` (none after a `reset` without `agent`), is refused with `400` and nothing changes, since no agent would ever take that queue.
 
 Every load drops the events no barrier has used yet (their `consumed` count catches up with `signalled`), so an approve or steer from an earlier scenario never releases a barrier of the next one.
-- `clear_inputs`: `true` forgets the recorded model inputs.
+- `clear_inputs`: `true` forgets the recorded model inputs and starts a fresh record: their byte count and `dropped_rounds` go back to 0; round `index`es keep counting.
 
 Each step may also carry:
 
@@ -942,7 +942,7 @@ Each step may also carry:
 }
 ```
 
-`GET /test/script/inputs[?agent=<id>]` (same gate) returns the model input of every scripted round, oldest first: `{"ok": true, "rounds": [{"index": 0, "agent": "primary", "messages": [...], "tools": ["get_regs", ...]}], "dropped_rounds": 0}`. `messages` is what the model would be sent; `tools` the tool names offered. What is kept is capped at the last 500 rounds and 8 MiB of JSON, the oldest going first (`dropped_rounds` counts them); a round whose messages alone are over 2 MiB keeps `messages: []` and `messages_omitted_bytes`. The inputs are not scrubbed: they hold what the model was sent, behind the same gate.
+`GET /test/script/inputs[?agent=<id>]` (same gate) returns the model input of every scripted round, oldest first: `{"ok": true, "rounds": [{"index": 0, "agent": "primary", "messages": [...], "tools": ["get_regs", ...]}], "dropped_rounds": 0}`. `messages` is what the model would be sent; `tools` the tool names offered. What is kept is capped at the last 500 rounds and 8 MiB of JSON, the oldest going first (`dropped_rounds` counts them since the last `clear_inputs`); a round whose messages alone are over 2 MiB keeps `messages: []` and `messages_omitted_bytes`. The inputs are not scrubbed: they hold what the model was sent, behind the same gate.
 
 Through petard-control: `/api/host/test/script` and `/api/host/test/script/inputs` reach these routes, and for these two exact paths only the proxy forwards the client's `X-Petard-Host-Token` (a printable ASCII value of at most 512 bytes). No other `/api/host/*` route forwards it, so the token gains nothing elsewhere, and the routes still answer `403 scripted_provider_disabled` unless the host was started with the opt-in. `examples/smoke_scripted_review.py` drives a proposal and a signed approval this way.
 

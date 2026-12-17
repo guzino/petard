@@ -117,7 +117,8 @@ struct Inner {
     consumed: BTreeMap<ScriptEvent, u64>,
     rounds: VecDeque<ScriptRound>,
     rounds_bytes: usize,
-    /// Rounds recorded but no longer kept (the round or byte cap).
+    /// Rounds recorded but no longer kept (the round or byte cap), since the last
+    /// `clear_inputs`.
     dropped_rounds: usize,
     next_round: usize,
 }
@@ -360,8 +361,13 @@ impl ScriptControl {
             .collect()
     }
 
+    /// Starts a fresh record: the rounds, their byte count and the dropped count. Round
+    /// indexes keep counting, so a round is never confused with one from before the clear.
     fn clear_inputs(&self) {
-        self.lock().rounds.clear();
+        let mut g = self.lock();
+        g.rounds.clear();
+        g.rounds_bytes = 0;
+        g.dropped_rounds = 0;
     }
 
     fn set_strict(&self, strict: bool) {
@@ -432,16 +438,23 @@ pub fn post_script(model: &mut ModelConfig, body: &Value) -> (u16, Value) {
         },
     };
     let flag = |key: &str| body.get(key).and_then(Value::as_bool);
+    let reset = flag("reset").unwrap_or(true);
     // Strict mode refuses a queue no agent would ever take (#983): checked before anything
-    // changes, for this load and for the queues already loaded when strict turns on.
+    // changes, for this load and for the queues left loaded after it, when strict is or
+    // turns on. A reset without `agent` clears every agent queue; one with `agent` only
+    // that agent's, which this load fills again.
     if flag("strict").unwrap_or_else(|| model.script_ctl.is_strict()) {
-        let mut unknown: Vec<String> = model
-            .script_ctl
-            .agent_queues()
+        let kept = if reset && agent.is_none() {
+            Vec::new()
+        } else {
+            model.script_ctl.agent_queues()
+        };
+        let mut unknown: Vec<String> = kept
             .into_iter()
             .chain(agent.clone())
             .filter(|a| !known_agent(a))
             .collect();
+        unknown.sort();
         unknown.dedup();
         if !unknown.is_empty() {
             return (
@@ -457,7 +470,6 @@ pub fn post_script(model: &mut ModelConfig, body: &Value) -> (u16, Value) {
             );
         }
     }
-    let reset = flag("reset").unwrap_or(true);
     if flag("activate").unwrap_or(true) {
         model.kind = crate::provider::ProviderKind::Scripted;
         model.label = "scripted".to_string();
@@ -807,6 +819,26 @@ mod tests {
         assert_eq!(kept.last().unwrap().index, 40);
     }
 
+    /// #999 review: `clear_inputs` reset the rounds but not their byte count, so phantom
+    /// bytes piled up across clears until every new round was evicted on arrival.
+    #[test]
+    fn clearing_inputs_starts_a_fresh_byte_count() {
+        let ctl = ScriptControl::default();
+        let mib = "z".repeat(1 << 20);
+        for _ in 0..7 {
+            ctl.record(PRIMARY, &[ChatMsg::assistant_text(&mib)], vec![]);
+        }
+        ctl.clear_inputs();
+        assert_eq!(ctl.lock().rounds_bytes, 0);
+        for _ in 0..3 {
+            ctl.record(PRIMARY, &[ChatMsg::assistant_text(&mib)], vec![]);
+        }
+        let kept = ctl.inputs(None);
+        assert_eq!(kept.len(), 3);
+        assert_eq!(kept[0].index, 7, "indexes keep counting across a clear");
+        assert_eq!(ctl.lock().dropped_rounds, 0);
+    }
+
     #[test]
     fn strict_mode_knows_primary_and_worker_ids_only() {
         for ok in [
@@ -971,6 +1003,40 @@ mod http_tests {
         assert!(get_status(&st.lock().await.model)["agent_steps"]
             .get("explorer-1")
             .is_none());
+        // Strict checks the queues left after this load's reset (#999 review): an unknown
+        // queue a full reset clears does not refuse the load.
+        {
+            let g = st.lock().await;
+            g.model
+                .script_ctl
+                .load(&g.model.script_queue, Some("explorer-1"), vec![], false);
+            g.model
+                .script_ctl
+                .load(&g.model.script_queue, Some("bad-agent"), vec![], false);
+        }
+        let (code, out) = post(json!({
+            "agent": "researcher-1", "reset": true, "strict": true, "steps": [{ "text": "e1" }]
+        }))
+        .await;
+        assert_eq!(code, 400, "a reset of one agent keeps the others: {out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("unknown agent bad-agent, explorer-1:"),
+            "sorted, once each: {out}"
+        );
+        let (code, out) =
+            post(json!({ "reset": true, "strict": true, "steps": [{ "text": "p1" }] })).await;
+        assert_eq!(code, 200, "{out}");
+        assert!(get_status(&st.lock().await.model)["agent_steps"]
+            .get("explorer-1")
+            .is_none());
+        let (code, out) = post(json!({
+            "agent": "researcher-1", "reset": false, "steps": [{ "text": "e1" }]
+        }))
+        .await;
+        assert_eq!(code, 200, "{out}");
         let cfg = st.lock().await.model.clone();
         let msg = |t: &str| vec![provider::ChatMsg::assistant_text(t)];
         let worker = cfg.for_script_agent("researcher-1");
