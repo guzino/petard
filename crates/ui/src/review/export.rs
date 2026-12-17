@@ -470,20 +470,35 @@ fn write_new(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
+/// `p` as a NUL-terminated wide string in verbatim form (`\\?\C:\...`, or
+/// `\\?\UNC\server\share\...` for a share), built from the absolute, normalised path.
+/// `std::fs` adds this prefix itself; a raw `MoveFileExW` call does not, so a plain path
+/// past 260 characters would fail with "path not found" (#1009 review).
+#[cfg(windows)]
+fn verbatim_wide(p: &Path) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    // `absolute` normalises `.`/`..` and separators the way GetFullPathNameW does, which a
+    // verbatim path no longer gets from the OS.
+    let abs: Vec<u16> = std::path::absolute(p)?.as_os_str().encode_wide().collect();
+    let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    let mut out = if abs.starts_with(&w(r"\\?\")) || abs.starts_with(&w(r"\\.\")) {
+        abs
+    } else if let Some(share) = abs.strip_prefix(&w(r"\\")[..]) {
+        [w(r"\\?\UNC\"), share.to_vec()].concat()
+    } else {
+        [w(r"\\?\"), abs].concat()
+    };
+    out.push(0);
+    Ok(out)
+}
+
 /// Moves `from` to `to` in one step that fails when anything already exists at `to` (an
 /// empty folder, a file or a link that appeared after the check): `fs::rename` replaces an
 /// empty folder or a file there (#978 follow-up).
 #[cfg(windows)]
 fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
-    let wide = |p: &Path| -> Vec<u16> {
-        p.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    };
-    let (from_w, to_w) = (wide(from), wide(to));
+    let (from_w, to_w) = (verbatim_wide(from)?, verbatim_wide(to)?);
     // Without MOVEFILE_REPLACE_EXISTING the move fails if `to` exists, a folder included.
     // SAFETY: both are NUL-terminated wide strings that outlive the call.
     let ok = unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), MOVEFILE_WRITE_THROUGH) };
@@ -601,6 +616,20 @@ mod tests {
 
     /// #978 follow-up: the final rename never replaces what appeared at the name meanwhile
     /// (an empty folder or a file), for the export folder and for each file in it.
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_paths_cover_drives_shares_and_dot_segments() {
+        let s = |p: &str| {
+            let w = verbatim_wide(Path::new(p)).unwrap();
+            String::from_utf16(&w[..w.len() - 1]).unwrap()
+        };
+        assert_eq!(s(r"C:\a\.\b\..\c"), r"\\?\C:\a\c");
+        assert_eq!(s("C:/a/b"), r"\\?\C:\a\b");
+        assert_eq!(s(r"\\server\share\x"), r"\\?\UNC\server\share\x");
+        assert_eq!(s(r"\\?\C:\already"), r"\\?\C:\already");
+        assert!(s("relative").starts_with(r"\\?\") && s("relative").ends_with(r"\relative"));
+    }
+
     #[test]
     fn the_final_rename_never_replaces_what_appeared() {
         let base =
@@ -643,6 +672,29 @@ mod tests {
         rename_no_replace(&tmp, &free).unwrap();
         assert_eq!(fs::read(free.join("a.patch")).unwrap(), b"patch");
         rename_no_replace(&src, &base.join("free.txt")).unwrap();
+        // #1009 review: past 260 characters (deep `node_modules`-style paths), for a folder
+        // and a file, and still never onto what is there.
+        let mut deep = base.join("long");
+        while deep.as_os_str().len() < 320 {
+            deep.push("node_modules_package_with_a_long_name");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let tmp = deep.join(".tmp-export-folder");
+        fs::create_dir(&tmp).unwrap();
+        fs::write(tmp.join("a.patch"), b"patch").unwrap();
+        let fin = deep.join("export-final");
+        rename_no_replace(&tmp, &fin).expect("a folder past 260 characters");
+        assert_eq!(fs::read(fin.join("a.patch")).unwrap(), b"patch");
+        let f1 = fin.join(".a.patch.tmp");
+        fs::write(&f1, b"new").unwrap();
+        rename_no_replace(&f1, &fin.join("b.patch")).expect("a file past 260 characters");
+        let f2 = fin.join(".c.tmp");
+        fs::write(&f2, b"new").unwrap();
+        assert!(
+            rename_no_replace(&f2, &fin.join("a.patch")).is_err(),
+            "replaced a long-path file"
+        );
+        assert_eq!(fs::read(fin.join("a.patch")).unwrap(), b"patch");
         let _ = fs::remove_dir_all(&base);
     }
 
