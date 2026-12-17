@@ -222,6 +222,8 @@ async fn rig(reply: Reply, gated: bool, older_control: bool) -> Rig {
         script_queue: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         script_log: Arc::new(std::sync::Mutex::new(Vec::new())),
         script_tools: Arc::new(std::sync::Mutex::new(Vec::new())),
+        script_ctl: Default::default(),
+        script_agent: None,
     };
     let mut st = HostState::new(control, std::env::temp_dir(), cfg);
     st.surface_url = surface_url;
@@ -1319,6 +1321,8 @@ async fn guard_refresh_retries_until_control_listens() {
         script_queue: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         script_log: Arc::new(std::sync::Mutex::new(Vec::new())),
         script_tools: Arc::new(std::sync::Mutex::new(Vec::new())),
+        script_ctl: Default::default(),
+        script_agent: None,
     };
     let state = Arc::new(Mutex::new(HostState::new(
         "127.0.0.1:1".into(),
@@ -5732,4 +5736,67 @@ async fn stop_cancels_an_open_question() {
     let card = &st.chat.iter().find(|m| m.id == aid).unwrap().asks[0];
     assert!(card.cancelled && card.answers.is_none());
     assert!(st.pending_ask.is_none());
+}
+
+/// #983: a barrier step holds the scripted model round until the person decides; the
+/// reject note then reaches the model's next round, readable from the recorded inputs.
+#[tokio::test]
+async fn scripted_barrier_waits_for_the_review_decision_and_the_note_reaches_the_model() {
+    use crate::provider::{ScriptStep, ScriptToolCall};
+    use crate::script::{ScriptBarrier, ScriptEvent};
+    let r = rig(script(vec![]), false, false).await;
+    let call = |id: &str| ScriptToolCall {
+        id: Some(id.into()),
+        name: "get_regs".into(),
+        arguments: json!({}),
+    };
+    r.state.lock().await.model = ModelConfig::scripted(vec![
+        ScriptStep {
+            tool_calls: vec![call("c1")],
+            ..Default::default()
+        },
+        ScriptStep {
+            wait_for: Some(ScriptBarrier {
+                event: ScriptEvent::ReviewDecision,
+                timeout_ms: Some(10_000),
+            }),
+            tool_calls: vec![call("c2")],
+            ..Default::default()
+        },
+        ScriptStep {
+            text: Some("done".into()),
+            ..Default::default()
+        },
+    ]);
+    r.start("go").await;
+    // The second round is held at the barrier.
+    r.until("barrier", |st| {
+        crate::script::get_status(&st.model)["recorded_rounds"] == 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(r.executed(), vec!["get_regs".to_string()]);
+    assert!(r.state.lock().await.turn.is_some());
+    let (code, out) = handle_review_feedback(
+        &r.state,
+        &json!({ "decision": "reject", "revision": 1, "note": "guard NULL first" }),
+    )
+    .await;
+    assert_eq!(
+        (code, out["action"].as_str()),
+        (200, Some("inject_next_round"))
+    );
+    r.finished().await;
+    assert_eq!(
+        r.executed(),
+        vec!["get_regs".to_string(), "get_regs".into()]
+    );
+    let (code, inputs) = crate::script::get_inputs(&r.state.lock().await.model, "agent=primary");
+    assert_eq!(code, 200);
+    let rounds = inputs["rounds"].as_array().unwrap();
+    assert_eq!(rounds.len(), 3, "{inputs}");
+    let text = |i: usize| rounds[i]["messages"].to_string();
+    assert!(!text(1).contains("guard NULL first"));
+    assert!(text(2).contains("guard NULL first"), "{}", text(2));
+    assert_eq!(rounds[2]["agent"], "primary");
 }
