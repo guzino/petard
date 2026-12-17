@@ -321,10 +321,15 @@ fn check_links_below(root: &Path, dir: &Path, recursive: bool, rule: LinkRule) -
                         }
                     }
                     LinkRule::AnyButCargos => {
-                        if !is_cargo_dsym_link(root, &child) {
+                        if !is_cargo_dsym_link(root, &child)
+                            && !is_build_script_link(root, dir, &child)
+                        {
                             bail!(
                                 "the link {} is in cargo's target directory, where cargo \
-                                 makes none (but a macOS `.dSYM`): remove it and build again",
+                                 makes none (but a macOS `.dSYM`) and build scripts such as \
+                                 cxx's make them only below their `out` directory or in \
+                                 `cxxbridge`, into the project or the cargo registry: clean \
+                                 `target` and build again",
                                 child.display()
                             );
                         }
@@ -336,6 +341,61 @@ fn check_links_below(root: &Path, dir: &Path, recursive: bool, rule: LinkRule) -
         }
     }
     Ok(())
+}
+
+/// A link a build script left in cargo's target directory `target` (#972): below its
+/// `OUT_DIR` (`<profile>/build/<pkg>/out/...`, or `<triple>/<profile>/build/...` when
+/// cross-compiling) or in `cxxbridge/...`, where cxx-build links generated headers and
+/// sources, the crate's manifest directory and `cxx.h`. Accepted only when it resolves
+/// inside the project or inside the cargo registry the build uses
+/// (`<workspace>/.cargo/registry`), where cxx-build's links to a dependency's sources go.
+/// Not walked through, and never written through by Petard.
+fn is_build_script_link(root: &Path, target: &Path, rel: &Path) -> bool {
+    let Ok(below) = rel.strip_prefix(target) else {
+        return false;
+    };
+    let names: Vec<&std::ffi::OsStr> = below.iter().collect();
+    // A profile directory (`debug`, `release`, a custom one), not one of cargo's others.
+    let profile = |n: &std::ffi::OsStr| {
+        !["deps", "build", ".fingerprint", "incremental", "cxxbridge"]
+            .iter()
+            .any(|o| n == *o)
+    };
+    let below_out = |build: usize| {
+        names.len() > build + 3
+            && names[build] == "build"
+            && names[build + 2] == "out"
+            && profile(names[build - 1])
+    };
+    // `<triple>/<profile>/...`: a target triple has dashes (`x86_64-unknown-linux-gnu`).
+    let triple = names
+        .first()
+        .is_some_and(|n| profile(n) && n.as_encoded_bytes().contains(&b'-'));
+    let placed =
+        (names.len() >= 2 && names[0] == "cxxbridge") || below_out(1) || (triple && below_out(2));
+    placed && (check_beneath(root, rel).is_ok() || resolves_into_registry(root, rel))
+}
+
+/// `rel` (in `root`), its links expanded as the OS would, lands in the cargo registry of
+/// `root`'s workspace. Only a real one: `.cargo` and `registry` must be directories, not
+/// links (or junctions), and the registry must resolve to its own place, or a link there
+/// would move the accepted zone anywhere. Fails closed.
+fn resolves_into_registry(root: &Path, rel: &Path) -> bool {
+    let workspace = workspace_dir(root);
+    let home = workspace_cargo_home(root);
+    let registry = home.join("registry");
+    let real_dir = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.file_type().is_dir());
+    if !real_dir(&home) || !real_dir(&registry) {
+        return false;
+    }
+    let (Ok(workspace), Ok(registry)) = (canonical(&workspace), canonical(&registry)) else {
+        return false;
+    };
+    if registry != workspace.join(".cargo").join("registry") {
+        return false;
+    }
+    let root_c = canonical(root).unwrap_or_else(|_| root.to_path_buf());
+    expand_links(&root_c, rel).is_ok_and(|r| canonical_prefix(&r).starts_with(&registry))
 }
 
 /// The link cargo makes when it uplifts a directory (`cargo_util::paths::link_or_copy`,
@@ -4106,6 +4166,198 @@ mod output_links {
         symlink(outside.join("Cargo.lock"), root.join("Cargo.lock")).unwrap();
         let err = ensure_cargo_workspace_in_project(&root).unwrap_err();
         assert!(format!("{err:#}").contains("Cargo.lock"), "{err:#}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// `<base>/ws/projects/p1` (the project, a cargo package), `<base>/ws/.cargo/registry`
+    /// (its workspace's cargo registry) and `<base>/outside`.
+    fn workspace_layout(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let (base, _, outside) = layout(tag);
+        let root = base.join("ws").join("projects").join("p1");
+        let registry = base.join("ws").join(".cargo").join("registry");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let cxx = registry.join("src").join("index-0123").join("cxx-1.0.0");
+        fs::create_dir_all(cxx.join("include")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"p1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/lib.rs"), "").unwrap();
+        (base, root, registry, outside)
+    }
+
+    /// cxx-build's links (#972), as it makes them: below its `out` directory and in
+    /// `target/cxxbridge`, to the crate's manifest directory, to generated files, and to
+    /// `cxx.h` in the registry. A second build passes; the same places linked out, or the
+    /// registry linked from elsewhere in `target`, do not.
+    #[cfg(unix)]
+    #[test]
+    fn build_script_links_into_the_project_or_registry_are_accepted() {
+        use std::os::unix::fs::symlink;
+        let (base, root, registry, outside) = workspace_layout("cxx");
+        let out = root.join("target/debug/build/p1-0123abcd/out/cxxbridge");
+        fs::create_dir_all(out.join("include/p1/src")).unwrap();
+        fs::create_dir_all(out.join("include/rust")).unwrap();
+        fs::create_dir_all(out.join("crate")).unwrap();
+        fs::write(out.join("include/p1/src/lib.rs.h"), "").unwrap();
+        symlink(&root, out.join("crate/p1")).unwrap();
+        symlink("lib.rs.h", out.join("include/p1/src/lib.rs")).unwrap();
+        let cxx_h = registry.join("src/index-0123/cxx-1.0.0/include/cxx.h");
+        fs::write(&cxx_h, "").unwrap();
+        symlink(&cxx_h, out.join("include/rust/cxx.h")).unwrap();
+        let shared = root.join("target/cxxbridge/p1/src");
+        fs::create_dir_all(&shared).unwrap();
+        symlink(
+            "../../../debug/build/p1-0123abcd/out/cxxbridge/include/p1/src/lib.rs.h",
+            shared.join("lib.rs.h"),
+        )
+        .unwrap();
+        // Cross-compiling: `target/<triple>/<profile>/build/...`.
+        let cross = root.join("target/x86_64-unknown-linux-gnu/debug/build/p1-1/out");
+        fs::create_dir_all(&cross).unwrap();
+        symlink(&cxx_h, cross.join("cxx.h")).unwrap();
+        ensure_cargo_workspace_in_project(&root).unwrap();
+        ensure_cargo_workspace_in_project(&root).unwrap();
+
+        let refused = |link: &Path, to: &Path| {
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(to, link).unwrap();
+            let err = ensure_cargo_workspace_in_project(&root).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("clean `target` and build again"),
+                "{}: {err:#}",
+                link.display()
+            );
+            fs::remove_file(link).unwrap();
+            ensure_cargo_workspace_in_project(&root).unwrap();
+        };
+        // The same places, linked out of the project and the registry, dangling or not.
+        refused(&out.join("include/rust/evil.h"), &outside.join("evil.h"));
+        refused(&out.join("crate/q"), &outside);
+        refused(&shared.join("x.cc"), &outside.join("x.cc"));
+        refused(&cross.join("y"), &outside.join("y"));
+        // The rest of the cargo home is not the registry.
+        refused(&out.join("crate/g"), &base.join("ws/.cargo/git"));
+        refused(&out.join("crate/r"), &base.join("ws/.cargo/registry-x"));
+        // Elsewhere in `target`, a link into the registry is still refused.
+        refused(&root.join("target/debug/deps/r"), &cxx_h);
+        refused(&root.join("target/debug/build/p1-0123abcd/r"), &cxx_h);
+        // `out` and `cxxbridge` themselves are not links.
+        fs::remove_dir_all(root.join("target/cxxbridge")).unwrap();
+        refused(&root.join("target/cxxbridge"), &root.join("src"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The registry zone is the workspace's own `.cargo/registry` as real directories: a
+    /// `.cargo` or `registry` that is a link moves nothing into it (#972 review).
+    #[cfg(unix)]
+    #[test]
+    fn a_registry_reached_through_a_link_is_not_the_registry() {
+        use std::os::unix::fs::symlink;
+        /// `(base, workspace)` -> (the path made a link, what it points to).
+        type Plant = fn(&Path, &Path) -> (PathBuf, PathBuf);
+        let cases: [(&str, Plant); 3] = [
+            // `registry` -> the temp base; the link -> `<base>/outside/secret`.
+            ("base", |base, ws| {
+                (ws.join(".cargo/registry"), base.to_path_buf())
+            }),
+            // `registry` -> `/`; the link -> `/etc/passwd`.
+            ("root", |_, ws| {
+                (ws.join(".cargo/registry"), PathBuf::from("/"))
+            }),
+            // `.cargo` -> `<base>/outside`; the link -> `outside/registry`.
+            ("home", |base, ws| (ws.join(".cargo"), base.join("outside"))),
+        ];
+        for (tag, plant) in cases {
+            let (base, root, _registry, outside) = workspace_layout(&format!("reg-{tag}"));
+            let ws = root.parent().unwrap().parent().unwrap().to_path_buf();
+            let (at, to) = plant(&base, &ws);
+            fs::remove_dir_all(&at).unwrap();
+            symlink(&to, &at).unwrap();
+            fs::create_dir_all(outside.join("registry")).unwrap();
+            let target = match tag {
+                "base" => outside.join("secret"),
+                "root" => PathBuf::from("/etc/passwd"),
+                _ => outside.join("registry"),
+            };
+            let out = root.join("target/debug/build/p1-0123abcd/out");
+            fs::create_dir_all(&out).unwrap();
+            symlink(&target, out.join("x")).unwrap();
+            let err = ensure_cargo_workspace_in_project(&root).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("clean `target`"),
+                "{tag}: {err:#}"
+            );
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    /// The `out` of a build script only at cargo's layout: `<profile>/build/<pkg>/out` or
+    /// `<triple>/<profile>/build/<pkg>/out`, the profile not one of cargo's other
+    /// directories (#972 review).
+    #[cfg(unix)]
+    #[test]
+    fn build_script_links_need_cargos_layout() {
+        use std::os::unix::fs::symlink;
+        let (base, root, registry, _outside) = workspace_layout("layout");
+        let cxx_h = registry.join("src/index-0123/cxx-1.0.0/include/cxx.h");
+        fs::write(&cxx_h, "").unwrap();
+        let at = |rel: &str| {
+            let link = root.join("target").join(rel);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(&cxx_h, &link).unwrap();
+            let got = ensure_cargo_workspace_in_project(&root);
+            fs::remove_file(&link).unwrap();
+            got.is_ok()
+        };
+        for rel in [
+            "release/build/q-1/out/x",
+            "custom-prof/build/q-1/out/inc/x",
+            "aarch64-apple-darwin/release/build/q-1/out/x",
+        ] {
+            assert!(at(rel), "{rel}");
+        }
+        for rel in [
+            "debug/deps/build/q/out/x",
+            "a/b/build/q/out/x",
+            ".fingerprint/build/q/out/x",
+            "incremental/build/q/out/x",
+            "x86_64-unknown-linux-gnu/deps/build/q/out/x",
+            "debug/build/q/x",
+        ] {
+            assert!(!at(rel), "{rel}");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Windows: cxx-build links with `symlink_dir`/`symlink_file`; junctions stand in here.
+    #[cfg(windows)]
+    #[test]
+    fn build_script_junctions_into_the_project_or_registry_are_accepted() {
+        let (base, root, registry, outside) = workspace_layout("cxxw");
+        let out = root.join("target\\debug\\build\\p1-0123abcd\\out\\cxxbridge\\crate");
+        fs::create_dir_all(&out).unwrap();
+        junction(&out.join("p1"), &root);
+        junction(
+            &out.join("cxx"),
+            &registry.join("src").join("index-0123").join("cxx-1.0.0"),
+        );
+        ensure_cargo_workspace_in_project(&root).unwrap();
+        junction(&out.join("evil"), &outside);
+        ensure_cargo_workspace_in_project(&root).unwrap_err();
+        fs::remove_dir(out.join("evil")).unwrap();
+        junction(&root.join("target\\debug\\deps"), &registry);
+        ensure_cargo_workspace_in_project(&root).unwrap_err();
+        fs::remove_dir(root.join("target\\debug\\deps")).unwrap();
+        // A junctioned `.cargo` is not the registry (#972 review).
+        fs::remove_dir(out.join("cxx")).unwrap();
+        let home = registry.parent().unwrap().to_path_buf();
+        fs::remove_dir_all(&home).unwrap();
+        fs::create_dir_all(outside.join("registry").join("d")).unwrap();
+        junction(&home, &outside);
+        junction(&out.join("x"), &outside.join("registry").join("d"));
+        ensure_cargo_workspace_in_project(&root).unwrap_err();
         let _ = fs::remove_dir_all(&base);
     }
 
