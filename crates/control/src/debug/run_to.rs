@@ -6,12 +6,12 @@
 //!
 //! The internal breakpoint is a software breakpoint like the user's (same int3 site
 //! sharing, step-off and held-trap handling), with an id outside the user's range and
-//! a [`TempStop`]: only the hit in its frame (`rsp` after the return, on any thread: a
-//! goroutine or fiber can come back on another one, #997) ends `step_over` and
-//! `step_out`, and only `tid`'s ends `run_to {tid}`. A hit in another frame (another
-//! thread's stack, or a deeper recursive call returning to the same address) is stepped
-//! past without counting (`AutoResume::Internal`). It is never
-//! listed (`breakpoint_limits`, IR) and is removed however the operation ends: a user
+//! a [`TempStop`]: only the hit in its frame (`rsp` after the return) ends `step_over` and
+//! `step_out`, on any thread while the thread that started it lives (a goroutine or fiber
+//! can come back on another one, #997), and only `tid`'s ends `run_to {tid}`. A hit in
+//! another frame (another thread's stack, or a deeper recursive call returning to the same
+//! address) is stepped past without counting (`AutoResume::Internal`). It is never listed
+//! (`breakpoint_limits`, IR) and is removed however the operation ends: a user
 //! breakpoint, a signal, the exit or the timeout end it first with their own stop.
 
 use super::*;

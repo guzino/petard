@@ -305,7 +305,15 @@ impl DebugSession {
                 .iter()
                 .filter_map(|i| slot.breakpoints.get(i))
                 .filter(|b| b.admits(hitter))
-                .filter(|b| b.temp.is_none_or(|t| t.admits(hitter, hitter_sp)))
+                .filter(|b| {
+                    b.temp.is_none_or(|t| {
+                        t.admits(hitter, hitter_sp, |l| {
+                            // Past its exit stop it never returns: its stack may be a new
+                            // thread's (`TempStop`).
+                            slot.tasks.get(l).is_some_and(|t| !t.exit_seen)
+                        })
+                    })
+                })
                 .map(|b| {
                     let captures = b.captures.clone().zip(b.capture_exprs.clone());
                     (b.id, b.condition.clone(), b.log, captures)
