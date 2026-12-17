@@ -988,7 +988,7 @@ async fn post_force_approve(
     })))
 }
 
-/// The person's verified approve request as the review store keeps it: Commit checks this
+/// The person's verified approve request as the review store keeps it: Export checks this
 /// signature against the tree it exports (#782). `None` off HTTP (no signature to keep).
 fn stored_approval(signed: Signed<'_>) -> Option<Value> {
     let (evidence, body) = signed?;
