@@ -504,13 +504,49 @@ impl GitBase {
                     out.links.insert(path, target);
                 }
                 "160000" => {
-                    out.gitlinks.push(path);
+                    out.gitlinks.push((path, entry.oid.clone()));
                 }
                 "100644" | "100755" if name == ".gitignore" => {
                     let rules = self.object(&entry.oid, "blob", MAX_OBJECT_BYTES)?;
                     out.ignores.push((dir.to_string(), rules));
                 }
                 "100644" | "100755" => {}
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
+    /// Collects every non-directory entry of tree `oid` under `dir` (#1016).
+    fn collect_entries(
+        &mut self,
+        oid: &str,
+        dir: &str,
+        depth: usize,
+        max_entries: usize,
+        out: &mut std::collections::BTreeMap<String, (String, String)>,
+    ) -> Option<()> {
+        if depth > 256 {
+            return None;
+        }
+        for entry in self.tree(oid)? {
+            let name = String::from_utf8(entry.name.clone()).ok()?;
+            if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+                return None;
+            }
+            let path = if dir.is_empty() {
+                name
+            } else {
+                format!("{dir}/{name}")
+            };
+            match entry.mode.as_str() {
+                "40000" => self.collect_entries(&entry.oid, &path, depth + 1, max_entries, out)?,
+                "100644" | "100755" | "120000" | "160000" => {
+                    if out.len() >= max_entries {
+                        return None;
+                    }
+                    out.insert(path, (entry.mode.clone(), entry.oid.clone()));
+                }
                 _ => return None,
             }
         }
@@ -631,7 +667,8 @@ pub fn write_base_tree(root: &Path, commit: &str, dest: &Path) -> Option<()> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BaseRules {
     pub links: std::collections::BTreeMap<String, Vec<u8>>,
-    pub gitlinks: Vec<String>,
+    /// Submodules: path and the commit the base records (#1016).
+    pub gitlinks: Vec<(String, String)>,
     pub ignores: Vec<(String, Vec<u8>)>,
 }
 
@@ -648,6 +685,26 @@ pub fn base_rules(root: &Path, commit: &str) -> Option<BaseRules> {
     });
     extend_budget(started.elapsed());
     rules
+}
+
+/// Every entry of commit `commit`'s tree but its directories (#1016): path to (mode,
+/// object id), every tree verified. For a submodule's checkout: `root` is its directory,
+/// whose `.git` git reads. `None` when an object cannot be read or verified, or the tree
+/// has more than `max_entries` entries.
+pub fn base_entries(
+    root: &Path,
+    commit: &str,
+    max_entries: usize,
+) -> Option<std::collections::BTreeMap<String, (String, String)>> {
+    let started = Instant::now();
+    let entries = GitBase::open_with(root, commit, None).and_then(|mut base| {
+        let mut out = std::collections::BTreeMap::new();
+        let tree = base.root_tree.clone();
+        base.collect_entries(&tree, "", 0, max_entries, &mut out)
+            .map(|()| out)
+    });
+    extend_budget(started.elapsed());
+    entries
 }
 
 /// The first line of a commit object's message.

@@ -733,6 +733,10 @@ struct LiveTree {
     /// carry a build-output name. They flag the evidence, and nothing is exported while
     /// one is there.
     unreviewed_links: Vec<String>,
+    /// Checked-out submodules that differ from the commit the base records, or cannot
+    /// be shown not to (#1016): they flag the evidence, and nothing is exported while
+    /// one is there.
+    unreviewed_submodules: Vec<String>,
 }
 
 /// A live scan stays fresh for 4x its own cost (min 1 s, max 15 s). The scan runs under
@@ -1187,7 +1191,8 @@ impl ReviewStore {
         let (manifest, git_unavailable, skipped, scan) = match git_live_manifest(session, base) {
             Some((manifest, scan)) => {
                 let mut skipped = SkippedPaths::files(scan.skipped.clone());
-                skipped.unreviewed_changes |= !scan.unreviewed_links.is_empty();
+                skipped.unreviewed_changes |=
+                    !scan.unreviewed_links.is_empty() || !scan.unreviewed_submodules.is_empty();
                 (manifest, false, skipped, Some(scan))
             }
             // A project without a repository has no ignore rules to apply (and nothing
@@ -1234,6 +1239,10 @@ impl ReviewStore {
             .as_ref()
             .map(|s| s.unreviewed_links.clone())
             .unwrap_or_default();
+        let unreviewed_submodules = scan
+            .as_ref()
+            .map(|s| s.unreviewed_submodules.clone())
+            .unwrap_or_default();
         session.links = scan.map(|s| s.links);
         let changed_at_ms = match &self.live {
             Some(prev) if prev.tree_hash == hash => prev.changed_at_ms,
@@ -1264,6 +1273,7 @@ impl ReviewStore {
             git_unavailable,
             skipped,
             unreviewed_links,
+            unreviewed_submodules,
         });
         self.dirty = false;
         Ok(())
@@ -2065,6 +2075,20 @@ impl ReviewStore {
                 "reason": "symlink_unreviewed",
                 "error": "an untracked link that leaves the project or has a build-output \
                           name is not in the review; remove it, or add it to git",
+                "path": path,
+            })));
+        }
+        if let Some(path) = self
+            .live
+            .as_ref()
+            .and_then(|l| l.unreviewed_submodules.first())
+        {
+            return Err(ReviewError::conflict(json!({
+                "reason": "submodule_unreviewed",
+                "error": "a submodule's checkout is not the commit the base records (edited, \
+                          moved or added files, or a new submodule), and Review does not \
+                          show submodule files; commit or revert the change in the \
+                          submodule first",
                 "path": path,
             })));
         }
@@ -3509,6 +3533,8 @@ fn git_live_manifest(session: &Session, base: beneath::Base) -> Option<(Manifest
     }
     let mut scan = link_scan(root, &rules.links, &listed, &out);
     skipped.append(&mut scan.unreviewed_links.clone());
+    scan.unreviewed_submodules = submodule_scan(root, base, &rules)?;
+    skipped.extend(scan.unreviewed_submodules.iter().map(|p| format!("{p}/")));
     skipped.sort();
     skipped.dedup();
     scan.skipped = skipped;
@@ -3528,6 +3554,9 @@ struct GitScan {
     unreviewed_links: Vec<String>,
     /// The links that differ from the base commit's, digested; `None` when none does.
     link_digest: Option<String>,
+    /// Checked-out submodules whose files are not the commit the base records, or
+    /// cannot be shown to be (#1016). They flag the evidence and refuse the export.
+    unreviewed_submodules: Vec<String>,
 }
 
 /// The base commit's rules for reviewing its working tree (#1011).
@@ -3540,6 +3569,32 @@ struct ProjectRules {
     excludes: Option<Vec<String>>,
     /// Its links, by path, with their targets.
     links: BTreeMap<String, String>,
+    /// Its submodules, by path, with the commit each records (#1016).
+    gitlinks: BTreeMap<String, String>,
+    /// What each checked-out submodule's recorded commit holds, by `path@commit`, read
+    /// once (#1016).
+    submodule_bases: std::sync::Mutex<HashMap<String, Arc<SubmoduleBase>>>,
+    /// Blob ids of the submodules' files, by path, kept while the file's size, times and
+    /// inode stay the same (#1016).
+    blob_ids: std::sync::Mutex<HashMap<PathBuf, (FileStamp, String)>>,
+}
+
+/// A submodule commit's files and ignore rules (#1016).
+#[derive(Debug)]
+struct SubmoduleBase {
+    /// Path to (mode, object id), directories left out.
+    entries: BTreeMap<String, (String, String)>,
+    /// Its `.gitignore` rules, as [`base_excludes`] gives them.
+    excludes: Vec<String>,
+}
+
+/// What says a file is unchanged since its blob id was computed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+    ino: u64,
 }
 
 impl Session {
@@ -3562,12 +3617,18 @@ impl Session {
                         .into_iter()
                         .map(|(rel, target)| (rel, String::from_utf8_lossy(&target).into_owned()))
                         .collect(),
+                    gitlinks: read.gitlinks.into_iter().collect(),
+                    submodule_bases: Default::default(),
+                    blob_ids: Default::default(),
                 }
             }
             None => ProjectRules {
                 head: None,
                 excludes: None,
                 links: BTreeMap::new(),
+                gitlinks: BTreeMap::new(),
+                submodule_bases: Default::default(),
+                blob_ids: Default::default(),
             },
         };
         let rules = Arc::new(rules);
@@ -3842,6 +3903,208 @@ fn scan_paths<'a>(
             .flat_map(|w| w.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
             .collect()
     })
+}
+
+/// The checked-out submodules whose files are not the commit the base records (#1016),
+/// or a submodule the base does not have: Review does not show submodule files, so
+/// these flag the evidence and refuse the export. `None` when git cannot list the
+/// index's submodules.
+///
+/// A submodule's working tree is compared with the recorded commit's tree (read
+/// through git and verified, as the base is): every file's blob id, mode and link
+/// target, and every path its git lists (index and untracked files no `.gitignore` of
+/// that commit matches) that the commit does not have. Nothing its `.git` holds
+/// (`info/exclude`, config, its index's view of what changed) can hide a change, and no
+/// filter or diff driver runs.
+fn submodule_scan(root: &Path, base: beneath::Base, rules: &ProjectRules) -> Option<Vec<String>> {
+    let mut subs: BTreeMap<String, Option<String>> = rules
+        .gitlinks
+        .iter()
+        .map(|(path, oid)| (path.clone(), Some(oid.clone())))
+        .collect();
+    for path in index_gitlinks(root)? {
+        subs.entry(path).or_insert(None);
+    }
+    let mut out = Vec::new();
+    for (path, oid) in subs {
+        if !is_populated_dir(root, &path) {
+            // Not checked out (or not a directory now; the root's scan shows that).
+            continue;
+        }
+        let clean = oid.is_some_and(|oid| submodule_is_clean(root, base, rules, &path, &oid, 0));
+        if !clean {
+            out.push(path);
+        }
+    }
+    Some(out)
+}
+
+/// The index's submodules (mode 160000), by path.
+fn index_gitlinks(root: &Path) -> Option<Vec<String>> {
+    let stdout = crate::git_base::run(root, &["ls-files", "-z", "-s"])?;
+    let mut out = Vec::new();
+    for record in stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let tab = record.iter().position(|b| *b == b'\t')?;
+        if record.starts_with(b"160000 ") {
+            out.push(String::from_utf8(record[tab + 1..].to_vec()).ok()?);
+        }
+    }
+    Some(out)
+}
+
+/// A directory (reached without following a link) with anything in it.
+fn is_populated_dir(root: &Path, rel: &str) -> bool {
+    matches!(path_kind(root, rel), PathKind::Dir)
+        && fs::read_dir(root.join(rel)).is_ok_and(|mut d| d.next().is_some())
+}
+
+/// Most entries a submodule commit may have for its checkout to be compared.
+const MAX_SUBMODULE_ENTRIES: usize = 500_000;
+
+/// Whether submodule `path`'s working tree is exactly commit `oid`'s tree (#1016).
+fn submodule_is_clean(
+    root: &Path,
+    base: beneath::Base,
+    rules: &ProjectRules,
+    path: &str,
+    oid: &str,
+    depth: usize,
+) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let sub_root = root.join(path);
+    let Some(sub) = submodule_base(rules, &sub_root, path, oid) else {
+        return false;
+    };
+    for (rel, (mode, want)) in &sub.entries {
+        let full = format!("{path}/{rel}");
+        let same = match mode.as_str() {
+            "160000" => {
+                !is_populated_dir(root, &full)
+                    || submodule_is_clean(root, base, rules, &full, want, depth + 1)
+            }
+            "120000" => match path_kind(root, &full) {
+                PathKind::Link(_) => fs::read_link(root.join(&full)).is_ok_and(|target| {
+                    crate::git_base::object_id(
+                        "blob",
+                        target.as_os_str().as_encoded_bytes(),
+                        want.len(),
+                    )
+                    .as_deref()
+                        == Some(want.as_str())
+                }),
+                _ => false,
+            },
+            _ => blob_id_of(rules, base, root, &full, want.len())
+                .is_some_and(|(id, exec)| id == *want && exec == (mode == "100755")),
+        };
+        if !same {
+            return false;
+        }
+    }
+    let Some(listed) = git_listed_paths(&sub_root, Some(&sub.excludes)) else {
+        return false;
+    };
+    for rel in listed.keys() {
+        if sub.entries.contains_key(rel) {
+            continue;
+        }
+        // A path its git lists that the commit does not have: an added file, a nested
+        // repository (`dir/`), a new submodule. One staged and then removed is not there.
+        let full = format!("{path}/{}", rel.trim_end_matches('/'));
+        if !matches!(path_kind(root, &full), PathKind::Absent) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The files and ignore rules of submodule commit `oid`, read once.
+fn submodule_base(
+    rules: &ProjectRules,
+    sub_root: &Path,
+    path: &str,
+    oid: &str,
+) -> Option<Arc<SubmoduleBase>> {
+    let key = format!("{path}@{oid}");
+    if let Some(found) = rules
+        .submodule_bases
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&key)
+    {
+        return Some(Arc::clone(found));
+    }
+    let entries = crate::git_base::base_entries(sub_root, oid, MAX_SUBMODULE_ENTRIES)?;
+    let read = crate::git_base::base_rules(sub_root, oid)?;
+    let sub = Arc::new(SubmoduleBase {
+        entries,
+        excludes: base_excludes(&read.ignores),
+    });
+    rules
+        .submodule_bases
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key, Arc::clone(&sub));
+    Some(sub)
+}
+
+/// The git blob id of the regular file `rel` (no link on the way) and whether it is
+/// executable; `None` when it is not a regular file or cannot be read.
+fn blob_id_of(
+    rules: &ProjectRules,
+    base: beneath::Base,
+    root: &Path,
+    rel: &str,
+    id_len: usize,
+) -> Option<(String, bool)> {
+    let beneath::Opened::File(mut file, meta) = beneath::open(base, rel).ok()? else {
+        return None;
+    };
+    let exec = is_exec(&meta);
+    let stamp = file_stamp(&meta);
+    let key = root.join(rel);
+    if let Some((seen, id)) = rules
+        .blob_ids
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&key)
+    {
+        if *seen == stamp && id.len() == id_len {
+            return Some((id.clone(), exec));
+        }
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let id = crate::git_base::object_id("blob", &bytes, id_len)?;
+    rules
+        .blob_ids
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key, (stamp, id.clone()));
+    Some((id, exec))
+}
+
+#[cfg(unix)]
+fn file_stamp(meta: &fs::Metadata) -> FileStamp {
+    use std::os::unix::fs::MetadataExt;
+    FileStamp {
+        len: meta.len(),
+        mtime_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+        ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+        ino: meta.ino(),
+    }
+}
+
+#[cfg(not(unix))]
+fn file_stamp(meta: &fs::Metadata) -> FileStamp {
+    FileStamp {
+        len: meta.len(),
+        mtime_ns: 0,
+        ctime_ns: 0,
+        ino: 0,
+    }
 }
 
 /// How `ls-files` lists a path.
@@ -9962,6 +10225,141 @@ mod tests {
             .unwrap_err();
         assert_eq!(reason(&err), "base_commit_unavailable");
         assert_eq!(base_of(&store), Some(head));
+    }
+
+    // ---- #1016: submodules
+
+    /// A project whose base commit records `vendor/lib` as a submodule, checked out:
+    /// `lib.c`, an ignored `build/`, and its own `.gitignore`.
+    fn submodule_project(name: &str) -> (Env, ReviewStore) {
+        let env = Env::new(name);
+        env.write("src/a.c", &c_source("<="));
+        env.write("vendor/lib/lib.c", "int lib;\n");
+        env.write("vendor/lib/.gitignore", "/build/\n");
+        let sub = env.root.join("vendor/lib");
+        git(&sub, None, &["init", "-q"]).unwrap();
+        git(&sub, None, &["add", "-A"]).unwrap();
+        git(&sub, None, &["commit", "-q", "-m", "lib"]).unwrap();
+        let mut store = env.signed_store();
+        let head = env.commit_all();
+        let mode = git(&env.root, None, &["ls-tree", "HEAD", "vendor/lib"]).unwrap();
+        assert!(mode.starts_with("160000 commit"), "{mode}");
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        (env, store)
+    }
+
+    fn export_refusal(store: &mut ReviewStore) -> (String, Value) {
+        store
+            .propose(&IrGraph::new(), &[], &args("change"))
+            .unwrap();
+        approve_latest(store);
+        let worktree = store.test_stamp().1.unwrap();
+        let err = store.export_files("p1", 1, &worktree).unwrap_err();
+        (reason(&err).to_string(), err.body["path"].clone())
+    }
+
+    /// #1016: an agent's edit inside a checked-out submodule was not reviewed and was
+    /// exported around. It flags the evidence now, and Export refuses with
+    /// `submodule_unreviewed`. A clean submodule, with build output its own
+    /// `.gitignore` ignores, flags nothing.
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_inside_a_submodule_flags_the_evidence_and_refuses_the_export() {
+        let (env, mut store) = submodule_project("review-1016-edit");
+        env.write("vendor/lib/build/lib.o", "obj");
+        env.write("src/a.c", &c_source("<"));
+        let view = live_view(&mut store);
+        assert!(
+            !view.skipped.unreviewed_changes,
+            "clean: {:?}",
+            view.skipped
+        );
+        env.write("vendor/lib/lib.c", "int lib = 666;\n");
+        let view = live_view(&mut store);
+        assert!(view.skipped.unreviewed_changes, "{:?}", view.skipped);
+        assert!(view.skipped.sample.contains(&"vendor/lib/".to_string()));
+        let (why, path) = export_refusal(&mut store);
+        assert_eq!(
+            (why.as_str(), path),
+            ("submodule_unreviewed", json!("vendor/lib"))
+        );
+    }
+
+    /// #1016 self-attack: what the submodule's own `.git` says cannot hide a change. A
+    /// new file its `info/exclude` ignores, one staged in its index, a commit that moves
+    /// its HEAD with a clean tree, its `.git` removed, and a mode change are all flagged.
+    #[cfg(unix)]
+    #[test]
+    fn a_submodules_git_cannot_hide_a_change() {
+        use std::os::unix::fs::PermissionsExt;
+        type Attack = fn(&Env);
+        let attacks: [(&str, Attack); 5] = [
+            ("info/exclude", |env| {
+                let sub = env.root.join("vendor/lib");
+                fs::write(sub.join(".git/info/exclude"), "evil.c\n").unwrap();
+                fs::write(sub.join("evil.c"), "int evil;\n").unwrap();
+            }),
+            ("staged", |env| {
+                let sub = env.root.join("vendor/lib");
+                fs::write(sub.join("staged.c"), "int staged;\n").unwrap();
+                git(&sub, None, &["add", "staged.c"]).unwrap();
+            }),
+            ("moved HEAD", |env| {
+                let sub = env.root.join("vendor/lib");
+                fs::write(sub.join("lib.c"), "int lib = 1;\n").unwrap();
+                git(&sub, None, &["commit", "-qam", "moved"]).unwrap();
+            }),
+            ("no .git", |env| {
+                fs::remove_dir_all(env.root.join("vendor/lib/.git")).unwrap();
+                fs::write(env.root.join("vendor/lib/lib.c"), "int lib = 2;\n").unwrap();
+            }),
+            ("mode", |env| {
+                let f = env.root.join("vendor/lib/lib.c");
+                fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+            }),
+        ];
+        for (i, (name, attack)) in attacks.into_iter().enumerate() {
+            let (env, mut store) = submodule_project(&format!("review-1016-attack-{i}"));
+            env.write("src/a.c", &c_source("<"));
+            attack(&env);
+            let view = live_view(&mut store);
+            assert!(
+                view.skipped.unreviewed_changes,
+                "{name}: {:?}",
+                view.skipped
+            );
+            let (why, _) = export_refusal(&mut store);
+            assert_eq!(why, "submodule_unreviewed", "{name}");
+        }
+    }
+
+    /// #1016 self-attack: a submodule the agent adds after the base (a repository with a
+    /// commit, staged in the project's index as a submodule) is not reviewed: flagged.
+    #[cfg(unix)]
+    #[test]
+    fn a_submodule_added_after_the_base_is_flagged() {
+        let env = Env::new("review-1016-added");
+        env.write("src/a.c", &c_source("<="));
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &IrGraph::new())
+            .unwrap();
+        env.write("third/x.c", "int x;\n");
+        let sub = env.root.join("third");
+        git(&sub, None, &["init", "-q"]).unwrap();
+        git(&sub, None, &["add", "-A"]).unwrap();
+        git(&sub, None, &["commit", "-q", "-m", "x"]).unwrap();
+        git(&env.root, None, &["add", "third"]).unwrap();
+        env.write("src/a.c", &c_source("<"));
+        let view = live_view(&mut store);
+        assert!(view.skipped.unreviewed_changes, "{:?}", view.skipped);
+        let (why, path) = export_refusal(&mut store);
+        assert_eq!(
+            (why.as_str(), path),
+            ("submodule_unreviewed", json!("third"))
+        );
     }
 
     /// #1011: when git cannot run in a git project, the base commit's files under
