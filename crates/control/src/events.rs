@@ -321,7 +321,26 @@ impl EventBus {
                 json!(crate::text_guard::redact_text(note, 2000)),
             );
         }
-        obj.insert("actor".into(), json!("human"));
+        // Only the person's own releases are theirs (#1001): resume and its Mutation Gate
+        // form "approved", step, fast-forward, deny, stop, and answering a prompt. Anything
+        // else (a pause the host cleared because its call was abandoned, a prompt that
+        // exited or timed out) is the system's, whatever `actor` the host sent.
+        let human = matches!(
+            gate.get("decision").and_then(Value::as_str),
+            Some(
+                "approved"
+                    | "resumed"
+                    | "stepped"
+                    | "fast_forwarded"
+                    | "denied"
+                    | "stopped"
+                    | "answered"
+            )
+        );
+        obj.insert(
+            "actor".into(),
+            json!(if human { "human" } else { "system" }),
+        );
         self.push_and_broadcast(v);
     }
 
@@ -823,6 +842,37 @@ mod tests {
         let note = v["note"].as_str().unwrap();
         assert!(note.starts_with("wrong address"), "{note}");
         assert!(!note.contains("hunter2"), "{note}");
+    }
+
+    /// #1001: a gate the host cleared because its call was abandoned is the system's, even
+    /// when the host claims a human did it; the person's own releases stay human.
+    #[test]
+    fn run_gate_records_only_the_persons_releases_as_human() {
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let mut actor_of = |decision: &str, actor: &str| {
+            let gate = json!({ "turn_id": "t-1", "pause_id": 3, "decision": decision,
+                               "tool": "workspace_write", "summary": "s", "actor": actor });
+            bus.emit_run_gate(gate.as_object().unwrap());
+            let v: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+            v["actor"].as_str().unwrap().to_string()
+        };
+        assert_eq!(actor_of("cancelled", "system"), "system");
+        assert_eq!(actor_of("cancelled", "human"), "system", "a forged actor");
+        assert_eq!(actor_of("exited", "human"), "system");
+        assert_eq!(actor_of("timed_out", "human"), "system");
+        assert_eq!(actor_of("something_new", "human"), "system");
+        for decision in [
+            "approved",
+            "resumed",
+            "stepped",
+            "fast_forwarded",
+            "denied",
+            "stopped",
+            "answered",
+        ] {
+            assert_eq!(actor_of(decision, "system"), "human", "{decision}");
+        }
     }
 
     #[test]

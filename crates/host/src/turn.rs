@@ -429,6 +429,17 @@ async fn gate_with(
     tool: Option<&str>,
     args: Option<&Value>,
 ) -> Result<GatePass> {
+    // A worker's call (`also` is its cancel flag) spends its Mutation Gate approval here,
+    // under the lock it takes its decision in, so an abort between the two can't leave the
+    // approval for another call to run on. The main turn spends it in `begin_call`.
+    let spend = |st: &mut HostState| {
+        if also.is_some() && boundary == Boundary::Pre {
+            if let Some(tool) = tool {
+                let mode = st.run_mode();
+                st.run.note_execute(mode, tool);
+            }
+        }
+    };
     let cancelled =
         || cancel.load(Ordering::SeqCst) || also.is_some_and(|c| c.load(Ordering::SeqCst));
     let (notify, pause_id, preview_ctx) = loop {
@@ -451,6 +462,7 @@ async fn gate_with(
         }
         let mode = st.run_mode();
         let Some(reason) = st.run.decide(mode, boundary, tool) else {
+            spend(&mut st);
             return Ok(GatePass::Proceed);
         };
         st.gate_ack = None;
@@ -524,6 +536,9 @@ async fn gate_with(
                     GatePass::Proceed
                 };
                 guard.armed = false;
+                if pass == GatePass::Proceed {
+                    spend(&mut st);
+                }
                 (Some(pass), st.gate_ack.take())
             }
         };
@@ -3623,15 +3638,8 @@ pub(crate) async fn gate_for_worker(
         }
         publish_run(&mut st, None);
     }
-    let pass = res?;
-    if pass == GatePass::Proceed {
-        // The worker's call runs now: it spends its Mutation Gate approval as the main
-        // turn's calls do in `begin_call`, so no other call can run on it.
-        let mut st = state.lock().await;
-        let mode = st.run_mode();
-        st.run.note_execute(mode, tool);
-    }
-    Ok(match pass {
+    // The approval was spent in `gate_with`, with the decision.
+    Ok(match res? {
         GatePass::Proceed => WorkerGate::Run,
         GatePass::Skip => WorkerGate::Skip,
         GatePass::Deny(note) => WorkerGate::Denied(note),
@@ -6903,6 +6911,47 @@ mod tests {
         let body = json!({ "action": "deny", "request_id": "d2", "turn_id": turn, "pause_id": id2, "note": "no" });
         assert_eq!(crate::handle_run_control(&state, &body).await.0, 200);
         assert_eq!(b.await.unwrap(), GatePass::Deny("no".into()));
+    }
+
+    /// #1001 (round 3): a worker's approved call spends its approval with the decision,
+    /// in the gate, so a worker aborted right after leaves nothing for another call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_workers_approval_is_spent_with_its_decision() {
+        let state = gated_turn().await;
+        let (cancel, worker_cancel) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let a = {
+            let (s, c, w) = (
+                Arc::clone(&state),
+                Arc::clone(&cancel),
+                Arc::clone(&worker_cancel),
+            );
+            tokio::spawn(async move {
+                let args = json!({ "path": "A.c", "content": "x" });
+                gate_with(
+                    &s,
+                    &c,
+                    Some(&w),
+                    Boundary::Pre,
+                    Some("workspace_write"),
+                    Some(&args),
+                )
+                .await
+            })
+        };
+        wait_until(&state, |st| st.run.pause.is_some()).await;
+        let (id, _, turn) = shown(&state).await;
+        let body =
+            json!({ "action": "resume", "request_id": "r1", "turn_id": turn, "pause_id": id });
+        assert_eq!(crate::handle_run_control(&state, &body).await.0, 200);
+        assert_eq!(a.await.unwrap().unwrap(), GatePass::Proceed);
+        // Spent: the next intrusive call that runs unreleased is counted as ungated.
+        let mut st = state.lock().await;
+        let mode = st.run_mode();
+        st.run.note_execute(mode, "workspace_write");
+        assert_eq!(st.run.ungated_intrusive, 1, "no approval was left behind");
     }
 
     /// #1001 (round 2): a worker cancelled, or its task aborted, while its call is the one
