@@ -588,9 +588,9 @@ pub struct ChatState {
     pub rejected_attachments: Option<Vec<OutgoingAttachment>>,
     /// One-line outcome of a steer the composer should show (taken once).
     pub steer_notice: Option<String>,
-    /// The `ask_user` call whose answer did not reach the host; its card takes Submit
-    /// again (taken once, #982).
-    pub failed_answer: Option<String>,
+    /// The `ask_user` calls whose answers did not reach the host; their cards take Submit
+    /// again (taken once, #982). One entry per card: two failures in one frame both count.
+    pub failed_answers: Vec<String>,
     /// The host is summarizing the chat; sending waits for it.
     pub compacting: bool,
     /// Why the last summarize failed, as the host reports it.
@@ -1751,14 +1751,21 @@ pub fn answer_question(slot: Arc<Mutex<ChatState>>, call_id: String, answers: Va
                 Err(e) => Some(format!("Answer not sent: {e}")),
             };
             if let Ok(mut g) = slot.lock() {
-                if error.is_some() {
-                    g.failed_answer = Some(call_id);
-                }
-                g.action_error = error;
+                record_answer_outcome(&mut g, call_id, error);
             }
             refresh_chat(&slot);
         })
         .ok();
+}
+
+/// What became of an `ask_user` answer: a failure unlatches that card and says why.
+pub(crate) fn record_answer_outcome(g: &mut ChatState, call_id: String, error: Option<String>) {
+    if error.is_some() && !g.failed_answers.contains(&call_id) {
+        g.failed_answers.push(call_id);
+    }
+    if error.is_some() {
+        g.action_error = error;
+    }
 }
 
 /// Native mid-turn steer (`POST /chat/steer`, one target, never retried on a fallback URL).
@@ -1859,6 +1866,17 @@ pub fn export_markdown(messages: &[ChatMessage]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #982 (tester): two answers failing before the page takes them unlatch both cards.
+    #[test]
+    fn two_failed_answers_in_one_frame_unlatch_both_cards() {
+        let mut g = ChatState::default();
+        record_answer_outcome(&mut g, "c1".into(), Some("Answer not sent.".into()));
+        record_answer_outcome(&mut g, "c2".into(), Some("Answer not sent.".into()));
+        record_answer_outcome(&mut g, "c3".into(), None);
+        assert_eq!(g.failed_answers, ["c1", "c2"]);
+        assert_eq!(g.action_error.as_deref(), Some("Answer not sent."));
+    }
 
     fn clone_spec(source: &str) -> crate::app_state::ProjectSpec {
         crate::app_state::ProjectSpec::Clone {

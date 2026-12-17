@@ -442,9 +442,13 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         rect: Rect,
         title: String,
         title_w: f32,
+        compact: bool,
     }
     let seg_h = PILL_H - TRACK_PAD * 2.0;
     let mut measured: Vec<(&AgentTabItem, String, f32, f32)> = Vec::with_capacity(tabs.len());
+    // Width of each tab besides its title, to elide the title when the active tab must fit
+    // a narrow track.
+    let mut chrome: Vec<f32> = Vec::with_capacity(tabs.len());
     for tab in tabs {
         let role_w = if tab.role.is_empty() {
             0.0
@@ -466,7 +470,11 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         let seg_w =
             (SEG_PAD_X + GLYPH_W + title_w + role_w + dbg_w + close_w + SEG_PAD_X).min(MAX_TAB_W);
         measured.push((tab, title, title_w, seg_w));
+        chrome.push(SEG_PAD_X * 2.0 + GLYPH_W + close_w);
     }
+    // The tab, if any, drawn narrower than it measures: no role or DBG chip (the tooltip
+    // keeps them), its title elided.
+    let mut compact: Option<usize> = None;
     // Tabs that do not fit before the buttons fold into an overflow menu (#982); the active
     // tab always keeps its place in the track.
     let add_w = if m.new_agent { seg_h + SEG_GAP } else { 0.0 };
@@ -483,6 +491,26 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         .filter(|(i, _)| !shown.contains(i))
         .map(|(_, (tab, ..))| *tab)
         .collect();
+    // Only the active tab can be wider than what is left (the others are taken while they
+    // fit): it gets the room beside the overflow control, its title elided to match.
+    let cap = if hidden.is_empty() {
+        room
+    } else {
+        room - MORE_W - SEG_GAP
+    };
+    let used: f32 = shown.iter().map(|&i| tab_widths[i] + SEG_GAP).sum::<f32>() - SEG_GAP;
+    if used > cap {
+        if let Some(&last) = shown.last() {
+            let others = used - tab_widths[last];
+            let seg_w = (cap - others).max(chrome[last] + 48.0);
+            let title = truncate_title(ui, &measured[last].0.title, 12.5, seg_w - chrome[last]);
+            let title_w = text_width(ui, &title, 12.5);
+            measured[last].1 = title;
+            measured[last].2 = title_w;
+            measured[last].3 = seg_w;
+            compact = Some(last);
+        }
+    }
     let mut layouts: Vec<TabLayout<'_>> = Vec::with_capacity(shown.len());
     let mut sx = rect.left() + TRACK_PAD;
     for &i in &shown {
@@ -493,6 +521,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
             rect: seg,
             title: title.clone(),
             title_w: *title_w,
+            compact: compact == Some(i),
         });
         sx = seg.right() + SEG_GAP;
     }
@@ -620,7 +649,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         );
         tx += lay.title_w + 6.0;
 
-        if !tab.role.is_empty() {
+        if !tab.role.is_empty() && !lay.compact {
             let rw = mono_width(ui, &tab.role, 10.5) + 10.0;
             let r_rect = Rect::from_min_size(Pos2::new(tx, ccy - 7.5), Vec2::new(rw, 15.0));
             let (r_bg, r_fg) = if tab.active {
@@ -639,7 +668,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
             tx += rw + 5.0;
         }
 
-        if tab.holds_debugger_lease {
+        if tab.holds_debugger_lease && !lay.compact {
             let dw = mono_width(ui, "DBG", 9.5) + 8.0;
             let d_rect = Rect::from_min_size(Pos2::new(tx, ccy - 7.5), Vec2::new(dw, 15.0));
             p.rect_filled(d_rect, palette::R_CHIP, palette::TEAL_TINT);
@@ -761,16 +790,24 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
             egui::PopupCloseBehavior::CloseOnClick,
             |ui| {
                 ui.set_min_width(crate::widgets::MENU_MIN_W);
-                ui.spacing_mut().item_spacing.y = 1.0;
-                for tab in &hidden {
-                    if crate::shell::themed_menu_item(
-                        ui,
-                        t,
-                        crate::shell::MenuItem::new(&tab.title),
-                    ) {
-                        action = Some(HeaderAction::SelectTab(tab.id.clone()));
-                    }
-                }
+                // Many folded tabs scroll inside the screen instead of running past it.
+                let max_h = (ui.ctx().screen_rect().bottom() - more_resp.rect.bottom() - 48.0)
+                    .max(PILL_H * 2.0);
+                egui::ScrollArea::vertical()
+                    .max_height(max_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        for tab in &hidden {
+                            if crate::shell::themed_menu_item(
+                                ui,
+                                t,
+                                crate::shell::MenuItem::new(&tab.title),
+                            ) {
+                                action = Some(HeaderAction::SelectTab(tab.id.clone()));
+                            }
+                        }
+                    });
             },
         );
     }
@@ -1630,6 +1667,410 @@ mod tests {
             assert_eq!(picked, Some(HeaderAction::SelectTab(tab.id.clone())));
             next(Vec::new());
         }
+    }
+
+    /// The rightmost painted text starting with `prefix`.
+    fn painted_text_starting(out: &egui::FullOutput, prefix: &str) -> Option<Rect> {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(ts) if ts.galley.text().starts_with(prefix) => {
+                    Some(ts.galley.rect.translate(ts.pos.to_vec2()))
+                }
+                _ => None,
+            })
+            .max_by(|a, b| a.right().total_cmp(&b.right()))
+    }
+
+    fn workers(n: usize, name: &str) -> HeaderModel {
+        let mut tabs = vec![tab("primary", AgentTabStatus::Ok, false, false)];
+        for i in 1..n {
+            tabs.push(tab(
+                &format!("{name}-{i}"),
+                AgentTabStatus::Running,
+                i == n - 1,
+                true,
+            ));
+        }
+        HeaderModel {
+            session_label: "petard".into(),
+            reachable: true,
+            has_project: true,
+            tabs,
+            ..Default::default()
+        }
+    }
+
+    /// #982 M1 (tester): with 30 workers the overflow menu stays on screen and scrolls to
+    /// its last row, which can then be picked.
+    #[test]
+    fn a_long_overflow_menu_scrolls_inside_the_screen() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let m = workers(30, "worker");
+        let mut frame = 0;
+        let mut next = |events: Vec<egui::Event>| {
+            frame += 1;
+            header_frame(&ctx, frame, 640.0, &m, events)
+        };
+        next(Vec::new());
+        let (out, _, _) = next(Vec::new());
+        let more = accessible_center(&out, "More agent tabs").expect("an overflow control");
+        let last = m
+            .tabs
+            .iter()
+            .rev()
+            .find(|t| !t.active && painted_text_rect(&out, &t.title).is_none())
+            .expect("a folded tab")
+            .clone();
+        let [down, up] = primary_click(more);
+        next(down);
+        next(up);
+        let (out, _, _) = next(Vec::new());
+        for s in &out.shapes {
+            if let egui::Shape::Text(ts) = &s.shape {
+                if ts.galley.text().starts_with("worker-") && ts.pos.y > more.y + 10.0 {
+                    assert!(
+                        s.clip_rect.bottom() <= 400.0,
+                        "menu row clipped below the screen: {:?}",
+                        s.clip_rect
+                    );
+                }
+            }
+        }
+        let first_row = accessible_center(&out, "worker-1")
+            .or_else(|| {
+                m.tabs
+                    .iter()
+                    .find_map(|t| accessible_center(&out, &t.title).filter(|p| p.y > more.y + 10.0))
+            })
+            .expect("a menu row");
+        let mut row = None;
+        for _ in 0..40 {
+            let (out, _, _) = next(vec![
+                egui::Event::PointerMoved(first_row),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, -60.0),
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            row = accessible_center(&out, &last.title).filter(|p| p.y < 400.0 - 4.0);
+            if row.is_some() {
+                break;
+            }
+        }
+        let row = row.unwrap_or_else(|| panic!("{} never scrolls on screen", last.title));
+        for _ in 0..3 {
+            next(Vec::new());
+        }
+        let (out, _, _) = next(Vec::new());
+        let row = accessible_center(&out, &last.title).unwrap_or(row);
+        assert!(row.y < 400.0, "{row:?}");
+        let [down, up] = primary_click(row);
+        let mut picked = next(down).1;
+        picked = next(up).1.or(picked);
+        assert_eq!(picked, Some(HeaderAction::SelectTab(last.id.clone())));
+    }
+
+    /// #982 (tester): in a narrow header with long agent names, the active tab and the
+    /// overflow control stay left of the right-hand buttons; the active title is elided.
+    #[test]
+    fn a_narrow_header_keeps_the_active_tab_and_overflow_left_of_the_buttons() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        for n in [2, 3, 6, 30] {
+            let m = workers(n, "security-reviewer-with-a-rather-long-agent-name");
+            for width in [420.0, 640.0] {
+                header_frame(&ctx, 1, width, &m, Vec::new());
+                let (out, _, rects) = header_frame(&ctx, 2, width, &m, Vec::new());
+                let buttons_left = rects.iter().map(|r| r.left()).fold(f32::INFINITY, f32::min);
+                let active_title = &m.tabs.iter().find(|t| t.active).unwrap().title;
+                let prefix: String = active_title.chars().take(6).collect();
+                let active = painted_text_starting(&out, &prefix)
+                    .unwrap_or_else(|| panic!("n={n} w={width}: the active tab is drawn"));
+                assert!(
+                    active.right() <= buttons_left,
+                    "n={n} w={width}: active {active:?} runs under the buttons at {buttons_left}"
+                );
+                if let Some(more) = accessible_center(&out, "More agent tabs") {
+                    assert!(
+                        more.x + MORE_W * 0.5 <= buttons_left,
+                        "n={n} w={width}: overflow at {more:?} under the buttons at {buttons_left}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn matrix_frame(
+        ctx: &egui::Context,
+        frame: u32,
+        w: f32,
+        h: f32,
+        m: &HeaderModel,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, Option<HeaderAction>, Vec<Rect>) {
+        let t = Tokens::default();
+        let mut action = None;
+        let mut rects = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                time: Some(f64::from(frame) / 60.0),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| (action, rects) = show(ui, &t, m));
+            },
+        );
+        (out, action, rects)
+    }
+
+    fn matrix_tabs(n: usize, act: usize, long: bool) -> Vec<AgentTabItem> {
+        (0..n)
+            .map(|i| AgentTabItem {
+                id: format!("id{i}"),
+                title: if long {
+                    format!("w{i:02}-{}", "an-extremely-long-agent-name-".repeat(4))
+                } else {
+                    format!("w{i:02}-agent")
+                },
+                role: if i % 3 == 1 {
+                    "researcher".into()
+                } else {
+                    String::new()
+                },
+                status: if i == 0 {
+                    AgentTabStatus::Running
+                } else {
+                    AgentTabStatus::Ok
+                },
+                active: i == act,
+                holds_debugger_lease: i == 2,
+                closable: i != 0,
+            })
+            .collect()
+    }
+
+    fn node_rect(out: &egui::FullOutput, label: &str) -> Option<Rect> {
+        let u = out.platform_output.accesskit_update.as_ref()?;
+        u.nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .and_then(|(_, n)| n.bounds())
+            .map(|b| {
+                Rect::from_min_max(
+                    Pos2::new(b.x0 as f32, b.y0 as f32),
+                    Pos2::new(b.x1 as f32, b.y1 as f32),
+                )
+            })
+    }
+
+    /// #982 M1 (tester's matrix): 1-30 workers at 420/640/900/1600 px and 1.0/1.5x zoom,
+    /// short and long names, the active tab first, in the middle or last. The active tab is
+    /// always drawn left of the right-hand buttons, no other tab runs under them, and
+    /// folded tabs have a reachable overflow control.
+    #[test]
+    fn the_fold_holds_across_the_width_zoom_and_worker_matrix() {
+        let mut problems: Vec<String> = Vec::new();
+        for zoom in [1.0f32, 1.5] {
+            for width in [420.0f32, 640.0, 900.0, 1600.0] {
+                for n in 1..=30usize {
+                    for long in [false, true] {
+                        for act in [0, n / 2, n - 1] {
+                            let ctx = egui::Context::default();
+                            ctx.enable_accesskit();
+                            ctx.set_zoom_factor(zoom);
+                            let m = HeaderModel {
+                                session_label: "petard".into(),
+                                reachable: true,
+                                has_project: true,
+                                tabs: matrix_tabs(n, act, long),
+                                ..Default::default()
+                            };
+                            let (w, h) = (width / zoom, 760.0 / zoom);
+                            matrix_frame(&ctx, 1, w, h, &m, vec![]);
+                            let (out, _, rects) = matrix_frame(&ctx, 2, w, h, &m, vec![]);
+                            let bl = rects.iter().map(|r| r.left()).fold(f32::INFINITY, f32::min);
+                            let painted: Vec<(usize, Rect)> = (0..n)
+                                .filter_map(|i| {
+                                    let pre = format!("w{i:02}-");
+                                    out.shapes.iter().find_map(|s| match &s.shape {
+                                        egui::Shape::Text(ts)
+                                            if ts.galley.text().starts_with(&pre) =>
+                                        {
+                                            Some((i, ts.galley.rect.translate(ts.pos.to_vec2())))
+                                        }
+                                        _ => None,
+                                    })
+                                })
+                                .collect();
+                            let tag = format!("zoom={zoom} w={width} n={n} long={long} act={act}");
+                            match painted.iter().find(|(i, _)| *i == act) {
+                                None => problems.push(format!("{tag}: active tab not drawn")),
+                                Some((_, r)) if r.right() > bl + 0.5 => problems.push(format!(
+                                    "{tag}: active tab under the buttons ({:.0} > {bl:.0})",
+                                    r.right()
+                                )),
+                                _ => {}
+                            }
+                            for (i, r) in &painted {
+                                if *i != act && r.right() > bl + 0.5 {
+                                    problems.push(format!("{tag}: tab {i} under the buttons"));
+                                }
+                            }
+                            if painted.len() < n {
+                                match node_rect(&out, "More agent tabs") {
+                                    None => problems.push(format!("{tag}: no overflow control")),
+                                    Some(b) if b.width() < 4.0 || b.right() > bl + 0.5 => problems
+                                        .push(format!(
+                                            "{tag}: overflow control unreachable {b:?} ({bl:.0})"
+                                        )),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            problems.is_empty(),
+            "{} problems, first: {:#?}",
+            problems.len(),
+            &problems[..problems.len().min(12)]
+        );
+    }
+
+    /// #982 M1 (tester's menu cases): every folded tab can be scrolled onto the screen and
+    /// picked from the overflow menu, whose rows never paint past the screen.
+    #[test]
+    fn every_folded_tab_is_reachable_in_the_menu() {
+        for (zoom, width, height, n) in [
+            (1.0f32, 900.0f32, 760.0f32, 30usize),
+            (1.5, 900.0, 760.0, 30),
+            (1.5, 1600.0, 900.0, 20),
+            (1.0, 1600.0, 900.0, 12),
+            (1.0, 640.0, 600.0, 30),
+        ] {
+            let tag = format!("zoom={zoom} w={width} h={height} n={n}");
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            ctx.set_zoom_factor(zoom);
+            let tabs = matrix_tabs(n, n - 1, false);
+            let m = HeaderModel {
+                session_label: "petard".into(),
+                reachable: true,
+                has_project: true,
+                tabs: tabs.clone(),
+                ..Default::default()
+            };
+            let (w, h) = (width / zoom, height / zoom);
+            let mut f = 0;
+            let mut next = |ev: Vec<egui::Event>| {
+                f += 1;
+                matrix_frame(&ctx, f, w, h, &m, ev)
+            };
+            next(vec![]);
+            let (out, _, _) = next(vec![]);
+            let more = node_rect(&out, "More agent tabs")
+                .unwrap_or_else(|| panic!("{tag}: no overflow control"));
+            let folded: Vec<&AgentTabItem> = tabs
+                .iter()
+                .filter(|t| painted_text_rect(&out, &t.title).is_none())
+                .collect();
+            assert!(!folded.is_empty(), "{tag}");
+            for tab in folded {
+                let [d, u] = primary_click(more.center());
+                next(d);
+                next(u);
+                let (out, _, _) = next(vec![]);
+                for s in &out.shapes {
+                    if let egui::Shape::Text(ts) = &s.shape {
+                        if ts.galley.text().starts_with('w') && ts.pos.y > more.bottom() {
+                            assert!(
+                                s.clip_rect.bottom() <= h + 0.5,
+                                "{tag}: a menu row paints past the screen: {:?}",
+                                s.clip_rect
+                            );
+                        }
+                    }
+                }
+                let anchor = node_rect(&out, &folded_first(&tabs, &out))
+                    .map(|r| Pos2::new(r.center().x, more.bottom() + 60.0))
+                    .unwrap_or(Pos2::new(more.center().x, more.bottom() + 60.0));
+                let mut row = None;
+                let mut out = out;
+                for _ in 0..60 {
+                    let Some(b) = node_rect(&out, &tab.title) else {
+                        break;
+                    };
+                    if shown_whole(&out, &tab.title, b) {
+                        // Let a smooth scroll settle, then take where the row is.
+                        for _ in 0..40 {
+                            out = next(vec![]).0;
+                        }
+                        row = node_rect(&out, &tab.title)
+                            .filter(|b| shown_whole(&out, &tab.title, *b));
+                        if row.is_some() {
+                            break;
+                        }
+                        continue;
+                    }
+                    let up = b.top() < more.bottom() + 12.0;
+                    out = next(vec![
+                        egui::Event::PointerMoved(anchor),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: Vec2::new(0.0, if up { 40.0 } else { -40.0 }),
+                            modifiers: Modifiers::NONE,
+                        },
+                    ])
+                    .0;
+                }
+                let row = row.unwrap_or_else(|| {
+                    panic!(
+                        "{tag}: {} never on screen: {:?} (more {more:?})",
+                        tab.title,
+                        node_rect(&next(vec![]).0, &tab.title)
+                    )
+                });
+                let [d, u] = primary_click(row.center());
+                let mut a = next(d).1;
+                a = next(u).1.or(a);
+                let after = next(vec![]).0;
+                assert_eq!(
+                    a,
+                    Some(HeaderAction::SelectTab(tab.id.clone())),
+                    "{tag}: clicked {row:?}, now {:?}, wheel-anchor {anchor:?}",
+                    node_rect(&after, &tab.title)
+                );
+            }
+        }
+    }
+
+    /// Whether the row `b` titled `title` is painted whole: its text's clip holds the row.
+    fn shown_whole(out: &egui::FullOutput, title: &str, b: Rect) -> bool {
+        out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(ts) if ts.galley.text() == title && ts.pos.y > 40.0 => {
+                s.clip_rect.contains_rect(b.shrink2(Vec2::new(4.0, 2.0)))
+            }
+            _ => false,
+        })
+    }
+
+    /// Title of the first menu row on screen.
+    fn folded_first(tabs: &[AgentTabItem], out: &egui::FullOutput) -> String {
+        tabs.iter()
+            .filter_map(|t| node_rect(out, &t.title).map(|r| (r, t)))
+            .filter(|(r, _)| r.top() > 40.0)
+            .min_by(|a, b| a.0.top().total_cmp(&b.0.top()))
+            .map(|(_, t)| t.title.clone())
+            .unwrap_or_default()
     }
 
     /// #982 M2: agent tabs have no backend yet, so the track ends without a `+` segment.

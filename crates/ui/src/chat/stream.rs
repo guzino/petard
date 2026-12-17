@@ -2562,11 +2562,10 @@ fn assistant_message(
             working::paint_working_pill(ui, &text, elapsed_secs, crate::motion::reduce_motion());
             // The run waits on a terminal prompt only the person can answer (#982).
             let needs_terminal = is_active_assistant
-                && state.live_run.as_ref().is_some_and(|run| {
-                    run.pause
-                        .as_ref()
-                        .is_some_and(|p| p.reason == PauseReason::NeedsYou)
-                });
+                && state
+                    .live_run
+                    .as_ref()
+                    .is_some_and(|run| run.pause.as_ref().is_some_and(is_terminal_prompt));
             if needs_terminal {
                 ui.add_space(4.0);
                 if crate::shell::themed_secondary_button(ui, t, "Open Terminal", true)
@@ -2833,6 +2832,12 @@ fn is_open_promise(msg: &ChatMessage) -> bool {
         msg.status.as_deref(),
         Some("stopped" | "error" | "segment" | "steer" | "steer_undelivered" | "review" | "system")
     )
+}
+
+/// A "Needs you" pause held on a terminal prompt: the Terminal tab is where to answer it.
+fn is_terminal_prompt(p: &LivePause) -> bool {
+    p.reason == PauseReason::NeedsYou
+        && matches!(p.tool.as_deref(), Some("terminal" | "terminal_input"))
 }
 
 /// Host placeholder text to show when there is no live run state. Host turn shells (including
@@ -3601,6 +3606,37 @@ mod tests {
                 .any(|a| matches!(a, StreamAction::OpenTerminal)),
             "the click asks the page to open the Terminal tab"
         );
+    }
+
+    /// #982 (tester): a "Needs you" pause that is not a terminal prompt offers no Open
+    /// Terminal button.
+    #[test]
+    fn only_a_terminal_prompt_offers_open_terminal() {
+        let ctx = egui::Context::default();
+        let msgs = vec![
+            ChatMessage::local("user", "go"),
+            running_placeholder(&[("write_memory", "running")]),
+        ];
+        for tool in [None, Some("write_memory"), Some("ask_user")] {
+            let mut state = StreamState::default();
+            state.sync_live_run(Some(&RunSnapshot {
+                state: RunState::Paused,
+                pause: Some(PauseInfo {
+                    reason: PauseReason::NeedsYou,
+                    boundary: PauseBoundary::Post,
+                    tool: tool.map(str::to_string),
+                    class: None,
+                    intrusive: false,
+                    summary: "waiting".into(),
+                    args_detail: None,
+                    memory_preview: None,
+                }),
+                ..Default::default()
+            }));
+            stream_frame(&ctx, &msgs, &mut state, vec![]);
+            let (texts, _) = stream_frame(&ctx, &msgs, &mut state, vec![]);
+            assert!(at(&texts, "Open Terminal").is_none(), "{tool:?}");
+        }
     }
 
     #[test]

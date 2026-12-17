@@ -3127,10 +3127,13 @@ impl PetardApp {
                 }
                 chat::ChatAction::InspectGate => inspect_pending_write(ws, &self.run_store),
                 chat::ChatAction::OpenDiff { rev, path } => {
-                    if let (Some(rev), Ok(mut feed)) = (rev, self.review_feed.lock()) {
-                        review::feed::show_revision(&mut feed, rev);
-                    }
-                    self.review_view.open_diff(rev, path);
+                    let known = match (rev, self.review_feed.lock()) {
+                        (Some(rev), Ok(mut feed)) => review::feed::show_revision(&mut feed, rev),
+                        _ => true,
+                    };
+                    // A revision Review no longer holds: show Review as it is, with no
+                    // focus left pending for a later revision of that number.
+                    self.review_view.open_diff(rev, path.filter(|_| known));
                 }
                 chat::ChatAction::OpenConsole(op_id) => {
                     if let Some(id) = op_id {

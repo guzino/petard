@@ -220,9 +220,12 @@ pub fn draw_agents_page(
             target.line,
         ));
     }
-    if chat.failed_answer.is_some() {
-        let failed = slot.lock().ok().and_then(|mut g| g.failed_answer.take());
-        if let Some(call_id) = failed {
+    if !chat.failed_answers.is_empty() {
+        let failed = slot
+            .lock()
+            .map(|mut g| std::mem::take(&mut g.failed_answers))
+            .unwrap_or_default();
+        for call_id in failed {
             ask::answer_failed(&mut view.stream.ask_drafts, &call_id);
         }
     }

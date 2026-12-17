@@ -522,16 +522,35 @@ impl ReviewViewState {
     }
 
     /// Focuses the unit of a pending [`Self::open_diff`] path in `units`, the diff of
-    /// revision `view_rev` now on screen. Waits while another revision is on screen; a path
-    /// the diff does not name is dropped.
-    pub fn apply_diff_focus(&mut self, view_rev: u32, units: &[layout::ChangeUnit]) {
+    /// revision `view_rev` now on screen (`history`: the revisions stored). Waits while
+    /// another revision is on screen; a revision the history no longer holds, or a path the
+    /// diff does not name, is dropped, so it cannot fire on a later revision of that number.
+    pub fn apply_diff_focus(
+        &mut self,
+        view_rev: u32,
+        history: &[u32],
+        units: &[layout::ChangeUnit],
+    ) {
         let Some((rev, path)) = self.pending_diff_focus.as_ref() else {
             return;
         };
+        if let Some(r) = *rev {
+            let latest = history.iter().copied().max().unwrap_or(0);
+            if r != view_rev && !history.contains(&r) && r <= latest.max(view_rev) {
+                self.pending_diff_focus = None;
+                return;
+            }
+        }
         if rev.is_some_and(|r| r != view_rev) || units.is_empty() {
             return;
         }
-        if let Some(unit) = units.iter().find(|u| same_file(&u.file_path, path)) {
+        // Best score; the first listed among equals.
+        let best = units
+            .iter()
+            .rev()
+            .filter_map(|u| file_match(&u.file_path, path).map(|score| (score, u)))
+            .max_by_key(|(score, _)| *score);
+        if let Some((_, unit)) = best {
             self.active_unit_id = Some(unit.id.clone());
             self.pending_scroll_to_unit = Some(unit.id.clone());
         }
@@ -833,16 +852,24 @@ impl ReviewViewState {
     }
 }
 
-/// The same project file: equal, or one path ends with the other at a `/` boundary (chat
-/// may name `/workspace/src/a.c` for the diff's `src/a.c`).
-fn same_file(a: &str, b: &str) -> bool {
+/// How well two paths name the same project file: `usize::MAX` when equal, else the length
+/// of the shorter one when the longer ends with it at a `/` boundary (chat may name
+/// `/workspace/src/a.c` for the diff's `src/a.c`); `None` otherwise. The best score wins, so
+/// `lib/src/a.c` is not taken for `src/a.c` (#982).
+fn file_match(a: &str, b: &str) -> Option<usize> {
     let (a, b) = (a.trim_start_matches("./"), b.trim_start_matches("./"));
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    if a == b {
+        return Some(usize::MAX);
+    }
     let suffix = |long: &str, short: &str| {
         long.len() > short.len()
             && long.ends_with(short)
             && long.as_bytes()[long.len() - short.len() - 1] == b'/'
     };
-    !a.is_empty() && !b.is_empty() && (a == b || suffix(a, b) || suffix(b, a))
+    (suffix(a, b) || suffix(b, a)).then(|| a.len().min(b.len()))
 }
 
 /// Secondary kit button that opens a dropdown menu below it. Any click (including on a menu
@@ -974,6 +1001,82 @@ mod tests {
         assert_eq!(s2.layout_pref, DiffLayoutPref::Split);
     }
 
+    fn units_of(paths: &[&str]) -> Vec<layout::ChangeUnit> {
+        let files: Vec<feed::DiffFileDto> = paths
+            .iter()
+            .map(|p| feed::DiffFileDto {
+                path: (*p).into(),
+                ..Default::default()
+            })
+            .collect();
+        layout::build_change_units(&files)
+    }
+
+    fn focused_path(state: &ReviewViewState, units: &[layout::ChangeUnit]) -> Option<String> {
+        let id = state.pending_scroll_to_unit.as_ref()?;
+        units
+            .iter()
+            .find(|u| &u.id == id)
+            .map(|u| u.file_path.clone())
+    }
+
+    /// #982 M6 (tester): with `src/a.c` listed before `lib/src/a.c`, Open diff on either
+    /// focuses that file: an exact match first, then the longest suffix.
+    #[test]
+    fn open_diff_focuses_the_exact_file_then_the_longest_suffix() {
+        let units = units_of(&["src/a.c", "lib/src/a.c"]);
+        for (asked, want) in [
+            ("lib/src/a.c", "lib/src/a.c"),
+            ("/workspace/lib/src/a.c", "lib/src/a.c"),
+            ("src/a.c", "src/a.c"),
+            ("./src/a.c", "src/a.c"),
+        ] {
+            let mut state = ReviewViewState::default();
+            state.open_diff(Some(2), Some(asked.into()));
+            state.apply_diff_focus(2, &[1, 2], &units);
+            assert_eq!(
+                focused_path(&state, &units).as_deref(),
+                Some(want),
+                "{asked}"
+            );
+        }
+    }
+
+    /// #982 M6 (tester): a `rev N` chip for a revision Review does not hold leaves no
+    /// focus pending to fire on a later revision N.
+    #[test]
+    fn open_diff_for_a_missing_revision_leaves_nothing_pending() {
+        let units = units_of(&["src/a.c"]);
+        let mut state = ReviewViewState::default();
+        state.open_diff(Some(3), Some("src/a.c".into()));
+        state.apply_diff_focus(4, &[1, 2, 4], &units);
+        assert_eq!(state.pending_diff_focus, None);
+        state.apply_diff_focus(3, &[1, 2, 3], &units);
+        assert_eq!(
+            state.pending_scroll_to_unit, None,
+            "fired on a later revision 3"
+        );
+
+        let mut feed = feed::ReviewFeedState {
+            projection: Some(feed::ProjectionViewDto {
+                revision: 4,
+                history: [1, 2, 4]
+                    .iter()
+                    .map(|n| feed::RevisionBriefDto {
+                        rev: *n,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!feed::show_revision(&mut feed, 3));
+        assert!(!feed.query_dirty, "the pane stays as it is");
+        assert!(feed::show_revision(&mut feed, 2));
+        assert_eq!(feed.query.rev, Some(2));
+    }
+
     /// #982 M6: "Open diff" from chat shows Review even when the dock is open on another
     /// tab, and focuses the file once that revision's diff is on screen.
     #[test]
@@ -989,9 +1092,9 @@ mod tests {
         assert_ne!(state.dock.mode, ReviewMode::Collapsed);
         assert_eq!(state.tab, ReviewTab::Source);
 
-        state.apply_diff_focus(2, &units);
+        state.apply_diff_focus(2, &[2, 3], &units);
         assert_eq!(state.pending_scroll_to_unit, None, "waits for revision 3");
-        state.apply_diff_focus(3, &units);
+        state.apply_diff_focus(3, &[2, 3], &units);
         let want = units
             .iter()
             .find(|u| u.file_path == "tests/test_sum.c")
@@ -1000,7 +1103,7 @@ mod tests {
         assert_eq!(state.active_unit_id, want);
         assert_eq!(state.pending_scroll_to_unit, want);
         state.pending_scroll_to_unit = None;
-        state.apply_diff_focus(3, &units);
+        state.apply_diff_focus(3, &[2, 3], &units);
         assert_eq!(state.pending_scroll_to_unit, None, "focuses once");
 
         state.collapse();
