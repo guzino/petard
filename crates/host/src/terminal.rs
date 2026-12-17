@@ -1153,17 +1153,21 @@ mod tests {
         // Another session waits on a password prompt.
         let waiting = run("printf 'Password: '; read x; echo got=$x".into()).await;
         assert_eq!(waiting["needs_human"], "secret", "{waiting}");
-        let fds = run("ls -l /proc/self/fd".into()).await;
-        let listing = fds["stdout"].as_str().unwrap();
-        assert!(
-            !listing.contains("ptmx"),
-            "no terminal's host end: {listing}"
-        );
-        assert_eq!(
-            listing.matches("/dev/pts/").count(),
-            3,
-            "only stdin, stdout and stderr: {listing}"
-        );
+        // `/proc/self/fd` names each descriptor's file on Linux only; macOS has no /proc
+        // and its `/dev/fd` shows no targets (#790).
+        if cfg!(target_os = "linux") {
+            let fds = run("ls -l /proc/self/fd".into()).await;
+            let listing = fds["stdout"].as_str().unwrap();
+            assert!(
+                !listing.contains("ptmx"),
+                "no terminal's host end: {listing}"
+            );
+            assert_eq!(
+                listing.matches("/dev/pts/").count(),
+                3,
+                "only stdin, stdout and stderr: {listing}"
+            );
+        }
 
         // A background job keeps running after the shell exits.
         let pidfile = dir.join("job.pid");
