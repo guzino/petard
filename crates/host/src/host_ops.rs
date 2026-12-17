@@ -324,12 +324,15 @@ struct Tok {
 /// `cmd` split as a shell splits it, near enough for redaction: quotes (`'…'`, `"…"`,
 /// `$'…'`) and backslashes join, any whitespace separates, and `|`, `||`, `&`, `&&`,
 /// `;`, `(`, `)`, `$(`, a backtick and a newline end a simple command even without
-/// spaces around them. A redirection's `&` (`2>&1`, `&>f`) stays in its word.
-fn shell_tokens(cmd: &str) -> Vec<Tok> {
+/// spaces around them. A redirection's `&` (`2>&1`, `&>f`) stays in its word. Also the
+/// byte spans of the commands substituted inside double quotes (`"$(…)"`, ``"`…`"``):
+/// the shell runs them, though they stay in their word.
+fn shell_tokens(cmd: &str) -> (Vec<Tok>, Vec<(usize, usize)>) {
     let c: Vec<(usize, char)> = cmd.char_indices().collect();
     let at = |i: usize| c.get(i).map(|&(_, ch)| ch);
     let pos = |i: usize| c.get(i).map_or(cmd.len(), |&(p, _)| p);
     let mut out: Vec<Tok> = Vec::new();
+    let mut subs = Vec::new();
     let mut word: Option<(usize, String)> = None;
     let mut i = 0;
     while i < c.len() {
@@ -417,6 +420,24 @@ fn shell_tokens(cmd: &str) -> Vec<Tok> {
                             w.push(at(i).unwrap_or('\\'));
                             i += 1;
                         }
+                        '$' if at(i) == Some('(') && at(i + 1) != Some('(') => {
+                            let end = substitution_end(&c, i);
+                            subs.push((pos(i + 1), pos(end)));
+                            w.push('$');
+                            w.extend(c[i..(end + 1).min(c.len())].iter().map(|&(_, ch)| ch));
+                            i = end + 1;
+                        }
+                        '`' => {
+                            let mut end = i;
+                            while end < c.len() && c[end].1 != '`' {
+                                end += if c[end].1 == '\\' { 2 } else { 1 };
+                            }
+                            let end = end.min(c.len());
+                            subs.push((pos(i), pos(end)));
+                            w.push('`');
+                            w.extend(c[i..(end + 1).min(c.len())].iter().map(|&(_, ch)| ch));
+                            i = end + 1;
+                        }
                         _ => w.push(q),
                     }
                 }
@@ -444,7 +465,41 @@ fn shell_tokens(cmd: &str) -> Vec<Tok> {
             sep: false,
         });
     }
-    out
+    (out, subs)
+}
+
+/// The index in `c` of the `)` closing the `$(` whose `(` is at `open`, or `c.len()`
+/// when none does: parentheses nest, and quotes and backslashes hide them.
+fn substitution_end(c: &[(usize, char)], open: usize) -> usize {
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < c.len() {
+        match c[i].1 {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            '\\' => i += 1,
+            '\'' => {
+                i += 1;
+                while i < c.len() && c[i].1 != '\'' {
+                    i += 1;
+                }
+            }
+            '"' => {
+                i += 1;
+                while i < c.len() && c[i].1 != '"' {
+                    i += if c[i].1 == '\\' { 2 } else { 1 };
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    c.len()
 }
 
 /// Programs that run the command after their own options (`sudo -u x`, `timeout 5`,
@@ -621,8 +676,23 @@ type Edit = (usize, usize, String);
 /// What a command's credentials are replaced by: the spans of its tokens to redact
 /// (#887). `depth` bounds the recursion into `sh -c '…'`.
 fn credential_edits(cmd: &str, depth: usize) -> Vec<Edit> {
-    let toks = shell_tokens(cmd);
+    let (toks, subs) = shell_tokens(cmd);
     let mut edits = Vec::new();
+    // Commands substituted inside double quotes, each redacted on its own.
+    for (s, e) in subs {
+        let body = &cmd[s..e];
+        if depth == 0 {
+            if !body.trim().is_empty() {
+                edits.push((s, e, "[redacted]".into()));
+            }
+        } else {
+            edits.extend(
+                credential_edits(body, depth - 1)
+                    .into_iter()
+                    .map(|(a, b, r)| (a + s, b + s, r)),
+            );
+        }
+    }
     // Any `SSHPASS=x` word, wherever it stands.
     for t in toks.iter().filter(|t| !t.sep) {
         if let Some((k, v)) = t.text.split_once('=') {
@@ -710,21 +780,51 @@ fn redact_segment(toks: &[Tok], a: usize, b: usize, depth: usize, edits: &mut Ve
         return;
     }
     if SHELLS.contains(&prog.as_str()) || prog == "eval" {
-        // `bash -c 'cmd'`, `bash -lc 'cmd'`, `eval 'cmd'`: the command string, redacted.
-        let script = if prog == "eval" {
-            Some(p + 1)
-        } else {
-            (p + 1..b)
-                .find(|&i| {
-                    let w = toks[i].text.as_str();
-                    w.len() > 1
-                        && w.starts_with('-')
-                        && !w.starts_with("--")
-                        && w[1..].chars().all(|ch| ch.is_ascii_alphabetic())
-                        && w.contains('c')
-                })
-                .and_then(|i| value_after(toks, i))
-        };
+        // `bash -c 'cmd'`, `bash -lc 'cmd'`, `bash -c -- 'cmd'`: the command string,
+        // the first word past `-c` that is no option, redacted.
+        if prog == "eval" {
+            // `eval` joins all its words, quoted or not, into the command it runs.
+            let from = if toks.get(p + 1).is_some_and(|t| t.text == "--") {
+                p + 2
+            } else {
+                p + 1
+            };
+            if from < b {
+                let text: Vec<&str> = toks[from..b].iter().map(|t| t.text.as_str()).collect();
+                let joined = Tok {
+                    s: toks[from].s,
+                    e: toks[b - 1].e,
+                    text: text.join(" "),
+                    sep: false,
+                };
+                push_inner(&joined, depth, edits);
+            }
+            return;
+        }
+        let script = (p + 1..b)
+            .find(|&i| {
+                let w = toks[i].text.as_str();
+                w.len() > 1
+                    && w.starts_with('-')
+                    && !w.starts_with("--")
+                    && w[1..].chars().all(|ch| ch.is_ascii_alphabetic())
+                    && w.contains('c')
+            })
+            .map(|i| {
+                let mut j = i + 1;
+                while j < b {
+                    let w = toks[j].text.as_str();
+                    if w == "--" {
+                        return j + 1;
+                    }
+                    if w.len() < 2 || !(w.starts_with('-') || w.starts_with('+')) {
+                        break;
+                    }
+                    // `-o pipefail`, `+O extglob` take a value.
+                    j += if matches!(&w[1..], "o" | "O") { 2 } else { 1 };
+                }
+                j
+            });
         if let Some(i) = script.filter(|&i| i < b) {
             push_inner(&toks[i], depth, edits);
         }
@@ -738,9 +838,20 @@ fn redact_segment(toks: &[Tok], a: usize, b: usize, depth: usize, edits: &mut Ve
             .filter(|w| w.starts_with('-') && w.len() > 1)
             .flat_map(|w| w[1..].chars())
             .collect();
-        let positional: Vec<usize> = (p + 1..b)
-            .filter(|&i| !toks[i].text.starts_with('-') || toks[i].text == "-")
-            .collect();
+        // `-C cost` and `-r rounds` take the next word, also at the end of a cluster.
+        let mut positional = Vec::new();
+        let mut i = p + 1;
+        while i < b {
+            let w = toks[i].text.as_str();
+            if !w.starts_with('-') || w == "-" {
+                positional.push(i);
+            } else if w[1..].chars().all(|ch| ch.is_ascii_alphabetic())
+                && (w.ends_with('C') || w.ends_with('r'))
+            {
+                i += 1;
+            }
+            i += 1;
+        }
         let n = if flags.contains('n') { 1 } else { 2 };
         if flags.contains('b') {
             if let Some(&i) = positional.get(n) {
@@ -775,6 +886,9 @@ fn redact_segment(toks: &[Tok], a: usize, b: usize, depth: usize, edits: &mut Ve
             }
             if sub.is_none() {
                 sub = Some(w);
+                if w != "login" {
+                    break;
+                }
             } else {
                 if w == "-" {
                     stdin = true;
@@ -2018,6 +2132,58 @@ mod tests {
         }
         // The text redaction still takes `htpasswd` for a key (not this table's doing).
         assert_eq!(redact_cli_credentials("htpasswd -c f u"), "htpasswd -c f u");
+    }
+
+    /// #924 re-test: commands substituted inside double quotes, `bash -c --`, `eval`
+    /// of unquoted words and `htpasswd`'s options that take a value; `vault` redacts
+    /// only the token of `vault login`.
+    #[test]
+    fn cli_credentials_in_quoted_substitutions_eval_and_valued_options() {
+        let s = format!("hunter{}pw", 2);
+        for cmd in [
+            format!("echo \"$(sshpass -p {s} ssh h)\""),
+            format!("x=\"$(sshpass -p {s} ssh h)\""),
+            format!("echo \"`sshpass -p {s} ssh h`\""),
+            format!("echo \"a $(echo \"$(sshpass -p {s} ssh h)\") b\""),
+            format!("echo \"$(cd x && (sshpass -p {s} ssh h))\""),
+            format!("echo \"$(echo ')'; sshpass -p {s} ssh h)\""),
+            format!("bash -c -- 'sshpass -p {s} ssh h'"),
+            format!("bash -e -c -o pipefail -- 'sshpass -p {s} ssh h'"),
+            format!("eval sshpass -p {s} ssh h"),
+            format!("eval -- sshpass -p {s} ssh h"),
+            format!("htpasswd -b -B -C 10 f u {s}"),
+            format!("htpasswd -bB -C 10 f u {s}"),
+            format!("htpasswd -b -5 -r 5000 f u {s}"),
+            format!("htpasswd -nbBC 10 u {s}"),
+        ] {
+            let args = json!({ "command": cmd });
+            for out in [
+                redact_cli_credentials(&cmd),
+                crate::turn::host_local_args_summary("terminal", &args),
+            ] {
+                assert!(!out.contains(&s), "{cmd:?} -> {out}");
+            }
+        }
+        for cmd in [
+            "vault kv get secret/x",
+            "vault secrets list",
+            "vault kv put kv/app @data.json",
+            "vault -address=https://v:8200 kv get secret/x",
+        ] {
+            assert_eq!(redact_cli_credentials(cmd), cmd);
+            let out = crate::turn::host_local_args_summary("terminal", &json!({ "command": cmd }));
+            assert!(!out.contains("redacted"), "{cmd} -> {out}");
+        }
+        for cmd in [
+            "echo \"$(date) $(git rev-parse HEAD)\"",
+            "echo \"`date`\"",
+            "echo \"$((1 + 2))\"",
+            "bash -c -- 'make -j8'",
+            "eval echo hi",
+            "htpasswd -B -C 10 f bob",
+        ] {
+            assert_eq!(redact_cli_credentials(cmd), cmd);
+        }
     }
 
     /// #887 follow-ups of #924: the remote command of `ssh`, the string of `env -S`, the
