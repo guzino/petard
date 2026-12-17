@@ -519,12 +519,15 @@ impl ModelConfig {
         }
         let mut kind = self.kind;
         let mut label = self.label.clone();
-        let mut scripted_opt_in = self.scripted_opt_in;
         if let Some(raw) = obj.get("provider") {
             let raw = raw.as_str().ok_or("provider must be a string")?;
             let (next_kind, next_label) = parse_provider_strict(raw)?;
-            if next_kind == ProviderKind::Scripted {
-                scripted_opt_in = true;
+            // The scripted test provider is enabled only by the environment at startup
+            // (#983): this route never turns it on, and switching away never turns it off.
+            if next_kind == ProviderKind::Scripted && !self.scripted_opt_in {
+                return Err(
+                    "the scripted provider is enabled only by PETARD_SCRIPTED_PROVIDER (or PETARD_MODEL_PROVIDER=scripted) at startup".into(),
+                );
             }
             kind = next_kind;
             label = next_label;
@@ -585,7 +588,6 @@ impl ModelConfig {
         }
         self.kind = kind;
         self.label = label;
-        self.scripted_opt_in = scripted_opt_in;
         self.base_url = base_url;
         self.model = model;
         self.fast_model = fast_model;
@@ -855,8 +857,9 @@ impl ModelConfig {
         )
     }
 
+    /// Whether `/test/script` answers: set only from the environment at startup (#983).
     pub fn scripted_enabled(&self) -> bool {
-        self.kind == ProviderKind::Scripted || self.scripted_opt_in
+        self.scripted_opt_in
     }
 
     pub fn pending_script_steps(&self) -> usize {
@@ -1377,15 +1380,14 @@ async fn chat_completions_with_choice(
             .as_deref()
             .unwrap_or(crate::script::PRIMARY);
         cfg.script_ctl.record(agent, messages, offered);
-        let next = cfg.script_ctl.next_step(agent, &cfg.script_queue)?;
+        // A barrier step stays queued until its event comes: a turn stopped or timed out
+        // while it waits leaves the step for the next round (#983).
+        let next = cfg.script_ctl.take_step(agent, &cfg.script_queue).await?;
         if let Some(ms) = next.as_ref().and_then(|s| s.delay_ms) {
             let capped = ms.min(MAX_SCRIPT_DELAY_MS);
             if capped > 0 {
                 tokio::time::sleep(Duration::from_millis(capped)).await;
             }
-        }
-        if let Some(barrier) = next.as_ref().and_then(|s| s.wait_for) {
-            cfg.script_ctl.wait(barrier).await?;
         }
         if let Some(step) = next.as_ref().filter(|s| s.fault.is_some()) {
             return scripted_fault(step, messages.len()).await;
@@ -1678,11 +1680,18 @@ async fn scripted_fault(step: &ScriptStep, round_len: usize) -> Result<Completio
             completion_from_http(status, body.as_deref().unwrap_or(""), URL)
         }
         ScriptFault::Timeout { after_ms } => {
+            // Every attempt times out, through the live path's retries and message.
             let ms = after_ms.unwrap_or(0).min(MAX_SCRIPT_DELAY_MS);
-            if ms > 0 {
-                tokio::time::sleep(Duration::from_millis(ms)).await;
-            }
-            Err(anyhow!("POST {URL} timed out after 1 attempts"))
+            retry_without_status(URL, CHAT_COMPLETION_ATTEMPTS, || async move {
+                if ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                Err(NoStatus::Retry {
+                    timed_out: true,
+                    error: anyhow!("operation timed out"),
+                })
+            })
+            .await
         }
         ScriptFault::Truncated => {
             let full = step_reply_json(step, &calls, finish).to_string();
@@ -1722,10 +1731,8 @@ async fn post_chat_completion(
     timeout: Duration,
     attempts: u32,
 ) -> Result<CompletionOutcome> {
-    let attempts = attempts.max(1);
     let client = completion_client(timeout)?;
-    let mut attempt = 1u32;
-    loop {
+    retry_without_status(url, attempts, || async {
         match client
             .post(url)
             .bearer_auth(key)
@@ -1736,26 +1743,66 @@ async fn post_chat_completion(
         {
             Ok(resp) => {
                 let status = resp.status();
-                let text = resp.text().await.context("read completions body")?;
-                return completion_from_http(status.as_u16(), &text, url);
+                // A body that fails after the status is not retried.
+                match resp.text().await.context("read completions body") {
+                    Ok(text) => Ok((status.as_u16(), text)),
+                    Err(e) => Err(NoStatus::Fatal(e)),
+                }
             }
-            Err(_) if attempt < attempts => {
+            Err(err) => Err(NoStatus::Retry {
+                timed_out: err.is_timeout(),
+                error: anyhow::Error::new(err),
+            }),
+        }
+    })
+    .await
+}
+
+/// How one attempt ended without a status to read.
+enum NoStatus {
+    /// No HTTP status at all (a timeout, a refused connection): tried again.
+    Retry {
+        timed_out: bool,
+        error: anyhow::Error,
+    },
+    /// A failure that is not retried.
+    Fatal(anyhow::Error),
+}
+
+/// Runs `send` up to `attempts` times while it ends with no status (a timeout, a refused
+/// connection), [`CHAT_COMPLETION_RETRY_GAP`] apart; a status ends it through
+/// [`completion_from_http`]. Shared by the live provider and the scripted timeout fault.
+async fn retry_without_status<F, Fut>(
+    url: &str,
+    attempts: u32,
+    mut send: F,
+) -> Result<CompletionOutcome>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<(u16, String), NoStatus>>,
+{
+    let attempts = attempts.max(1);
+    let mut attempt = 1u32;
+    loop {
+        match send().await {
+            Ok((status, text)) => return completion_from_http(status, &text, url),
+            Err(NoStatus::Fatal(e)) => return Err(e),
+            Err(NoStatus::Retry { .. }) if attempt < attempts => {
                 tracing::warn!(
                     attempt,
                     attempts,
-                    timeout_secs = timeout.as_secs(),
                     "chat completions got no status; retrying"
                 );
                 attempt += 1;
                 tokio::time::sleep(CHAT_COMPLETION_RETRY_GAP).await;
             }
-            Err(err) => {
-                let why = if err.is_timeout() {
+            Err(NoStatus::Retry { timed_out, error }) => {
+                let why = if timed_out {
                     "timed out"
                 } else {
                     "failed before a status"
                 };
-                return Err(err).context(format!("POST {url} {why} after {attempts} attempts"));
+                return Err(error).context(format!("POST {url} {why} after {attempts} attempts"));
             }
         }
     }
@@ -3522,6 +3569,10 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("unknown provider"));
         assert_eq!(cfg.label, "xai");
+        // Scripted needs the startup opt-in (#983); with it, the switch works.
+        assert!(cfg.apply_public(&json!({"provider": "scripted"})).is_err());
+        assert_eq!(cfg.label, "xai");
+        cfg.scripted_opt_in = true;
         cfg.apply_public(&json!({"provider": "scripted"})).unwrap();
         assert!(cfg.ready());
         assert_eq!(cfg.public_json()["provider"], "scripted");

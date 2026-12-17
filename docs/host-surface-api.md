@@ -164,8 +164,8 @@ key_configured, key_source: "none"|"env"|"settings" }`. Never an `api_key` field
 
 #### `POST /model`
 
-Applies non-secret fields: `provider` (`stub`, `scripted`, `openai`, `xai`, `openrouter`,
-`gemini`), `model`, `fast_model`, `base_url`, `max_rounds`, `reasoning_effort` and
+Applies non-secret fields: `provider` (`stub`, `scripted` (only when the host was started
+with the scripted opt-in, else `400`), `openai`, `xai`, `openrouter`, `gemini`), `model`, `fast_model`, `base_url`, `max_rounds`, `reasoning_effort` and
 `context_window_tokens`. `null` resets a model id, base URL or reasoning effort to the provider
 default. Omitted fields stay, except when `provider` changes: the reasoning effort then resets
 to the new provider's default, and the key is replaced by the new provider's key from the
@@ -894,7 +894,7 @@ Preview payloads are capped at 4 KiB (`proposed_hex` truncated to 8192 hex chars
 - **Roster `live_targets`:** Both `/status` and `run` expose `live_targets` (count of `stopped` + `running` targets from control's `/api/memory/targets`, falling back to `0`/`1` from host debugger attach state) and `live_target_ids` (e.g. `["pid:40"]`).
 
 - **Deterministic scripted test provider (`GET /test/script`, `POST /test/script`, `GET /test/script/inputs`):** For deterministic, LLM-free end-to-end tests through the real host turn loop, real Mutation Gate, and real control surface. Strictly gated on:
-  1. Explicit env opt-in: `PETARD_SCRIPTED_PROVIDER=1` or `PETARD_MODEL_PROVIDER=scripted` (optional initial script file via `PETARD_SCRIPT_FILE`). Otherwise returns `403 {"ok": false, "error": "scripted_provider_disabled"}`.
+  1. Explicit env opt-in: `PETARD_SCRIPTED_PROVIDER=1` or `PETARD_MODEL_PROVIDER=scripted` (optional initial script file via `PETARD_SCRIPT_FILE`). Otherwise returns `403 {"ok": false, "error": "scripted_provider_disabled"}`. The opt-in is read once, from the environment, at startup: `POST /model {"provider": "scripted"}` is refused (`400`) unless it is set, and switching to another provider and back never turns it on or off.
   2. Loopback peer IP (`127.0.0.1` / `::1`). Non-loopback peers receive `403 {"ok": false, "error": "loopback_only"}`.
   3. Valid `PETARD_HOST_TOKEN` in `X-Petard-Host-Token` or `Authorization: Bearer <token>` (constant-time compare). Missing/invalid token or unconfigured `PETARD_HOST_TOKEN` receives `401`.
 
@@ -914,16 +914,18 @@ Preview payloads are capped at 4 KiB (`proposed_hex` truncated to 8192 hex chars
 
 Other body fields (#983), all optional:
 
-- `agent`: load the steps into one agent's own queue: `"primary"` (the main turn) or a worker id such as `"explorer-1"` (letters, digits, `-`, `_`, at most 64). An agent with its own queue takes only from it; every other agent takes from the shared queue (no `agent`). `reset` with an `agent` empties that agent's queue only; `reset` without one empties the shared queue, every agent queue, the strict-mode `exhausted` list and the event counts.
-- `strict`: `true` makes a model round with no step left fail the turn (`scripted provider: the script for <agent> ran out (strict mode)`) and adds the agent to `exhausted`; `false` returns to the default, a plain `"scripted provider: script complete"` reply. It stays as set until changed.
+- `agent`: load the steps into one agent's own queue: `"primary"` (the main turn) or a worker id such as `"researcher-1"` (letters, digits, `-`, `_`, at most 64). An agent with its own queue takes only from it; every other agent takes from the shared queue (no `agent`). `reset` with an `agent` empties that agent's queue only; `reset` without one empties the shared queue, every agent queue, the strict-mode `exhausted` list and the event counts.
+- `strict`: `true` makes a model round with no step left fail the turn (`scripted provider: the script for <agent> ran out (strict mode)`) and adds the agent to `exhausted`; `false` returns to the default, a plain `"scripted provider: script complete"` reply. It stays as set until changed. In strict mode an `agent` must be `primary` or a worker id as petard-host names workers, `<role>-<n>` with role `debugger`, `researcher`, `editor` or `verifier` (`researcher-1`); any other name, in this load or among the queues already loaded when strict turns on, is refused with `400` and nothing changes, since no agent would ever take that queue.
+
+Every load drops the events no barrier has used yet (their `consumed` count catches up with `signalled`), so an approve or steer from an earlier scenario never releases a barrier of the next one.
 - `clear_inputs`: `true` forgets the recorded model inputs.
 
 Each step may also carry:
 
-- `wait_for: {"event": "review_decision" | "steer" | "answer", "timeout_ms": N}` (barrier): the round waits, after `delay_ms`, until the person decides a review (`POST /review/feedback` succeeds: approve, reject, retire, restore), steers (`POST /chat/steer`) or answers an ask (`POST /chat/answer`, or a steer that answers a pending ask). Each event occurrence releases one barrier, so an event that happened before the round started is not missed. `timeout_ms` defaults to 30000 (at most 600000); without the event the round fails with `scripted provider: no <event> within <ms> ms (barrier step)`. Stop and Pause cancel the wait like any model call.
+- `wait_for: {"event": "review_decision" | "steer" | "answer", "timeout_ms": N}` (barrier): the round waits, after `delay_ms`, until the person decides a review (`POST /review/feedback` succeeds: approve, reject, retire, restore), steers (`POST /chat/steer`) or answers an ask (`POST /chat/answer`, or a steer that answers a pending ask). Each event occurrence releases one barrier, so an event that happened after the load but before the round started is not missed. The step stays queued while its round waits and is taken together with the event: a round stopped, paused or timed out at the barrier uses up neither, and the next round waits on the same step. `timeout_ms` defaults to 30000 (at most 600000); without the event the round fails with `scripted provider: no <event> within <ms> ms (barrier step; the step stays queued)`. Stop and Pause cancel the wait like any model call.
 - `fault` (instead of the reply, through the same parsing as a live provider's response):
   - `{"kind": "http", "status": 429, "body": "..."}`: an HTTP error (`status` defaults to 500);
-  - `{"kind": "timeout", "after_ms": N}`: waits (capped at 30 s), then fails as a request timeout;
+  - `{"kind": "timeout", "after_ms": N}`: every attempt waits `after_ms` (capped at 30 s) and gets no status, through the live provider's retries (3 attempts, 250 ms apart), so the turn fails exactly as a live timeout does: `POST scripted://chat/completions timed out after 3 attempts`;
   - `{"kind": "truncated"}`: the reply JSON cut in half;
   - `{"kind": "length"}`: the step's reply with `finish_reason: "length"`;
   - `{"kind": "malformed_args"}`: the step's tool calls with their `arguments` cut so they are not JSON.
@@ -936,11 +938,11 @@ Each step may also carry:
   "pending_steps": 3, "shared_steps": 1, "agent_steps": { "explorer-1": 2 },
   "strict": false, "exhausted": [],
   "events": { "review_decision": { "signalled": 1, "consumed": 1 }, "steer": { "signalled": 0, "consumed": 0 }, "answer": { "signalled": 0, "consumed": 0 } },
-  "recorded_rounds": 4
+  "recorded_rounds": 4, "dropped_rounds": 0
 }
 ```
 
-`GET /test/script/inputs[?agent=<id>]` (same gate) returns the model input of every scripted round, oldest first, at most the last 500: `{"ok": true, "rounds": [{"index": 0, "agent": "primary", "messages": [...], "tools": ["get_regs", ...]}]}`. `messages` is what the model would be sent; `tools` the tool names offered.
+`GET /test/script/inputs[?agent=<id>]` (same gate) returns the model input of every scripted round, oldest first: `{"ok": true, "rounds": [{"index": 0, "agent": "primary", "messages": [...], "tools": ["get_regs", ...]}], "dropped_rounds": 0}`. `messages` is what the model would be sent; `tools` the tool names offered. What is kept is capped at the last 500 rounds and 8 MiB of JSON, the oldest going first (`dropped_rounds` counts them); a round whose messages alone are over 2 MiB keeps `messages: []` and `messages_omitted_bytes`. The inputs are not scrubbed: they hold what the model was sent, behind the same gate.
 
 Through petard-control: `/api/host/test/script` and `/api/host/test/script/inputs` reach these routes, and for these two exact paths only the proxy forwards the client's `X-Petard-Host-Token` (a printable ASCII value of at most 512 bytes). No other `/api/host/*` route forwards it, so the token gains nothing elsewhere, and the routes still answer `403 scripted_provider_disabled` unless the host was started with the opt-in. `examples/smoke_scripted_review.py` drives a proposal and a signed approval this way.
 
