@@ -399,7 +399,7 @@ pub fn write_export(
                 dir.display()
             ));
         }
-        fs::rename(&tmp, &dir).map_err(|e| format!("could not rename into place: {e}"))
+        rename_no_replace(&tmp, &dir).map_err(|e| format!("could not rename into place: {e}"))
     };
     if let Err(e) = write_all() {
         // Only the temporary folder this call created; `remove_dir_all` follows no link.
@@ -464,10 +464,91 @@ fn write_new(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
         return Err(format!("{rel}: {e}"));
     }
-    fs::rename(&tmp, &target).map_err(|e| {
+    rename_no_replace(&tmp, &target).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("{rel}: {e}")
     })
+}
+
+/// `p` as a NUL-terminated wide string in verbatim form (`\\?\C:\...`, or
+/// `\\?\UNC\server\share\...` for a share), built from the absolute, normalised path.
+/// `std::fs` adds this prefix itself; a raw `MoveFileExW` call does not, so a plain path
+/// past 260 characters would fail with "path not found" (#1009 review).
+#[cfg(windows)]
+fn verbatim_wide(p: &Path) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    // `absolute` normalises `.`/`..` and separators the way GetFullPathNameW does, which a
+    // verbatim path no longer gets from the OS.
+    let abs: Vec<u16> = std::path::absolute(p)?.as_os_str().encode_wide().collect();
+    let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    let mut out = if abs.starts_with(&w(r"\\?\")) || abs.starts_with(&w(r"\\.\")) {
+        abs
+    } else if let Some(share) = abs.strip_prefix(&w(r"\\")[..]) {
+        [w(r"\\?\UNC\"), share.to_vec()].concat()
+    } else {
+        [w(r"\\?\"), abs].concat()
+    };
+    out.push(0);
+    Ok(out)
+}
+
+/// Moves `from` to `to` in one step that fails when anything already exists at `to` (an
+/// empty folder, a file or a link that appeared after the check): `fs::rename` replaces an
+/// empty folder or a file there (#978 follow-up).
+#[cfg(windows)]
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+    let (from_w, to_w) = (verbatim_wide(from)?, verbatim_wide(to)?);
+    // Without MOVEFILE_REPLACE_EXISTING the move fails if `to` exists, a folder included.
+    // SAFETY: both are NUL-terminated wide strings that outlive the call.
+    let ok = unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// See the Windows version. Linux has `renameat2(RENAME_NOREPLACE)`; where the kernel or
+/// file system lacks it, a file is linked into place (which never replaces) and a folder
+/// falls back to a check and a rename.
+#[cfg(unix)]
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = |p: &Path| {
+            std::ffi::CString::new(p.as_os_str().as_bytes())
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+        };
+        let (from_c, to_c) = (c(from)?, c(to)?);
+        // SAFETY: both are NUL-terminated paths that outlive the call.
+        let rc = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                from_c.as_ptr(),
+                libc::AT_FDCWD,
+                to_c.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
+            return Err(err);
+        }
+    }
+    if fs::symlink_metadata(from)?.is_dir() {
+        if fs::symlink_metadata(to).is_ok() {
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+        }
+        fs::rename(from, to)
+    } else {
+        fs::hard_link(from, to)?;
+        fs::remove_file(from)
+    }
 }
 
 /// The commands the result shows.
@@ -532,6 +613,90 @@ pub fn open_folder(dir: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::human_sig::{self, test_keys};
+
+    /// #978 follow-up: the final rename never replaces what appeared at the name meanwhile
+    /// (an empty folder or a file), for the export folder and for each file in it.
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_paths_cover_drives_shares_and_dot_segments() {
+        let s = |p: &str| {
+            let w = verbatim_wide(Path::new(p)).unwrap();
+            String::from_utf16(&w[..w.len() - 1]).unwrap()
+        };
+        assert_eq!(s(r"C:\a\.\b\..\c"), r"\\?\C:\a\c");
+        assert_eq!(s("C:/a/b"), r"\\?\C:\a\b");
+        assert_eq!(s(r"\\server\share\x"), r"\\?\UNC\server\share\x");
+        assert_eq!(s(r"\\?\C:\already"), r"\\?\C:\already");
+        assert!(s("relative").starts_with(r"\\?\") && s("relative").ends_with(r"\relative"));
+    }
+
+    #[test]
+    fn the_final_rename_never_replaces_what_appeared() {
+        let base =
+            std::env::temp_dir().join(format!("petard-export-noreplace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        // A folder onto an empty folder that appeared at the final name.
+        let tmp = base.join(".tmp-folder");
+        fs::create_dir(&tmp).unwrap();
+        fs::write(tmp.join("a.patch"), b"patch").unwrap();
+        let empty = base.join("export-empty");
+        fs::create_dir(&empty).unwrap();
+        assert!(
+            rename_no_replace(&tmp, &empty).is_err(),
+            "replaced an empty folder"
+        );
+        assert!(tmp.join("a.patch").exists(), "the temporary folder stays");
+        assert_eq!(
+            fs::read_dir(&empty).unwrap().count(),
+            0,
+            "the folder stays empty"
+        );
+        // A file onto a file.
+        let src = base.join(".tmp-file");
+        fs::write(&src, b"new").unwrap();
+        let existing = base.join("existing.txt");
+        fs::write(&existing, b"theirs").unwrap();
+        assert!(
+            rename_no_replace(&src, &existing).is_err(),
+            "replaced a file"
+        );
+        assert_eq!(fs::read(&existing).unwrap(), b"theirs");
+        // A folder onto a file.
+        let file_at = base.join("export-file");
+        fs::write(&file_at, b"x").unwrap();
+        assert!(rename_no_replace(&tmp, &file_at).is_err());
+        assert_eq!(fs::read(&file_at).unwrap(), b"x");
+        // A free name works, for a folder and a file.
+        let free = base.join("export-free");
+        rename_no_replace(&tmp, &free).unwrap();
+        assert_eq!(fs::read(free.join("a.patch")).unwrap(), b"patch");
+        rename_no_replace(&src, &base.join("free.txt")).unwrap();
+        // #1009 review: past 260 characters (deep `node_modules`-style paths), for a folder
+        // and a file, and still never onto what is there.
+        let mut deep = base.join("long");
+        while deep.as_os_str().len() < 320 {
+            deep.push("node_modules_package_with_a_long_name");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let tmp = deep.join(".tmp-export-folder");
+        fs::create_dir(&tmp).unwrap();
+        fs::write(tmp.join("a.patch"), b"patch").unwrap();
+        let fin = deep.join("export-final");
+        rename_no_replace(&tmp, &fin).expect("a folder past 260 characters");
+        assert_eq!(fs::read(fin.join("a.patch")).unwrap(), b"patch");
+        let f1 = fin.join(".a.patch.tmp");
+        fs::write(&f1, b"new").unwrap();
+        rename_no_replace(&f1, &fin.join("b.patch")).expect("a file past 260 characters");
+        let f2 = fin.join(".c.tmp");
+        fs::write(&f2, b"new").unwrap();
+        assert!(
+            rename_no_replace(&f2, &fin.join("a.patch")).is_err(),
+            "replaced a long-path file"
+        );
+        assert_eq!(fs::read(fin.join("a.patch")).unwrap(), b"patch");
+        let _ = fs::remove_dir_all(&base);
+    }
 
     fn file(path: &str, mode: &str, bytes: &[u8]) -> Value {
         json!({
