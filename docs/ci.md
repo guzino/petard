@@ -74,13 +74,15 @@ The Rust version is the same `RUST_VERSION` as in `ci.yml` and the `Dockerfile`,
 
 ## Release archives
 
-When a `v*` tag is pushed, the `release` job builds `petard-ui` in release mode on each OS. It packs the binary with `LICENSE` and `README.md`:
+When a `v*` tag is pushed and the test matrix passes, the `release-create` job checks the tag the way `release-image.yml` does: `vX.Y.Z` or `vX.Y.Z-suffix`, with at most 64 characters after the `v`. Any other tag fails that job, and nothing is published. It then creates the GitHub Release for the tag, once, if it is missing. A tag with a suffix (`v1.2.0-rc.1`) makes a pre-release.
+
+Then the `release` job builds `petard-ui` in release mode on each OS. It packs the binary with `LICENSE` and `README.md`:
 
 - `petard-ui-<tag>-windows-x86_64.zip`
 - `petard-ui-<tag>-linux-x86_64.tar.gz`
 - `petard-ui-<tag>-macos-arm64.tar.gz`
 
-Each archive gets a `.sha256` file next to it. The job uploads both files to the GitHub Release for the tag with the runner's `gh` CLI, and creates the release first if it is missing. The job runs only after the test matrix passes. It is the only job with `contents: write`. It uses no third-party release action and no secrets beyond the job's own `GITHUB_TOKEN`.
+Each archive gets a `.sha256` file next to it. The job uploads both files to that release with the runner's `gh` CLI (`gh release upload --clobber`, so a re-run replaces them). `release-create` and `release` are the only jobs with `contents: write`. They use no third-party release action and no secrets beyond the job's own `GITHUB_TOKEN`.
 
 The archives are **not signed**. Windows SmartScreen warns about an unknown publisher. macOS Gatekeeper refuses the binary until the user allows it in System Settings > Privacy & Security, or runs `xattr -d com.apple.quarantine petard-ui`.
 
