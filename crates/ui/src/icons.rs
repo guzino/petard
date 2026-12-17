@@ -36,10 +36,6 @@ pub const INFO: &str = ICON_INFO;
 pub const APPROVE: &str = ICON_CHECK;
 pub const REJECT: &str = ICON_CLOSE;
 
-pub fn glyph(icon: &str, size: f32, color: Color32) -> RichText {
-    RichText::new(icon).size(size).color(color)
-}
-
 /// Solid status indicator (mockup chrome uses filled dots, not emoji bullets).
 pub fn status_dot(ui: &mut Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
@@ -679,6 +675,64 @@ pub fn paint_clear_x_icon(p: &Painter, c: Pos2, half: f32, color: Color32) {
     p.line_segment(
         [c + Vec2::new(half, -half), c + Vec2::new(-half, half)],
         stroke,
+    );
+}
+
+/// Minus (zoom out): snapped horizontal bar, the companion of [`paint_plus`].
+pub fn paint_minus(p: &Painter, c: Pos2, color: Color32) {
+    let c = snap_center(p, c);
+    p.line_segment(
+        [c + Vec2::new(-4.5, 0.0), c + Vec2::new(4.5, 0.0)],
+        Stroke::new(1.6_f32, color),
+    );
+}
+
+/// Padlock (10x12 pt): a body with a shackle; an open lock swings the shackle's right leg up.
+pub fn paint_lock(p: &Painter, c: Pos2, locked: bool, color: Color32) {
+    let stroke = Stroke::new(1.3_f32, color);
+    let body = Rect::from_center_size(c + Vec2::new(0.0, 2.0), Vec2::new(9.0, 6.5));
+    p.rect_stroke(body, CornerRadius::same(1), stroke, StrokeKind::Inside);
+    let (l, r) = (body.left() + 2.0, body.right() - 2.0);
+    let top = body.top() - 4.0;
+    let lift = if locked { 0.0 } else { 2.5 };
+    let mut pts = vec![Pos2::new(l, body.top())];
+    for i in 0..=8 {
+        let a = PI + PI * i as f32 / 8.0;
+        let rx = (r - l) * 0.5;
+        pts.push(Pos2::new(
+            (l + r) * 0.5 + rx * a.cos(),
+            top + 1.0 - lift + rx.min(3.0) * a.sin(),
+        ));
+    }
+    pts.push(Pos2::new(r, body.top() - lift));
+    p.add(Shape::line(pts, stroke));
+}
+
+/// Fit to view: four corner brackets around `c` (10x10 pt).
+pub fn paint_fit(p: &Painter, c: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.4_f32, color);
+    let (h, a) = (5.0, 2.5);
+    for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let corner = c + Vec2::new(sx * h, sy * h);
+        p.add(Shape::line(
+            vec![
+                corner - Vec2::new(0.0, sy * a),
+                corner,
+                corner - Vec2::new(sx * a, 0.0),
+            ],
+            stroke,
+        ));
+    }
+}
+
+/// Info: a hollow circle holding a dot and a stem, sized by `diameter`.
+pub fn paint_info(p: &Painter, c: Pos2, diameter: f32, color: Color32) {
+    let r = diameter * 0.5;
+    p.circle_stroke(c, r - 0.7, Stroke::new(1.2_f32, color));
+    p.circle_filled(c + Vec2::new(0.0, -r * 0.42), (r * 0.13).max(0.8), color);
+    p.line_segment(
+        [c + Vec2::new(0.0, -r * 0.1), c + Vec2::new(0.0, r * 0.48)],
+        Stroke::new((r * 0.2).max(1.2), color),
     );
 }
 
