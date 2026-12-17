@@ -830,10 +830,8 @@ fn summarize_round_tools(steps: &[&ChatToolStep]) -> Option<String> {
                     }
                 }
             }
-            name if !name.is_empty() => {
-                if !other_names.iter().any(|s| s == name) {
-                    other_names.push(name.to_string());
-                }
+            name if !name.is_empty() && !other_names.iter().any(|s| s == name) => {
+                other_names.push(name.to_string());
             }
             _ => {}
         }

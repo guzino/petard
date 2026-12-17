@@ -1144,7 +1144,7 @@ fn toolbar_ui(
             } else {
                 palette::SURFACE_2
             },
-            Stroke::new(1.0, border),
+            Stroke::new(1.0_f32, border),
             StrokeKind::Inside,
         );
         let ink = if routed {
@@ -1229,7 +1229,7 @@ fn toolbar_ui(
             } else {
                 palette::SURFACE_2
             },
-            Stroke::new(1.0, border),
+            Stroke::new(1.0_f32, border),
             StrokeKind::Inside,
         );
         let ink = if !ctx_selector_interactive {
@@ -1754,7 +1754,7 @@ fn context_window_menu(
                 rect,
                 palette::R_CARD,
                 palette::SURFACE_2,
-                Stroke::new(1.0, palette::DOT_SEP),
+                Stroke::new(1.0_f32, palette::DOT_SEP),
                 StrokeKind::Inside,
             );
             for (i, &tokens) in options.iter().enumerate() {
