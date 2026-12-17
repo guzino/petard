@@ -828,12 +828,16 @@ impl TerminalTabState {
     /// Takes the host's session list: closed tabs stay closed, and a transcript built for
     /// an earlier session with the same id (a host restart reuses ids) is dropped.
     fn apply_list(&mut self, list: Vec<SessionSummary>) {
-        // Forget closes for sessions the host no longer keeps, so the store stays small.
+        // Forget closes for sessions the host no longer keeps, so the store stays small. An
+        // empty list (a host restart, or a project that is still opening) prunes nothing: a
+        // close is keyed by id and start time, so keeping it can never hide a new session.
         let before = self.closed.len();
-        self.closed.retain(|(id, started)| {
-            list.iter()
-                .any(|s| &s.id == id && s.started_unix_ms == *started)
-        });
+        if !list.is_empty() {
+            self.closed.retain(|(id, started)| {
+                list.iter()
+                    .any(|s| &s.id == id && s.started_unix_ms == *started)
+            });
+        }
         if self.closed.len() != before {
             self.save_closed();
         }
@@ -1789,6 +1793,19 @@ mod tests {
         let other = open("proj-b");
         assert_eq!(other.sessions.len(), 2, "another project keeps its tabs");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// #984 review: an empty poll in between does not bring a closed tab back.
+    #[test]
+    fn a_closed_tab_stays_closed_across_an_empty_poll() {
+        let mut done = summary(false, false, None);
+        done.started_unix_ms = 7;
+        let mut s = TerminalTabState::default();
+        s.apply_list(vec![done.clone()]);
+        assert!(s.close("t1"));
+        s.apply_list(Vec::new());
+        s.apply_list(vec![done.clone()]);
+        assert!(s.sessions.is_empty(), "the closed tab came back");
     }
 
     fn summary(running: bool, waiting: bool, human: Option<&str>) -> SessionSummary {
