@@ -143,3 +143,88 @@ pub fn long_review(lines: usize) -> Value {
         ],
     })
 }
+
+/// `GET /api/ir`: a graph shaped like a real debugging session's (#993), with made-up names:
+/// 20 past processes, 12 modules, 6 tests and 6 traces; every process contains 6 or 7
+/// modules, and the first 6 are evidenced by a trace.
+pub fn ir_session_graph() -> Value {
+    let node = |id: String, kind: &str, title: &str, primary: String, dimmed: bool| {
+        json!({
+            "id": id, "kind": kind, "label": id, "class": "logic", "props": {},
+            "display": {
+                "title": title, "badge": kind, "primary": primary,
+                "rows": [["k", "v"]], "tag": null, "group": null, "dimmed": dimmed,
+            },
+        })
+    };
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+    for m in 0..12 {
+        nodes.push(node(
+            format!("module:m{m}"),
+            "module",
+            "MODULE",
+            format!("libmod{m}.so"),
+            false,
+        ));
+    }
+    for p in 0..20 {
+        let id = format!("process:{}", 1000 + p);
+        nodes.push(node(
+            id.clone(),
+            "process",
+            "PROCESS",
+            "sample-db".into(),
+            true,
+        ));
+        for k in 0..(6 + p % 2) {
+            let m = (p + k) % 12;
+            edges.push(json!({
+                "id": format!("contains:{id}->m{m}"), "kind": "contains",
+                "from": id, "to": format!("module:m{m}"), "flow": "data", "derived": false,
+            }));
+        }
+        if p < 6 {
+            edges.push(json!({
+                "id": format!("evidenced_by:{id}->t{p}"), "kind": "evidenced_by",
+                "from": id, "to": format!("trace:t{p}"), "flow": "data", "derived": false,
+            }));
+        }
+    }
+    for i in 0..6 {
+        nodes.push(node(
+            format!("test:t{i}"),
+            "test",
+            "TEST",
+            format!("test:case_{i}"),
+            false,
+        ));
+        nodes.push(node(
+            format!("trace:t{i}"),
+            "trace",
+            "TRACE",
+            format!("trace:run_{i}"),
+            false,
+        ));
+    }
+    json!({
+        "type": "ir_graph", "version": 7, "phase": 4, "source": "live",
+        "sandbox_backend": "fake", "updated_at_unix_ms": 1_764_245_000_000u64,
+        "truncated": false, "derived_edge_count": 0,
+        "node_count": nodes.len(), "edge_count": edges.len(),
+        "nodes": nodes, "edges": edges,
+    })
+}
+
+/// `GET /api/facts`: a scanned, trusted project with nothing in it yet.
+pub fn empty_facts() -> Value {
+    json!({
+        "project_id": PROJECT_ID,
+        "project_root": "/workspace/e2e-scheduler",
+        "scan_epoch": 1,
+        "index_hash": "e2e",
+        "scanned_at_unix": 1_764_245_000u64,
+        "trusted": true,
+        "items": [], "detected": [], "tools": [],
+    })
+}
