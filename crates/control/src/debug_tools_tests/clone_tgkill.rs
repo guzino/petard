@@ -265,53 +265,81 @@ async fn a_bounded_step_of_a_clone_vm_child_stops_it_with_its_tgid() {
 }
 
 // #810: the take of a SIGSTOP of Petard's queued to the child prods it with a SIGSTOP of
-// its own when it does not stop at once; the tracer late to look (`SWALLOW_LATE`) sends
-// the prod. Named with the child's tgid, the prod is sent (`tgkill` accepts it) and
-// taken too: nothing is left queued, and nothing is reported.
+// its own when it does not stop at once. The prod is sent at once here
+// (`SWALLOW_PROD_AT_ONCE`), whether or not the child has stopped by the first look:
+// named with the child's tgid, `tgkill` accepts it (with the leader's: ESRCH), and the
+// SIGSTOP and the prod are both taken: nothing is left queued, and nothing is reported.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_take_of_a_clone_vm_childs_sigstop_prods_it_with_its_tgid() {
+    use std::sync::atomic::Ordering::SeqCst;
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     struct Unset;
     impl Drop for Unset {
         fn drop(&mut self) {
-            crate::debug::SWALLOW_LATE.store(0, std::sync::atomic::Ordering::SeqCst);
+            crate::debug::SWALLOW_PROD_AT_ONCE.store(0, std::sync::atomic::Ordering::SeqCst);
         }
     }
     let _unset = Unset;
     let (state, _pid, child, bp) = child_at("debug-810-take", "take", "probe").await;
     let c32 = child as i32;
-    // The late tracer sends the prod only when its first look, made at once, finds the
-    // child still running: a child already stopped by then needs none. Tried again until
-    // one is sent.
-    let mut prodded = false;
-    for _ in 0..20 {
-        let s = state.clone();
-        crate::tracer::run(move || s.blocking_lock().session.queue_own_sigstop_for_test(c32))
+    let s = state.clone();
+    crate::tracer::run(move || s.blocking_lock().session.queue_own_sigstop_for_test(c32))
+        .await
+        .unwrap();
+    assert!(sigstop_pending_to(child), "queued to the child");
+    let prods = crate::debug::SWALLOW_PRODS_SENT.load(SeqCst);
+    crate::debug::SWALLOW_PROD_AT_ONCE.store(1, SeqCst);
+    let s = state.clone();
+    let taken =
+        crate::tracer::run(move || s.blocking_lock().session.swallow_own_sigstop_for_test(c32))
             .await
             .unwrap();
-        assert!(sigstop_pending_to(child), "queued to the child");
-        let prods = crate::debug::SWALLOW_PRODS_SENT.load(std::sync::atomic::Ordering::SeqCst);
-        crate::debug::SWALLOW_LATE.store(1, std::sync::atomic::Ordering::SeqCst);
-        let s = state.clone();
-        let taken =
-            crate::tracer::run(move || s.blocking_lock().session.swallow_own_sigstop_for_test(c32))
-                .await
-                .unwrap();
-        let late_left = crate::debug::SWALLOW_LATE.swap(0, std::sync::atomic::Ordering::SeqCst);
-        assert!(taken, "the child did not take the SIGSTOP");
-        assert_eq!(late_left, 0, "the take was not late");
-        assert!(!sigstop_pending_to(child), "a SIGSTOP is left queued");
-        let sent = crate::debug::SWALLOW_PRODS_SENT.load(std::sync::atomic::Ordering::SeqCst);
-        if sent > prods {
-            prodded = true;
-            break;
-        }
-    }
-    assert!(prodded, "no prod was sent to the child");
+    assert_eq!(
+        crate::debug::SWALLOW_PROD_AT_ONCE.swap(0, SeqCst),
+        0,
+        "no prod made"
+    );
+    assert_eq!(
+        crate::debug::SWALLOW_PRODS_SENT.load(SeqCst),
+        prods + 1,
+        "the prod's tgkill was refused"
+    );
+    assert!(taken, "the child did not take the SIGSTOP");
+    assert!(!sigstop_pending_to(child), "a SIGSTOP is left queued");
     tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
     let (seen, code) = run_to_exit(&state).await;
     assert!(!seen.iter().any(|s| s.contains("SIGSTOP")), "{seen:?}");
     assert_eq!(code, 42, "{seen:?}");
+}
+
+// #810: the requeue names a task by its own tgid only when Petard traces it. A tid that
+// is not Petard's (here a stranger's `sleep`) keeps the leader's tgid, so `tgkill` fails
+// with ESRCH and the stranger is never signalled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_requeue_to_a_stranger_tid_signals_no_one() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _pid, _child, bp) = child_at("debug-810-stranger", "take", "probe").await;
+    let mut stranger = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("sleep");
+    let sid = stranger.id() as i32;
+    let s = state.clone();
+    crate::tracer::run(move || {
+        s.blocking_lock()
+            .session
+            .requeue_signal_for_test(sid, libc::SIGUSR1, None)
+    })
+    .await
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let alive = stranger.try_wait().expect("try_wait").is_none();
+    let _ = stranger.kill();
+    let _ = stranger.wait();
+    assert!(alive, "the stranger {sid} was signalled");
+    tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    let (_seen, code) = run_to_exit(&state).await;
+    assert_eq!(code, 42);
 }
 
 // #810: `send_signal` with the child's tid queues it to the child, named with its own

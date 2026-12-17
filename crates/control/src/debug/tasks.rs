@@ -34,6 +34,15 @@ pub(crate) static SWALLOW_LATE: std::sync::atomic::AtomicUsize =
 pub(crate) static SWALLOW_PRODS_SENT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Tests only: the next this many `swallow_queued_sigstop` calls send the prod right
+/// after the first resume, before the first look, whether or not the thread has stopped
+/// by then (#810): the prod's `tgkill` is made every time, not only when the tracer
+/// happens to look before the thread stops. Either way the SIGSTOP is taken: a prod sent
+/// before the thread dequeued it merges with it, one sent after is taken next round.
+#[cfg(test)]
+pub(crate) static SWALLOW_PROD_AT_ONCE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Tests only: a signal another process sends (#676) when `swallow_queued_sigstop` is
 /// about to resume a thread that holds a trap or signal stop to take its own SIGSTOP of
 /// Petard's: after the pending checks, before the resume. Sent once, from a forked
@@ -1195,6 +1204,19 @@ impl DebugSession {
         let poll = || waitpid(tp, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG));
         let mut deadline = Instant::now() + SWALLOW_GRACE;
         let mut prodded = false;
+        #[cfg(test)]
+        if first_round
+            && SWALLOW_PROD_AT_ONCE
+                .fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |n| n.checked_sub(1),
+                )
+                .is_ok()
+        {
+            self.send_take_prod(tgid, tid)?;
+            prodded = true;
+        }
         loop {
             match poll() {
                 Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
@@ -1220,21 +1242,30 @@ impl DebugSession {
             }
             if Instant::now() >= deadline {
                 // Not stopped at once: stopped as any other thread is.
-                let sent = unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, libc::SIGSTOP) };
-                #[cfg(test)]
-                if sent == 0 {
-                    SWALLOW_PRODS_SENT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-                #[cfg(not(test))]
-                let _ = sent;
-                if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
-                    t.sigstop_pending = true;
-                }
+                self.send_take_prod(tgid, tid)?;
                 prodded = true;
                 deadline = Instant::now() + SWALLOW_GRACE;
             }
             std::thread::sleep(Duration::from_micros(100));
         }
+    }
+
+    /// The prod of `resume_to_take_sigstop`: a SIGSTOP of Petard's to `tid`, named with
+    /// `tgid` (the task's own for one in another thread group, #810), noted as Petard's
+    /// (`sigstop_pending`).
+    fn send_take_prod(&mut self, tgid: i32, tid: i32) -> Result<()> {
+        // SAFETY: tgkill takes plain integers.
+        let sent = unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, libc::SIGSTOP) };
+        #[cfg(test)]
+        if sent == 0 {
+            SWALLOW_PRODS_SENT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        #[cfg(not(test))]
+        let _ = sent;
+        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+            t.sigstop_pending = true;
+        }
+        Ok(())
     }
 
     /// `tid` is in a SIGSTOP stop while a SIGSTOP of Petard's was queued for it: true

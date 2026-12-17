@@ -177,7 +177,7 @@ use self::tasks::*;
 #[cfg(test)]
 pub(crate) use self::tasks::{SendInHoldingSwallow, SEND_IN_HOLDING_SWALLOW};
 #[cfg(test)]
-pub(crate) use self::tasks::{SWALLOW_LATE, SWALLOW_PRODS_SENT};
+pub(crate) use self::tasks::{SWALLOW_LATE, SWALLOW_PRODS_SENT, SWALLOW_PROD_AT_ONCE};
 use self::threads_info::*;
 use self::type_layout::*;
 use self::unwind::*;
