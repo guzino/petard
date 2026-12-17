@@ -74,9 +74,12 @@ pub(super) struct Breakpoint {
 }
 
 /// Which hits end a `step_over`, `step_out` or `run_to` (#493) at its internal
-/// breakpoint: those of `tid` (any thread when `None`) whose `rsp` is `rsp` (the frame
-/// the operation returns to, so a deeper recursive return to the same address is passed
-/// by; any frame when `None`).
+/// breakpoint. With `rsp` (`step_over`, `step_out`): the hits whose `rsp` is `rsp`, the
+/// frame the operation returns to, so a deeper recursive return to the same address is
+/// passed by, on any thread: the frame is its stack, not the OS thread that started it.
+/// A goroutine, fiber or coroutine resumed on another thread returns there all the same
+/// (#997), and no other thread can have that `rsp` at that address while it does. Without
+/// `rsp` (`run_to`): the hits of `tid` (any thread when `None`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct TempStop {
     pub(super) tid: Option<i32>,
@@ -85,7 +88,10 @@ pub(super) struct TempStop {
 
 impl TempStop {
     pub(super) fn admits(&self, tid: i32, rsp: Option<u64>) -> bool {
-        self.tid.is_none_or(|t| t == tid) && self.rsp.is_none_or(|r| Some(r) == rsp)
+        match self.rsp {
+            Some(r) => Some(r) == rsp,
+            None => self.tid.is_none_or(|t| t == tid),
+        }
     }
 }
 

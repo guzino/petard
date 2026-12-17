@@ -480,3 +480,97 @@ async fn run_to_step_off_stop_leaves_its_thread_current() {
     assert_eq!(regs["regs"]["rip"].as_u64(), Some(second), "{regs}");
     tool(&state, "stop", json!({})).await;
 }
+
+/// A coroutine on its own stack, started by one thread and resumed by another, as Go
+/// moves a goroutine between OS threads (#997): `starter` runs `entry` -> `mid` ->
+/// `inner`, which yields back to it; `starter` ends, and `resumer`, a new thread, resumes
+/// the coroutine, so `inner` returns to `mid` there.
+const FIBER_FIXTURE: &str = r#"#include <pthread.h>
+#include <stdio.h>
+#include <ucontext.h>
+
+static ucontext_t co, left, back;
+static char stack[1 << 16] __attribute__((aligned(16)));
+
+__attribute__((noinline)) int inner(int x) {
+    swapcontext(&co, &left);
+    return x * 2;
+}
+__attribute__((noinline)) void mid(void) {
+    printf("mid=%d\n", inner(20));
+    fflush(stdout);
+}
+static void entry(void) {
+    mid();
+    setcontext(&back);
+}
+static void *starter(void *arg) {
+    (void)arg;
+    swapcontext(&left, &co);
+    return NULL;
+}
+static void *resumer(void *arg) {
+    (void)arg;
+    swapcontext(&back, &co);
+    return NULL;
+}
+int main(void) {
+    getcontext(&co);
+    co.uc_stack.ss_sp = stack;
+    co.uc_stack.ss_size = sizeof stack;
+    co.uc_link = NULL;
+    makecontext(&co, entry, 0);
+    pthread_t t;
+    pthread_create(&t, NULL, starter, NULL);
+    pthread_join(t, NULL);
+    pthread_create(&t, NULL, resumer, NULL);
+    pthread_join(t, NULL);
+    return 0;
+}
+"#;
+
+// #997: step_out and step_over wait for their frame, not their thread. A frame that
+// comes back on another OS thread (a goroutine moved by Go's scheduler, a fiber) ends
+// the operation there, with that thread's registers, instead of being stepped past as
+// another thread's hit until the program exits ("another stop came first").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_out_and_step_over_follow_a_frame_resumed_on_another_thread() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-997-fiber", "fiber", FIBER_FIXTURE).await;
+    for op in ["step_out", "step_over"] {
+        let pid = tool(&state, "launch", json!({ "binary": "fiber" })).await["pid"]
+            .as_i64()
+            .unwrap();
+        stop_at(&state, json!("inner"), false).await;
+        let starter = tool(&state, "list_threads", json!({})).await["current_tid"]
+            .as_i64()
+            .unwrap();
+        assert_ne!(starter, pid, "inner runs in the starter thread");
+        if op == "step_over" {
+            step_to_call(&state, "swapcontext").await;
+        }
+        let out = tool(&state, op, json!({})).await;
+        assert_eq!(out["operation"]["completed"], true, "{op}: {out}");
+        assert_eq!(reason(&out)["kind"], op, "{out}");
+        let on = reason(&out)["tid"].as_i64().unwrap();
+        assert!(
+            on != starter && on != pid,
+            "{op}: the resumer's stop: {out}"
+        );
+        let regs = tool(&state, "get_regs", json!({})).await;
+        assert_eq!(regs["tid"].as_i64(), Some(on), "{regs}");
+        let at = if op == "step_out" { "mid" } else { "inner" };
+        assert!(
+            text(&reason(&out)["location"]).starts_with(at),
+            "{op}: {out}"
+        );
+        if op == "step_out" {
+            assert_eq!(out["return_value"]["eax_i32"], 40, "{out}");
+        }
+        assert_removed(pid, out["operation"]["target"].as_u64().unwrap(), &out);
+        let end = cont_to_exit(&state).await;
+        assert_eq!(reason(&end)["exit_code"], 0, "{end}");
+        let output = tool(&state, "read_output", json!({})).await;
+        assert_eq!(output["stdout"]["text"], "mid=40\n", "{op}: {output}");
+    }
+}
