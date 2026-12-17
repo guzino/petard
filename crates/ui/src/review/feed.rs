@@ -695,6 +695,8 @@ pub fn percent_encode(input: &str) -> String {
 pub enum ReviewMutationOutcome {
     ToastOk(String),
     ToastErr(String),
+    /// An Export finished writing (#978).
+    Exported(crate::review::export::Written),
     StaleApprove(StaleApproveErrorDto),
     /// The newest stored revision was deleted. `latest` is 0 when none remain.
     DeletedLast {
@@ -806,6 +808,21 @@ pub fn show_full_change_set(feed: &mut ReviewFeedState, rev: Option<u32>) {
     feed.query_dirty = true;
 }
 
+/// Points the review pane at stored revision `rev` in the current scope (chat's `rev N`
+/// chips, #982). `false`, and the pane left as it is, when the history on screen does not
+/// hold `rev` (deleted, or another review's).
+pub fn show_revision(feed: &mut ReviewFeedState, rev: u32) -> bool {
+    let known = feed
+        .projection
+        .as_ref()
+        .is_none_or(|v| v.history.iter().any(|h| h.rev == rev));
+    if known && feed.query.rev != Some(rev) {
+        feed.query.rev = Some(rev);
+        feed.query_dirty = true;
+    }
+    known
+}
+
 const NO_FINGERPRINT: &str =
     "Not approved: petard-control did not report the tree's fingerprint (update the stack)";
 
@@ -866,6 +883,140 @@ pub fn post_approve_async(
             push_outcome(&inbox, Some(&dirty), outcome);
         })
         .ok();
+}
+
+/// Export (#978): the person picks a folder, petard-host builds the export (signed
+/// `POST /projects/:id/export`), and this app writes it into a new folder there.
+pub fn post_export_async(
+    project_id: String,
+    revision: u32,
+    worktree_hash: String,
+    dirty: Arc<AtomicBool>,
+    inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
+) {
+    std::thread::Builder::new()
+        .name("petard-review-export".into())
+        .spawn(move || {
+            let outcome = export_outcome(&project_id, revision, &worktree_hash);
+            push_outcome(&inbox, Some(&dirty), outcome);
+        })
+        .ok();
+}
+
+fn export_outcome(project_id: &str, revision: u32, worktree_hash: &str) -> ReviewMutationOutcome {
+    let parent = match crate::review::export::pick_parent() {
+        Ok(Some(parent)) => parent,
+        Ok(None) => return ReviewMutationOutcome::ToastOk("Export cancelled".into()),
+        Err(err) => return ReviewMutationOutcome::ToastErr(format!("Export failed: {err}")),
+    };
+    // The app checks petard-host's answer against its own key before signing anything.
+    let public_key = match crate::human_key::status().public_key {
+        Ok(key) => key,
+        Err(err) => {
+            return ReviewMutationOutcome::ToastErr(format!(
+                "Export failed: the signing key is not usable: {err}"
+            ))
+        }
+    };
+    let payload = serde_json::json!({ "revision": revision, "worktree_hash": worktree_hash });
+    let export = match post_host_signed(project_id, "export", payload) {
+        Ok(value) => value,
+        Err(err) => return ReviewMutationOutcome::ToastErr(host_failure("Export", err)),
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    match crate::review::export::write_export(
+        &parent,
+        &export,
+        &crate::review::export::Expect {
+            project_id,
+            revision,
+            public_key: &public_key,
+        },
+        crate::human_key::sign_evidence,
+        env!("CARGO_PKG_VERSION"),
+        &rfc3339(now),
+    ) {
+        Ok(written) => ReviewMutationOutcome::Exported(written),
+        Err(err) => ReviewMutationOutcome::ToastErr(err),
+    }
+}
+
+/// RFC 3339 UTC, `1970-01-01T00:00:00Z`.
+fn rfc3339(secs: u64) -> String {
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let rem = secs % 86_400;
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+enum HostPostError {
+    Status(u16, String),
+    Offline,
+    Unreadable,
+}
+
+/// A signed `POST /projects/:id/<tail>` to petard-host (through control's proxy when the
+/// host is not reachable directly). The only such action is Export (#978); Petard holds no
+/// VCS write credential and posts no commit, pull request or pin (#979).
+fn post_host_signed(
+    project_id: &str,
+    tail: &str,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, HostPostError> {
+    let endpoints = crate::endpoints::current();
+    let host_path = format!("/projects/{project_id}/{tail}");
+    let url = endpoints
+        .host(&host_path)
+        .unwrap_or_else(|| endpoints.surface(&format!("/api/projects/{project_id}/{tail}")));
+    let sent =
+        crate::human_key::send_json(ureq::post(&url).timeout(Duration::from_secs(120)), &payload);
+    match sent {
+        Ok(resp) => resp
+            .into_json::<serde_json::Value>()
+            .map_err(|_| HostPostError::Unreadable),
+        Err(ureq::Error::Status(code, resp)) => {
+            let text = resp.into_string().unwrap_or_default();
+            Err(HostPostError::Status(code, text))
+        }
+        Err(_) => Err(HostPostError::Offline),
+    }
+}
+
+fn host_failure(label: &str, err: HostPostError) -> String {
+    match err {
+        HostPostError::Unreadable => format!("{label} returned an unreadable response"),
+        HostPostError::Offline => format!("{label} failed (surface offline)"),
+        HostPostError::Status(code, text) => {
+            if text.contains("ghp_") || text.contains("github_pat_") {
+                return format!("{label} failed (HTTP {code})");
+            }
+            serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("error")
+                        .and_then(|item| item.as_str())
+                        .map(str::to_string)
+                })
+                .filter(|message| !message.is_empty())
+                .unwrap_or_else(|| format!("{label} failed (HTTP {code})"))
+        }
+    }
 }
 
 /// The decision is recorded once control answers 2xx, but the agent only hears of it when

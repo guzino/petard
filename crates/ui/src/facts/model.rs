@@ -920,6 +920,7 @@ impl FactsWsEvent {
 
 /// Built-in fixture index parsed from `crates/ui/fixtures/facts/sample_index.json`.
 /// Used in headless layout tests and offline fixture previews.
+#[cfg(test)]
 pub fn sample_fixture_index() -> FactsIndexDto {
     serde_json::from_str(include_str!("../../fixtures/facts/sample_index.json"))
         .expect("valid sample_index.json fixture")

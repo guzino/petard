@@ -24,6 +24,17 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ),
     ("POST", "/model/key", r#"{"clear":true}"#),
     ("POST", "/model/test", "{}"),
+    // Export of an approved revision (#978): only the person exports.
+    (
+        "POST",
+        "/projects/p-778/export",
+        r#"{"revision":1,"worktree_hash":"x"}"#,
+    ),
+    (
+        "POST",
+        "/api/projects/p-778/export",
+        r#"{"revision":1,"worktree_hash":"x"}"#,
+    ),
     ("POST", "/github/session", "{}"),
     ("DELETE", "/github/session", ""),
     ("POST", "/api/github/session", "{}"),

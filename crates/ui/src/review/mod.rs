@@ -7,6 +7,7 @@
 
 pub mod chrome;
 pub mod diff_view;
+pub mod export;
 pub mod feed;
 pub mod layout;
 pub mod line_select;
@@ -126,6 +127,13 @@ pub enum ReviewAction {
         note: String,
     },
     RestoreSnapshot(String),
+    /// Human Export of an approved revision (#978): pick a folder, then write the patch,
+    /// diff, files and signed evidence into a new folder in it. Nothing leaves the machine.
+    Export {
+        project_id: String,
+        revision: u32,
+        worktree_hash: String,
+    },
     Refresh,
     /// Open a changed file in the file viewer at `line` (Change Story row menu, #276).
     OpenFile {
@@ -202,6 +210,9 @@ pub struct ReviewViewState {
     pub focused_evidence: Option<(u32, String)>,
     /// Scroll the focused chip into view on the next frame.
     pub scroll_to_evidence: bool,
+    /// File to focus once the diff of that revision (any for `None`) is on screen, from
+    /// chat's "Open diff" (#982).
+    pub pending_diff_focus: Option<(Option<u32>, String)>,
     /// The fingerprint of the change set whose files not shown in full the person has
     /// acknowledged (the first Approve click); the next click signs it (#782).
     pub partial_ack: Option<String>,
@@ -209,6 +220,18 @@ pub struct ReviewViewState {
     pub context: crate::context_tab::ContextTabState,
     /// The dock's Terminal tab (#293).
     pub terminal: crate::terminal_tab::TerminalTabState,
+    /// The last Export's result, shown until the person closes it (#978).
+    pub export_result: Option<ExportResult>,
+}
+
+/// What an Export wrote, for the "Exported to …" sheet (#978).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportResult {
+    pub dir: std::path::PathBuf,
+    pub name: String,
+    pub not_written: Vec<(String, String)>,
+    /// Open folder failed: why.
+    pub open_error: Option<String>,
 }
 
 impl Default for ReviewViewState {
@@ -252,9 +275,11 @@ impl Default for ReviewViewState {
             measured_upper_bottom_h: 96.0,
             focused_evidence: None,
             scroll_to_evidence: false,
+            pending_diff_focus: None,
             partial_ack: None,
             context: Default::default(),
             terminal: Default::default(),
+            export_result: None,
         }
     }
 }
@@ -381,6 +406,54 @@ impl ReviewViewState {
         self.unseen_proposed_pulse = false;
     }
 
+    /// Chat's "Open diff" (#982 M6): shows the dock's Review tab on the Source view and, once
+    /// the diff of revision `rev` (any revision for `None`) is on screen, focuses `path`.
+    /// The caller points the feed at `rev` ([`feed::show_revision`]).
+    pub fn open_diff(&mut self, rev: Option<u32>, path: Option<String>) {
+        self.dock.open_tab(crate::dock::DockTab::Review);
+        self.unseen_proposed_pulse = false;
+        self.tab = ReviewTab::Source;
+        self.pending_diff_focus = path
+            .filter(|p| !p.trim().is_empty())
+            .map(|path| (rev, path));
+    }
+
+    /// Focuses the unit of a pending [`Self::open_diff`] path in `units`, the diff of
+    /// revision `view_rev` now on screen (`history`: the revisions stored). Waits while
+    /// another revision is on screen; a revision the history no longer holds, or a path the
+    /// diff does not name, is dropped, so it cannot fire on a later revision of that number.
+    pub fn apply_diff_focus(
+        &mut self,
+        view_rev: u32,
+        history: &[u32],
+        units: &[layout::ChangeUnit],
+    ) {
+        let Some((rev, path)) = self.pending_diff_focus.as_ref() else {
+            return;
+        };
+        if let Some(r) = *rev {
+            let latest = history.iter().copied().max().unwrap_or(0);
+            if r != view_rev && !history.contains(&r) && r <= latest.max(view_rev) {
+                self.pending_diff_focus = None;
+                return;
+            }
+        }
+        if rev.is_some_and(|r| r != view_rev) || units.is_empty() {
+            return;
+        }
+        // Best score; the first listed among equals.
+        let best = units
+            .iter()
+            .rev()
+            .filter_map(|u| file_match(&u.file_path, path).map(|score| (score, u)))
+            .max_by_key(|(score, _)| *score);
+        if let Some((_, unit)) = best {
+            self.active_unit_id = Some(unit.id.clone());
+            self.pending_scroll_to_unit = Some(unit.id.clone());
+        }
+        self.pending_diff_focus = None;
+    }
+
     /// Opens the pane on the Source tab and highlights the evidence chip for `op_id`.
     pub fn focus_evidence(&mut self, revision: u32, op_id: Option<String>) {
         if self.dock.mode == ReviewMode::Collapsed {
@@ -497,6 +570,30 @@ impl ReviewViewState {
                 };
                 Activity::new(ActivityKind::Done, format!("Deleted rev {deleted}")).with_detail(now)
             }
+            ReviewMutationOutcome::Exported(written) => {
+                self.stale_approve_error = None;
+                let dir = written.dir.display().to_string();
+                let [am, apply] = export::commands(&written.name);
+                let skipped = written.not_written.len();
+                self.export_result = Some(ExportResult {
+                    dir: written.dir,
+                    name: written.name,
+                    not_written: written.not_written,
+                    open_error: None,
+                });
+                if skipped == 0 {
+                    Activity::new(ActivityKind::Done, format!("Exported to {dir}"))
+                        .with_detail(format!("{am}\n{apply}"))
+                } else {
+                    Activity::new(
+                        ActivityKind::Warn,
+                        format!(
+                            "Exported to {dir}; {skipped} file(s) have names Windows cannot hold"
+                        ),
+                    )
+                    .with_detail("They are in the .patch and .diff, not in files/")
+                }
+            }
             ReviewMutationOutcome::ToastErr(msg) => Activity::new(ActivityKind::Error, msg),
             ReviewMutationOutcome::StaleApprove(err) => {
                 let files = err.changed_files.join(", ");
@@ -582,6 +679,20 @@ impl ReviewViewState {
                 self.action_in_flight = true;
                 feed::post_restore_snapshot_async(id, Arc::clone(dirty), inbox);
             }
+            ReviewAction::Export {
+                project_id,
+                revision,
+                worktree_hash,
+            } => {
+                self.action_in_flight = true;
+                feed::post_export_async(
+                    project_id,
+                    revision,
+                    worktree_hash,
+                    Arc::clone(dirty),
+                    inbox,
+                );
+            }
             ReviewAction::Refresh => {
                 dirty.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -597,6 +708,26 @@ impl ReviewViewState {
             | ReviewAction::ShowFullChangeSet(_) => {}
         }
     }
+}
+
+/// How well two paths name the same project file: `usize::MAX` when equal, else the length
+/// of the shorter one when the longer ends with it at a `/` boundary (chat may name
+/// `/workspace/src/a.c` for the diff's `src/a.c`); `None` otherwise. The best score wins, so
+/// `lib/src/a.c` is not taken for `src/a.c` (#982).
+fn file_match(a: &str, b: &str) -> Option<usize> {
+    let (a, b) = (a.trim_start_matches("./"), b.trim_start_matches("./"));
+    if a.is_empty() || b.is_empty() {
+        return None;
+    }
+    if a == b {
+        return Some(usize::MAX);
+    }
+    let suffix = |long: &str, short: &str| {
+        long.len() > short.len()
+            && long.ends_with(short)
+            && long.as_bytes()[long.len() - short.len() - 1] == b'/'
+    };
+    (suffix(a, b) || suffix(b, a)).then(|| a.len().min(b.len()))
 }
 
 /// Secondary kit button that opens a dropdown menu below it. Any click (including on a menu
@@ -726,6 +857,117 @@ mod tests {
         assert_eq!(s2.dock.last_open_mode, ReviewMode::Expanded);
         assert!((s2.dock.docked_width - 472.5).abs() < 0.2);
         assert_eq!(s2.layout_pref, DiffLayoutPref::Split);
+    }
+
+    fn units_of(paths: &[&str]) -> Vec<layout::ChangeUnit> {
+        let files: Vec<feed::DiffFileDto> = paths
+            .iter()
+            .map(|p| feed::DiffFileDto {
+                path: (*p).into(),
+                ..Default::default()
+            })
+            .collect();
+        layout::build_change_units(&files)
+    }
+
+    fn focused_path(state: &ReviewViewState, units: &[layout::ChangeUnit]) -> Option<String> {
+        let id = state.pending_scroll_to_unit.as_ref()?;
+        units
+            .iter()
+            .find(|u| &u.id == id)
+            .map(|u| u.file_path.clone())
+    }
+
+    /// #982 M6 (tester): with `src/a.c` listed before `lib/src/a.c`, Open diff on either
+    /// focuses that file: an exact match first, then the longest suffix.
+    #[test]
+    fn open_diff_focuses_the_exact_file_then_the_longest_suffix() {
+        let units = units_of(&["src/a.c", "lib/src/a.c"]);
+        for (asked, want) in [
+            ("lib/src/a.c", "lib/src/a.c"),
+            ("/workspace/lib/src/a.c", "lib/src/a.c"),
+            ("src/a.c", "src/a.c"),
+            ("./src/a.c", "src/a.c"),
+        ] {
+            let mut state = ReviewViewState::default();
+            state.open_diff(Some(2), Some(asked.into()));
+            state.apply_diff_focus(2, &[1, 2], &units);
+            assert_eq!(
+                focused_path(&state, &units).as_deref(),
+                Some(want),
+                "{asked}"
+            );
+        }
+    }
+
+    /// #982 M6 (tester): a `rev N` chip for a revision Review does not hold leaves no
+    /// focus pending to fire on a later revision N.
+    #[test]
+    fn open_diff_for_a_missing_revision_leaves_nothing_pending() {
+        let units = units_of(&["src/a.c"]);
+        let mut state = ReviewViewState::default();
+        state.open_diff(Some(3), Some("src/a.c".into()));
+        state.apply_diff_focus(4, &[1, 2, 4], &units);
+        assert_eq!(state.pending_diff_focus, None);
+        state.apply_diff_focus(3, &[1, 2, 3], &units);
+        assert_eq!(
+            state.pending_scroll_to_unit, None,
+            "fired on a later revision 3"
+        );
+
+        let mut feed = feed::ReviewFeedState {
+            projection: Some(feed::ProjectionViewDto {
+                revision: 4,
+                history: [1, 2, 4]
+                    .iter()
+                    .map(|n| feed::RevisionBriefDto {
+                        rev: *n,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!feed::show_revision(&mut feed, 3));
+        assert!(!feed.query_dirty, "the pane stays as it is");
+        assert!(feed::show_revision(&mut feed, 2));
+        assert_eq!(feed.query.rev, Some(2));
+    }
+
+    /// #982 M6: "Open diff" from chat shows Review even when the dock is open on another
+    /// tab, and focuses the file once that revision's diff is on screen.
+    #[test]
+    fn open_diff_shows_review_and_focuses_the_file_of_that_revision() {
+        let view: ProjectionViewDto =
+            serde_json::from_str(REV3_JSON).expect("parse projection-rev3.json");
+        let units = layout::build_change_units(&view.files);
+        let mut state = ReviewViewState::default();
+        state.dock.open_tab(crate::dock::DockTab::Context);
+        state.tab = ReviewTab::Ir;
+        state.open_diff(Some(3), Some("/workspace/tests/test_sum.c".into()));
+        assert_eq!(state.dock.active, crate::dock::DockTab::Review);
+        assert_ne!(state.dock.mode, ReviewMode::Collapsed);
+        assert_eq!(state.tab, ReviewTab::Source);
+
+        state.apply_diff_focus(2, &[2, 3], &units);
+        assert_eq!(state.pending_scroll_to_unit, None, "waits for revision 3");
+        state.apply_diff_focus(3, &[2, 3], &units);
+        let want = units
+            .iter()
+            .find(|u| u.file_path == "tests/test_sum.c")
+            .map(|u| u.id.clone());
+        assert!(want.is_some());
+        assert_eq!(state.active_unit_id, want);
+        assert_eq!(state.pending_scroll_to_unit, want);
+        state.pending_scroll_to_unit = None;
+        state.apply_diff_focus(3, &[2, 3], &units);
+        assert_eq!(state.pending_scroll_to_unit, None, "focuses once");
+
+        state.collapse();
+        state.open_diff(None, None);
+        assert_eq!(state.dock.active, crate::dock::DockTab::Review);
+        assert_ne!(state.dock.mode, ReviewMode::Collapsed);
     }
 
     #[test]

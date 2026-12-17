@@ -655,6 +655,73 @@ impl Verifier {
     }
 }
 
+// ---- Signed export evidence (#978) -------------------------------------------------
+//
+// Export writes `evidence.json` and, next to it, `evidence.json.sig`: an Ed25519 signature
+// by the desktop app's key over `petard-export-evidence-v1\n` followed by the file's exact
+// bytes, with the public key, so anyone can check it. The domain line keeps it from ever
+// reading as a signed request, whose signed string starts with an HTTP method.
+
+/// The first line of the signed message of an export's evidence.
+pub const EVIDENCE_DOMAIN: &str = "petard-export-evidence-v1";
+
+/// The exact bytes signed for `evidence`: [`EVIDENCE_DOMAIN`], a newline, then `evidence`.
+pub fn evidence_message(evidence: &[u8]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(EVIDENCE_DOMAIN.len() + 1 + evidence.len());
+    msg.extend_from_slice(EVIDENCE_DOMAIN.as_bytes());
+    msg.push(b'\n');
+    msg.extend_from_slice(evidence);
+    msg
+}
+
+/// `evidence.json.sig` for `evidence`: algorithm, domain, the public key and the signature,
+/// each key and signature in lowercase hex.
+pub fn sign_evidence(key: &Ed25519KeyPair, evidence: &[u8]) -> serde_json::Value {
+    serde_json::json!({
+        "algorithm": "ed25519",
+        "domain": EVIDENCE_DOMAIN,
+        "public_key": public_key_hex(key),
+        "signature": to_hex(key.sign(&evidence_message(evidence)).as_ref()),
+    })
+}
+
+/// Checks `sig` (an `evidence.json.sig`) over `evidence`. With `expected_key`, the key in the
+/// file must be that one (hex, any case). Returns the public key that signed it.
+pub fn verify_evidence(
+    sig: &serde_json::Value,
+    evidence: &[u8],
+    expected_key: Option<&str>,
+) -> Result<String, String> {
+    if sig["algorithm"].as_str() != Some("ed25519") {
+        return Err("the signature is not ed25519".into());
+    }
+    if sig["domain"].as_str() != Some(EVIDENCE_DOMAIN) {
+        return Err(format!("the signature is not over {EVIDENCE_DOMAIN}"));
+    }
+    let public_hex = sig["public_key"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let public: [u8; 32] = from_hex(&public_hex)
+        .and_then(|k| k.try_into().ok())
+        .filter(|k| !weak_public_key(k))
+        .ok_or("the public key is not a usable Ed25519 key")?;
+    if let Some(want) = expected_key {
+        if !want.trim().eq_ignore_ascii_case(&public_hex) {
+            return Err("the evidence is signed by another key".into());
+        }
+    }
+    let signature = sig["signature"]
+        .as_str()
+        .and_then(from_hex)
+        .filter(|s| s.len() == 64 && canonical_scalar(&s[32..]))
+        .ok_or("the signature is malformed")?;
+    UnparsedPublicKey::new(&ED25519, &public)
+        .verify(&evidence_message(evidence), &signature)
+        .map_err(|_| "the signature does not match the evidence".to_string())?;
+    Ok(public_hex)
+}
+
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn encode_base64(data: &[u8]) -> String {
@@ -754,6 +821,48 @@ pub mod test_keys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #978: `evidence.json.sig` verifies with the key it names; one changed byte of the
+    /// evidence, a changed signature, another key or a request signature over the same bytes
+    /// do not.
+    #[test]
+    fn export_evidence_signature_verifies_and_one_changed_byte_fails() {
+        let key = test_keys::human();
+        let evidence = br#"{"revision":3,"tree_sha256":"ab"}"#.to_vec();
+        let sig = sign_evidence(&key, &evidence);
+        let public = public_key_hex(&key);
+        assert_eq!(verify_evidence(&sig, &evidence, None), Ok(public.clone()));
+        assert_eq!(
+            verify_evidence(&sig, &evidence, Some(&public.to_ascii_uppercase())),
+            Ok(public.clone())
+        );
+        for i in 0..evidence.len() {
+            let mut changed = evidence.clone();
+            changed[i] ^= 0x01;
+            assert!(verify_evidence(&sig, &changed, None).is_err(), "byte {i}");
+        }
+        let mut longer = evidence.clone();
+        longer.push(b'\n');
+        assert!(verify_evidence(&sig, &longer, None).is_err());
+        let other = public_key_hex(&test_keys::other());
+        assert!(verify_evidence(&sig, &evidence, Some(&other)).is_err());
+        let mut forged = sig.clone();
+        forged["public_key"] = serde_json::json!(other);
+        assert!(verify_evidence(&forged, &evidence, None).is_err());
+        let mut flipped = sig.clone();
+        let mut bytes = from_hex(sig["signature"].as_str().unwrap()).unwrap();
+        bytes[0] ^= 1;
+        flipped["signature"] = serde_json::json!(to_hex(&bytes));
+        assert!(verify_evidence(&flipped, &evidence, None).is_err());
+        let mut domain = sig.clone();
+        domain["domain"] = serde_json::json!("POST");
+        assert!(verify_evidence(&domain, &evidence, None).is_err());
+        // A request signature by the same key over the same bytes is not an evidence one.
+        let request = sign_with_nonce(&key, "POST", "/x", &evidence, 1, "00");
+        let mut as_request = sig.clone();
+        as_request["signature"] = serde_json::json!(request.sig);
+        assert!(verify_evidence(&as_request, &evidence, None).is_err());
+    }
 
     fn headers(h: &SignedHeaders) -> impl Fn(&str) -> Option<String> + '_ {
         move |name| {

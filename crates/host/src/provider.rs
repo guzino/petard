@@ -175,6 +175,12 @@ pub struct ScriptStep {
     pub usage: Option<TokenUsage>,
     #[serde(default)]
     pub tool_calls: Vec<ScriptToolCall>,
+    /// A barrier: the round waits for this event before it answers (#983).
+    #[serde(default)]
+    pub wait_for: Option<crate::script::ScriptBarrier>,
+    /// An injected provider fault instead of a normal reply (#983).
+    #[serde(default)]
+    pub fault: Option<crate::script::ScriptFault>,
 }
 
 pub type ScriptQueue = Arc<Mutex<VecDeque<ScriptStep>>>;
@@ -218,6 +224,12 @@ pub struct ModelConfig {
     pub script_log: ScriptLog,
     /// Tool names offered in each scripted round (parallel to `script_log`).
     pub script_tools: ScriptToolsLog,
+    /// Per-agent queues, barriers, strict mode and the recorded inputs (#983), shared by
+    /// every clone.
+    pub script_ctl: Arc<crate::script::ScriptControl>,
+    /// The agent this config runs for in a script: `None` is the primary turn, a worker's
+    /// clone names the worker (#983).
+    pub script_agent: Option<String>,
 }
 
 impl std::fmt::Debug for ModelConfig {
@@ -237,6 +249,7 @@ impl std::fmt::Debug for ModelConfig {
             .field("script_queue", &self.script_queue)
             .field("script_log", &self.script_log)
             .field("script_tools", &self.script_tools)
+            .field("script_agent", &self.script_agent)
             .finish()
     }
 }
@@ -391,6 +404,8 @@ impl ModelConfig {
             script_queue: Arc::new(Mutex::new(VecDeque::new())),
             script_log: Arc::new(Mutex::new(Vec::new())),
             script_tools: Arc::new(Mutex::new(Vec::new())),
+            script_ctl: Arc::default(),
+            script_agent: None,
         }
     }
 
@@ -411,7 +426,16 @@ impl ModelConfig {
             script_queue: Arc::new(Mutex::new(VecDeque::from(steps))),
             script_log: Arc::new(Mutex::new(Vec::new())),
             script_tools: Arc::new(Mutex::new(Vec::new())),
+            script_ctl: Arc::default(),
+            script_agent: None,
         }
+    }
+
+    /// This config for worker `agent_id`: it takes that worker's script queue (#983).
+    pub fn for_script_agent(&self, agent_id: &str) -> Self {
+        let mut c = self.clone();
+        c.script_agent = Some(agent_id.to_string());
+        c
     }
 
     #[cfg(test)]
@@ -833,18 +857,6 @@ impl ModelConfig {
 
     pub fn scripted_enabled(&self) -> bool {
         self.kind == ProviderKind::Scripted || self.scripted_opt_in
-    }
-
-    pub fn load_script(&self, steps: Vec<ScriptStep>, reset: bool) -> usize {
-        if let Ok(mut q) = self.script_queue.lock() {
-            if reset {
-                q.clear();
-            }
-            q.extend(steps);
-            q.len()
-        } else {
-            0
-        }
     }
 
     pub fn pending_script_steps(&self) -> usize {
@@ -1345,49 +1357,42 @@ async fn chat_completions_with_choice(
     tool_choice: Option<&str>,
 ) -> Result<CompletionOutcome> {
     if cfg.kind == ProviderKind::Scripted {
+        // The tools the model may call: none under `tool_choice: "none"`.
+        let offered: Vec<String> = if tool_choice == Some("none") {
+            Vec::new()
+        } else {
+            tools
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+                .collect()
+        };
         if let Ok(mut log) = cfg.script_log.lock() {
             log.push(messages.to_vec());
         }
         if let Ok(mut log) = cfg.script_tools.lock() {
-            // The tools the model may call: none under `tool_choice: "none"`.
-            log.push(if tool_choice == Some("none") {
-                Vec::new()
-            } else {
-                tools
-                    .iter()
-                    .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
-                    .collect()
-            });
+            log.push(offered.clone());
         }
-        let next = cfg.script_queue.lock().ok().and_then(|mut q| q.pop_front());
+        let agent = cfg
+            .script_agent
+            .as_deref()
+            .unwrap_or(crate::script::PRIMARY);
+        cfg.script_ctl.record(agent, messages, offered);
+        let next = cfg.script_ctl.next_step(agent, &cfg.script_queue)?;
         if let Some(ms) = next.as_ref().and_then(|s| s.delay_ms) {
             let capped = ms.min(MAX_SCRIPT_DELAY_MS);
             if capped > 0 {
                 tokio::time::sleep(Duration::from_millis(capped)).await;
             }
         }
+        if let Some(barrier) = next.as_ref().and_then(|s| s.wait_for) {
+            cfg.script_ctl.wait(barrier).await?;
+        }
+        if let Some(step) = next.as_ref().filter(|s| s.fault.is_some()) {
+            return scripted_fault(step, messages.len()).await;
+        }
         return match next {
             Some(step) if !step.tool_calls.is_empty() => {
-                let calls: Vec<Value> =
-                    step.tool_calls
-                        .into_iter()
-                        .enumerate()
-                        .map(|(idx, tc)| {
-                            let id = tc.id.filter(|s| !s.is_empty()).unwrap_or_else(|| {
-                                format!("script_call_{}_{}", messages.len(), idx)
-                            });
-                            let args_str = serde_json::to_string(&tc.arguments)
-                                .unwrap_or_else(|_| "{}".into());
-                            json!({
-                                "id": id,
-                                "type": "function",
-                                "function": {
-                                    "name": tc.name,
-                                    "arguments": args_str,
-                                }
-                            })
-                        })
-                        .collect();
+                let calls = script_calls(&step, messages.len());
                 Ok(CompletionOutcome {
                     message: ChatMsg {
                         role: "assistant".into(),
@@ -1634,6 +1639,82 @@ fn completion_client(timeout: Duration) -> Result<reqwest::Client> {
 
 /// POST one completion. A call that ends with no HTTP status is tried `attempts` times.
 /// The error names the URL and the timeout. It does not include the key or the request body.
+/// A scripted step's tool calls as a provider sends them.
+fn script_calls(step: &ScriptStep, round_len: usize) -> Vec<Value> {
+    step.tool_calls
+        .iter()
+        .enumerate()
+        .map(|(idx, tc)| {
+            let id = tc
+                .id
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("script_call_{round_len}_{idx}"));
+            let args_str = serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".into());
+            json!({
+                "id": id,
+                "type": "function",
+                "function": {
+                    "name": tc.name,
+                    "arguments": args_str,
+                }
+            })
+        })
+        .collect()
+}
+
+/// A scripted fault (#983), through the same handling a live reply gets.
+async fn scripted_fault(step: &ScriptStep, round_len: usize) -> Result<CompletionOutcome> {
+    use crate::script::{malform_arguments, step_reply_json, ScriptFault};
+    const URL: &str = "scripted://chat/completions";
+    let mut calls = script_calls(step, round_len);
+    let finish = if calls.is_empty() {
+        "stop"
+    } else {
+        "tool_calls"
+    };
+    match step.fault.clone().unwrap_or(ScriptFault::Truncated) {
+        ScriptFault::Http { status, body } => {
+            completion_from_http(status, body.as_deref().unwrap_or(""), URL)
+        }
+        ScriptFault::Timeout { after_ms } => {
+            let ms = after_ms.unwrap_or(0).min(MAX_SCRIPT_DELAY_MS);
+            if ms > 0 {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            Err(anyhow!("POST {URL} timed out after 1 attempts"))
+        }
+        ScriptFault::Truncated => {
+            let full = step_reply_json(step, &calls, finish).to_string();
+            let mut cut = full.len() / 2;
+            while !full.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            completion_from_http(200, &full[..cut], URL)
+        }
+        ScriptFault::Length => parse_completion_response(&step_reply_json(step, &calls, "length")),
+        ScriptFault::MalformedArgs => {
+            malform_arguments(&mut calls);
+            parse_completion_response(&step_reply_json(step, &calls, finish))
+        }
+    }
+}
+
+/// A completions reply with HTTP `status` and body `text`, as the live path reads it.
+fn completion_from_http(status: u16, text: &str, url: &str) -> Result<CompletionOutcome> {
+    if !(200..300).contains(&status) {
+        let status = reqwest::StatusCode::from_u16(status)
+            .map(|s| s.to_string())
+            .unwrap_or_else(|_| status.to_string());
+        let snippet: String = text.chars().take(400).collect();
+        return Err(anyhow!(
+            "chat completions HTTP {status} for {url}: {snippet}"
+        ));
+    }
+    let parsed: Value = serde_json::from_str(text).context("parse completions JSON")?;
+    parse_completion_response(&parsed)
+}
+
 async fn post_chat_completion(
     url: &str,
     key: &str,
@@ -1656,15 +1737,7 @@ async fn post_chat_completion(
             Ok(resp) => {
                 let status = resp.status();
                 let text = resp.text().await.context("read completions body")?;
-                if !status.is_success() {
-                    let snippet: String = text.chars().take(400).collect();
-                    return Err(anyhow!(
-                        "chat completions HTTP {status} for {url}: {snippet}"
-                    ));
-                }
-                let parsed: Value =
-                    serde_json::from_str(&text).context("parse completions JSON")?;
-                return parse_completion_response(&parsed);
+                return completion_from_http(status.as_u16(), &text, url);
             }
             Err(_) if attempt < attempts => {
                 tracing::warn!(

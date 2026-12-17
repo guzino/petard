@@ -2243,6 +2243,7 @@ fn draw_layout_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut Setti
                 SegmentOption::new(StartPage::Agents, "Agents"),
                 SegmentOption::new(StartPage::Memory, "Memory").short("Mem"),
                 SegmentOption::new(StartPage::IrGraph, "IR Graph").short("IR"),
+                SegmentOption::new(StartPage::Facts, "Facts"),
                 SegmentOption::new(StartPage::Console, "Console"),
             ];
             if shell::themed_segmented_control(

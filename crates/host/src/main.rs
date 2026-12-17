@@ -10,6 +10,7 @@ mod context_index;
 mod context_view;
 mod env_source;
 mod exec_test;
+mod export_patch;
 mod facts;
 mod fast_lane;
 mod github;
@@ -28,9 +29,11 @@ mod multiagent;
 mod project_store;
 mod provider;
 mod review_client;
+mod review_export;
 mod run_control;
 #[cfg(test)]
 mod run_control_tests;
+mod script;
 // One environment policy for sandbox commands, shared with petard-control (#772).
 #[path = "../../control/src/sandbox_env.rs"]
 mod sandbox_env;
@@ -2601,6 +2604,7 @@ async fn handle_chat_steer(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16,
     if let Some(pending) = st.pending_ask.take() {
         let answers = ask_user::free_text_answers(&pending.questions, &text);
         st.resolve_ask(pending, answers);
+        st.model.script_ctl.signal(script::ScriptEvent::Answer);
         let rev = st.bump_chat_rev();
         publish_chat_state(&mut st);
         return (
@@ -2610,6 +2614,7 @@ async fn handle_chat_steer(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16,
     }
     let msg_id = st.push_steer_msg(text.clone(), &req_turn_id);
     st.push_steer_inbox(text, Some(msg_id));
+    st.model.script_ctl.signal(script::ScriptEvent::Steer);
     let rev = st.bump_chat_rev();
     publish_chat_state(&mut st);
     (
@@ -2680,6 +2685,7 @@ async fn handle_chat_answer(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16
         }
     };
     st.resolve_ask(pending, answers);
+    st.model.script_ctl.signal(script::ScriptEvent::Answer);
     let rev = st.bump_chat_rev();
     publish_chat_state(&mut st);
     (200, json!({ "ok": true, "rev": rev }))
@@ -2761,6 +2767,9 @@ async fn handle_review_feedback(state: &Arc<Mutex<HostState>>, body: &Value) -> 
         }
         ReviewAction::Record => {}
     }
+    st.model
+        .script_ctl
+        .signal(script::ScriptEvent::ReviewDecision);
     st.bump_chat_rev();
     publish_run(&mut st, gate);
     publish_chat_state(&mut st);
@@ -3181,6 +3190,7 @@ fn route_project_delete<'a>(method: &str, path: &'a str) -> Option<&'a str> {
 /// Each test mirrors the router in `handle_http`, so no spelling of the action skips it.
 /// - model settings: `POST /model` (can point `base_url` anywhere the stored key is then
 ///   sent), `/model/key`, `/model/test` (sends the key to the configured endpoint);
+/// - Export of an approved revision: `POST /projects/:id/export` (#978);
 /// - the GitHub read token hand-off (#979; any method but `GET`);
 /// - deleting a project: `DELETE /projects/:id` and its `/api` alias (#970);
 /// - starting or stopping an external MCP server: `POST /facts/mcp/servers/{name}`.
@@ -3205,6 +3215,7 @@ fn human_route(method: &str, path: &str) -> bool {
                 | "/chat/answer"
         ))
         || route_project_delete(method, path).is_some()
+        || review_export::route_export(method, path).is_some()
         || (method != "GET" && github_human_route(path).is_some())
         || (method == "POST" && path.starts_with("/facts/mcp/servers/"))
 }
@@ -4550,6 +4561,61 @@ async fn handle_project_close(state: &Arc<Mutex<HostState>>, body_json: &Value) 
     )
 }
 
+/// `POST /projects/:id/export {revision, worktree_hash}` (human-only, #978): what the
+/// desktop app writes into the folder the person picks. Nothing is written here.
+async fn handle_review_export(
+    state: &Arc<Mutex<HostState>>,
+    project_id: &str,
+    body: &Value,
+) -> (u16, Value) {
+    let project_id = match project_store::validate_project_id(project_id) {
+        Ok(id) => id,
+        Err(err) => {
+            return (
+                400,
+                json!({ "ok": false, "reason": "bad_request", "error": err.to_string() }),
+            )
+        }
+    };
+    let (workspace, surface, human) = {
+        let st = state.lock().await;
+        (
+            st.workspace.clone(),
+            st.surface_url.clone(),
+            Arc::clone(&st.human),
+        )
+    };
+    match project_store::find_project(&workspace, &project_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (
+                404,
+                json!({ "ok": false, "reason": "not_found", "error": "project not found" }),
+            )
+        }
+        Err(err) => {
+            return (
+                400,
+                json!({ "ok": false, "reason": "bad_request", "error": err.to_string() }),
+            )
+        }
+    }
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    review_export::handle(
+        review_export::ExportEnv {
+            project_id,
+            surface,
+            human,
+            now_secs,
+        },
+        body,
+    )
+    .await
+}
+
 /// `POST /project/rename {project_id, name}` (#291): a new display name for a sandbox
 /// project; the open project's name changes with it.
 async fn handle_project_rename(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, Value) {
@@ -5048,18 +5114,25 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 &headers,
                 st.model.scripted_enabled(),
             ) {
-                Ok(()) => (
-                    200,
-                    json!({
-                        "ok": true,
-                        "enabled": true,
-                        "active": st.model.kind == provider::ProviderKind::Scripted,
-                        "provider": st.model.label(),
-                        "pending_steps": st.model.pending_script_steps(),
-                    }),
-                ),
+                Ok(()) => (200, script::get_status(&st.model)),
                 Err((code, err)) => (code, json!({ "ok": false, "error": err })),
             }
+        }
+        ("GET", "/test/script/inputs") => {
+            let st = state.lock().await;
+            match authorize_scripted_request(
+                peer_ip,
+                st.host_token.as_deref(),
+                &headers,
+                st.model.scripted_enabled(),
+            ) {
+                Ok(()) => script::get_inputs(&st.model, &query),
+                Err((code, err)) => (code, json!({ "ok": false, "error": err })),
+            }
+        }
+        (method, path) if review_export::route_export(method, path).is_some() => {
+            let id = review_export::route_export(method, path).expect("export route");
+            handle_review_export(&state, &id, &body_json).await
         }
         (method, path) if github_human_route(path).is_some() => {
             let route = github_human_route(path).expect("route");
@@ -5088,32 +5161,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 &headers,
                 st.model.scripted_enabled(),
             ) {
-                Ok(()) => match provider::parse_script_steps(&body_json) {
-                    Ok(steps) => {
-                        let reset = body_json
-                            .get("reset")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(true);
-                        let activate = body_json
-                            .get("activate")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(true);
-                        if activate {
-                            st.model.kind = provider::ProviderKind::Scripted;
-                            st.model.label = "scripted".to_string();
-                        }
-                        let pending = st.model.load_script(steps, reset);
-                        (
-                            200,
-                            json!({
-                                "ok": true,
-                                "provider": st.model.label(),
-                                "pending_steps": pending,
-                            }),
-                        )
-                    }
-                    Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
-                },
+                Ok(()) => script::post_script(&mut st.model, &body_json),
                 Err((code, err)) => (code, json!({ "ok": false, "error": err })),
             }
         }
@@ -5360,6 +5408,8 @@ y",
             )),
             script_log: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             script_tools: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            script_ctl: Default::default(),
+            script_agent: None,
         }
     }
 

@@ -36,7 +36,8 @@ pub const PAGE_PAD: f32 = 0.0;
 pub const DOCK_GAP: f32 = 8.0;
 /// Space under the composer, between it and the bottom of the page island.
 pub const DOCK_BOTTOM_PAD: f32 = 24.0;
-/// One-line notice under the composer (declined queue/steer, export copied).
+/// Least height of the notice under the composer (declined queue/steer, `/help`); a longer
+/// notice wraps and takes more.
 pub const NOTICE_H: f32 = 18.0;
 /// Within this many points of the end, the stream counts as pinned to the bottom.
 pub const STICKY_SLACK: f32 = 110.0;

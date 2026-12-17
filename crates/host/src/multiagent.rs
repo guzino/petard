@@ -965,6 +965,8 @@ pub(crate) fn spawn_worker_task(
     workspace_hint: String,
     constraints_prompt: String,
 ) -> JoinHandle<WorkerReport> {
+    // The worker takes its own script queue when a test loaded one for it (#983).
+    let model_cfg = model_cfg.for_script_agent(&agent_id);
     tokio::spawn(async move {
         let started_ms = now_ms();
         let chat_msg = {

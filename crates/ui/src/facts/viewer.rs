@@ -204,6 +204,45 @@ pub fn draw_center_detail(
 
 /// Center view of a spawnable worker role: what it is for, its system-prompt guidance, and
 /// the tools it may call. Returns the id of a tool chip the user clicked.
+/// Role paragraphs come from multi-line string literals whose indentation survives as runs
+/// of spaces mid-sentence ("Lease            for this task"). Collapse runs inside a line to
+/// one space; leading indentation and fenced code keep their spacing (#993 m3).
+fn collapse_inner_space_runs(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("  ") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut in_fence = false;
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+        }
+        if in_fence || trimmed.starts_with("```") {
+            out.push_str(line);
+            continue;
+        }
+        let indent = &line[..line.len() - trimmed.len()];
+        out.push_str(indent);
+        let mut prev_space = false;
+        for c in trimmed.chars() {
+            if c == ' ' {
+                if !prev_space {
+                    out.push(' ');
+                }
+                prev_space = true;
+            } else {
+                out.push(c);
+                prev_space = false;
+            }
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 fn draw_agent_detail(
     ui: &mut Ui,
     t: &Tokens,
@@ -260,7 +299,8 @@ fn draw_agent_detail(
         .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let _ = crate::markdown_doc::render(ui, t, &agent.id, &agent.guidance);
+            let guidance = collapse_inner_space_runs(&agent.guidance);
+            let _ = crate::markdown_doc::render(ui, t, &agent.id, &guidance);
         });
 
     ui.add_space(10.0);
@@ -969,6 +1009,49 @@ fn draw_empty_inspector(ui: &mut Ui, t: &Tokens) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_role_paragraph_renders_without_mid_sentence_space_runs() {
+        // #993 m3: the Debugger prompt read "Lease                  for this task".
+        let agent = AgentEntryDto {
+            id: "agent:debugger".into(),
+            title: "Debugger".into(),
+            guidance: "You hold the Single-Debugger Lease                  for this task.\n\n\
+                       ```\nkeep   this   spacing\n```"
+                .into(),
+            ..Default::default()
+        };
+        let index = FactsIndexDto::default();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let t = Tokens::default();
+        let mut out = None;
+        for _ in 0..2 {
+            out = Some(ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = draw_agent_detail(ui, &t, &index, &agent);
+                });
+            }));
+        }
+        let out = out.unwrap();
+        let mut texts: Vec<String> = Vec::new();
+        for (_, n) in &out.platform_output.accesskit_update.as_ref().unwrap().nodes {
+            texts.extend(n.label().map(str::to_string));
+            texts.extend(n.value().map(str::to_string));
+        }
+        let prose = texts
+            .iter()
+            .find(|s| s.contains("Single-Debugger Lease"))
+            .unwrap_or_else(|| panic!("role paragraph not rendered: {texts:?}"));
+        assert!(
+            prose.contains("Lease for this task"),
+            "space run kept: {prose:?}"
+        );
+        assert_eq!(
+            collapse_inner_space_runs("  indented  a\n```\nx   y\n```"),
+            "  indented a\n```\nx   y\n```"
+        );
+    }
 
     #[test]
     fn markdown_paths_and_relative_doc_links_resolve() {

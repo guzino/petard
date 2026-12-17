@@ -629,86 +629,93 @@ pub fn themed_dropdown(
     }
 
     let mut changed = false;
+    let reveal_key = popup_id.with("revealed");
     if is_open {
-        let row_h = 26.0_f32;
-        let est_h = options.len() as f32 * row_h + 8.0;
         let screen = ui.ctx().screen_rect();
-        let pos =
-            if rect.bottom() + 4.0 + est_h > screen.bottom() && rect.top() - 4.0 - est_h >= 0.0 {
-                Pos2::new(rect.left(), rect.top() - 4.0 - est_h)
-            } else {
-                Pos2::new(rect.left(), rect.bottom() + 4.0)
-            };
-        let popup_w = rect.width().max(140.0);
+        let popup_w = rect.width().max(140.0).min(screen.width());
+        let (pos, list_h) = dropdown_popup_place(rect, screen, options.len(), popup_w);
+        // Scroll the selected row into view once, when the popup opens.
+        let reveal = !ui.data(|d| d.get_temp::<bool>(reveal_key).unwrap_or(false));
+        ui.data_mut(|d| d.insert_temp(reveal_key, true));
 
         let area_resp = egui::Area::new(popup_id)
             .order(Order::Foreground)
             .fade_in(false)
+            .constrain_to(screen)
             .fixed_pos(pos)
             .show(ui.ctx(), |ui| {
-                Frame::NONE
-                    .fill(SHELL_BG)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(radius)
-                    .shadow(egui::Shadow {
-                        offset: [0, 6],
-                        blur: 14,
-                        spread: 0,
-                        color: Color32::from_black_alpha(120),
-                    })
-                    .inner_margin(Margin::same(4))
-                    .show(ui, |ui| {
-                        ui.set_min_width(popup_w - 8.0);
-                        ui.set_max_width(popup_w - 8.0);
-                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
-                        for (idx, opt) in options.iter().enumerate() {
-                            let row_w = popup_w - 8.0;
-                            let (row_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
-                            let row_resp = ui
-                                .interact(row_rect, popup_id.with(idx), Sense::click())
-                                .on_hover_cursor(CursorIcon::PointingHand);
-                            let is_sel = selected.as_str() == opt.value;
-                            let fill = if is_sel {
-                                CONTROL_SELECTED_BG
-                            } else if row_resp.hovered() {
-                                CONTROL_HOVER_BG
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            if fill != Color32::TRANSPARENT {
-                                ui.painter()
-                                    .rect_filled(row_rect, CornerRadius::same(6), fill);
-                            }
-                            let text_col = if is_sel || row_resp.hovered() {
-                                t.ink
-                            } else {
-                                t.muted
-                            };
-                            ui.painter().text(
-                                Pos2::new(row_rect.left() + 8.0, row_rect.center().y),
-                                Align2::LEFT_CENTER,
-                                opt.label,
-                                FontId::proportional(12.5),
-                                text_col,
-                            );
-                            if is_sel {
-                                icons::paint_check_icon(
-                                    ui.painter(),
-                                    Pos2::new(row_rect.right() - 12.0, row_rect.center().y),
-                                    ACCENT,
+                popover_frame(Margin::same(DROPDOWN_MARGIN as i8)).show(ui, |ui| {
+                    let row_w = popup_w - 2.0 * DROPDOWN_MARGIN;
+                    ui.set_min_width(row_w);
+                    ui.set_max_width(row_w);
+                    egui::ScrollArea::vertical()
+                        .id_salt(popup_id.with("scroll"))
+                        .max_height(list_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(0.0, DROPDOWN_ROW_GAP);
+                            for (idx, opt) in options.iter().enumerate() {
+                                let (row_rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(row_w, DROPDOWN_ROW_H),
+                                    Sense::hover(),
                                 );
-                            }
-                            if row_resp.clicked() {
-                                if selected.as_str() != opt.value {
-                                    *selected = opt.value.to_string();
-                                    changed = true;
+                                let row_resp = ui
+                                    .interact(row_rect, popup_id.with(idx), Sense::click())
+                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                let is_sel = selected.as_str() == opt.value;
+                                if is_sel && reveal {
+                                    ui.scroll_to_rect(row_rect, Some(Align::Center));
                                 }
-                                ui.memory_mut(|m| m.close_popup());
-                                is_open = false;
+                                let fill = if is_sel {
+                                    CONTROL_SELECTED_BG
+                                } else if row_resp.hovered() {
+                                    CONTROL_HOVER_BG
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                if fill != Color32::TRANSPARENT {
+                                    ui.painter()
+                                        .rect_filled(row_rect, CornerRadius::same(6), fill);
+                                }
+                                let text_col = if is_sel || row_resp.hovered() {
+                                    t.ink
+                                } else {
+                                    t.muted
+                                };
+                                // Leave room for the trailing check.
+                                let font = FontId::proportional(12.5);
+                                let fitted =
+                                    fit_single_line(ui, opt.label, &font, (row_w - 32.0).max(12.0));
+                                let row_resp = if fitted == opt.label {
+                                    row_resp
+                                } else {
+                                    row_resp.on_hover_text(opt.label)
+                                };
+                                ui.painter().text(
+                                    Pos2::new(row_rect.left() + 8.0, row_rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    fitted,
+                                    font,
+                                    text_col,
+                                );
+                                if is_sel {
+                                    icons::paint_check_icon(
+                                        ui.painter(),
+                                        Pos2::new(row_rect.right() - 12.0, row_rect.center().y),
+                                        ACCENT,
+                                    );
+                                }
+                                if row_resp.clicked() {
+                                    if selected.as_str() != opt.value {
+                                        *selected = opt.value.to_string();
+                                        changed = true;
+                                    }
+                                    ui.memory_mut(|m| m.close_popup());
+                                    is_open = false;
+                                }
                             }
-                        }
-                    });
+                        });
+                });
             });
 
         // Close on click outside both trigger and popup menu.
@@ -723,11 +730,53 @@ pub fn themed_dropdown(
         }
     }
 
+    if !is_open {
+        ui.data_mut(|d| d.remove::<bool>(reveal_key));
+    }
+
     DropdownResponse {
         rect,
         changed,
         open: is_open,
     }
+}
+
+/// Dropdown popup rows: height, gap between rows, and the popup's inner margin.
+const DROPDOWN_ROW_H: f32 = 26.0;
+const DROPDOWN_ROW_GAP: f32 = 2.0;
+const DROPDOWN_MARGIN: f32 = 4.0;
+/// Rows a dropdown popup shows before it scrolls.
+const DROPDOWN_MAX_ROWS: usize = 12;
+/// Gap between the trigger and the popup, and between the popup and the screen edge.
+const DROPDOWN_GAP: f32 = 4.0;
+
+/// Where a dropdown popup for `trigger` opens and how tall its row list may be: below the
+/// trigger when the rows fit there (or there is more room below), else above; at most
+/// [`DROPDOWN_MAX_ROWS`] rows and never past the screen edge. Returns `(top-left, list height)`.
+fn dropdown_popup_place(trigger: Rect, screen: Rect, rows: usize, popup_w: f32) -> (Pos2, f32) {
+    let list_h = |n: usize| {
+        let n = n.max(1) as f32;
+        n * DROPDOWN_ROW_H + (n - 1.0) * DROPDOWN_ROW_GAP
+    };
+    let want = list_h(rows).min(list_h(DROPDOWN_MAX_ROWS));
+    let chrome = 2.0 * DROPDOWN_MARGIN;
+    let below = screen.bottom() - DROPDOWN_GAP - (trigger.bottom() + DROPDOWN_GAP) - chrome;
+    let above = (trigger.top() - DROPDOWN_GAP) - (screen.top() + DROPDOWN_GAP) - chrome;
+    let open_below = below >= want || below >= above;
+    let room = if open_below { below } else { above };
+    let h = want.min(room.max(DROPDOWN_ROW_H));
+    let frame_h = h + chrome;
+    let y = if open_below {
+        trigger.bottom() + DROPDOWN_GAP
+    } else {
+        trigger.top() - DROPDOWN_GAP - frame_h
+    };
+    let y = y.min(screen.bottom() - frame_h).max(screen.top());
+    let x = trigger
+        .left()
+        .min(screen.right() - popup_w)
+        .max(screen.left());
+    (Pos2::new(x, y), h)
 }
 
 /// Reusable islands-themed button (`Primary`, `Secondary`, or `Danger`).
@@ -1223,7 +1272,7 @@ pub fn themed_stepper_i32(
 }
 
 /// Shortens `text` with `...` only when it exceeds `max_w` at `font`.
-fn fit_single_line(ui: &Ui, text: &str, font: &FontId, max_w: f32) -> String {
+pub(crate) fn fit_single_line(ui: &Ui, text: &str, font: &FontId, max_w: f32) -> String {
     let measure = |s: &str| {
         ui.fonts(|f| {
             f.layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE)
@@ -2271,6 +2320,110 @@ pub(crate) mod overlay_test {
             ..Default::default()
         }
     }
+
+    /// Every painted text as `(visual rect, clip rect, text)`.
+    pub fn clipped_texts(out: &egui::FullOutput) -> Vec<(Rect, Rect, String)> {
+        let mut v = Vec::new();
+        for c in &out.shapes {
+            let mut flat = Vec::new();
+            walk(&c.shape, &mut flat);
+            for s in flat {
+                if let Shape::Text(t) = s {
+                    v.push((
+                        t.visual_bounding_rect(),
+                        c.clip_rect,
+                        t.galley.text().to_string(),
+                    ));
+                }
+            }
+        }
+        v
+    }
+
+    /// A left click at `pos`.
+    pub fn click(pos: egui::Pos2) -> Vec<egui::Event> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    /// Wheel ticks over `pos` that scroll a list far down (each small enough to apply at once).
+    pub fn wheel_down(pos: egui::Pos2) -> Vec<egui::Event> {
+        let mut v = vec![egui::Event::PointerMoved(pos)];
+        v.extend((0..600).map(|_| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::Vec2::new(0.0, -7.0),
+            modifiers: egui::Modifiers::NONE,
+        }));
+        v
+    }
+
+    /// Drives a kit dropdown on `screen`: clicks the text starting with `trigger` to open it,
+    /// checks the popup (the last `SHELL_BG` panel painted) stays on the screen without a
+    /// shadow, scrolls it to the end and clicks the option starting with `last`, which must
+    /// lie inside the screen and its own clip. `frame` runs one frame with the given events.
+    pub fn pick_last_dropdown_option(
+        screen: Rect,
+        trigger: &str,
+        last: &str,
+        mut frame: impl FnMut(Vec<egui::Event>) -> egui::FullOutput,
+    ) {
+        frame(Vec::new());
+        let out = frame(Vec::new());
+        let at = clipped_texts(&out)
+            .into_iter()
+            .find(|(_, _, s)| s.starts_with(trigger))
+            .unwrap_or_else(|| panic!("no dropdown trigger `{trigger}` painted"))
+            .0
+            .center();
+        frame(click(at));
+        let out = frame(Vec::new());
+        let popup = shapes(&out)
+            .into_iter()
+            .rev()
+            .find_map(|s| match s {
+                Shape::Rect(r) if r.fill == crate::shell::SHELL_BG && r.rect.width() >= 96.0 => {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("the dropdown popup is painted");
+        assert!(
+            screen.expand(0.5).contains_rect(popup),
+            "popup {popup:?} leaves the screen {screen:?}"
+        );
+        for s in shapes(&out) {
+            if let Shape::Rect(r) = s {
+                assert!(r.blur_width == 0.0, "popup draws a shadow: {:?}", r.rect);
+            }
+        }
+        frame(wheel_down(popup.center()));
+        let mut out = frame(Vec::new());
+        for _ in 0..2 {
+            out = frame(Vec::new());
+        }
+        let target = clipped_texts(&out)
+            .into_iter()
+            .find(|(r, clip, s)| {
+                s.starts_with(last)
+                    && clip.expand(0.5).contains_rect(*r)
+                    && screen.expand(0.5).contains_rect(*r)
+            })
+            .unwrap_or_else(|| {
+                let found: Vec<_> = clipped_texts(&out)
+                    .into_iter()
+                    .filter(|(_, _, s)| s.starts_with(last))
+                    .collect();
+                panic!("the last option `{last}` is out of reach after scrolling: {found:?}")
+            })
+            .0;
+        frame(click(target.center()));
+        frame(Vec::new());
+    }
 }
 
 #[cfg(test)]
@@ -2880,6 +3033,110 @@ mod tests {
         assert!(changed);
         assert!(!still_open);
         assert_eq!(selected, "rust-stable");
+    }
+
+    /// #984: forty options on a 400 pt-high screen. The popup stays on the screen (below the
+    /// trigger near the top, above it near the bottom), draws no shadow, and the last option
+    /// can be scrolled to and picked.
+    #[test]
+    fn themed_dropdown_scrolls_a_long_list_inside_a_short_screen() {
+        let t = Tokens::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 400.0));
+        let values: Vec<String> = (1..=40).map(|i| format!("v{i}")).collect();
+        let labels: Vec<String> = (1..=40).map(|i| format!("Option {i}")).collect();
+        let opts: Vec<DropdownOption<'_>> = values
+            .iter()
+            .zip(&labels)
+            .map(|(v, l)| DropdownOption::new(v, l))
+            .collect();
+        for top in [0.0_f32, 340.0] {
+            let ctx = egui::Context::default();
+            let mut selected = "v1".to_string();
+            let mut changed = false;
+            overlay_test::pick_last_dropdown_option(screen, "Option 1", "Option 40", |events| {
+                ctx.run(
+                    RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(Frame::NONE.fill(t.bg_island))
+                            .show(ctx, |ui| {
+                                ui.add_space(top);
+                                let r =
+                                    themed_dropdown(ui, &t, "dd_long", &mut selected, &opts, 160.0);
+                                changed |= r.changed;
+                            });
+                    },
+                )
+            });
+            assert_eq!(
+                selected, "v40",
+                "trigger at {top}: the last option is picked"
+            );
+            assert!(changed);
+        }
+    }
+
+    /// #984: a label wider than the popup is cut with `...` inside the popup.
+    #[test]
+    fn themed_dropdown_elides_long_labels_to_the_popup_width() {
+        let t = Tokens::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
+        let long = format!("rev 7 {}", "very long revision description ".repeat(8));
+        let opts = [
+            DropdownOption::new("a", "Short"),
+            DropdownOption::new("b", long.as_str()),
+        ];
+        let ctx = egui::Context::default();
+        let mut selected = "a".to_string();
+        let mut run = |events: Vec<Event>| {
+            let mut trigger = Rect::NOTHING;
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE.fill(t.bg_island))
+                        .show(ctx, |ui| {
+                            trigger =
+                                themed_dropdown(ui, &t, "dd_elide", &mut selected, &opts, 160.0)
+                                    .rect;
+                        });
+                },
+            );
+            (out, trigger)
+        };
+        let (_, trigger) = run(Vec::new());
+        run(click_events(trigger.center()));
+        let (out, _) = run(Vec::new());
+        let popup = overlay_test::shapes(&out)
+            .into_iter()
+            .rev()
+            .find_map(|s| match s {
+                Shape::Rect(r) if r.fill == SHELL_BG && r.rect.width() >= 96.0 => Some(r.rect),
+                _ => None,
+            })
+            .expect("popup painted");
+        let row = overlay_test::clipped_texts(&out)
+            .into_iter()
+            .find(|(_, _, s)| s.starts_with("rev 7"))
+            .expect("the long option is painted");
+        assert!(
+            row.2.ends_with("..."),
+            "elided with ASCII dots: {:?}",
+            row.2
+        );
+        assert!(
+            row.0.right() <= popup.right() + 0.5,
+            "label {:?} runs past the popup {popup:?}",
+            row.0
+        );
     }
 
     #[test]

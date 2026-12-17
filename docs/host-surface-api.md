@@ -37,6 +37,7 @@ Covered routes:
 | Surface `:7410` | DELETE | `/api/constraints/:id` | - |
 | Surface `:7410` | POST | `/api/snapshots/:id/restore` | - |
 | Host `:7420` | POST | `/model`, `/model/key`, `/model/test` (`/model` can point `base_url` anywhere the stored key is then sent) | `/api/host/model*` |
+| Host `:7420` | POST | `/projects/:id/export` (Export of an approved revision, #978) | `/api/projects/:id/export` (what the app sends), `/api/host/projects/:id/export` |
 | Host `:7420` | POST, DELETE | `/github/session` (set or clear the GitHub read token) | `/api/github/session` |
 | Host `:7420` | POST | `/facts/mcp/servers/{name}` (start or stop an external MCP server) | `/api/facts/mcp/servers/{name}` |
 | Host `:7420` | POST | `/run/control`, `/run/mode`, `/run/policy` (pause, stop and step the agent; step mode; turn policy) | `/api/host/run/*` |
@@ -52,7 +53,7 @@ None of these is an MCP tool, and no MCP tool or agent-side code holds the priva
 
 What the signature does not stop: a process of the agent's uid that stands in for a daemon on its port can capture a signed request in flight and replay it to the real daemon within the 60 s window, if that daemon has not already seen its nonce. For review feedback the decision stays bound to what the person signed; `note`, `hunk_ids`, `constraint_id` and `project_id` are not. The revision is bound too, except for a force-approve of revision 0: one that control refused (for example `409 stale` because revision 1 was proposed meanwhile) and never forwarded can be replayed to petard-host as feedback "approve revision 1, `forced`", whatever revision 1 is by then. If the agent's turn is running, that ends it and resumes any held pause, whatever paused it; otherwise petard-host records the approval and starts nothing. In both cases it clears the turn's proposed flag, moves a run awaiting review to idle and posts a system chat line saying revision 1 was approved. A replay whose `project_id` is not the open project's is refused before any of that: `409 project_mismatch` (`no_active_project` when none is open), with no state change and no chat line. It does not approve anything in the review store, so Export is unaffected. A same-uid `ptrace` of either daemon is refused: both are non-dumpable (#775), so standing in on the port is the remaining way to capture a request.
 
-The review store under `/review` stays writable by the agent's uid, so an approval there is only a signature the app made: Export verifies it against the tree it exports ([Signed approvals](#signed-approvals-export-verifies-the-tree-it-exports-782)). Snapshots are not signed: a doctored snapshot that the person restores brings in its IR, including constraints marked `author: human`, and its copy of the project files.
+The review store under `/review` stays writable by the agent's uid, so an approval there is only a signature the app made: Export verifies it against the tree it exports, twice: petard-host, then the desktop app before it writes ([Signed approvals](#signed-approvals-export-verifies-the-tree-it-exports-782)). Snapshots are not signed: a doctored snapshot that the person restores brings in its IR, including constraints marked `author: human`, and its copy of the project files.
 
 Petard holds no VCS write credential (#979). The removed write routes, `POST /projects/:id/github/commit`, `/github/pr` and `/github/pin` and `POST`/`DELETE /github/installation`, answer `404` in every spelling (`/api/...`, `/api/host/...`), signed or not, and petard-control no longer proxies `/api/github/installation`. The one GitHub credential is the person's read token ([GitHub read token](#post-githubsession-and-get-githubstatus-979)), kept in petard-host's memory only.
 
@@ -477,6 +478,7 @@ MCP `project` freezes the active session's working tree as the next `proposed` r
 
 **Human-only accountability invariants:**
 - `POST /api/review/approve`, `POST /api/review/reject`, `DELETE /api/constraints/:id`, and `POST /api/snapshots/:id/restore` are **HTTP-only** and are never exposed as MCP tools to the agent.
+- An approved revision leaves the review store only through the human-only, signed host action Export (`POST /projects/:id/export`), never an MCP tool; Petard holds no VCS write credentials (#979).
 - MCP `restore_snapshot` is the deliberate exception for IR: it restores the snapshot's IR only and never writes the workspace, refuses while a live target is attached, and is offered to the coordinator only (debugger workers never get it). Restoring files on disk stays the human HTTP route above.
 - Optional `project` MCP args (`summary`, `rationale`, `confidence`, `confidence_note`, `evidence_node_ids`) cannot advance status past `proposed`.
 - HTTP `POST /api/constraints` (signed by the desktop app) records `author = "human"`; MCP `apply_constraint` stays `author = "agent"` and refuses the key of a human-authored constraint.
@@ -645,7 +647,26 @@ Body: `{ "revision": 3, "reason": "Add NULL guard before dereference", "hunk_ids
 
 ### Leaving the review store: Export only
 
-An approved revision leaves the review store only through the human-only Export (#978); Petard holds no VCS write credentials, and there is no commit, pull request or push route (#979). Export reads the frozen approved tree through `GET /review/revisions/:n/export-files` and refuses any revision that is not `approved` with a matching tree hash, and any export whose files are not exactly the tree the person's stored signed approval names ([Signed approvals](#signed-approvals-export-verifies-the-tree-it-exports-782)). Projection state saved earlier with `"status": "exported"` reads back as `approved`.
+An approved revision leaves the review store only through the human-only Export (#978, `POST /projects/:id/export`, below); Petard holds no VCS write credentials, and there is no commit, pull request or push route (#979). Export reads the frozen approved tree through `GET /review/revisions/:n/export-files` and refuses any revision that is not `approved` with a matching tree hash, and any export whose files are not exactly the tree the person's stored signed approval names ([Signed approvals](#signed-approvals-export-verifies-the-tree-it-exports-782)). Projection state saved earlier with `"status": "exported"` reads back as `approved`.
+
+### Export of an approved revision (#978)
+
+`POST /projects/:id/export { "revision": N, "worktree_hash": "…" }` is human-only (signed by the desktop app) and is never an MCP tool. petard-host writes nothing and sends nothing anywhere: it answers what the desktop app then writes, on the person's machine, into a new folder inside the one they pick in the native folder dialog on Windows. macOS and Linux have no picker: every export goes into `~/Petard exports` (created if missing), and the result sheet shows the full path and says so.
+
+It refuses with: `404 not_found`; `409 not_approved` ("revision must be approved before exporting"); `409 tree_mismatch` when the hash is not the frozen tree or the working tree is dirty; whatever control answers for the snapshot (`symlink_escape`, `root_replaced`, `root_missing`, `git_unavailable`); `approval_missing`, `approval_invalid`, `approval_mismatch` or `approval_unverifiable` when the person's stored signed approval does not name exactly the bytes exported, hashed in petard-host ([Signed approvals](#signed-approvals-export-verifies-the-tree-it-exports-782)); `409 sha256_mismatch` and `400 bad_path` for a file whose bytes do not match or whose path is empty, absolute, a UNC path, has a backslash, `.`/`..` part or is under `.git`. The snapshot comes from `GET /review/revisions/:n/export-files?…&with_base=1`, which adds the old side of every changed path (`base_files`: mode and bytes, or `absent`) read from the base commit in git and verified object by object, never the agent-writable baseline copy, and `base_subject`. Without a base commit it answers `409 no_base_commit`; when the base objects cannot be read and verified, `409 base_unverified`.
+
+The answer is `{ ok, folder, name, patch_base64, diff_base64, files[{path, mode, content_base64, sha256}], deleted[], evidence }`; `folder` is `<project>-rev<N>-<12 hex of tree_sha256>`. The desktop app writes:
+
+- `<name>.patch`: one `git format-patch` mail. `git am <name>.patch` in a checkout of `base_commit` commits a tree whose change set hashes to the approved `tree_sha256`. Exec modes, symlinks (mode `120000`, the target as content), a file turned into a link, exact renames, deletions and empty files are git headers; any file with a NUL, a CR or bytes that are not UTF-8 is a `GIT binary patch` with full blob ids (SHA-1 or SHA-256, as the base repository uses), because `git am` would otherwise rewrite its line endings or charset. The author is `Petard <petard@petard.invalid>` (`git commit --amend --reset-author` takes the person's); the subject and body are the revision summary (the agent's text, so its first body line is indented when `git am` could read it as an in-body `From:`/`Subject:`/`Date:` header, and scissors marks such as `-- >8 --` get a space inside; nothing in it sets the author, date or subject), with `Petard-Project`, `Petard-Revision` and `Petard-Tree-Sha256` trailers.
+- `<name>.diff`: the same change as a plain git diff for `git apply` (or `patch -p1` for text-only changes); only files holding a NUL are binary patches.
+- `files/`: the changed files of the approved tree. Links are listed in `manifest.json`, never created, and nothing is read through one.
+- `manifest.json`: `changed[{path, mode, sha256}]`, `links[{path, target}]`, `deleted[]`, `not_written[{path, reason}]`.
+- `evidence.json`: project, revision, `worktree_hash`, `tree_sha256`, `base_commit {sha, subject}`, the summary, the stored signed approval, the SHA-256 of the patch, diff and manifest, the files and deletions, the tests, constraints, provenance and binaries of the view, `built_at`, `exported_at` and `app_version`.
+- `evidence.json.sig`: `{ algorithm: "ed25519", domain: "petard-export-evidence-v1", public_key, signature }`, the person's key signing `petard-export-evidence-v1\n` followed by the exact bytes of `evidence.json`. Anyone can check it with the public key in it (compare that with the key in Settings > Connection); one changed byte fails it, and the domain line keeps it from ever passing as a signed request.
+
+The app does not trust petard-host's answer either. Before it signs or creates anything it hashes the answer's files and deletions with the evidence's base commit itself (`approval_tree_hash`), and refuses unless that is the evidence's `tree_sha256` and the stored approval in the evidence is signed by the app's own key for this project, revision and tree (`verify_stored_approval`, as petard-host does), the evidence lists exactly those files and deletions, and the patch and diff hash to the evidence's `patch_sha256` and `diff_sha256`.
+
+Every path is checked again in the app; a path that would leave the folder (`..`, absolute, UNC, backslash, `.git`), two paths that differ only in case or where one is a folder of the other, or a link whose target leaves the tree refuse the whole export and create nothing. A name Windows cannot hold (`CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM9`, `LPT0`-`LPT9`, `CONIN$`, `CONOUT$`, with any extension; `<>:"|?*` or a control character; a trailing dot or space) is not written to `files/`: the manifest and the result list it, and the `.patch` and `.diff` still carry it. A tree path is a git path, not a host path: `d:notes` is a name (Windows cannot hold it, so it is listed in `not_written`), never a drive. The folder must not exist (an existing folder or link of that name refuses). Everything is written into a new temporary folder next to it (`.<folder>.petard-export-<pid>-<nanos>`), each file to a new temporary file renamed into place, and the folder is renamed to its final name only when complete; a failure removes that temporary folder and nothing else, so no partial export is left. No existing file or link is overwritten or followed. No file of the tree is executed. The app then shows "Exported to …" with **Open folder** and the two commands. Links a build leaves under `target/` (`target/cxxbridge`, `target/…/out`), at any depth, are not in the tree and are neither exported nor a reason to refuse, like every other path under the review's skipped directories.
 
 ### `POST /api/review/session` and `POST /api/review/touch` (surface, host-only)
 
@@ -876,7 +897,7 @@ Preview payloads are capped at 4 KiB (`proposed_hex` truncated to 8192 hex chars
 
 - **Roster `live_targets`:** Both `/status` and `run` expose `live_targets` (count of `stopped` + `running` targets from control's `/api/memory/targets`, falling back to `0`/`1` from host debugger attach state) and `live_target_ids` (e.g. `["pid:40"]`).
 
-- **Deterministic scripted test provider (`GET /test/script`, `POST /test/script`):** For deterministic, LLM-free end-to-end tests through the real host turn loop, real Mutation Gate, and real control surface. Strictly gated on:
+- **Deterministic scripted test provider (`GET /test/script`, `POST /test/script`, `GET /test/script/inputs`):** For deterministic, LLM-free end-to-end tests through the real host turn loop, real Mutation Gate, and real control surface. Strictly gated on:
   1. Explicit env opt-in: `PETARD_SCRIPTED_PROVIDER=1` or `PETARD_MODEL_PROVIDER=scripted` (optional initial script file via `PETARD_SCRIPT_FILE`). Otherwise returns `403 {"ok": false, "error": "scripted_provider_disabled"}`.
   2. Loopback peer IP (`127.0.0.1` / `::1`). Non-loopback peers receive `403 {"ok": false, "error": "loopback_only"}`.
   3. Valid `PETARD_HOST_TOKEN` in `X-Petard-Host-Token` or `Authorization: Bearer <token>` (constant-time compare). Missing/invalid token or unconfigured `PETARD_HOST_TOKEN` receives `401`.
@@ -895,7 +916,37 @@ Preview payloads are capped at 4 KiB (`proposed_hex` truncated to 8192 hex chars
 }
 ```
 
-Returns `200 {"ok": true, "provider": "scripted", "pending_steps": N}`. `GET /test/script` returns `200 {"ok": true, "enabled": true, "active": true, "provider": "scripted", "pending_steps": N}`.
+Other body fields (#983), all optional:
+
+- `agent`: load the steps into one agent's own queue: `"primary"` (the main turn) or a worker id such as `"explorer-1"` (letters, digits, `-`, `_`, at most 64). An agent with its own queue takes only from it; every other agent takes from the shared queue (no `agent`). `reset` with an `agent` empties that agent's queue only; `reset` without one empties the shared queue, every agent queue, the strict-mode `exhausted` list and the event counts.
+- `strict`: `true` makes a model round with no step left fail the turn (`scripted provider: the script for <agent> ran out (strict mode)`) and adds the agent to `exhausted`; `false` returns to the default, a plain `"scripted provider: script complete"` reply. It stays as set until changed.
+- `clear_inputs`: `true` forgets the recorded model inputs.
+
+Each step may also carry:
+
+- `wait_for: {"event": "review_decision" | "steer" | "answer", "timeout_ms": N}` (barrier): the round waits, after `delay_ms`, until the person decides a review (`POST /review/feedback` succeeds: approve, reject, retire, restore), steers (`POST /chat/steer`) or answers an ask (`POST /chat/answer`, or a steer that answers a pending ask). Each event occurrence releases one barrier, so an event that happened before the round started is not missed. `timeout_ms` defaults to 30000 (at most 600000); without the event the round fails with `scripted provider: no <event> within <ms> ms (barrier step)`. Stop and Pause cancel the wait like any model call.
+- `fault` (instead of the reply, through the same parsing as a live provider's response):
+  - `{"kind": "http", "status": 429, "body": "..."}`: an HTTP error (`status` defaults to 500);
+  - `{"kind": "timeout", "after_ms": N}`: waits (capped at 30 s), then fails as a request timeout;
+  - `{"kind": "truncated"}`: the reply JSON cut in half;
+  - `{"kind": "length"}`: the step's reply with `finish_reason: "length"`;
+  - `{"kind": "malformed_args"}`: the step's tool calls with their `arguments` cut so they are not JSON.
+
+`POST /test/script` returns `200` with `GET /test/script`'s status fields and `ok`/`provider`. `GET /test/script` returns:
+
+```json
+{
+  "ok": true, "enabled": true, "active": true, "provider": "scripted",
+  "pending_steps": 3, "shared_steps": 1, "agent_steps": { "explorer-1": 2 },
+  "strict": false, "exhausted": [],
+  "events": { "review_decision": { "signalled": 1, "consumed": 1 }, "steer": { "signalled": 0, "consumed": 0 }, "answer": { "signalled": 0, "consumed": 0 } },
+  "recorded_rounds": 4
+}
+```
+
+`GET /test/script/inputs[?agent=<id>]` (same gate) returns the model input of every scripted round, oldest first, at most the last 500: `{"ok": true, "rounds": [{"index": 0, "agent": "primary", "messages": [...], "tools": ["get_regs", ...]}]}`. `messages` is what the model would be sent; `tools` the tool names offered.
+
+Through petard-control: `/api/host/test/script` and `/api/host/test/script/inputs` reach these routes, and for these two exact paths only the proxy forwards the client's `X-Petard-Host-Token` (a printable ASCII value of at most 512 bytes). No other `/api/host/*` route forwards it, so the token gains nothing elsewhere, and the routes still answer `403 scripted_provider_disabled` unless the host was started with the opt-in. `examples/smoke_scripted_review.py` drives a proposal and a signed approval this way.
 
 ---
 

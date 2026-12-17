@@ -129,7 +129,10 @@ pub enum PaletteMode {
 
 /// Rows shown at most; the rest are reached by typing more.
 pub const MAX_ROWS: usize = 60;
+/// Palette width; narrower windows (a small window at high UI zoom) get the screen width
+/// less a 16 pt margin each side.
 const W: f32 = 560.0;
+const SCREEN_MARGIN: f32 = 16.0;
 /// Twelve rows of the kit's selectable height.
 const LIST_MAX_H: f32 = 12.0 * 26.0;
 
@@ -455,7 +458,8 @@ pub fn show(ctx: &egui::Context, t: &Tokens, state: &mut PaletteState) -> Option
     }
 
     let screen = ctx.screen_rect();
-    let top = Pos2::new(screen.center().x - W / 2.0, screen.top() + 56.0);
+    let w = W.min(screen.width() - 2.0 * SCREEN_MARGIN).max(160.0);
+    let top = Pos2::new(screen.center().x - w / 2.0, screen.top() + 56.0);
     let mut picked = None;
     let area = egui::Area::new(egui::Id::new("command_palette"))
         .order(egui::Order::Foreground)
@@ -464,7 +468,7 @@ pub fn show(ctx: &egui::Context, t: &Tokens, state: &mut PaletteState) -> Option
             shell::popover_frame(egui::Margin::same(8))
                 .stroke(egui::Stroke::new(1.0_f32, shell::CONTROL_BORDER))
                 .show(ui, |ui| {
-                    ui.set_width(W - 16.0);
+                    ui.set_width(w - 16.0);
                     let placeholder = match state.mode() {
                         PaletteMode::Commands => "Run a command",
                         PaletteMode::Files => "Open a file by name (type > for commands)",
@@ -479,7 +483,7 @@ pub fn show(ctx: &egui::Context, t: &Tokens, state: &mut PaletteState) -> Option
                         "command_palette_query",
                         &mut state.query,
                         placeholder,
-                        W - 16.0,
+                        w - 16.0,
                     );
                     state.query_id = Some(search.text_response.id);
                     if std::mem::take(&mut state.focus) {
@@ -784,5 +788,32 @@ mod tests {
         // Alt+Ctrl+P is not the palette.
         let alt = egui::Modifiers::COMMAND | egui::Modifiers::ALT;
         assert_eq!(frame(vec![key(Key::P, alt)], &mut st).0, None);
+    }
+    #[test]
+    fn palette_stays_inside_a_narrow_zoomed_window() {
+        // A 760 px window at 1.5x UI zoom is about 507 pt wide (#984).
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut st = PaletteState::default();
+        st.open(PaletteMode::Commands, cmds(), None);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0 / 1.5, 600.0));
+        for _ in 0..3 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    show(ctx, &t, &mut st);
+                },
+            );
+        }
+        let rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("command_palette")))
+            .expect("the palette drew");
+        assert!(
+            rect.left() >= screen.left() && rect.right() <= screen.right(),
+            "palette {rect:?} runs outside the {screen:?} screen"
+        );
     }
 }

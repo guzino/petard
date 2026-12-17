@@ -59,6 +59,9 @@ pub fn normalize_repo_input(raw: &str) -> Result<String, String> {
     Ok(parsed.clean)
 }
 
+/// What the gh CLI sign-in is for in this sheet, and nothing more.
+const GH_LIST_ONLY: &str = "used only to list repositories to clone";
+
 pub struct GithubFlow {
     pub job: Job,
     /// `None` while `gh auth status` runs.
@@ -263,7 +266,7 @@ impl GithubFlow {
             Some(GhAuthStatus::Authenticated { login, .. }) => {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("Signed in as {login} via gh"))
+                        RichText::new(format!("gh CLI signed in as {login}: {GH_LIST_ONLY}"))
                             .size(13.0)
                             .color(t.ink),
                     );
@@ -536,6 +539,47 @@ mod tests {
             });
         });
         actions
+    }
+
+    #[test]
+    fn the_two_github_sign_ins_are_named_so_they_never_contradict() {
+        // #993 M5: "Not connected [Connect]" sat over "Signed in as alice via gh". The
+        // session line names the read token petard-host holds (#979); the gh line says it
+        // only lists repositories.
+        let mut f = GithubFlow::new();
+        f.on_status(signed_in());
+        f.on_session(Ok(crate::github_session::SessionView::default()));
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let env = FlowEnv::test();
+        let mut out = None;
+        for _ in 0..2 {
+            out = Some(ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = f.show(ui, &Tokens::default(), &env);
+                });
+            }));
+        }
+        let out = out.unwrap();
+        let texts: Vec<String> = out
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.label().or(n.value()).map(str::to_string))
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "No GitHub read token"),
+            "session bar unnamed: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| *t == format!("gh CLI signed in as alice: {GH_LIST_ONLY}")),
+            "gh line does not say what it is for: {texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t == "Not connected"), "{texts:?}");
     }
 
     #[test]
