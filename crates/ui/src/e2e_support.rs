@@ -214,6 +214,35 @@ impl E2eApp {
         self.app.review_view.cache.split_h_scroll
     }
 
+    /// How far the unified diff's code column is scrolled sideways, in points.
+    pub fn review_unified_h_scroll(&self) -> f32 {
+        self.app.review_view.cache.unified_h_scroll
+    }
+
+    /// Long lines wrap in the unified diff (else they scroll sideways).
+    pub fn review_wrap(&self) -> bool {
+        self.app.review_view.wrap_lines
+    }
+
+    /// The last code column the diff drew its text in (its clip rect), and the measured
+    /// width of its widest line.
+    pub fn review_code_column(&self) -> (Option<egui::Rect>, f32) {
+        let cache = &self.app.review_view.cache;
+        (cache.code_clip, cache.max_code_px)
+    }
+
+    /// The review feed's error, as the banner shows it.
+    pub fn review_feed_error(&self) -> Option<String> {
+        let feed = self.app.review_feed.lock().ok()?;
+        feed.error_to_show().map(str::to_string)
+    }
+
+    /// Opens the report's rationale and resolution sections.
+    pub fn review_open_report(&mut self) {
+        self.app.review_view.rationale_open = true;
+        self.app.review_view.resolution_open = true;
+    }
+
     /// The IR canvas: its rect, each card's on-screen rect by id (cards off the canvas
     /// included), and the focus card's id. `None` until the canvas has drawn a graph.
     #[allow(clippy::type_complexity)]
