@@ -1050,26 +1050,23 @@ mod tests {
         assert_eq!(f.hunks[0].id, hunk_id("dup.c", &f.hunks[0].lines));
 
         // Exact twins (same lines and context) are the case the hash alone cannot split.
-        let twin: Vec<String> = (0..30)
-            .map(|i| {
-                if i % 15 == 0 {
-                    "{".to_string()
-                } else {
-                    format!("x{}", i % 15)
-                }
-            })
-            .collect();
+        // Two copies of one 30-line block, far enough apart to stay separate hunks.
+        let twin: Vec<String> = (0..60).map(|i| format!("x{}", i % 30)).collect();
         let mut twin_new = twin.clone();
         twin_new[7] = "x7 changed".into();
-        twin_new[22] = "x7 changed".into();
+        twin_new[37] = "x7 changed".into();
         let t = file(
             "twin.c",
             &(twin.join("\n") + "\n"),
             &(twin_new.join("\n") + "\n"),
         );
         assert_eq!(t.hunks.len(), 2);
+        let text = |h: &DiffHunk| -> Vec<(DiffLineKind, String)> {
+            h.lines.iter().map(|l| (l.kind, l.text.clone())).collect()
+        };
         assert_eq!(
-            t.hunks[0].lines, t.hunks[1].lines,
+            text(&t.hunks[0]),
+            text(&t.hunks[1]),
             "the two hunks are exact twins"
         );
         assert_eq!(t.hunks[0].id, hunk_id("twin.c", &t.hunks[0].lines));

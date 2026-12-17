@@ -1795,12 +1795,12 @@ mod tests {
     fn hostile_reviews_keep_the_decision_and_code_on_screen() {
         use crate::review::feed::{DiffFileDto, DiffHunkDto, DiffLineDto, DiffLineKind};
         let line = |n: u32, text: String| DiffLineDto {
-            kind: if n % 2 == 0 {
+            kind: if n.is_multiple_of(2) {
                 DiffLineKind::Add
             } else {
                 DiffLineKind::Ctx
             },
-            old_line: (n % 2 == 1).then_some(n),
+            old_line: (!n.is_multiple_of(2)).then_some(n),
             new_line: Some(n),
             text,
             spans: vec![],

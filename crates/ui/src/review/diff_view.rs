@@ -1615,7 +1615,7 @@ mod tests {
                 kind: DiffLineKind::Ctx,
                 old_line: Some(first + i),
                 new_line: Some(first + i),
-                text: if i % 3 == 0 {
+                text: if i.is_multiple_of(3) {
                     format!("    call_{i}(ctx, {});", "argument_value, ".repeat(12))
                 } else {
                     format!("    short_{i}();")
