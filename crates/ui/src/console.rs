@@ -8,10 +8,21 @@ use crate::bus::{BusState, LogLine, LogTone};
 use crate::icons;
 use crate::shell;
 use crate::theme::Tokens;
-use eframe::egui::{self, Align, Color32, Frame, Key, Layout, Rect, RichText, Ui, Vec2};
+use eframe::egui::{
+    self, Align, Color32, FontId, Key, Layout, Pos2, Rect, RichText, Sense, Ui, Vec2,
+};
 use std::time::{Duration, Instant};
 
 const CONSOLE_FLASH_SECS: f32 = 1.2;
+/// Bottom-bar warning when an evidence link's line is no longer in the capped Console log.
+pub const EVICTED_WARNING: &str = "That event is older than the Console keeps";
+/// Log rows: 12 pt monospace, 1 pt padding above and below, 2 pt apart.
+const LINE_FONT: f32 = 12.0;
+const ROW_PAD_Y: f32 = 1.0;
+const ROW_GAP: f32 = 2.0;
+/// Space between the time, the tag and the message on a row.
+const COL_GAP: f32 = 8.0;
+const ROW_PAD_X: f32 = 4.0;
 
 #[derive(Debug, Clone)]
 pub struct ConsoleFlash {
@@ -20,6 +31,8 @@ pub struct ConsoleFlash {
     /// When the flash first showed; `None` while it waits for the Console page.
     started_at: Option<Instant>,
     scrolled: bool,
+    /// The line was not found and the bottom bar was told so.
+    missing: bool,
 }
 
 impl ConsoleFlash {
@@ -29,6 +42,7 @@ impl ConsoleFlash {
             tool,
             started_at: Some(Instant::now()),
             scrolled: false,
+            missing: false,
         }
     }
 
@@ -179,6 +193,14 @@ pub fn draw_console(
     let matched_idx = console_flash
         .as_ref()
         .and_then(|f| bus.logs.iter().rposition(|l| f.matches(l)));
+    // An evidence link whose line has rotated out of the capped log: say so once, in the
+    // bottom bar, instead of flashing nothing.
+    if let Some(f) = console_flash.as_mut() {
+        if matched_idx.is_none() && !f.missing {
+            f.missing = true;
+            crate::activity::warn(ui.ctx(), EVICTED_WARNING);
+        }
+    }
     let mut shown: Vec<(usize, &LogLine)> =
         visible_lines(&bus.logs, state.cleared_at.as_ref(), &state.filter);
     // Copy all copies what the filter and Clear pick, not a line shown only for its flash.
@@ -211,15 +233,6 @@ pub fn draw_console(
         };
         icons::status_dot(ui, dot);
         ui.label(RichText::new(label).color(label_color).size(12.0));
-        if let Some(flash) = console_flash.as_ref() {
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(format!("Evidence: {} {}", flash.op_id, flash.tool))
-                    .monospace()
-                    .size(11.0)
-                    .color(t.cyan),
-            );
-        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if state.cleared_at.is_some()
                 && shell::themed_ghost_button(ui, t, "Show cleared", true)
@@ -255,6 +268,37 @@ pub fn draw_console(
                 state.filter.clear();
                 search.text_response.surrender_focus();
             }
+            // The evidence label takes what is left between the status and the filter, and
+            // is cut short (full text on hover) rather than run under the filter box.
+            if let Some(flash) = console_flash.as_ref() {
+                let w = (ui.available_width() - ui.spacing().item_spacing.x).max(0.0);
+                let h = ui.spacing().interact_size.y;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(w, h),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_max_width(w);
+                        ui.add_space(8.0);
+                        let gone = if flash.missing {
+                            " (no longer in Console)"
+                        } else {
+                            ""
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Evidence: {} {}{gone}",
+                                    flash.op_id, flash.tool
+                                ))
+                                .monospace()
+                                .size(11.0)
+                                .color(t.cyan),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+            }
         });
     });
     ui.add_space(6.0);
@@ -270,48 +314,70 @@ pub fn draw_console(
             ui.set_min_height(log_h);
             ui.set_max_height(log_h);
             ui.set_clip_rect(ui.max_rect());
-            let log_out = egui::ScrollArea::vertical()
+            let empty = if bus.logs.is_empty() {
+                Some("No debugger events yet")
+            } else if after_clear == 0 {
+                Some("Cleared - new events appear here")
+            } else if shown.is_empty() {
+                Some("No lines match the filter")
+            } else {
+                None
+            };
+            if let Some(msg) = empty {
+                ui.label(RichText::new(msg).color(t.muted).monospace().size(12.0));
+                return;
+            }
+            let font = FontId::monospace(LINE_FONT);
+            let row_h = ui.fonts(|f| f.row_height(&font)) + 2.0 * ROW_PAD_Y;
+            let char_w = ui.fonts(|f| f.glyph_width(&font, 'x'));
+            // Only the rows in view are laid out; the widest line sets how far the log
+            // scrolls sideways.
+            let widest = shown
+                .iter()
+                .map(|(_, l)| {
+                    (l.ts.chars().count() + l.tag.chars().count() + l.message.chars().count())
+                        as f32
+                })
+                .fold(0.0_f32, f32::max)
+                * char_w
+                + 2.0 * (COL_GAP + ROW_PAD_X);
+            ui.spacing_mut().item_spacing.y = ROW_GAP;
+            let mut scroll = egui::ScrollArea::both()
                 .auto_shrink([false, false])
                 .stick_to_bottom(matched_idx.is_none() && !state.autoscrolling)
-                .id_salt("debugger_log_lines")
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    let empty = if bus.logs.is_empty() {
-                        Some("No events yet - waiting on surface WS")
-                    } else if after_clear == 0 {
-                        Some("Cleared - new events appear here")
-                    } else if shown.is_empty() {
-                        Some("No lines match the filter")
-                    } else {
-                        None
-                    };
-                    if let Some(msg) = empty {
-                        ui.label(RichText::new(msg).color(t.muted).monospace().size(12.0));
+                .id_salt("debugger_log_lines");
+            // Bring a deep-linked line to the middle of the view once.
+            let flash_row = matched_idx
+                .filter(|_| flash_intensity > 0.0)
+                .and_then(|i| shown.iter().position(|(j, _)| *j == i));
+            if let (Some(row), Some(flash)) = (flash_row, console_flash.as_mut()) {
+                if !flash.scrolled {
+                    flash.scrolled = true;
+                    let y = row as f32 * (row_h + ROW_GAP) - (log_h - row_h) * 0.5;
+                    scroll = scroll.vertical_scroll_offset(y.max(0.0));
+                }
+            }
+            let log_out = scroll.show_rows(ui, row_h, shown.len(), |ui, rows| {
+                let row_w = ui.available_width().max(widest);
+                ui.set_min_width(row_w);
+                for &(idx, line) in &shown[rows] {
+                    let is_flash = matched_idx == Some(idx) && flash_intensity > 0.0;
+                    let row_resp = draw_line(ui, t, line, row_w, row_h, is_flash, flash_intensity);
+                    if ui.rect_contains_pointer(row_resp.rect) {
+                        under_pointer = Some((row_resp.rect, line));
                     }
-                    for &(idx, line) in &shown {
-                        let is_flash = matched_idx == Some(idx) && flash_intensity > 0.0;
-                        let row_resp = draw_line(ui, t, line, is_flash, flash_intensity);
-                        if ui.rect_contains_pointer(row_resp.rect) {
-                            under_pointer = Some((row_resp.rect, line));
-                        }
-                        if is_flash {
-                            ui.painter().rect_filled(
-                                egui::Rect::from_min_size(
-                                    row_resp.rect.min,
-                                    Vec2::new(2.0, row_resp.rect.height()),
-                                ),
-                                0.0,
-                                t.cyan.gamma_multiply(flash_intensity),
-                            );
-                            if let Some(flash) = console_flash.as_mut() {
-                                if !flash.scrolled {
-                                    row_resp.scroll_to_me(Some(Align::Center));
-                                    flash.scrolled = true;
-                                }
-                            }
-                        }
+                    if is_flash {
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(
+                                row_resp.rect.min,
+                                Vec2::new(2.0, row_resp.rect.height()),
+                            ),
+                            0.0,
+                            t.cyan.gamma_multiply(flash_intensity),
+                        );
                     }
-                });
+                }
+            });
             state.autoscrolling = crate::shell::middle_autoscroll(ui, &log_out);
 
             let region = under_pointer.map_or(Rect::NOTHING, |(r, _)| r);
@@ -344,10 +410,14 @@ pub fn draw_console(
     out
 }
 
+/// One log row, `row_w` x `row_h`: time, tag and message on one line, never wrapped (the log
+/// scrolls sideways instead).
 fn draw_line(
     ui: &mut Ui,
     t: &Tokens,
     line: &LogLine,
+    row_w: f32,
+    row_h: f32,
     is_flash: bool,
     flash_intensity: f32,
 ) -> egui::Response {
@@ -359,38 +429,32 @@ fn draw_line(
         LogTone::Danger => t.danger,
         LogTone::Cyan => t.cyan,
     };
-    Frame::NONE
-        .fill(if is_flash {
-            t.cyan.gamma_multiply(flash_intensity * 0.28)
-        } else {
-            Color32::TRANSPARENT
-        })
-        .inner_margin(egui::Margin::symmetric(4, 1))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(
-                    RichText::new(&line.ts)
-                        .color(t.muted)
-                        .monospace()
-                        .size(12.0),
-                );
-                ui.label(
-                    RichText::new(&line.tag)
-                        .color(tag_color)
-                        .monospace()
-                        .size(12.0),
-                );
-                ui.label(
-                    RichText::new(&line.message)
-                        .color(msg_color)
-                        .monospace()
-                        .size(12.0),
-                );
-            });
-        })
-        .response
+    let font = FontId::monospace(LINE_FONT);
+    let layout = |text: &str, color: Color32| {
+        ui.painter()
+            .layout_no_wrap(text.into(), font.clone(), color)
+    };
+    let parts = [
+        layout(&line.ts, t.muted),
+        layout(&line.tag, tag_color),
+        layout(&line.message, msg_color),
+    ];
+    let text_w = parts.iter().map(|g| g.size().x).sum::<f32>() + 2.0 * (COL_GAP + ROW_PAD_X);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w.max(text_w), row_h), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        if is_flash {
+            ui.painter()
+                .rect_filled(rect, 0.0, t.cyan.gamma_multiply(flash_intensity * 0.28));
+        }
+        let mut x = rect.left() + ROW_PAD_X;
+        for g in parts {
+            let w = g.size().x;
+            let pos = Pos2::new(x, rect.center().y - g.size().y * 0.5);
+            ui.painter().galley(pos, g, Color32::PLACEHOLDER);
+            x += w + COL_GAP;
+        }
+    }
+    resp
 }
 
 fn apply_line_menu(
@@ -539,7 +603,7 @@ mod tests {
         ctx.enable_accesskit();
         let t = Tokens::default();
         let bus = BusState {
-            logs: logs(),
+            logs: logs().into(),
             ..Default::default()
         };
         let flash = std::cell::RefCell::new(None);
@@ -691,7 +755,7 @@ mod tests {
         let ctx = egui::Context::default();
         let t = Tokens::default();
         let bus = BusState {
-            logs: logs(),
+            logs: logs().into(),
             ..Default::default()
         };
         let mut flash = None;
@@ -727,5 +791,184 @@ mod tests {
         run(vec![egui::Event::Text("launch".into())], &mut state);
         run(Vec::new(), &mut state);
         assert_eq!(state.filter, "launch");
+    }
+    /// Draws the Console `frames` times on a `w` x 400 pt screen; returns the last output.
+    fn run_console(
+        ctx: &egui::Context,
+        bus: &BusState,
+        flash: &mut Option<ConsoleFlash>,
+        w: f32,
+        frames: usize,
+        events: impl Fn(usize) -> Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let t = Tokens::default();
+        let mut state = ConsoleViewState::default();
+        let mut out = None;
+        for i in 0..frames {
+            out = Some(ctx.run(
+                egui::RawInput {
+                    time: Some(i as f64 / 60.0),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, 400.0))),
+                    events: events(i),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        draw_console(ui, &t, bus, flash, &mut state);
+                    });
+                },
+            ));
+        }
+        out.expect("at least one frame")
+    }
+
+    /// Every painted text galley with its screen rect.
+    fn texts(out: &egui::FullOutput) -> Vec<(String, Rect)> {
+        out.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(ts) => Some((
+                    ts.galley.text().to_string(),
+                    ts.galley.rect.translate(ts.pos.to_vec2()),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn numbered_logs(from: usize, to: usize) -> Vec<LogLine> {
+        (from..to)
+            .map(|i| {
+                let id = format!("op-{i:04}");
+                line(
+                    "10:00:00.000",
+                    "[Agent]",
+                    &format!("Stepping {id}"),
+                    Some((&id, "step")),
+                )
+            })
+            .collect()
+    }
+
+    const EVICTED: &str = "That event is older than the Console keeps";
+
+    #[test]
+    fn an_evicted_evidence_line_warns_in_the_bottom_bar() {
+        // The Console now holds op-0100.. ; op-0005 has rotated out.
+        let bus = BusState {
+            logs: numbered_logs(100, 400).into(),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut flash = Some(ConsoleFlash::queued("op-0005".into(), "launch".into()));
+        run_console(&ctx, &bus, &mut flash, 900.0, 4, |_| Vec::new());
+        let warns: Vec<_> = crate::activity::recent(&ctx)
+            .into_iter()
+            .filter(|a| a.kind == crate::activity::ActivityKind::Warn && a.text == EVICTED)
+            .collect();
+        assert_eq!(warns.len(), 1, "one warning per missed link");
+
+        // A line still in the Console flashes without a warning.
+        let ctx = egui::Context::default();
+        let mut flash = Some(ConsoleFlash::queued("op-0150".into(), "launch".into()));
+        run_console(&ctx, &bus, &mut flash, 900.0, 4, |_| Vec::new());
+        assert!(crate::activity::recent(&ctx).is_empty());
+    }
+
+    #[test]
+    fn a_long_line_scrolls_sideways_at_600_pt() {
+        let msg = format!("{}TAIL", "x".repeat(396));
+        let bus = BusState {
+            logs: vec![line("10:00:00.000", "[Mem]", &msg, None)].into(),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut flash = None;
+        let left = |out: &egui::FullOutput| {
+            texts(out)
+                .into_iter()
+                .find(|(s, _)| s.ends_with("TAIL"))
+                .map(|(_, r)| r.left())
+                .expect("the long line is drawn")
+        };
+        let before = left(&run_console(&ctx, &bus, &mut flash, 600.0, 2, |_| {
+            Vec::new()
+        }));
+        let after = left(&run_console(&ctx, &bus, &mut flash, 600.0, 30, |_| {
+            vec![
+                egui::Event::PointerMoved(Pos2::new(300.0, 200.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(-400.0, 0.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        }));
+        assert!(
+            after < before - 100.0,
+            "a horizontal scroll reveals the end of the line ({before} -> {after})"
+        );
+    }
+
+    #[test]
+    fn console_copy_is_plain_english() {
+        let ctx = egui::Context::default();
+        let mut flash = None;
+        let bus = BusState {
+            logs: Vec::new().into(),
+            ..Default::default()
+        };
+        let out = run_console(&ctx, &bus, &mut flash, 600.0, 2, |_| Vec::new());
+        let shown = texts(&out);
+        assert!(
+            shown.iter().any(|(s, _)| s == "No debugger events yet"),
+            "{shown:?}"
+        );
+        // No transport jargon in the page copy.
+        let code = include_str!("console.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        for (n, l) in code.lines().enumerate() {
+            if l.trim_start().starts_with("//") {
+                continue;
+            }
+            for lit in l.split('"').skip(1).step_by(2) {
+                assert!(
+                    !lit.split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|w| w == "WS"),
+                    "console.rs:{}: developer wording in {lit:?}",
+                    n + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn evidence_label_stays_clear_of_the_filter_at_600_pt() {
+        let bus = BusState {
+            logs: logs().into(),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let tool = "inspect_heap_allocation_chain_with_a_very_long_tool_name";
+        let mut flash = Some(ConsoleFlash::new("op-0002".into(), tool.into()));
+        let out = run_console(&ctx, &bus, &mut flash, 600.0, 3, |_| Vec::new());
+        let shown = texts(&out);
+        let evidence = shown
+            .iter()
+            .find(|(s, _)| s.starts_with("Evidence:"))
+            .map(|(_, r)| *r)
+            .expect("evidence label");
+        let hint = shown
+            .iter()
+            .find(|(s, _)| s == "Filter lines (Ctrl+F)")
+            .map(|(_, r)| *r)
+            .expect("filter box");
+        // The filter box starts 26 pt left of its hint text (the magnifier slot).
+        assert!(
+            evidence.right() <= hint.left() - 26.0,
+            "evidence {evidence:?} runs under the filter box (hint at {hint:?})"
+        );
     }
 }
