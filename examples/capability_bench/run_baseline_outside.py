@@ -16,6 +16,8 @@ HERE = Path(__file__).resolve().parent
 OUT = Path(__file__).resolve().parents[2] / "workspace" / "capability-bench-baseline.json"
 EXPECTED = (HERE / "tests" / "expected.txt").read_text(encoding="utf-8")
 SCRIPT = (HERE / "tests" / "script.txt").read_text(encoding="utf-8")
+# The sandbox image compose runs (docker-compose.yml), pulled or built locally.
+SANDBOX_IMAGE = "ghcr.io/guzino/petard-control:latest"
 
 # Intentionally buggy sources (same two bugs as SPEC)
 LEDGER_H = r"""#ifndef LEDGER_H
@@ -196,7 +198,7 @@ def gcc_build(workdir: Path) -> None:
         f"{workdir}:/src",
         "-w",
         "/src",
-        "petard-control:phase4",
+        SANDBOX_IMAGE,
         "gcc",
         "-O0",
         "-g",
@@ -209,7 +211,7 @@ def gcc_build(workdir: Path) -> None:
     # Prefer image already present; fall back to gcc container if needed
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode != 0:
-        cmd[cmd.index("petard-control:phase4")] = "gcc:12"
+        cmd[cmd.index(SANDBOX_IMAGE)] = "gcc:12"
         p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode != 0:
         raise RuntimeError(p.stderr or p.stdout or "gcc failed")
@@ -225,7 +227,7 @@ def run_ledger(workdir: Path) -> str:
             f"{workdir}:/src",
             "-w",
             "/src",
-            "petard-control:phase4",
+            SANDBOX_IMAGE,
             "./ledger",
             "tests/script.txt",
         ],

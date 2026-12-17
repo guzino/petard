@@ -272,7 +272,7 @@ impl DebugSession {
     /// `kind: "timeout"` for a target stopped at `tid`. Threads that did not take their
     /// SIGSTOP in time are listed in `unstopped_tids`; the next `continue` or `stop`
     /// collects them.
-    fn timeout_reason(&mut self, tid: i32) -> StopReason {
+    pub(super) fn timeout_reason(&mut self, tid: i32) -> StopReason {
         let (threads, unstopped) = match self.active_slot_mut() {
             Ok(slot) => {
                 slot.tasks.current = tid;
@@ -351,7 +351,7 @@ impl DebugSession {
     /// `idle` and `wakes_by_itself` of a timeout's `thread_summary`, when every thread was
     /// blocked in a call: `idle` when none of those calls has a timeout (only something
     /// outside the target ends the wait), `wakes_by_itself` when one has (#722).
-    fn idle_of(summary: &Value) -> (Option<bool>, Option<bool>) {
+    pub(super) fn idle_of(summary: &Value) -> (Option<bool>, Option<bool>) {
         let Some(rows) = summary.as_array() else {
             return (None, None);
         };
@@ -532,6 +532,8 @@ impl DebugSession {
             }
             let pid = self.require_live_pid()?;
             if !self.group_ending() {
+                // Calls Petard's own SIGSTOPs ended with EINTR are made anew (#907).
+                self.own_stop_eintrs_as_restarts();
                 self.apply_all_breakpoints()
                     .map_err(|e| self.escalate_gone(e))?;
                 // A call the resume restarts onto a breakpoint site is entered first, so
@@ -539,6 +541,9 @@ impl DebugSession {
                 if let Some(reason) = self.step_into_restarted_calls()? {
                     return Ok(reason);
                 }
+                // Nor onto a hardware execute breakpoint (#901).
+                let tids = self.active_slot()?.tasks.tids();
+                self.pass_restarted_hw_sites(&tids);
             }
             // A second thread stopped while the first stop was being reported: report it
             // now without resuming anything.
