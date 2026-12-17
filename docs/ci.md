@@ -1,6 +1,6 @@
 # CI
 
-GitHub Actions runs [.github/workflows/ci.yml](../.github/workflows/ci.yml) on every pull request, every push to `main`, and a manual run (`workflow_dispatch`, "Run workflow" in the Actions tab). It has two jobs: the sandbox job (tests, fmt, clippy) and a gitleaks secret scan.
+GitHub Actions runs [.github/workflows/ci.yml](../.github/workflows/ci.yml) on every pull request, every push to `main`, and a manual run (`workflow_dispatch`, "Run workflow" in the Actions tab). It has two jobs: the sandbox job (tests, fmt, clippy) and a gitleaks secret scan. A second workflow, [.github/workflows/desktop.yml](../.github/workflows/desktop.yml), builds and tests the desktop app and the host natively on Windows, Linux and macOS, and builds release archives (see [Desktop app and host on three OSes](#desktop-app-and-host-on-three-oses)).
 
 ## What runs
 
@@ -52,3 +52,62 @@ The cargo registry and the dependency artifacts in the target dir are kept as on
 ## When a run does not start
 
 Sometimes GitHub does not deliver the event for a PR's first push, and no CI run appears. To start one, push a new commit to the branch (an empty commit works: `git commit --allow-empty`). Someone with write access can also run the workflow on the branch from the Actions tab ("Run workflow"). This only works once the `workflow_dispatch` trigger is on `main`.
+
+## Desktop app and host on three OSes
+
+[desktop.yml](../.github/workflows/desktop.yml) builds and tests `petard-ui` and `petard-host` natively on the GitHub-hosted runners, outside the sandbox image (#790). Each OS runs:
+
+1. `cargo clippy -p petard-ui --all-targets -- -D warnings`.
+2. `cargo test -p petard-ui`.
+3. `cargo test -p petard-host`. It runs even when the UI tests fail.
+
+The Rust version is the same `RUST_VERSION` as in `ci.yml` and the `Dockerfile`, installed with the runner's `rustup`. On Linux the job first installs the X11, Wayland and xkbcommon development packages that eframe's winit backend uses.
+
+**When it runs, and what it costs.** macOS minutes cost ten times Linux minutes, and Windows minutes cost twice as much.
+
+- **Pull requests:** Linux and Windows only, and only when `crates/ui/**`, `crates/host/**`, `Cargo.lock`, `Cargo.toml` or `desktop.yml` changed. A PR that touches none of them does not start the workflow. A PR that changes `desktop.yml` itself also runs macOS, so a workflow change is proven on all three OSes before it merges. A small `plan` job on Linux picks the OSes from the PR's merge commit.
+- **Push to `main`:** all three OSes, with the same path filter.
+- **`v*` tag or manual run** (`workflow_dispatch`): all three OSes.
+- **Limits:** each job times out after 60 minutes. A newer push to a PR cancels the older run.
+
+**Cache.** Each OS has its own cargo cache entry, keyed like the sandbox job's: the OS, the Rust version and a hash of `Cargo.lock` and the `Cargo.toml` files. It has no fallback key. Workspace crates are pruned before the save, and the entry is saved only when it was missing and both test steps passed.
+
+## Release archives
+
+When a `v*` tag is pushed and the test matrix passes, the `release-create` job checks the tag the way `release-image.yml` does: `vX.Y.Z` or `vX.Y.Z-suffix`, with at most 64 characters after the `v`. Any other tag fails that job, and nothing is published. It then creates the GitHub Release for the tag, once, if it is missing. A tag with a suffix (`v1.2.0-rc.1`) makes a pre-release.
+
+Then the `release` job builds `petard-ui` in release mode on each OS. It packs the binary with `LICENSE` and `README.md`:
+
+- `petard-ui-<tag>-windows-x86_64.zip`
+- `petard-ui-<tag>-linux-x86_64.tar.gz`
+- `petard-ui-<tag>-macos-arm64.tar.gz`
+
+Each archive gets a `.sha256` file next to it. The job uploads both files to that release with the runner's `gh` CLI (`gh release upload --clobber`, so a re-run replaces them). `release-create` and `release` are the only jobs with `contents: write`. They use no third-party release action and no secrets beyond the job's own `GITHUB_TOKEN`.
+
+The archives are **not signed**. Windows SmartScreen warns about an unknown publisher. macOS Gatekeeper refuses the binary until the user allows it in System Settings > Privacy & Security, or runs `xattr -d com.apple.quarantine petard-ui`.
+
+### Code signing and notarization (owner)
+
+Signing needs the owner's certificates, so CI does not sign. Each step below needs repository secrets, and only the owner can add them.
+
+- **Windows (Authenticode):**
+  - A code-signing certificate from a CA, OV or EV. Since 2023 the key must live in an HSM or a cloud signing service such as Azure Trusted Signing, DigiCert KeyLocker or SSL.com eSigner.
+  - The release job would sign `petard-ui.exe` with `signtool sign /fd sha256 /tr <RFC 3161 timestamp URL> /td sha256` (or the service's own tool) before packing.
+  - An EV certificate, or a Trusted Signing identity, avoids most SmartScreen warnings from the first download.
+- **macOS (Developer ID and notarization):**
+  - An Apple Developer Program membership and a "Developer ID Application" certificate (a `.p12` plus its password) in a temporary keychain on the runner.
+  - An app bundle (`Petard.app` with an `Info.plist`) rather than a bare binary.
+  - Sign it with `codesign --options runtime --timestamp --sign "Developer ID Application: …"`.
+  - Notarize it with `xcrun notarytool submit … --wait`, using an App Store Connect API key or an app-specific password, then `xcrun stapler staple`.
+  - Ship it in a `.dmg` or a `.zip` made with `ditto`.
+- **Linux:** no signing is needed. A detached signature (`gpg --detach-sign` or Sigstore `cosign sign-blob`) is optional, next to the `.sha256` files.
+
+### What only a person can check
+
+CI builds the app and runs its tests, which include the design-guideline checks: vector icons instead of text glyphs, and accessible labels on icon-only buttons. CI never opens a window. On each OS, after a release build, a person should look at the running app:
+
+- **DPI scaling:** a 2x Retina display on macOS, and fractional scales (1.25 and 1.5) on Windows and on Linux under X11 and Wayland. Check that strokes and icons stay crisp and snapped to pixels, as `docs/design-guidelines.md` asks.
+- **The frameless title bar:** dragging, the window buttons and the resize edges on macOS and Linux. The native drop shadow is Windows-only.
+- **The wgpu backend in use:** Metal on macOS, Vulkan, or GL as a fallback, on Linux.
+- **Picking a folder:** the native folder picker exists only on Windows. Elsewhere the Open Project sheet takes a typed path.
+- **"Show in folder" actions:** these use `open -R` on macOS and `xdg-open` on Linux.

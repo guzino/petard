@@ -2349,8 +2349,11 @@ impl PetardApp {
                 let _ = std::process::Command::new("explorer")
                     .arg(format!("/select,{path}"))
                     .spawn();
+                // Finder (`open -R`) or the file manager (`xdg-open`) elsewhere (#790).
                 #[cfg(not(windows))]
-                let _ = path;
+                if let Err(e) = chat::popups::show_in_folder(Path::new(&path)) {
+                    self.toast = Some((format!("Could not show the folder: {e}"), Instant::now()));
+                }
             }
             A::Locate { id, path } => {
                 if self.recents.set_local_path(&id, &path) {

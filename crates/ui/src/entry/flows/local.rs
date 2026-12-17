@@ -502,11 +502,14 @@ mod tests {
 
     #[test]
     fn default_name_uses_the_folder_name() {
-        assert_eq!(
-            default_name(Path::new("C:\\src\\hello-world")),
-            "hello-world"
-        );
-        assert_eq!(default_name(Path::new("C:\\")), "project");
+        // Paths as this OS spells them.
+        let (folder, root) = if cfg!(windows) {
+            ("C:\\src\\hello-world", "C:\\")
+        } else {
+            ("/src/hello-world", "/")
+        };
+        assert_eq!(default_name(Path::new(folder)), "hello-world");
+        assert_eq!(default_name(Path::new(root)), "project");
         assert_eq!(default_name(Path::new(&"a".repeat(80))).len(), 64);
         assert_eq!(mib(3 * 1024 * 1024 / 2), "1.5 MiB");
     }
