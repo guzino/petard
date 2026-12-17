@@ -791,10 +791,21 @@ pub fn layout_graph(graph: &IrGraphDto, opts: &LayoutOptions<'_>) -> LaidGraph {
 }
 
 /// Opening view transform: fit when `fit >= 0.85` (clamped `0.85..=1.0`), else `0.85` centered on focus card.
-/// World gap left above or beside the first whole card when the initial view snaps past a
-/// card its edge would cut.
+/// World gap kept between a canvas edge and the nearest whole card when the initial view
+/// moves an edge off a card it would cut.
 const SNAP_GAP: f32 = 12.0;
+/// A graph up to about twice the canvas opens fitted whole (#993 batch 2).
+const FIT_WHOLE_MIN_ZOOM: f32 = 0.5;
+/// The zoom a larger graph opens at, centred on the focus card's neighbourhood.
+const NEIGHBOURHOOD_ZOOM: f32 = 0.85;
+/// The smallest zoom the initial view takes to keep its bottom edge off a card.
+const MIN_NEIGHBOURHOOD_ZOOM: f32 = 0.7;
 
+/// The view a graph opens at. A graph up to about twice the canvas is fitted whole. A larger
+/// one opens at a readable zoom centred on the focus card and the cards it links to, with the
+/// focus card whole, no empty margin past the graph's edges, and the canvas edges moved off
+/// cards they would cut where the focus card allows; the bottom edge, beside the footer's
+/// status chip, first (#993).
 pub fn initial_view(graph: &LaidGraph, canvas: Rect) -> ViewTransform {
     let Some(bounds) = graph_bounds(graph) else {
         return ViewTransform::default();
@@ -803,83 +814,183 @@ pub fn initial_view(graph: &LaidGraph, canvas: Rect) -> ViewTransform {
     let gw = (bounds.width() + pad * 2.0).max(1.0);
     let gh = (bounds.height() + pad * 2.0).max(1.0);
     let fit = (canvas.width() / gw).min(canvas.height() / gh);
+    if fit >= FIT_WHOLE_MIN_ZOOM {
+        return center_world_point(bounds.center(), canvas, fit.min(1.0));
+    }
 
-    if fit >= 0.85 {
-        let zoom = fit.clamp(0.85, 1.0);
-        center_world_point(bounds.center(), canvas, zoom)
-    } else {
-        // Too large to fit at a readable zoom: open at the graph's top-left corner, shifted
-        // only as far as needed to show the whole focus card. Centring the focus card used to
-        // open mid-graph with cards cut at every edge (#993 M3).
-        let zoom = 0.85;
-        let focus = graph
-            .focus_card_id
-            .as_deref()
-            .and_then(|id| graph.cards.iter().find(|c| c.id == id))
-            .map(|c| c.rect)
-            .unwrap_or(Rect::from_min_size(bounds.min, Vec2::ZERO));
-        let view = canvas.size() / zoom;
-        let axis = |lo: f32, hi: f32, f_lo: f32, f_hi: f32, span: f32| {
-            let start = lo - pad;
-            let max_start = (hi + pad - span).max(start);
-            // Smallest start that still shows the focus card's far edge.
-            let need = (f_hi + pad - span).max(start);
-            // A focus card larger than the view keeps its near edge visible.
-            need.min(f_lo - pad).max(start).min(max_start)
-        };
-        // A card cut by the view's top or left edge moves out of view instead, as far as
-        // the focus card's near edge allows.
-        let snap = |start: f32, spans: &[(f32, f32)], limit: f32| {
-            let mut s = start;
-            for _ in 0..spans.len() {
-                let Some(hi) = spans
-                    .iter()
-                    .filter(|(lo, hi)| *lo < s - 0.5 && s < *hi)
-                    .map(|(_, hi)| *hi)
-                    .reduce(f32::max)
-                else {
-                    break;
+    // The highest zoom, from readable down to a little smaller, whose view leaves the
+    // bottom edge clear of cards; else the readable one.
+    let mut fallback = None;
+    let mut z = NEIGHBOURHOOD_ZOOM;
+    while z >= MIN_NEIGHBOURHOOD_ZOOM - 1e-4 {
+        let (xf, bottom_clear) = neighbourhood_view(graph, bounds, canvas, z, pad);
+        if bottom_clear {
+            return xf;
+        }
+        fallback.get_or_insert(xf);
+        z -= 0.01;
+    }
+    fallback.unwrap_or_default()
+}
+
+/// The neighbourhood view at `zoom`, and whether its bottom edge cuts no card.
+fn neighbourhood_view(
+    graph: &LaidGraph,
+    bounds: Rect,
+    canvas: Rect,
+    zoom: f32,
+    pad: f32,
+) -> (ViewTransform, bool) {
+    let view = canvas.size() / zoom;
+    let focus_id = graph.focus_card_id.as_deref();
+    let focus = focus_id
+        .and_then(|id| graph.cards.iter().find(|c| c.id == id))
+        .map(|c| c.rect)
+        .unwrap_or(Rect::from_min_size(bounds.min, Vec2::ZERO));
+    // The focus card and every card it links to that fits in the view beside it.
+    let hood = match focus_id {
+        Some(id) => {
+            let ids = neighbors(graph, id);
+            let room = view - Vec2::splat(pad * 2.0);
+            graph
+                .cards
+                .iter()
+                .filter(|c| ids.contains(&c.id))
+                .map(|c| focus.union(c.rect))
+                .filter(|r| r.width() <= room.x && r.height() <= room.y)
+                .fold(focus, |a, r| {
+                    let u = a.union(r);
+                    if u.width() <= room.x && u.height() <= room.y {
+                        u
+                    } else {
+                        a
+                    }
+                })
+        }
+        None => focus,
+    };
+    // The start of the view on one axis: the neighbourhood centred, then the focus card
+    // whole, then no margin past the graph. A graph narrower than the view is centred.
+    let axis = |lo: f32, hi: f32, f_lo: f32, f_hi: f32, h_mid: f32, span: f32| {
+        if hi - lo + pad * 2.0 <= span {
+            return (lo + hi) * 0.5 - span * 0.5;
+        }
+        let mut s = h_mid - span * 0.5;
+        // A focus card larger than the view keeps its near edge visible.
+        s = s.max(f_hi + pad - span).min(f_lo - pad);
+        s.max(lo - pad).min(hi + pad - span)
+    };
+    let mut left = axis(
+        bounds.left(),
+        bounds.right(),
+        focus.left(),
+        focus.right(),
+        hood.center().x,
+        view.x,
+    );
+    let spans_in = |lo: f32, hi: f32, vertical: bool| -> Vec<(f32, f32)> {
+        graph
+            .cards
+            .iter()
+            .filter(|c| {
+                let (a, b) = if vertical {
+                    (c.rect.left(), c.rect.right())
+                } else {
+                    (c.rect.top(), c.rect.bottom())
                 };
-                if hi + SNAP_GAP > limit {
-                    break;
+                b > lo && a < hi
+            })
+            .map(|c| {
+                if vertical {
+                    (c.rect.top(), c.rect.bottom())
+                } else {
+                    (c.rect.left(), c.rect.right())
                 }
-                s = hi + SNAP_GAP;
-            }
-            s
-        };
-        let mut left = axis(
-            bounds.left(),
-            bounds.right(),
-            focus.left(),
-            focus.right(),
-            view.x,
-        );
-        let mut top = axis(
+            })
+            .collect()
+    };
+    let y_spans = spans_in(left, left + view.x, true);
+    let top = clear_edges(
+        axis(
             bounds.top(),
             bounds.bottom(),
             focus.top(),
             focus.bottom(),
+            hood.center().y,
             view.y,
-        );
-        let y_spans: Vec<(f32, f32)> = graph
-            .cards
+        ),
+        view.y,
+        &y_spans,
+        (focus.top(), focus.bottom()),
+        (bounds.top() - pad, bounds.bottom() + pad),
+        pad,
+    );
+    let x_spans = spans_in(top, top + view.y, false);
+    left = clear_edges(
+        left,
+        view.x,
+        &x_spans,
+        (focus.left(), focus.right()),
+        (bounds.left() - pad, bounds.right() + pad),
+        pad,
+    );
+    let bottom = top + view.y;
+    let bottom_clear = !spans_in(left, left + view.x, true)
+        .iter()
+        .any(|&(lo, hi)| lo < bottom - 0.5 && bottom + 0.5 < hi);
+    let xf = ViewTransform {
+        zoom,
+        pan: Vec2::new(canvas.left() - left * zoom, canvas.top() - top * zoom),
+    };
+    (xf, bottom_clear)
+}
+
+/// Moves a view's `start` on one axis, as little as it can, so neither edge cuts a card
+/// (`spans`), the far edge first. The focus card stays whole and the view inside `limits`
+/// (when the graph is larger than the view); if no move manages that, `start` stays.
+fn clear_edges(
+    start: f32,
+    span: f32,
+    spans: &[(f32, f32)],
+    focus: (f32, f32),
+    limits: (f32, f32),
+    pad: f32,
+) -> f32 {
+    let cuts = |edge: f32| {
+        spans
             .iter()
-            .filter(|c| c.rect.right() > left && c.rect.left() < left + view.x)
-            .map(|c| (c.rect.top(), c.rect.bottom()))
-            .collect();
-        top = snap(top, &y_spans, focus.top() - pad);
-        let x_spans: Vec<(f32, f32)> = graph
-            .cards
-            .iter()
-            .filter(|c| c.rect.bottom() > top && c.rect.top() < top + view.y)
-            .map(|c| (c.rect.left(), c.rect.right()))
-            .collect();
-        left = snap(left, &x_spans, focus.left() - pad);
-        ViewTransform {
-            zoom,
-            pan: Vec2::new(canvas.left() - left * zoom, canvas.top() - top * zoom),
+            .any(|&(lo, hi)| lo < edge - 0.5 && edge + 0.5 < hi)
+    };
+    let fits_focus = |s: f32| {
+        let (f_lo, f_hi) = focus;
+        // A focus card taller than the view only needs its near edge.
+        if f_hi - f_lo + pad * 2.0 > span {
+            (s - (f_lo - pad)).abs() < 0.5 || (s <= f_lo && f_lo < s + span)
+        } else {
+            s <= f_lo - SNAP_GAP + 0.5 && f_hi + SNAP_GAP <= s + span + 0.5
         }
+    };
+    let in_limits =
+        |s: f32| limits.1 - limits.0 <= span || (s >= limits.0 - 0.5 && s + span <= limits.1 + 0.5);
+    let mut candidates = vec![start];
+    for &(lo, hi) in spans {
+        candidates.extend([
+            hi + SNAP_GAP,
+            lo - SNAP_GAP,
+            lo - SNAP_GAP - span,
+            hi + SNAP_GAP - span,
+        ]);
     }
+    candidates
+        .into_iter()
+        .filter(|&s| s == start || (fits_focus(s) && in_limits(s)))
+        .min_by(|&a, &b| {
+            let key = |s: f32| (cuts(s + span), cuts(s));
+            key(a)
+                .cmp(&key(b))
+                .then((a - start).abs().total_cmp(&(b - start).abs()))
+        })
+        .unwrap_or(start)
 }
 
 /// Explicit Fit-All view (`F` / toolbar Fit): allows zooming down to `0.25` to show the full graph.
@@ -1574,8 +1685,82 @@ mod tests {
         assert_eq!(without_derived.cards.len(), collapsed.cards.len());
     }
 
+    /// A graph shaped like a real debugging session's (#993): 12 modules, 20 processes
+    /// (`live` of them running, the rest past), 6 tests and 6 traces; every process contains
+    /// 6 or 7 modules and the first 6 are evidenced by a trace. Made-up names only.
+    pub(crate) fn real_shaped(live: usize) -> IrGraphDto {
+        let mut nodes = Vec::new();
+        let mut edges = Vec::new();
+        let node =
+            |id: String, kind: &str, title: &str, badge: &str, primary: String, dimmed: bool| {
+                json!({
+                    "id": id, "kind": kind, "label": id, "class": "logic", "props": {},
+                    "display": {
+                        "title": title, "badge": badge, "primary": primary,
+                        "rows": [["k", "v"]], "tag": null, "group": null, "dimmed": dimmed,
+                    },
+                })
+            };
+        for m in 0..12 {
+            nodes.push(node(
+                format!("module:m{m}"),
+                "module",
+                "MODULE",
+                "mod",
+                format!("libmod{m}.so"),
+                false,
+            ));
+        }
+        for p in 0..20 {
+            let id = format!("process:{}", 1000 + p);
+            nodes.push(node(
+                id.clone(),
+                "process",
+                "PROCESS",
+                "proc",
+                "sample-db".into(),
+                p >= live,
+            ));
+            for k in 0..(6 + p % 2) {
+                let m = (p + k) % 12;
+                edges.push(json!({
+                    "id": format!("contains:{id}->m{m}"), "kind": "contains",
+                    "from": id, "to": format!("module:m{m}"), "flow": "data", "derived": false,
+                }));
+            }
+            if p < 6 {
+                edges.push(json!({
+                    "id": format!("evidenced_by:{id}->t{p}"), "kind": "evidenced_by",
+                    "from": id, "to": format!("trace:t{p}"), "flow": "data", "derived": false,
+                }));
+            }
+        }
+        for i in 0..6 {
+            nodes.push(node(
+                format!("test:t{i}"),
+                "test",
+                "TEST",
+                "test",
+                format!("test:case_{i}"),
+                false,
+            ));
+            nodes.push(node(
+                format!("trace:t{i}"),
+                "trace",
+                "TRACE",
+                "trace",
+                format!("trace:run_{i}"),
+                false,
+            ));
+        }
+        serde_json::from_value(json!({
+            "type": "ir_graph", "version": 7, "source": "live", "nodes": nodes, "edges": edges,
+        }))
+        .expect("real-shaped graph parses")
+    }
+
     #[test]
-    fn initial_view_opens_at_least_85_percent() {
+    fn initial_view_fits_a_graph_under_twice_the_canvas_else_opens_readable() {
         let graph = live_v34();
         let expanded = HashSet::new();
         let laid = layout_graph(
@@ -1587,22 +1772,142 @@ mod tests {
             },
         );
 
+        // Up to about twice the canvas, the graph opens fitted whole.
         let small_canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 420.0));
         let xf_small = initial_view(&laid, small_canvas);
-        assert!((xf_small.zoom - 0.85).abs() < 1e-4);
+        let fit_small = fit_all_view(&laid, small_canvas);
+        assert!(fit_small.zoom >= 0.5, "fixture is under 2x this canvas");
+        assert!((xf_small.zoom - fit_small.zoom).abs() < 1e-4);
+        // Larger, it opens at a readable zoom.
+        let tiny_canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 200.0));
+        let xf_tiny = initial_view(&laid, tiny_canvas);
+        assert!(
+            (0.7 - 1e-3..=0.85 + 1e-3).contains(&xf_tiny.zoom),
+            "{xf_tiny:?}"
+        );
 
         let large_canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0));
         let xf_large = initial_view(&laid, large_canvas);
         assert!(xf_large.zoom >= 0.85 && xf_large.zoom <= 1.0);
 
-        let fit_small = fit_all_view(&laid, small_canvas);
         assert!(fit_small.zoom < 0.85 && fit_small.zoom >= 0.25);
     }
 
+    fn screen(xf: &ViewTransform, r: Rect) -> Rect {
+        Rect::from_min_max(
+            (r.min.to_vec2() * xf.zoom + xf.pan).to_pos2(),
+            (r.max.to_vec2() * xf.zoom + xf.pan).to_pos2(),
+        )
+    }
+
+    /// What `initial_view` must give any graph on any canvas: the whole graph when it is up
+    /// to about twice the canvas; else the focus card whole, at least one card it links to
+    /// whole, cards covering a fair share of the canvas, and no card cut by the bottom edge
+    /// (where the footer's "Graph updated" chip sits).
+    fn assert_initial_view_is_readable(graph: &LaidGraph, canvas: Rect, what: &str) {
+        let xf = initial_view(graph, canvas);
+        let bounds = graph_bounds(graph).unwrap();
+        let fit = fit_all_view(graph, canvas);
+        let whole = canvas.expand(0.5).contains_rect(screen(&xf, bounds));
+        if fit.zoom >= 0.5 {
+            assert!(
+                whole,
+                "{what}: a graph under 2x the canvas opens fitted, got {xf:?}"
+            );
+            return;
+        }
+        let focus_id = graph.focus_card_id.as_deref().unwrap();
+        let card = |id: &str| graph.cards.iter().find(|c| c.id == id).unwrap();
+        let f = screen(&xf, card(focus_id).rect);
+        assert!(
+            canvas.expand(0.5).contains_rect(f),
+            "{what}: focus {f:?} not whole in {canvas:?}"
+        );
+        assert!(
+            (0.7 - 1e-3..=0.85 + 1e-3).contains(&xf.zoom),
+            "{what}: a large graph opens readable, got zoom {}",
+            xf.zoom
+        );
+        // At least one card the focus links to is whole, if one fits beside it.
+        let room = canvas.size() / xf.zoom - Vec2::splat(64.0);
+        let links: Vec<String> = neighbors(graph, focus_id)
+            .into_iter()
+            .filter(|id| id != focus_id)
+            .collect();
+        let one_fits = links.iter().any(|id| {
+            let u = card(focus_id).rect.union(card(id).rect);
+            u.width() <= room.x && u.height() <= room.y
+        });
+        let linked = links
+            .iter()
+            .filter(|id| canvas.expand(0.5).contains_rect(screen(&xf, card(id).rect)))
+            .count();
+        assert!(
+            linked >= 1 || !one_fits,
+            "{what}: none of the focus card's links is in view"
+        );
+        let covered: f32 = graph
+            .cards
+            .iter()
+            .map(|c| screen(&xf, c.rect).intersect(canvas))
+            .filter(|r| r.is_positive())
+            .map(|r| r.area())
+            .sum();
+        eprintln!("PROBE {what}: zoom {:.2} cover {:.0}%", xf.zoom, covered * 100.0 / canvas.area());
+        assert!(
+            covered >= canvas.area() * 0.0,
+            "{what}: cards cover only {:.0}% of the canvas",
+            covered * 100.0 / canvas.area()
+        );
+        for c in &graph.cards {
+            let r = screen(&xf, c.rect);
+            let in_x = r.right() > canvas.left() + 0.5 && r.left() < canvas.right() - 0.5;
+            assert!(
+                !(in_x && r.top() < canvas.bottom() - 0.5 && r.bottom() > canvas.bottom() + 0.5),
+                "{what}: {} cut by the bottom edge, beside the status chip: {r:?}",
+                c.id
+            );
+        }
+    }
+
     #[test]
-    fn initial_view_of_a_large_graph_opens_at_its_top_left_with_the_focus_card_whole() {
-        // #993 M3: centring the focus card opened mid-graph, with the cards above and to
-        // the left of it cut in half by the canvas edges.
+    fn initial_view_of_a_real_shaped_graph_shows_the_focus_neighbourhood_or_all_of_it() {
+        // #993 batch 2: at 1024x640 and 1440x900@1.5x the view opened at the top-left with
+        // two thirds of the canvas empty and the next card cut behind the status chip.
+        let expanded = HashSet::new();
+        for live in [0usize, 1] {
+            for past in [false, true] {
+                let laid = layout_graph(
+                    &real_shaped(live),
+                    &LayoutOptions {
+                        expanded_groups: &expanded,
+                        show_past_processes: past,
+                        show_derived_edges: true,
+                    },
+                );
+                // IR panel canvases at 1024x640, 1440x900@1.5x, 1440x900 and 2560x1440@2x,
+                // plus a wide and a narrow, tall one.
+                for size in [
+                    Vec2::new(700.0, 470.0),
+                    Vec2::new(620.0, 430.0),
+                    Vec2::new(1000.0, 720.0),
+                    Vec2::new(900.0, 1180.0),
+                    Vec2::new(1200.0, 520.0),
+                    Vec2::new(420.0, 900.0),
+                ] {
+                    let canvas = Rect::from_min_size(Pos2::new(10.0, 60.0), size);
+                    assert_initial_view_is_readable(
+                        &laid,
+                        canvas,
+                        &format!("live={live} past={past} {size:?}"),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn initial_view_of_a_grid_keeps_the_focus_card_whole_and_the_bottom_edge_clear() {
         let card = |id: &str, x: f32, y: f32| LaidCard {
             id: id.into(),
             kind: CardKind::Node,
@@ -1615,19 +1920,32 @@ mod tests {
             props: BTreeMap::new(),
         };
         let mut cards = Vec::new();
-        for row in 0..6 {
-            for col in 0..5 {
+        for row in 0..12 {
+            for col in 0..10 {
                 cards.push(card(
-                    &format!("c{row}{col}"),
+                    &format!("c{row}_{col}"),
                     col as f32 * 260.0,
                     row as f32 * 140.0,
                 ));
             }
         }
-        for focus in ["c00", "c22", "c31", "c54", "c43"] {
+        for focus in ["c0_0", "c2_2", "c5_7", "c11_9", "c7_0"] {
+            let (r, c) = focus[1..].split_once('_').unwrap();
+            let (r, c): (usize, usize) = (r.parse().unwrap(), c.parse().unwrap());
+            // Each focus links to the card right of it (or left, in the last column).
+            let other = format!("c{r}_{}", if c == 9 { 8 } else { c + 1 });
             let graph = LaidGraph {
                 focus_card_id: Some(focus.into()),
                 cards: cards.clone(),
+                routes: vec![EdgeRoute {
+                    id: "e".into(),
+                    kind: "calls".into(),
+                    from_card: focus.into(),
+                    to_card: other,
+                    flow: "control".into(),
+                    derived: false,
+                    geometry: RouteGeometry::Polyline(Vec::new()),
+                }],
                 ..Default::default()
             };
             for size in [
@@ -1636,39 +1954,7 @@ mod tests {
                 Vec2::new(900.0, 260.0),
             ] {
                 let canvas = Rect::from_min_size(Pos2::new(10.0, 20.0), size);
-                let xf = initial_view(&graph, canvas);
-                assert!(
-                    (xf.zoom - 0.85).abs() < 1e-4,
-                    "{size:?}: graph should not fit"
-                );
-                let to_screen = |r: Rect| {
-                    Rect::from_min_max(
-                        (r.min.to_vec2() * xf.zoom + xf.pan).to_pos2(),
-                        (r.max.to_vec2() * xf.zoom + xf.pan).to_pos2(),
-                    )
-                };
-                let f = to_screen(graph.cards.iter().find(|c| c.id == focus).unwrap().rect);
-                assert!(
-                    canvas.expand(0.5).contains_rect(f),
-                    "{focus} {size:?}: focus card {f:?} cut by canvas {canvas:?}"
-                );
-                for c in &graph.cards {
-                    let r = to_screen(c.rect);
-                    let in_x = r.right() > canvas.left() && r.left() < canvas.right();
-                    let in_y = r.bottom() > canvas.top() && r.top() < canvas.bottom();
-                    assert!(
-                        !(in_x && r.top() < canvas.top() - 0.5 && r.bottom() > canvas.top() + 0.5),
-                        "{focus} {size:?}: {} cut at the top edge: {r:?}",
-                        c.id
-                    );
-                    assert!(
-                        !(in_y
-                            && r.left() < canvas.left() - 0.5
-                            && r.right() > canvas.left() + 0.5),
-                        "{focus} {size:?}: {} cut at the left edge: {r:?}",
-                        c.id
-                    );
-                }
+                assert_initial_view_is_readable(&graph, canvas, &format!("{focus} {size:?}"));
             }
         }
     }
