@@ -28,6 +28,8 @@ pub struct AskDraft {
     picks: Vec<Vec<bool>>,
     other_on: Vec<bool>,
     other: Vec<String>,
+    /// Submitted and posted; the card waits for the host to close it.
+    sent: bool,
 }
 
 impl AskDraft {
@@ -44,6 +46,7 @@ impl AskDraft {
                 .map(|q| q.options.is_empty())
                 .collect(),
             other: vec![String::new(); card.questions.len()],
+            sent: false,
         }
     }
 
@@ -98,6 +101,14 @@ impl AskDraft {
     }
 }
 
+/// The answer to `call_id` did not reach the host: its card takes a Submit again, with the
+/// picks the person made.
+pub fn answer_failed(drafts: &mut HashMap<String, AskDraft>, call_id: &str) {
+    if let Some(draft) = drafts.get_mut(call_id) {
+        draft.sent = false;
+    }
+}
+
 /// Draws one card. Returns `(call_id, answers)` when the person submits.
 pub fn render(
     ui: &mut Ui,
@@ -117,6 +128,9 @@ pub fn render(
             if live && card.is_open() {
                 submit = open_card(ui, t, card, drafts);
             } else {
+                if !card.is_open() {
+                    drafts.remove(&card.call_id);
+                }
                 closed_card(ui, card);
             }
         });
@@ -202,7 +216,9 @@ fn open_card(
         *draft = AskDraft::for_card(card);
     }
     // Keys act when no text field has focus: 1-4 pick in the first question, Enter submits.
-    let keys_free = ui.ctx().memory(|m| m.focused().is_none());
+    // A sent answer takes no input until the host closes the card or the post fails.
+    let sent = draft.sent;
+    let keys_free = !sent && ui.ctx().memory(|m| m.focused().is_none());
     let mut enter = false;
     if keys_free {
         let first = &card.questions[0];
@@ -238,6 +254,7 @@ fn open_card(
                 key.as_deref(),
             )
             .clicked()
+                && !sent
             {
                 draft.pick(q, qi, oi);
             }
@@ -253,6 +270,7 @@ fn open_card(
                 None,
             )
             .clicked()
+            && !sent
         {
             draft.toggle_other(q, qi);
         }
@@ -272,24 +290,25 @@ fn open_card(
     }
     ui.add_space(6.0);
     let answers = draft.answers(card);
-    let ready = answers.is_some();
+    let ready = answers.is_some() && !sent;
     let clicked = ui
         .horizontal(|ui| {
             let r = widgets::themed_primary_button(ui, t, "Submit", ready);
+            let note = if sent {
+                "Sending..."
+            } else {
+                "or type a reply below"
+            };
             ui.add(
-                Label::new(
-                    RichText::new("or type a reply below")
-                        .size(11.0)
-                        .color(palette::TEXT_MUTED),
-                )
-                .selectable(false),
+                Label::new(RichText::new(note).size(11.0).color(palette::TEXT_MUTED))
+                    .selectable(false),
             );
             r.clicked()
         })
         .inner;
     match answers {
-        Some(a) if clicked || enter => {
-            drafts.remove(&card.call_id);
+        Some(a) if !sent && (clicked || enter) => {
+            draft.sent = true;
             Some((card.call_id.clone(), a))
         }
         _ => None,
@@ -570,7 +589,46 @@ mod tests {
                 "Which checks?": ["ASan", "UBSan"]
             })
         );
-        assert!(drafts.is_empty(), "the draft leaves with the answer");
+        assert!(
+            drafts.is_empty() || drafts.values().all(|d| d.sent),
+            "the draft leaves with the answer, or waits latched"
+        );
+    }
+
+    /// #982: a sent answer is not sent twice (a second click or Enter does nothing while the
+    /// card waits for the poll to close it), and a failed post keeps the picks to send again.
+    #[test]
+    fn a_sent_answer_latches_and_a_failed_post_keeps_the_picks() {
+        let ctx = egui::Context::default();
+        let mut drafts = HashMap::new();
+        let c = card(true);
+        frame(&ctx, 686.0, &c, &mut drafts, vec![]);
+        let mut f = frame(&ctx, 686.0, &c, &mut drafts, vec![]);
+        for label in ["Debug", "ASan"] {
+            let p = at(&f, label);
+            frame(&ctx, 686.0, &c, &mut drafts, click(p));
+            f = frame(&ctx, 686.0, &c, &mut drafts, vec![]);
+        }
+        let submit = at(&f, "Submit");
+        let f = frame(&ctx, 686.0, &c, &mut drafts, click(submit));
+        let (_, first) = f.submit.expect("the first Submit sends");
+        let f = frame(&ctx, 686.0, &c, &mut drafts, click(submit));
+        assert!(f.submit.is_none(), "a second click does not send again");
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let f = frame(&ctx, 686.0, &c, &mut drafts, vec![enter.clone()]);
+        assert!(f.submit.is_none(), "nor does Enter");
+
+        answer_failed(&mut drafts, "c1");
+        frame(&ctx, 686.0, &c, &mut drafts, vec![]);
+        let f = frame(&ctx, 686.0, &c, &mut drafts, vec![enter]);
+        let (_, again) = f.submit.expect("after a failed post the card sends again");
+        assert_eq!(again, first, "with the same picks");
     }
 
     /// A number key picks in the first question; Other needs text before it counts.

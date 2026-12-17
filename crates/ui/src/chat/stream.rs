@@ -141,6 +141,8 @@ pub enum StreamAction {
         total_ms: u64,
     },
     RebuildAndLaunch,
+    /// The run waits on a terminal prompt: show the dock's Terminal tab (#982).
+    OpenTerminal,
     Toast(String),
     /// Retry or edit-and-resend (#269): send `message` (the prompt as written when `None`)
     /// in place of the prompt `rewind_to`, dropping it and everything after it.
@@ -466,6 +468,12 @@ impl StreamState {
 
     pub fn take_pending_actions(&mut self) -> Vec<StreamAction> {
         std::mem::take(&mut self.pending_actions)
+    }
+
+    /// Queues `action` as if the stream had raised it (page tests).
+    #[cfg(test)]
+    pub(crate) fn push_action(&mut self, action: StreamAction) {
+        self.pending_actions.push(action);
     }
 }
 
@@ -2552,6 +2560,21 @@ fn assistant_message(
             };
             let text = live.unwrap_or_else(|| placeholder_fallback(&msg.text).to_string());
             working::paint_working_pill(ui, &text, elapsed_secs, crate::motion::reduce_motion());
+            // The run waits on a terminal prompt only the person can answer (#982).
+            let needs_terminal = is_active_assistant
+                && state
+                    .live_run
+                    .as_ref()
+                    .is_some_and(|run| run.pause.as_ref().is_some_and(is_terminal_prompt));
+            if needs_terminal {
+                ui.add_space(4.0);
+                if crate::shell::themed_secondary_button(ui, t, "Open Terminal", true)
+                    .on_hover_text("Answer the prompt in the dock's Terminal tab")
+                    .clicked()
+                {
+                    state.pending_actions.push(StreamAction::OpenTerminal);
+                }
+            }
         } else if msg.is_steer_segment() {
             ui.add(
                 Label::new(
@@ -2809,6 +2832,12 @@ fn is_open_promise(msg: &ChatMessage) -> bool {
         msg.status.as_deref(),
         Some("stopped" | "error" | "segment" | "steer" | "steer_undelivered" | "review" | "system")
     )
+}
+
+/// A "Needs you" pause held on a terminal prompt: the Terminal tab is where to answer it.
+fn is_terminal_prompt(p: &LivePause) -> bool {
+    p.reason == PauseReason::NeedsYou
+        && matches!(p.tool.as_deref(), Some("terminal" | "terminal_input"))
 }
 
 /// Host placeholder text to show when there is no live run state. Host turn shells (including
@@ -3539,6 +3568,75 @@ mod tests {
             live_status_line(&paused, &msg, Some(Duration::from_secs(40))).as_deref(),
             Some("Paused...")
         );
+    }
+
+    /// #982: a run that waits on a terminal prompt offers a button that opens the Terminal.
+    #[test]
+    fn a_terminal_prompt_pause_offers_open_terminal() {
+        let ctx = egui::Context::default();
+        let msgs = vec![
+            ChatMessage::local("user", "build it"),
+            running_placeholder(&[("terminal", "running")]),
+        ];
+        let mut state = StreamState::default();
+        state.sync_live_run(Some(&RunSnapshot {
+            state: RunState::Paused,
+            pause: Some(PauseInfo {
+                reason: PauseReason::NeedsYou,
+                boundary: PauseBoundary::Pre,
+                tool: Some("terminal".into()),
+                class: None,
+                intrusive: false,
+                summary: "sudo make install".into(),
+                args_detail: None,
+                memory_preview: None,
+            }),
+            ..Default::default()
+        }));
+        stream_frame(&ctx, &msgs, &mut state, vec![]);
+        let (texts, _) = stream_frame(&ctx, &msgs, &mut state, vec![]);
+        let button = at(&texts, "Open Terminal").expect("an Open Terminal button");
+        for events in click(button, egui::PointerButton::Primary) {
+            stream_frame(&ctx, &msgs, &mut state, events);
+        }
+        assert!(
+            state
+                .take_pending_actions()
+                .iter()
+                .any(|a| matches!(a, StreamAction::OpenTerminal)),
+            "the click asks the page to open the Terminal tab"
+        );
+    }
+
+    /// #982 (tester): a "Needs you" pause that is not a terminal prompt offers no Open
+    /// Terminal button.
+    #[test]
+    fn only_a_terminal_prompt_offers_open_terminal() {
+        let ctx = egui::Context::default();
+        let msgs = vec![
+            ChatMessage::local("user", "go"),
+            running_placeholder(&[("write_memory", "running")]),
+        ];
+        for tool in [None, Some("write_memory"), Some("ask_user")] {
+            let mut state = StreamState::default();
+            state.sync_live_run(Some(&RunSnapshot {
+                state: RunState::Paused,
+                pause: Some(PauseInfo {
+                    reason: PauseReason::NeedsYou,
+                    boundary: PauseBoundary::Post,
+                    tool: tool.map(str::to_string),
+                    class: None,
+                    intrusive: false,
+                    summary: "waiting".into(),
+                    args_detail: None,
+                    memory_preview: None,
+                }),
+                ..Default::default()
+            }));
+            stream_frame(&ctx, &msgs, &mut state, vec![]);
+            let (texts, _) = stream_frame(&ctx, &msgs, &mut state, vec![]);
+            assert!(at(&texts, "Open Terminal").is_none(), "{tool:?}");
+        }
     }
 
     #[test]
