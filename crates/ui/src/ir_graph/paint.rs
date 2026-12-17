@@ -861,7 +861,13 @@ pub fn draw_footer(
                 .last_error
                 .clone()
                 .unwrap_or_else(|| "IR offline".into());
-            (t.danger, "IR offline".to_string(), err)
+            // A 404 is the surface answering that this project has no snapshot yet, as the
+            // canvas says; only an unanswered request is "offline" (#993).
+            if super::is_no_snapshot(&err) {
+                (t.muted, "No IR snapshot yet".to_string(), err)
+            } else {
+                (t.danger, "IR offline".to_string(), err)
+            }
         };
         Frame::NONE
             .fill(crate::shell::CONTROL_BG)
