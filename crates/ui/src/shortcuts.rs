@@ -56,6 +56,62 @@ pub struct ShortcutEntry {
     pub action: &'static str,
 }
 
+/// `Open Agents / Memory / ...`: the pages Ctrl+1..5 open, in `icons::NAV` (sidebar) order,
+/// which is the order `handle_page_shortcut` follows. Built at compile time so the reference
+/// can never drift from the sidebar.
+const PAGE_SHORTCUT_ACTION: &str = {
+    const PREFIX: &[u8] = b"Open ";
+    const SEP: &[u8] = b" / ";
+    const LEN: usize = {
+        let nav = crate::icons::NAV;
+        let mut n = PREFIX.len();
+        let mut i = 0;
+        while i < nav.len() {
+            if i > 0 {
+                n += SEP.len();
+            }
+            n += nav[i].1.len();
+            i += 1;
+        }
+        n
+    };
+    const BYTES: [u8; LEN] = {
+        let nav = crate::icons::NAV;
+        let mut out = [0u8; LEN];
+        let mut at = 0;
+        let mut i = 0;
+        while i < PREFIX.len() {
+            out[at] = PREFIX[i];
+            at += 1;
+            i += 1;
+        }
+        let mut page = 0;
+        while page < nav.len() {
+            if page > 0 {
+                let mut j = 0;
+                while j < SEP.len() {
+                    out[at] = SEP[j];
+                    at += 1;
+                    j += 1;
+                }
+            }
+            let label = nav[page].1.as_bytes();
+            let mut j = 0;
+            while j < label.len() {
+                out[at] = label[j];
+                at += 1;
+                j += 1;
+            }
+            page += 1;
+        }
+        out
+    };
+    match std::str::from_utf8(&BYTES) {
+        Ok(s) => s,
+        Err(_) => panic!("page labels are UTF-8"),
+    }
+};
+
 pub const SHORTCUTS: &[ShortcutEntry] = &[
     // Global
     ShortcutEntry {
@@ -91,7 +147,7 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
     ShortcutEntry {
         scope: ShortcutScope::Global,
         chord: "Ctrl+1 .. Ctrl+5",
-        action: "Open IR Graph / Memory / Facts / Agents / Console",
+        action: PAGE_SHORTCUT_ACTION,
     },
     ShortcutEntry {
         scope: ShortcutScope::Global,
@@ -941,5 +997,16 @@ mod tests {
                 "Review mode must not change on {key:?} while modal is open"
             );
         }
+    }
+    #[test]
+    fn page_shortcut_reference_follows_the_sidebar_order() {
+        // `handle_page_shortcut` maps Ctrl+1..5 onto `icons::NAV`, so the reference reads
+        // the same order (#984).
+        let labels: Vec<&str> = crate::icons::NAV.iter().map(|(_, l)| *l).collect();
+        let entry = SHORTCUTS
+            .iter()
+            .find(|e| e.chord == "Ctrl+1 .. Ctrl+5")
+            .expect("page shortcut row");
+        assert_eq!(entry.action, format!("Open {}", labels.join(" / ")));
     }
 }

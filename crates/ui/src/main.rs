@@ -384,6 +384,10 @@ struct PetardApp {
     missing_checked_at: Option<Instant>,
     /// The toast showing this message offers Undo for the last recents removal.
     undo_toast: Option<String>,
+    /// For posting to the bottom-bar activity feed from helpers that are not handed a context.
+    ui_ctx: egui::Context,
+    /// The zoom the window's minimum size was last sent for (0 = not yet).
+    min_size_zoom: f32,
     /// The toast showing this message offers Reopen for this host project id.
     reopen_toast: Option<(String, String)>,
     /// New Project / Open Project sheet.
@@ -534,7 +538,7 @@ impl PetardApp {
             tokens,
             backdrop: shell::ShellBackdropCache::default(),
             settings,
-            toast: (!notice.is_empty()).then(|| (notice, Instant::now())),
+            toast: None,
             logo,
             nav_collapsed: prefs.layout.sidebar_collapsed,
             status,
@@ -573,6 +577,8 @@ impl PetardApp {
             missing_result: Arc::new(Mutex::new(None)),
             missing_checked_at: None,
             undo_toast: None,
+            ui_ctx: cc.egui_ctx.clone(),
+            min_size_zoom: 0.0,
             reopen_toast: None,
             flow: None,
             flow_entered: false,
@@ -596,6 +602,9 @@ impl PetardApp {
             reopen_checked: false,
         };
         app.apply_settings(&cc.egui_ctx, &prefs);
+        if !notice.is_empty() {
+            activity::warn(&cc.egui_ctx, notice);
+        }
         app
     }
 
@@ -631,7 +640,19 @@ impl PetardApp {
                 s.layout.sidebar_collapsed = nav_collapsed;
             });
         }
+        // The minimum window size is in UI points, so it grows with zoom: a 760 px window at
+        // 1.5x would otherwise leave the title bar about 507 pt (#984).
+        if let Some(cmd) = min_size_command(self.min_size_zoom, ctx.zoom_factor()) {
+            ctx.send_viewport_cmd(cmd);
+            self.min_size_zoom = ctx.zoom_factor();
+        }
         self.settings.tick();
+        if let Some(err) = self.settings.take_save_error() {
+            activity::error(ctx, err);
+        }
+        if let Some(wait) = self.settings.retry_in() {
+            ctx.request_repaint_after(wait);
+        }
     }
 
     /// Draws the toast; returns a host project id when its Reopen button was clicked.
@@ -858,7 +879,10 @@ impl PetardApp {
                     self.seen_project_creates = seq;
                 }
                 if let Some(err) = res.save_error {
-                    self.toast = Some((format!("Could not save recent projects: {err}"), now));
+                    activity::error(
+                        &self.ui_ctx,
+                        format!("Could not save recent projects: {err}"),
+                    );
                 }
                 effects.extend(
                     self.state
@@ -997,7 +1021,8 @@ impl PetardApp {
                 Effect::CancelClose => ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose),
                 Effect::SendClose => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 Effect::Stop(target) => self.spawn_guard_stop(ctx, target),
-                Effect::Toast(msg) => self.toast = Some((msg, now)),
+                // A failed or refused project action (open, close, follow).
+                Effect::Toast(msg) => activity::error(ctx, msg),
                 Effect::ClosedToast {
                     message,
                     project_id,
@@ -1121,12 +1146,7 @@ impl PetardApp {
     }
 
     fn save_recents(&mut self) {
-        if let Err(e) = self.recents.save() {
-            self.toast = Some((
-                format!("Could not save recent projects: {e}"),
-                Instant::now(),
-            ));
-        }
+        save_recents_to_feed(&self.ui_ctx, &self.recents);
     }
 
     /// Sandbox projects the host opened on its own (an agent's clone job, a switch the user did
@@ -1515,14 +1535,17 @@ impl PetardApp {
         self.save_recents();
         self.missing_checked_at = None;
         self.flow = None;
-        self.toast = Some((
-            format!(
-                "Connected to {}:{}. Pick a project from the remote sandbox.",
-                profile.destination(),
-                profile.port
+        activity::post(
+            ctx,
+            activity::Activity::new(
+                activity::ActivityKind::Done,
+                format!(
+                    "Connected to {}:{}. Pick a project from the remote sandbox.",
+                    profile.destination(),
+                    profile.port
+                ),
             ),
-            Instant::now(),
-        ));
+        );
         self.open_flow(entry::flows::Flow::Open(
             entry::flows::OpenProjectFlow::new(entry::flows::OpenTab::Sandbox),
         ));
@@ -1541,10 +1564,13 @@ impl PetardApp {
         if let Some(entry::flows::Flow::Ssh(f)) = self.flow.as_mut() {
             f.connected = None;
         }
-        self.toast = Some((
-            notice.unwrap_or_else(|| "Disconnected. Back on the local sandbox.".into()),
-            Instant::now(),
-        ));
+        activity::post(
+            ctx,
+            activity::Activity::new(
+                activity::ActivityKind::Info,
+                notice.unwrap_or_else(|| "Disconnected. Back on the local sandbox.".into()),
+            ),
+        );
     }
 
     fn open_project_sheet(&mut self, ctx: &egui::Context, path: Option<PathBuf>) {
@@ -1770,7 +1796,7 @@ impl PetardApp {
             }),
             A::ShowInExplorer(dir) => {
                 if let Err(e) = chat::popups::show_in_folder(&dir) {
-                    self.toast = Some((format!("Could not show the folder: {e}"), Instant::now()));
+                    activity::error(&self.ui_ctx, format!("Could not show the folder: {e}"));
                 }
             }
             A::CancelJob => {
@@ -2017,10 +2043,7 @@ impl PetardApp {
             Some(_) => {
                 self.entry_ui.expanded = Some(id.to_string());
                 if self.state.is_workspace() {
-                    self.toast = Some((
-                        format!("{} is no longer in the sandbox.", r.name),
-                        Instant::now(),
-                    ));
+                    activity::warn(ctx, format!("{} is no longer in the sandbox.", r.name));
                 }
             }
             None => match r.locator.clone() {
@@ -2055,13 +2078,13 @@ impl PetardApp {
                 self.open_ssh_sheet(ctx, known.then_some(id.as_str()));
             }
             Locator::Local { .. } | Locator::Sandbox { .. } => {
-                self.toast = Some((
+                activity::warn(
+                    ctx,
                     format!(
                         "{} belongs to another sandbox. Connect to it first.",
                         r.name
                     ),
-                    Instant::now(),
-                ));
+                );
             }
         }
     }
@@ -2351,7 +2374,7 @@ impl PetardApp {
             }
             A::SetPinned(id, pinned) => match self.recents.set_pinned(&id, pinned) {
                 Ok(()) => self.save_recents(),
-                Err(e) => self.toast = Some((e, Instant::now())),
+                Err(e) => activity::error(ctx, e),
             },
             A::Remove(id) => self.remove_recent(&id),
             A::Copy(text) => ctx.copy_text(text),
@@ -2363,7 +2386,7 @@ impl PetardApp {
                 // Finder (`open -R`) or the file manager (`xdg-open`) elsewhere (#790).
                 #[cfg(not(windows))]
                 if let Err(e) = chat::popups::show_in_folder(Path::new(&path)) {
-                    self.toast = Some((format!("Could not show the folder: {e}"), Instant::now()));
+                    activity::error(&self.ui_ctx, format!("Could not show the folder: {e}"));
                 }
             }
             A::Locate { id, path } => {
@@ -3682,7 +3705,10 @@ impl eframe::App for PetardApp {
             self.apply_settings(ctx, &prefs);
         }
         if let Some(msg) = modal_effect.toast {
-            self.toast = Some((msg, Instant::now()));
+            activity::post(
+                ctx,
+                activity::Activity::new(activity::ActivityKind::Info, msg),
+            );
         }
 
         if let Some(id) = self.show_toast(ctx) {
@@ -3763,6 +3789,23 @@ fn enter_nav(live: Option<NavId>, env: Option<&str>, start_page: StartPage) -> N
     live.unwrap_or_else(|| resolve_start_nav(env, start_page))
 }
 
+/// Saves Recent projects; a failure is a bottom-bar error.
+fn save_recents_to_feed(ctx: &egui::Context, recents: &entry::recents::Recents) {
+    if let Err(e) = recents.save() {
+        activity::error(ctx, format!("Could not save recent projects: {e}"));
+    }
+}
+
+/// Smallest window, in UI points at any zoom.
+const MIN_WINDOW_PT: [f32; 2] = [760.0, 600.0];
+
+/// The min-size command to send when the zoom changed since `sent_for` (0 = never sent).
+/// Viewport commands are in UI points, so the same size scales with zoom.
+fn min_size_command(sent_for: f32, zoom: f32) -> Option<egui::ViewportCommand> {
+    ((sent_for - zoom).abs() > 1e-4)
+        .then(|| egui::ViewportCommand::MinInnerSize(Vec2::from(MIN_WINDOW_PT)))
+}
+
 /// `PETARD_UI_NAV` (for testers) wins over the saved start page.
 fn resolve_start_nav(env: Option<&str>, start_page: StartPage) -> NavId {
     match env.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
@@ -3775,6 +3818,7 @@ fn resolve_start_nav(env: Option<&str>, start_page: StartPage) -> NavId {
             StartPage::IrGraph => NavId::IrGraph,
             StartPage::Memory => NavId::Memory,
             StartPage::Agents => NavId::Agents,
+            StartPage::Facts => NavId::Facts,
             StartPage::Console => NavId::Console,
         },
     }
@@ -5049,7 +5093,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([760.0, 600.0])
+            .with_min_inner_size(MIN_WINDOW_PT)
             .with_title(APP_NAME)
             .with_decorations(false)
             .with_icon(brand::window_icon()),
@@ -5845,5 +5889,63 @@ mod tests {
             "poller wake took {:?}",
             t0.elapsed()
         );
+    }
+    #[test]
+    fn the_toast_only_carries_undo_and_reopen() {
+        // #984: errors and notices go to the bottom-bar activity feed; the floating toast is
+        // kept only for the two messages that carry a button.
+        let code = include_str!("main.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let lines: Vec<&str> = code.lines().collect();
+        for (i, l) in lines.iter().enumerate() {
+            if l.contains("self.toast = Some(") || l.contains("toast: (") {
+                let near = lines[i.saturating_sub(2)..i].join("\n");
+                assert!(
+                    near.contains("undo_toast = Some") || near.contains("reopen_toast = Some"),
+                    "main.rs:{}: a toast without Undo or Reopen: {}",
+                    i + 1,
+                    l.trim()
+                );
+            }
+        }
+    }
+    #[test]
+    fn facts_start_page_opens_facts() {
+        assert_eq!(resolve_start_nav(None, StartPage::Facts), NavId::Facts);
+        assert_eq!(
+            resolve_start_nav(Some("console"), StartPage::Facts),
+            NavId::Console
+        );
+    }
+
+    #[test]
+    fn a_failed_recents_save_posts_a_bottom_bar_error() {
+        let dir = std::env::temp_dir().join(format!("petard-recents-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(entry::recents::FILE_NAME);
+        let (recents, _) = entry::recents::Recents::load(Some(path.clone()));
+        // A folder where the file goes: the final rename fails.
+        std::fs::create_dir_all(&path).unwrap();
+        let ctx = egui::Context::default();
+        save_recents_to_feed(&ctx, &recents);
+        let errors: Vec<_> = activity::recent(&ctx)
+            .into_iter()
+            .filter(|a| a.kind == activity::ActivityKind::Error)
+            .collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].text.starts_with("Could not save recent projects"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn min_window_size_is_resent_when_zoom_changes() {
+        // Sent in UI points, so the same size grows with zoom (#984).
+        assert!(matches!(
+            min_size_command(0.0, 1.0),
+            Some(egui::ViewportCommand::MinInnerSize(s)) if s == Vec2::new(760.0, 600.0)
+        ));
+        assert!(min_size_command(1.0, 1.0).is_none());
+        assert!(min_size_command(1.0, 1.5).is_some());
     }
 }

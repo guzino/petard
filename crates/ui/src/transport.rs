@@ -27,17 +27,16 @@ const TRANSPORT_BTN: f32 = 30.0;
 /// same optical size as the Reset, Pause, Play, Step and Fast-Forward glyphs (12-14 pt extents).
 const STOP_GLYPH_SIDE: f32 = 13.0;
 
-// Section 2 exact visual palette constants.
-const COLOR_ICON_HOVER_FILL: Color32 = Color32::from_rgb(0x1A, 0x20, 0x30);
-const COLOR_ICON_PRESSED_FILL: Color32 = Color32::from_rgb(0x24, 0x2C, 0x42);
-const COLOR_STOP_HOVER_FILL: Color32 = Color32::from_rgb(0x1D, 0x13, 0x18);
+// Bottom-bar colors are shell tokens (design guidelines 2.3 / 2.4), never a private palette.
+const COLOR_ICON_HOVER_FILL: Color32 = crate::shell::CONTROL_HOVER_BG;
+const COLOR_ICON_PRESSED_FILL: Color32 = crate::shell::CONTROL_ACTIVE_BG;
+const COLOR_STOP_HOVER_FILL: Color32 = crate::chat::palette::ROSE_TINT;
 
-const COLOR_PLAY_ENABLED: Color32 = Color32::from_rgb(0x8B, 0x5C, 0xF6);
-const COLOR_PLAY_HOVER: Color32 = Color32::from_rgb(0xA7, 0x8B, 0xFA);
-const COLOR_PLAY_DISABLED: Color32 = Color32::from_rgb(0x5B, 0x44, 0x9C);
+const COLOR_PLAY_ENABLED: Color32 = crate::shell::ACCENT;
+const COLOR_PLAY_HOVER: Color32 = crate::shell::ACCENT_HOVER;
 
-const COLOR_DOT_AMBER: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
-const COLOR_DOT_RED: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
+const COLOR_DOT_AMBER: Color32 = crate::shell::ATTENTION_WARN;
+const COLOR_DOT_RED: Color32 = crate::shell::ATTENTION_ERROR;
 
 static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -2378,7 +2377,8 @@ fn transport_glyph_color(
     match kind {
         TransportButtonKind::Play if accent => {
             if !enabled {
-                COLOR_PLAY_DISABLED
+                // The accent dimmed, as the other disabled glyphs dim their ink.
+                COLOR_PLAY_ENABLED.gamma_multiply(0.45)
             } else if hovered {
                 COLOR_PLAY_HOVER
             } else {
@@ -5552,5 +5552,24 @@ mod tests {
         assert!(!bar.index_progress_hidden);
         let restored = render_bar(&ctx, &t, &mut bar, &store, &dirty, Some(live), vec![]);
         assert!(restored.index_rect.is_some());
+    }
+    #[test]
+    fn bottom_bar_colors_are_shell_tokens() {
+        // #984: no private hex palette in the bottom bar.
+        use crate::chat::palette;
+        use crate::shell;
+        assert_eq!(COLOR_PLAY_ENABLED, shell::ACCENT);
+        assert_eq!(COLOR_PLAY_HOVER, shell::ACCENT_HOVER);
+        assert_eq!(COLOR_DOT_AMBER, shell::ATTENTION_WARN);
+        assert_eq!(COLOR_DOT_RED, shell::ATTENTION_ERROR);
+        assert_eq!(COLOR_ICON_HOVER_FILL, shell::CONTROL_HOVER_BG);
+        assert_eq!(COLOR_ICON_PRESSED_FILL, shell::CONTROL_ACTIVE_BG);
+        assert_eq!(COLOR_STOP_HOVER_FILL, palette::ROSE_TINT);
+        let t = Tokens::default();
+        assert_eq!(
+            transport_glyph_color(&t, TransportButtonKind::Play, true, false, true),
+            shell::ACCENT,
+            "the Play fill is the accent"
+        );
     }
 }
