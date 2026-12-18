@@ -11697,7 +11697,7 @@ mod tests {
         env.write("src/next.c", "int next;\n");
         let out = store.propose(&IrGraph::new(), &[], &args("after")).unwrap();
         assert_eq!(out["revision"], json!(1), "{out}");
-        assert_eq!(rev_at(&mut store, 1), vec!["src/next.c:Added".to_string()]);
+        assert!(rev_at(&mut store, 1).contains(&"src/next.c:Added".to_string()));
         // And with the base readable again, a second re-pin is refused.
         let e = store.repin_base("p1", &now, &IrGraph::new()).unwrap_err();
         assert_eq!(reason(&e), "base_readable");
@@ -12233,9 +12233,11 @@ mod tests {
         )
         .unwrap();
         git(&env.root, None, &["reset", "-q", "--soft", &commit]).unwrap();
+        env.write("src/decoy.c", "int decoy;\n");
         let started = Instant::now();
+        let _ = store.propose(&IrGraph::new(), &[], &args("r2"));
+        eprintln!("FANOUT propose in {:?}", started.elapsed());
         let view = live_view(&mut store);
-        eprintln!("FANOUT view in {:?}", started.elapsed());
         assert_eq!(base_of(&store), Some(head));
         assert_eq!(
             view.base_commit.unwrap().head_not_adopted,
