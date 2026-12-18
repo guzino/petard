@@ -134,6 +134,7 @@ All controls follow the same states (`shell::paint_control_border` draws the bor
 | Search | `themed_search_input` |
 | Pick one of many | `themed_dropdown(DropdownOption)` |
 | Pick one of 2-5 | `themed_segmented_control(SegmentOption)` |
+| Row of tabs | `themed_tab_strip` (tabs laid out in a `Ui`), `TabStripScroll` (tabs placed by hand) |
 | Selectable row / pill / radio list | `themed_selectable(selected, label, full_width)` |
 | On/off setting | `themed_toggle` |
 | Checkbox | `themed_checkbox` |
@@ -243,14 +244,24 @@ text), the `…` glyph is allowed instead. Copy is plain English: "Opened ir.rs:
   `Connection: ...`); click opens connection settings. No colored glyphs or bare dots.
 - **Agent tabs:** one recessed segmented track (`INSET_BG`), raised violet-tinted active segment
   that glides between tabs (snaps under reduced motion), status glyph per tab, close icon
-  (`GlyphIcon::Close`) on hover. Tabs that do not fit before the right-hand buttons fold into
-  an overflow segment (count and chevron) whose menu picks one; the active tab always stays in
-  the track. No `+` segment until local agent tabs have a backend. Each agent the Coordinator
+  (`GlyphIcon::Close`) on hover. Tabs that do not fit before the right-hand buttons scroll
+  sideways in the track (see Tab strips); the active tab scrolls into view. No `+` segment until local agent tabs have a backend. Each agent the Coordinator
   spawns gets its own tab, which shows that agent's chat (its task, every tool call, its
   report) in the normal stream; the tab stays after the agent finishes and can be closed then
   (it comes back if that agent runs again). Its composer says messages go to the
   coordinator. The agent cards in the Coordinator's reply have an **Open chat** ghost button
   that switches to that tab.
+- **Tab strips** (agent tabs, Terminal sessions, segmented controls): always one row, never a
+  second. Tabs that do not fit scroll sideways inside the strip with the mouse wheel while the
+  pointer is over it (vertical wheel, Shift+wheel and trackpad swipes alike), with no scroll
+  bar and no overflow menu; an optional fade marks a cut-off edge. A newly active tab, or the
+  active tab after the strip changes size, scrolls into view. Build them from
+  `themed_tab_strip` / `TabStripScroll`.
+- **Terminal dock:** the header is the `Terminal` title, the session tabs (newest first,
+  titled from the program on, the whole command in the tooltip), the settings gear, Expand
+  and Collapse. Under it one status line: exit status and command left; Stop, Fetch, Find,
+  Copy and Clear right. The gear opens the prompt policy in a movable `themed_modal` window
+  (X or Esc closes it; it reopens where it was moved for the session).
 - **Panel alignment:** every page island and the side dock's top island start at the same top
   edge and end at the same bottom edge. A panel's header row sits inside its top island, never
   above it on the shell backdrop. The chat header and the dock header use the same

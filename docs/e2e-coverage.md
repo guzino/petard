@@ -17,9 +17,10 @@ The surfaces and actions below come from the code: the app menu (`menu.rs`), `En
 | Id | File | What it checks |
 |---|---|---|
 | S01 | `s01_starts_disconnected.rs` | With nothing at the surface URL, the app opens the start screen and reports the sandbox as offline. The start screen's text is in the AccessKit tree, and no labelled text overlaps. |
-| S02 | `s02_thirty_tabs.rs` | With 30 agent tabs (the Coordinator plus 29 spawned agents), the selected tab is on screen and visible tabs do not overlap. Every tab can be reached, with Ctrl+PageDown and from the overflow menu, and is on screen when selected; the strip has no `+` (#982). |
+| S02 | `s02_thirty_tabs.rs` | With 30 agent tabs (the Coordinator plus 29 spawned agents), the selected tab is on screen and visible tabs do not overlap. Every tab can be reached, with Ctrl+PageDown and with the mouse wheel over the one-row strip (no overflow menu), and is on screen when selected; the strip has no `+` (#982). |
 | S03 | `s03_long_review_diff.rs` | A 400-line review diff with long lines. The Review dock loads it, and the mouse wheel scrolls to the last line. Expanded and switched to side by side (`U`), Shift+wheel scrolls sideways. No labelled text overlaps. Snapshots are taken at the top and after scrolling. |
 | S09 | `s09_context_menu_width.rs` | The agent tab's right-click menu (a region menu) and the title bar's right-click menu (a context menu) are as wide as their rows, not the window or a fixed 400 points, and stay inside the window. A snapshot shows the tab menu open. |
+| S10 | `s10_terminal_tabs.rs` | The Terminal with 30 sessions: the session tabs sit in the dock header on one row with no scroll bar, the wheel (vertical, Shift, horizontal) scrolls them, and a session that becomes selected scrolls into view. The status line has Find, Copy and Clear on the right. The settings gear opens the prompt policy in a window that drags by its header, closes with Esc or its X, reopens where it was moved, and saves with one signed request. Snapshots: the panel, the policy window. |
 
 ## Window and titlebar
 
@@ -80,8 +81,8 @@ The surfaces and actions below come from the code: the app menu (`menu.rs`), `En
 | Surface | Action | Scenario | Status |
 |---|---|---|---|
 | Agent tabs | Selected tab is on screen | S02 | covered |
-| Agent tabs | Every tab reachable with many tabs (scroll or overflow) | S02 | covered (overflow menu, #982) |
-| Agent tabs | Select a tab (click, Ctrl+PageDown / Ctrl+PageUp) | S02 (keys, overflow menu clicks) | partial |
+| Agent tabs | Every tab reachable with many tabs (wheel scroll) | S02 | covered |
+| Agent tabs | Select a tab (click, Ctrl+PageDown / Ctrl+PageUp) | S02 (keys, clicks) | partial |
 | Agent tabs | `+` New Agent tab | | gap |
 | Agent tabs | Close, Close others, Close finished, Copy agent id (menu, middle click) | | gap |
 | Chat header | New Chat, Export, open the live target | | gap |
@@ -119,7 +120,9 @@ The surfaces and actions below come from the code: the app menu (`menu.rs`), `En
 | Surface | Action | Scenario | Status |
 |---|---|---|---|
 | Context tab | Usage, auto-summarize settings, compact | | gap |
-| Terminal tab | Sessions, output, find, copy, clear, answer a prompt | | gap |
+| Terminal tab | Session tabs on one row, wheel scroll, selected tab in view | S10 | covered |
+| Terminal tab | Prompt policy window (open, drag, close, save) | S10 | covered |
+| Terminal tab | Output, find, copy, clear, answer a prompt | | gap |
 
 ## Transport bar
 

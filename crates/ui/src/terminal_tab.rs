@@ -1503,7 +1503,7 @@ fn dot(ui: &mut Ui, color: Color32) {
 }
 
 /// Widest a session tab's title is drawn; the tooltip has the whole command.
-const TAB_TITLE_MAX_W: f32 = 168.0;
+const TAB_TITLE_MAX_W: f32 = 128.0;
 
 /// A session's tab title: its command from the program on (leading `VAR=value` settings
 /// and `env` dropped, the program without its directory), on one line.
@@ -1726,7 +1726,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
                 ui.add_space(4.0);
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!("$ {}", session.command))
+                        RichText::new(format!("$ {}", tab_title(&session.command)))
                             .font(FontId::monospace(11.5))
                             .color(t.muted),
                     )
@@ -2854,5 +2854,24 @@ mod tests {
             texts.iter().any(|(s, _)| s == "line 19999"),
             "pinned to the bottom"
         );
+    }
+
+    /// A session's tab title starts at its program: leading settings and `env` dropped,
+    /// the program without its directory, on one line.
+    #[test]
+    fn session_tab_titles_start_at_the_program() {
+        for (command, want) in [
+            ("cargo  build\n --release", "cargo build --release"),
+            ("CI=1 ./ci/step07.sh --fast", "step07.sh --fast"),
+            (
+                "/usr/bin/env CC=clang ./configure --prefix=/opt/x",
+                "configure --prefix=/opt/x",
+            ),
+            ("make -j8 CFLAGS=-O2", "make -j8 CFLAGS=-O2"),
+            ("A=1", "A=1"),
+            ("", ""),
+        ] {
+            assert_eq!(tab_title(command), want, "{command:?}");
+        }
     }
 }
