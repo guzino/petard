@@ -558,12 +558,11 @@ fn fixture_override_from_env() -> Option<ProjectionViewDto> {
         return None;
     }
     match trimmed.to_ascii_lowercase().as_str() {
-        "cumulative" | "rev3" => serde_json::from_str(include_str!(
-            "../../../../fixtures/review/projection-rev3.json"
-        ))
-        .ok(),
+        "cumulative" | "rev3" => {
+            serde_json::from_str(include_str!("../../fixtures/review/projection-rev3.json")).ok()
+        }
         "delta" | "rev3-delta" => serde_json::from_str(include_str!(
-            "../../../../fixtures/review/projection-rev3-delta.json"
+            "../../fixtures/review/projection-rev3-delta.json"
         ))
         .ok(),
         _ => std::fs::read_to_string(trimmed)
@@ -1787,9 +1786,8 @@ mod tests {
         assert!(old.resolution.is_none());
     }
 
-    const REV3_JSON: &str = include_str!("../../../../fixtures/review/projection-rev3.json");
-    const REV3_DELTA_JSON: &str =
-        include_str!("../../../../fixtures/review/projection-rev3-delta.json");
+    const REV3_JSON: &str = include_str!("../../fixtures/review/projection-rev3.json");
+    const REV3_DELTA_JSON: &str = include_str!("../../fixtures/review/projection-rev3-delta.json");
 
     #[test]
     fn parses_cumulative_rev3_fixture_and_invariants() {

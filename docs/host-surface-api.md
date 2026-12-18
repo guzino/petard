@@ -515,7 +515,7 @@ Query params:
 - `base`: optional base revision `K` (used when `scope=since_rev`)
 - `etag`: optional previously seen `"<rev>:<status>:<tree_hash>"`: the response is `304 Not Modified` on match.
 
-Returns `ProjectionView` (checked-in fixtures: `fixtures/review/projection-rev3.json` and `fixtures/review/projection-rev3-delta.json`):
+Returns `ProjectionView` (checked-in fixtures: `crates/ui/fixtures/review/projection-rev3.json` and `crates/ui/fixtures/review/projection-rev3-delta.json`):
 
 ```json
 {

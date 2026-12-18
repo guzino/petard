@@ -7646,8 +7646,8 @@ mod tests {
     use super::*;
     use crate::ir::{ConstraintSource, TestStamp};
 
-    const FIXTURE_REV3: &str = include_str!("../../../fixtures/review/projection-rev3.json");
-    const FIXTURE_DELTA: &str = include_str!("../../../fixtures/review/projection-rev3-delta.json");
+    const FIXTURE_REV3: &str = include_str!("../../ui/fixtures/review/projection-rev3.json");
+    const FIXTURE_DELTA: &str = include_str!("../../ui/fixtures/review/projection-rev3-delta.json");
 
     struct Env {
         workspace: PathBuf,

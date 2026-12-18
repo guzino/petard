@@ -787,7 +787,7 @@ mod tests {
     use super::*;
     use crate::review::feed::SkippedPathsDto;
 
-    const REV3_JSON: &str = include_str!("../../../../fixtures/review/projection-rev3.json");
+    const REV3_JSON: &str = include_str!("../../fixtures/review/projection-rev3.json");
 
     /// #987: the strip names what the review left out under build-output names, and
     /// warns when the evidence was built with unreviewed changes there.
