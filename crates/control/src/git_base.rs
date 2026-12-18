@@ -3,7 +3,7 @@
 
 //! The old side of a review diff, read from the project's git objects (#782).
 //!
-//! Commit and Create PR commit the signed change set onto the base commit, so what the
+//! The person's Export carries the signed change set from the base commit, so what the
 //! person approves is "the base commit's tree -> the signed tree". The review store's
 //! baseline copy is agent-writable, and so is `.git`: every object read here is checked
 //! against its id (the hash of its type, size and bytes), from the base commit down

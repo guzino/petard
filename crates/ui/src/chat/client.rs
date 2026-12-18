@@ -9,7 +9,7 @@
 //! the whole transcript.
 
 use crate::endpoints;
-use crate::entry::flows::clone::{AuthSource, CloneAuth, JobProgress};
+use crate::entry::flows::clone::{CloneAuth, JobProgress};
 use crate::github::TransientToken;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
@@ -117,6 +117,13 @@ pub struct ChatToolStep {
     pub duration_ms: Option<u64>,
     #[serde(default)]
     pub links: Vec<Value>,
+    /// `workspace_patch` / `workspace_write`: `{path, old, new, write, replace_all,
+    /// truncated}`, capped and scrubbed by the host (#982).
+    #[serde(default)]
+    pub edit: Option<Value>,
+    /// Id of the full output, for `GET /chat/tool_output?id=` (#982).
+    #[serde(default)]
+    pub output_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -802,10 +809,28 @@ fn get_json(path_surface: &str, path_host: &str) -> Result<Value, String> {
                     .into_json::<Value>()
                     .map_err(|e| format!("bad json: {e}"));
             }
+            Err(ureq::Error::Status(code, resp)) => {
+                let body = resp.into_json::<Value>().unwrap_or(Value::Null);
+                let why = body
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("request rejected");
+                last = format!("HTTP {code}: {why}");
+            }
             Err(e) => last = e.to_string(),
         }
     }
     Err(last)
+}
+
+/// A failed chat poll: unreachable is the offline banner's; a refusal from a host that
+/// answered (`HTTP 4xx`) is an error the person sees, not a silent stale chat (#982).
+pub(crate) fn note_refresh_error(g: &mut ChatState, e: String) {
+    if e.starts_with("HTTP 4") {
+        g.action_error = Some(format!("Chat not refreshed: {e}"));
+    } else if !g.reachable {
+        g.offline_error = Some(e);
+    }
 }
 
 /// The one URL a non-idempotent POST may go to: the first (active) endpoint candidate.
@@ -870,9 +895,7 @@ pub fn refresh_chat(slot: &Arc<Mutex<ChatState>>) {
         }
         Err(e) => {
             if let Ok(mut g) = slot.lock() {
-                if !g.reachable {
-                    g.offline_error = Some(e);
-                }
+                note_refresh_error(&mut g, e);
             }
         }
     }
@@ -1087,7 +1110,7 @@ const UPLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 pub fn create_project_blocking(
     spec: &crate::app_state::ProjectSpec,
     cancel: &std::sync::atomic::AtomicBool,
-    auth: Option<AuthSource>,
+    auth: Option<CloneAuth>,
     progress: &Mutex<Option<JobProgress>>,
 ) -> Result<(), String> {
     use crate::app_state::ProjectSpec;
@@ -1153,26 +1176,41 @@ const JOB_POLL: Duration = Duration::from_millis(400);
 /// Consecutive failed job polls before the clone is reported as lost.
 const JOB_POLL_FAILURES: u32 = 25;
 
-/// Resolves the credentials for one clone request. `gh auth token` is read only here, right
-/// before the request, and only for private repositories.
-fn resolve_auth(auth: Option<AuthSource>) -> Result<Option<CloneAuth>, String> {
-    Ok(match auth {
-        None => None,
-        Some(AuthSource::Inline(a)) => Some(a),
-        Some(AuthSource::Pat(token)) => Some(CloneAuth {
-            username: "x-access-token".into(),
-            token,
-        }),
-        Some(AuthSource::Gh(repo)) => crate::github::fetch_transient_token_for_private_repo(&repo)
-            .map_err(|e| format!("Could not read the GitHub token from gh: {e}"))?
-            .map(|token| CloneAuth {
-                username: "x-access-token".into(),
-                token,
-            }),
-    })
+/// A clone of a github.com repository: its credential, if any, must be a fine-grained read
+/// token (#979); without one petard-host uses the GitHub read token it holds.
+fn is_github_clone(spec: &crate::app_state::ProjectSpec) -> bool {
+    match spec {
+        crate::app_state::ProjectSpec::Clone { kind, source, .. } => {
+            kind == "github"
+                || crate::entry::flows::clone::parse_clone_url(source).is_ok_and(|u| u.github)
+        }
+        _ => false,
+    }
 }
 
-/// `POST /api/project` body for an async clone. `source` is always credential-free.
+/// Refuses a GitHub clone credential that is not a fine-grained read token, before any
+/// request is made.
+fn check_clone_auth(
+    spec: &crate::app_state::ProjectSpec,
+    auth: Option<&CloneAuth>,
+) -> Result<(), String> {
+    match auth {
+        Some(a)
+            if is_github_clone(spec)
+                && !a.token.is_empty()
+                && !crate::github_session::is_read_token(a.token.as_str()) =>
+        {
+            Err(format!(
+                "GitHub clones take only a fine-grained read token. {}",
+                crate::github_session::HOW_TO_CREATE
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `POST /api/project` body for an async clone. `source` is always credential-free, and a
+/// GitHub clone never carries a token other than a fine-grained read token.
 pub fn clone_request_body(spec: &crate::app_state::ProjectSpec, auth: Option<&CloneAuth>) -> Value {
     let crate::app_state::ProjectSpec::Clone {
         kind,
@@ -1196,7 +1234,8 @@ pub fn clone_request_body(spec: &crate::app_state::ProjectSpec, auth: Option<&Cl
     if let Some(b) = branch {
         body["branch"] = json!(b);
     }
-    if let Some(a) = auth.filter(|a| !a.token.is_empty()) {
+    if let Some(a) = auth.filter(|a| !a.token.is_empty() && check_clone_auth(spec, Some(a)).is_ok())
+    {
         body["auth"] = json!({ "username": a.username, "token": a.token.as_str() });
     }
     body
@@ -1211,50 +1250,11 @@ fn wipe_body_token(body: &mut Value) {
     }
 }
 
-/// `POST /api/github/installation`. Refuses a body that names a token or a private key.
-#[allow(dead_code)]
-pub fn post_github_installation(body: &Value) -> Result<Value, String> {
-    let rejected = body.as_object().is_some_and(|obj| {
-        obj.keys().any(|key| {
-            let folded = key.to_ascii_lowercase();
-            folded.contains("token")
-                || folded.contains("secret")
-                || folded.contains("private")
-                || folded == "jwt"
-                || folded == "pem"
-        })
-    });
-    if rejected {
-        return Err("installation body must not carry a token".into());
-    }
-    let mut owned = body.clone();
-    match post_secret_json(
-        "/api/github/installation",
-        "/github/installation",
-        &mut owned,
-    ) {
-        Ok((code, value)) => {
-            if value.get("token").is_some() {
-                return Err("installation response included a token".into());
-            }
-            if code >= 400 {
-                let message = value
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("installation connect failed");
-                Err(message.to_string())
-            } else {
-                Ok(value)
-            }
-        }
-        Err(err) => Err(err),
-    }
-}
-
-/// `POST /api/github/session`. The body is wiped and the serialized bytes are zeroized
-/// when the request returns. The response is refused if it echoes the token.
-#[allow(dead_code)]
+/// `POST /api/github/session` with the GitHub read token. Anything but a fine-grained token
+/// is refused before a request is made (#979). The body is wiped and the serialized bytes
+/// are zeroized when the request returns. The response is refused if it echoes the token.
 pub fn post_github_session(token: &crate::github::TransientToken) -> Result<Value, String> {
+    crate::github_session::check_read_token(token.as_str())?;
     let mut body = json!({ "token": token.as_str() });
     let result = post_secret_json("/api/github/session", "/github/session", &mut body);
     let wiped = body.to_string();
@@ -1267,15 +1267,7 @@ pub fn post_github_session(token: &crate::github::TransientToken) -> Result<Valu
             if !token.is_empty() && rendered.contains(token.as_str()) {
                 return Err("session response included a token".into());
             }
-            if code >= 400 {
-                let message = value
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("session handoff failed");
-                Err(message.to_string())
-            } else {
-                Ok(value)
-            }
+            crate::github_session::session_result(code, value)
         }
         Err(err) => Err(err),
     }
@@ -1293,7 +1285,7 @@ fn post_secret_json(
     let bytes = TransientToken::from_bytes(bytes?);
     let url = post_target(endpoints::current().candidates(path_surface, path_host))
         .ok_or_else(|| "no endpoint configured".to_string())?;
-    // The GitHub session and installation hand-offs are human-only (#778).
+    // The GitHub read token and clone credentials are sent by the person only (#778).
     let result = crate::human_key::signed(ureq::post(&url).timeout(POST_TIMEOUT), bytes.as_bytes())
         .set("Content-Type", "application/json")
         .send_bytes(bytes.as_bytes());
@@ -1313,11 +1305,11 @@ fn post_secret_json(
 fn clone_blocking(
     spec: &crate::app_state::ProjectSpec,
     cancel: &std::sync::atomic::AtomicBool,
-    auth: Option<AuthSource>,
+    auth: Option<CloneAuth>,
     progress: &Mutex<Option<JobProgress>>,
 ) -> Result<(), String> {
     use std::sync::atomic::Ordering;
-    let auth = resolve_auth(auth)?;
+    check_clone_auth(spec, auth.as_ref())?;
     let mut body = clone_request_body(spec, auth.as_ref());
     drop(auth);
     let (code, value) = post_secret_json("/api/project", "/project", &mut body)?;
@@ -1758,6 +1750,41 @@ pub fn answer_question(slot: Arc<Mutex<ChatState>>, call_id: String, answers: Va
         .ok();
 }
 
+/// Starts a fetch for each full tool output the chat asked for (#982); each lands in the
+/// timeline's store and repaints.
+pub fn fetch_full_outputs(ctx: &eframe::egui::Context) {
+    use super::timeline::{full_outputs, valid_output_id, FullOutput};
+    let store = full_outputs(ctx);
+    let pending = store
+        .lock()
+        .map(|mut g| std::mem::take(&mut g.pending))
+        .unwrap_or_default();
+    for id in pending.into_iter().filter(|id| valid_output_id(id)) {
+        let (store, ctx) = (store.clone(), ctx.clone());
+        std::thread::Builder::new()
+            .name("petard-tool-output".into())
+            .spawn(move || {
+                let q = format!("/chat/tool_output?id={id}");
+                let got = get_json(&format!("/api/host{q}"), &q);
+                let entry = match got {
+                    Ok(v) => match v.get("text").and_then(Value::as_str) {
+                        Some(text) => FullOutput::Text(text.to_string()),
+                        None => FullOutput::Failed("no text in the reply".into()),
+                    },
+                    Err(e) if e.contains("404") => {
+                        FullOutput::Failed("no longer kept by the host".into())
+                    }
+                    Err(e) => FullOutput::Failed(e),
+                };
+                if let Ok(mut g) = store.lock() {
+                    g.entries.insert(id, entry);
+                }
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+}
+
 /// What became of an `ask_user` answer: a failure unlatches that card and says why.
 pub(crate) fn record_answer_outcome(g: &mut ChatState, call_id: String, error: Option<String>) {
     if error.is_some() && !g.failed_answers.contains(&call_id) {
@@ -1867,6 +1894,25 @@ pub fn export_markdown(messages: &[ChatMessage]) -> String {
 mod tests {
     use super::*;
 
+    /// #982: a chat poll the host refuses (4xx) is shown, not swallowed; unreachable stays
+    /// the offline banner's.
+    #[test]
+    fn a_refused_chat_poll_is_an_action_error() {
+        let mut g = ChatState {
+            reachable: true,
+            ..Default::default()
+        };
+        note_refresh_error(&mut g, "HTTP 409: no_active_project".into());
+        assert_eq!(
+            g.action_error.as_deref(),
+            Some("Chat not refreshed: HTTP 409: no_active_project")
+        );
+        let mut g = ChatState::default();
+        note_refresh_error(&mut g, "connection refused".into());
+        assert_eq!(g.action_error, None);
+        assert_eq!(g.offline_error.as_deref(), Some("connection refused"));
+    }
+
     /// #982 (tester): two answers failing before the page takes them unlatch both cards.
     #[test]
     fn two_failed_answers_in_one_frame_unlatch_both_cards() {
@@ -1901,16 +1947,17 @@ mod tests {
         );
         assert!(!body.to_string().contains("leak"));
 
+        let once = format!("glpat-{}", "onceonly");
         let auth = CloneAuth {
             username: "x-access-token".into(),
-            token: TransientToken::new("ghp_onceonly".into()),
+            token: TransientToken::new(once.clone()),
         };
         let mut body = clone_request_body(&spec, Some(&auth));
-        assert_eq!(body["auth"]["token"], "ghp_onceonly");
+        assert_eq!(body["auth"]["token"], once.as_str());
         assert_eq!(body["auth"]["username"], "x-access-token");
         wipe_body_token(&mut body);
         assert_eq!(body["auth"]["token"], "");
-        assert!(!format!("{auth:?}").contains("ghp_onceonly"));
+        assert!(!format!("{auth:?}").contains(&once));
 
         let empty = CloneAuth {
             username: "u".into(),
@@ -2043,39 +2090,67 @@ mod tests {
         assert_eq!(offline_summary("down"), "Lost connection to the host");
     }
 
+    /// #979: no request body for petard-host carries a GitHub token other than a
+    /// fine-grained read token, whatever the desktop's own GitHub sign-in holds.
     #[test]
-    fn f10_auth_sources_resolve_once_and_public_repos_skip_gh() {
-        let pat = resolve_auth(Some(AuthSource::Pat(TransientToken::new("ghp_x".into()))))
-            .unwrap()
-            .unwrap();
-        assert_eq!(pat.username, "x-access-token");
-        assert_eq!(pat.token.as_str(), "ghp_x");
-        let public = crate::github::GithubRepo {
-            name: "site".into(),
-            name_with_owner: "alice/site".into(),
-            url: "https://github.com/alice/site".into(),
-            is_private: false,
-            default_branch: None,
-            description: None,
-            updated_at: None,
-            owner_login: "alice".into(),
-            is_org: false,
+    fn github_clone_and_session_bodies_never_carry_a_sign_in_token() {
+        let github = crate::app_state::ProjectSpec::Clone {
+            kind: "github".into(),
+            name: "notes".into(),
+            source: "https://github.com/alice/notes.git".into(),
+            branch: None,
+            depth: 1,
+            toolchain: "auto".into(),
         };
-        assert!(
-            resolve_auth(Some(AuthSource::Gh(public)))
-                .unwrap()
-                .is_none(),
-            "public repositories never run gh auth token"
+        // A github.com URL sent as a plain clone counts as GitHub too.
+        let plain = clone_spec("https://github.com/alice/notes.git");
+        for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "tok"] {
+            let token = format!("{prefix}{}", "s".repeat(24));
+            for spec in [&github, &plain] {
+                let auth = CloneAuth {
+                    username: "x-access-token".into(),
+                    token: TransientToken::new(token.clone()),
+                };
+                assert!(check_clone_auth(spec, Some(&auth)).is_err(), "{prefix}");
+                let body = clone_request_body(spec, Some(&auth));
+                assert!(body.get("auth").is_none(), "{prefix}");
+                assert!(!body.to_string().contains(&token));
+            }
+            // The session route refuses it before any request is made.
+            let err = post_github_session(&TransientToken::new(token.clone())).unwrap_err();
+            assert!(err.contains("fine-grained"), "{err}");
+        }
+        // No credential: petard-host uses its read token.
+        assert!(clone_request_body(&github, None).get("auth").is_none());
+        assert!(check_clone_auth(&github, None).is_ok());
+        let fine = format!(
+            "{}{}",
+            crate::github_session::READ_TOKEN_PREFIX,
+            "f".repeat(24)
         );
-        assert!(resolve_auth(None).unwrap().is_none());
-        let inline =
-            crate::entry::flows::clone::credentials_in_url("https://bob:tok@git.example.com/o/r")
-                .unwrap();
-        let got = resolve_auth(Some(AuthSource::Inline(inline)))
-            .unwrap()
-            .unwrap();
-        assert_eq!((got.username.as_str(), got.token.as_str()), ("bob", "tok"));
+        let auth = CloneAuth {
+            username: "x-access-token".into(),
+            token: TransientToken::new(fine.clone()),
+        };
+        assert!(check_clone_auth(&github, Some(&auth)).is_ok());
+        assert_eq!(
+            clone_request_body(&github, Some(&auth))["auth"]["token"],
+            fine.as_str()
+        );
+        // Other hosts keep their credentials as before.
+        let other = clone_spec("https://git.example.com/o/r.git");
+        let classic = CloneAuth {
+            username: "bob".into(),
+            token: TransientToken::new(format!("ghp_{}", "z".repeat(8))),
+        };
+        assert!(check_clone_auth(&other, Some(&classic)).is_ok());
+        assert!(clone_request_body(&other, Some(&classic))
+            .get("auth")
+            .is_some());
+    }
 
+    #[test]
+    fn secret_bodies_are_wiped() {
         let mut secret = json!({"auth": {"token": "abc"}});
         let bytes = serde_json::to_vec(&secret).unwrap();
         wipe_body_token(&mut secret);
@@ -2084,7 +2159,8 @@ mod tests {
         buf.clear();
         assert!(buf.as_bytes().is_empty());
 
-        let session_secret = "ghp_session_body_sentinel";
+        let session_secret = format!("{}{}", crate::github_session::READ_TOKEN_PREFIX, "sentinel");
+        let session_secret = session_secret.as_str();
         let mut session = json!({ "token": session_secret });
         let session_bytes = serde_json::to_vec(&session).unwrap();
         wipe_body_token(&mut session);

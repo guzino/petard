@@ -43,9 +43,9 @@ Petard is designed specifically for engineers working on systems/low-level softw
 3. You review cumulative or since-last-revision diffs (word-level highlights, folded context, IR tab), then:
    - **Reject** with a note and an optional contract/intent rule. The host starts a revision turn with that feedback.
    - **Approve**. Refused with `409` if the revision is not the latest or the files changed since it was frozen.
-   - **Commit** the approved revision through a branch ref, or **Commit and Create PR** to also open the pull request (GitHub projects). These git actions are the only way an approved revision leaves Petard.
+   - **Export** the approved revision. The human-only Export is the only way an approved revision leaves Petard: Petard holds no VCS write credentials and cannot push.
 
-Approve, reject, commit / create PR, constraint retirement, and workspace snapshot restore are HTTP-only. The agent has no MCP tool for any of them; MCP `restore_snapshot` rolls back the IR only and never touches files on disk. API: [docs/host-surface-api.md](docs/host-surface-api.md).
+Approve, reject, export, constraint retirement, and workspace snapshot restore are HTTP-only. The agent has no MCP tool for any of them; MCP `restore_snapshot` rolls back the IR only and never touches files on disk. API: [docs/host-surface-api.md](docs/host-surface-api.md).
 
 ---
 
@@ -64,7 +64,7 @@ The sandbox image is also published as `ghcr.io/guzino/petard-control` (linux/am
 
 Windows toolchain notes for the app: [docs/rust-ui-migration.md](docs/rust-ui-migration.md).
 
-Human-only actions (approve, reject, constraint retirement, snapshot restore, Commit / Create PR, model settings) must be signed by the desktop app. On first run the app creates its signing key on this machine; copy the `PETARD_HUMAN_PUBKEY=...` line from **Settings > Connection > Human signing key** into `.env` and restart the stack. Until then the stack refuses those actions. Details: [docs/isolation.md](docs/isolation.md#human-only-routes-are-signed-by-the-desktop-app-778).
+Human-only actions (approve, reject, constraint retirement, snapshot restore, export, model settings, the GitHub read token) must be signed by the desktop app. On first run the app creates its signing key on this machine; copy the `PETARD_HUMAN_PUBKEY=...` line from **Settings > Connection > Human signing key** into `.env` and restart the stack. Until then the stack refuses those actions. Details: [docs/isolation.md](docs/isolation.md#human-only-routes-are-signed-by-the-desktop-app-778).
 
 In the app, open **Agents**, click **Attach** (stub host turn), then **New chat project** and send a message. The turn's ops stream into the Console, the IR Graph updates live, and the proposed revision appears in Human Review.
 
@@ -73,8 +73,10 @@ Repo upload and GitHub projects are created through the API:
 ```bash
 # kind: chat | upload | github; upload takes zip_base64 or a workspace-relative zip path in "source" (e.g. uploads/repo.zip)
 curl -X POST http://127.0.0.1:7410/api/project -H "Content-Type: application/json" \
-  -d '{"name":"petard","kind":"github","source":"https://USER:TOKEN@github.com/guzino/petard.git"}'
+  -d '{"name":"petard","kind":"github","source":"https://github.com/guzino/petard.git"}'
 ```
+
+A private GitHub repository is cloned with the GitHub read token set in **Settings > Connection** ([GitHub read token](docs/quickstart.md#github-read-token)). A token given in the request instead must be a fine-grained `github_pat_…` one, or the clone is refused.
 
 ### Real model provider
 

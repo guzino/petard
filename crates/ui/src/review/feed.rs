@@ -330,7 +330,7 @@ pub struct RevisionBriefDto {
     pub tree_sha256: Option<String>,
     /// For an approved revision: whether a stored approval signed by this app's key covers
     /// it. `Some(false)`: the approval has no valid signature (made before approvals were
-    /// signed, or forged, or its proof is gone), so Commit refuses it until the person
+    /// signed, or forged, or its proof is gone), so it does not count until the person
     /// reviews the diff and approves it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed: Option<bool>,
@@ -403,7 +403,7 @@ pub struct ProjectionViewDto {
     /// in it): nothing is signed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub git_unavailable: bool,
-    /// The commit Commit and Create PR put this change set onto (#782).
+    /// The commit this change set was made on (#782).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_commit: Option<BaseCommitDto>,
     /// Paths the review left out under build-output names (#987).
@@ -722,12 +722,6 @@ pub fn percent_encode(input: &str) -> String {
 #[derive(Debug, Clone)]
 pub enum ReviewMutationOutcome {
     ToastOk(String),
-    Published {
-        message: String,
-        branch: String,
-        /// The pull request URL when one was opened or updated.
-        link: Option<String>,
-    },
     ToastErr(String),
     /// An Export finished writing (#978).
     Exported(crate::review::export::Written),
@@ -754,7 +748,7 @@ fn push_outcome(
 
 /// What the person has on screen when they approve. The app signs the project, the
 /// revision and the fingerprint of that change set, and control keeps the signed request
-/// as the proof Commit checks against the tree it exports (#782).
+/// as the proof of what was approved (#782).
 ///
 /// It is taken from the very view the pane rendered (carried in the action), never from a
 /// newer poll result that may have replaced it since.
@@ -919,37 +913,6 @@ pub fn post_approve_async(
         .ok();
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn post_commit_async(
-    project_id: String,
-    revision: u32,
-    worktree_hash: String,
-    repo: String,
-    base_branch: String,
-    head_branch: String,
-    commit_message: String,
-    update_existing: bool,
-    dirty: Arc<AtomicBool>,
-    inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
-) {
-    std::thread::Builder::new()
-        .name("petard-review-commit".into())
-        .spawn(move || {
-            let outcome = commit_outcome(
-                &project_id,
-                revision,
-                &worktree_hash,
-                &repo,
-                &base_branch,
-                &head_branch,
-                &commit_message,
-                update_existing,
-            );
-            push_outcome(&inbox, Some(&dirty), outcome);
-        })
-        .ok();
-}
-
 /// Export (#978): the person picks a folder, petard-host builds the export (signed
 /// `POST /projects/:id/export`), and this app writes it into a new folder there.
 pub fn post_export_async(
@@ -984,9 +947,9 @@ fn export_outcome(project_id: &str, revision: u32, worktree_hash: &str) -> Revie
         }
     };
     let payload = serde_json::json!({ "revision": revision, "worktree_hash": worktree_hash });
-    let export = match post_github(project_id, "export", payload) {
+    let export = match post_host_signed(project_id, "export", payload) {
         Ok(value) => value,
-        Err(err) => return ReviewMutationOutcome::ToastErr(github_failure("Export", err)),
+        Err(err) => return ReviewMutationOutcome::ToastErr(host_failure("Export", err)),
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1029,252 +992,20 @@ fn rfc3339(secs: u64) -> String {
     )
 }
 
-/// `POST /projects/:id/github/pin` (signed, #965): pins the repository Commit and Create PR
-/// may publish this project to.
-pub fn post_pin_async(
-    project_id: String,
-    repo: String,
-    base_branch: String,
-    dirty: Arc<AtomicBool>,
-    inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
-) {
-    std::thread::Builder::new()
-        .name("petard-review-pin".into())
-        .spawn(move || {
-            let payload = crate::review::pr::pin_request(&repo, &base_branch);
-            let outcome = match post_github(&project_id, "github/pin", payload) {
-                Ok(_) => ReviewMutationOutcome::ToastOk(format!("Pinned {repo}")),
-                Err(err) => ReviewMutationOutcome::ToastErr(github_failure("Pin", err)),
-            };
-            push_outcome(&inbox, Some(&dirty), outcome);
-        })
-        .ok();
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn post_create_pr_async(
-    project_id: String,
-    revision: u32,
-    worktree_hash: String,
-    repo: String,
-    base_branch: String,
-    head_branch: String,
-    commit_message: String,
-    title: String,
-    body: String,
-    draft: bool,
-    update_existing: bool,
-    dirty: Arc<AtomicBool>,
-    inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
-) {
-    std::thread::Builder::new()
-        .name("petard-review-pr".into())
-        .spawn(move || {
-            let outcome = create_pr_outcome(
-                &project_id,
-                revision,
-                &worktree_hash,
-                &repo,
-                &base_branch,
-                &head_branch,
-                &commit_message,
-                &title,
-                &body,
-                draft,
-                update_existing,
-            );
-            push_outcome(&inbox, Some(&dirty), outcome);
-        })
-        .ok();
-}
-
-#[allow(clippy::too_many_arguments)]
-fn commit_outcome(
-    project_id: &str,
-    revision: u32,
-    worktree_hash: &str,
-    repo: &str,
-    base_branch: &str,
-    head_branch: &str,
-    commit_message: &str,
-    update_existing: bool,
-) -> ReviewMutationOutcome {
-    let view = publish_view(project_id, revision, worktree_hash);
-    let draft_fields = publish_draft(
-        repo,
-        base_branch,
-        head_branch,
-        commit_message,
-        "",
-        "",
-        false,
-        update_existing,
-    );
-    let token = github_publish_token();
-    let payload = crate::review::pr::confirmed_commit_request(
-        &draft_fields,
-        &view,
-        token.as_ref().map(|item| item.as_str()),
-    );
-    drop(token);
-    match post_github(project_id, "github/commit", payload) {
-        Ok(value) => {
-            let sha = value
-                .get("commit_sha")
-                .and_then(|item| item.as_str())
-                .unwrap_or("");
-            let branch = value
-                .get("branch")
-                .and_then(|item| item.as_str())
-                .unwrap_or(head_branch);
-            let updated = value
-                .get("updated_existing")
-                .and_then(|item| item.as_bool())
-                .unwrap_or(false);
-            if sha.is_empty() || value.get("pr_url").and_then(|item| item.as_str()).is_some() {
-                ReviewMutationOutcome::ToastErr("Commit did not return a commit".into())
-            } else {
-                let verb = if updated {
-                    "Updated branch"
-                } else {
-                    "Committed"
-                };
-                ReviewMutationOutcome::Published {
-                    message: format!("{verb} {branch} ({sha})"),
-                    branch: branch.to_string(),
-                    link: None,
-                }
-            }
-        }
-        Err(err) => ReviewMutationOutcome::ToastErr(github_failure("Commit", err)),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn create_pr_outcome(
-    project_id: &str,
-    revision: u32,
-    worktree_hash: &str,
-    repo: &str,
-    base_branch: &str,
-    head_branch: &str,
-    commit_message: &str,
-    title: &str,
-    body: &str,
-    draft: bool,
-    update_existing: bool,
-) -> ReviewMutationOutcome {
-    let view = publish_view(project_id, revision, worktree_hash);
-    let draft_fields = publish_draft(
-        repo,
-        base_branch,
-        head_branch,
-        commit_message,
-        title,
-        body,
-        draft,
-        update_existing,
-    );
-    let token = github_publish_token();
-    let payload = crate::review::pr::confirmed_request(
-        &draft_fields,
-        &view,
-        token.as_ref().map(|item| item.as_str()),
-    );
-    drop(token);
-    match post_github(project_id, "github/pr", payload) {
-        Ok(value) => {
-            let number = value.get("pr_number").and_then(|v| v.as_u64()).unwrap_or(0);
-            let link = value.get("pr_url").and_then(|v| v.as_str()).unwrap_or("");
-            let branch = value
-                .get("branch")
-                .and_then(|v| v.as_str())
-                .unwrap_or(head_branch);
-            let already_open = value
-                .get("already_open")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if link.is_empty() || number == 0 {
-                ReviewMutationOutcome::ToastErr(
-                    "Commit and pull request did not return a link".into(),
-                )
-            } else {
-                let verb = if already_open {
-                    "Updated pull request"
-                } else {
-                    "Opened pull request"
-                };
-                ReviewMutationOutcome::Published {
-                    message: format!("{verb} #{number} from {branch}"),
-                    branch: branch.to_string(),
-                    link: Some(link.to_string()),
-                }
-            }
-        }
-        Err(err) => ReviewMutationOutcome::ToastErr(github_failure("Commit and pull request", err)),
-    }
-}
-
-fn publish_view(project_id: &str, revision: u32, worktree_hash: &str) -> ProjectionViewDto {
-    ProjectionViewDto {
-        project_id: project_id.to_string(),
-        revision,
-        tree_hash: worktree_hash.to_string(),
-        ..ProjectionViewDto::default()
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn publish_draft(
-    repo: &str,
-    base_branch: &str,
-    head_branch: &str,
-    commit_message: &str,
-    title: &str,
-    body: &str,
-    draft: bool,
-    update_existing: bool,
-) -> crate::review::pr::PrDraft {
-    crate::review::pr::PrDraft {
-        repo: repo.to_string(),
-        base_branch: base_branch.to_string(),
-        head_branch: head_branch.to_string(),
-        commit_message: commit_message.to_string(),
-        title: title.to_string(),
-        body: body.to_string(),
-        draft,
-        update_existing,
-    }
-}
-
-fn github_publish_token() -> Option<crate::github::TransientToken> {
-    let source = crate::github_session::get_github_status()
-        .ok()
-        .and_then(|value| {
-            value
-                .get("source")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| "none".into());
-    if source == "desktop_session" || source == "github_app" {
-        None
-    } else {
-        crate::github_session::fetch_gh_auth_token().ok()
-    }
-}
-
-enum GithubPostError {
+enum HostPostError {
     Status(u16, String),
     Offline,
     Unreadable,
 }
 
-fn post_github(
+/// A signed `POST /projects/:id/<tail>` to petard-host (through control's proxy when the
+/// host is not reachable directly). The only such action is Export (#978); Petard holds no
+/// VCS write credential and posts no commit, pull request or pin (#979).
+fn post_host_signed(
     project_id: &str,
     tail: &str,
-    mut payload: serde_json::Value,
-) -> Result<serde_json::Value, GithubPostError> {
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, HostPostError> {
     let endpoints = crate::endpoints::current();
     let host_path = format!("/projects/{project_id}/{tail}");
     let url = endpoints
@@ -1282,24 +1013,23 @@ fn post_github(
         .unwrap_or_else(|| endpoints.surface(&format!("/api/projects/{project_id}/{tail}")));
     let sent =
         crate::human_key::send_json(ureq::post(&url).timeout(Duration::from_secs(120)), &payload);
-    wipe_pr_token(&mut payload);
     match sent {
         Ok(resp) => resp
             .into_json::<serde_json::Value>()
-            .map_err(|_| GithubPostError::Unreadable),
+            .map_err(|_| HostPostError::Unreadable),
         Err(ureq::Error::Status(code, resp)) => {
             let text = resp.into_string().unwrap_or_default();
-            Err(GithubPostError::Status(code, text))
+            Err(HostPostError::Status(code, text))
         }
-        Err(_) => Err(GithubPostError::Offline),
+        Err(_) => Err(HostPostError::Offline),
     }
 }
 
-fn github_failure(label: &str, err: GithubPostError) -> String {
+fn host_failure(label: &str, err: HostPostError) -> String {
     match err {
-        GithubPostError::Unreadable => format!("{label} returned an unreadable response"),
-        GithubPostError::Offline => format!("{label} failed (surface offline)"),
-        GithubPostError::Status(code, text) => {
+        HostPostError::Unreadable => format!("{label} returned an unreadable response"),
+        HostPostError::Offline => format!("{label} failed (surface offline)"),
+        HostPostError::Status(code, text) => {
             if text.contains("ghp_") || text.contains("github_pat_") {
                 return format!("{label} failed (HTTP {code})");
             }
@@ -1315,13 +1045,6 @@ fn github_failure(label: &str, err: GithubPostError) -> String {
                 .unwrap_or_else(|| format!("{label} failed (HTTP {code})"))
         }
     }
-}
-
-fn wipe_pr_token(body: &mut serde_json::Value) {
-    if let Some(serde_json::Value::String(text)) = body.get_mut("token") {
-        drop(crate::github::TransientToken::new(std::mem::take(text)));
-    }
-    body["token"] = serde_json::Value::Null;
 }
 
 /// The decision is recorded once control answers 2xx, but the agent only hears of it when
@@ -2045,7 +1768,7 @@ mod tests {
     }
 
     /// #782: the approve the app signs names the project, the revision and the fingerprint
-    /// of the tree on screen, and the signed request is one petard-host's Commit check takes
+    /// of the tree on screen, and the signed request is one petard-host can check
     /// for exactly that tree.
     #[test]
     fn approve_signs_the_fingerprint_of_the_tree_on_screen() {
@@ -2238,13 +1961,13 @@ mod tests {
     }
 
     /// #782 migration: an approval control cannot show as signed is offered for review and
-    /// approval (in neutral words: it may be forged), and the git actions are not.
+    /// approval again (in neutral words: it may be forged).
     #[test]
-    fn an_unsigned_approval_offers_approve_again_not_commit() {
+    fn an_unsigned_approval_offers_approve_again() {
         let tip = crate::review::steer::UNSIGNED_APPROVAL_TIP;
         assert!(tip.contains("no valid signature") && tip.contains("Review the diff"));
         assert!(!tip.contains("before approvals were signed"), "{tip}");
-        use crate::review::steer::{approval_unsigned, offers_github_publish};
+        use crate::review::steer::approval_unsigned;
         let mut view = ProjectionViewDto {
             project_id: "p1".into(),
             revision: 2,
@@ -2268,6 +1991,5 @@ mod tests {
         );
         view.history[0].signed = Some(true);
         assert!(!approval_unsigned(&view));
-        assert!(offers_github_publish(true, view.status));
     }
 }

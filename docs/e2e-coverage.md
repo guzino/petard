@@ -109,7 +109,7 @@ The surfaces and actions below come from the code: the app menu (`menu.rs`), `En
 | Steer bar | Add constraint, retire constraint (human only) | | gap |
 | Steer bar | Snapshot, restore snapshot (human only) | | gap |
 | Steer bar | Approve, Force approve, Show full change set (human only) | | gap |
-| Git | Commit, Commit and Create PR (human only) | | gap |
+| Export | Export an approved revision, Open folder (human only; the only way out of the review store, #979) | | gap |
 | Evidence | Jump to IR node, Console op, Memory op | | gap |
 
 ## Dock tabs
