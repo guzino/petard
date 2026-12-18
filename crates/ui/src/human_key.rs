@@ -49,6 +49,30 @@ pub fn init(dir: Option<&Path>) {
     let _ = KEY.set(loaded);
 }
 
+/// For the e2e target only (#986): a key generated in memory, never written, so a scenario
+/// can check what the app signs. Returns its public half, or `None` when a key is already
+/// loaded (the first one stays for the process).
+pub(crate) fn init_ephemeral() -> Option<String> {
+    let rng = ring::rand::SystemRandom::new();
+    let doc = Ed25519KeyPair::generate_pkcs8(&rng).ok()?;
+    let key = Ed25519KeyPair::from_pkcs8(doc.as_ref()).ok()?;
+    let public = human_sig::public_key_hex(&key);
+    KEY.set(Loaded {
+        path: None,
+        key: Ok(key),
+    })
+    .ok()?;
+    Some(public)
+}
+
+/// The loaded key's public half, if any.
+pub(crate) fn public_key() -> Option<String> {
+    match KEY.get().map(|l| &l.key) {
+        Some(Ok(key)) => Some(human_sig::public_key_hex(key)),
+        _ => None,
+    }
+}
+
 /// What Settings shows: where the key lives, its public half, or why there is none.
 pub struct Status {
     pub path: Option<PathBuf>,

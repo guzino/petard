@@ -6,7 +6,9 @@
 //! It listens on an ephemeral `127.0.0.1` port and answers from a fixed route table, so a
 //! scenario sees the same responses on every run and needs no docker. `/ws` completes the
 //! WebSocket handshake and then stays quiet. Anything without a route gets `404 {}`, and
-//! every request is recorded so a scenario can show what the app asked for.
+//! every request is recorded so a scenario can show what the app asked for. A POST route
+//! answers from a script of `(status, body)` replies, the last one repeating, and keeps each
+//! POST's headers and exact body so a scenario can check what was signed (#986).
 //!
 //! The app reaches it through `petard_ui::e2e_support::E2eApp::new`, which puts the URL in the
 //! in-memory Connection settings, the same place Settings > Connection writes it. `start`
@@ -25,9 +27,39 @@ use std::time::Duration;
 /// Routes are matched on the path without its query string.
 type Routes = HashMap<String, Value>;
 
+/// POST replies per path, in order; the last one repeats.
+type Posts = HashMap<String, Vec<(u16, Value)>>;
+
+/// A POST the fake host received.
+#[derive(Debug, Clone)]
+pub struct Posted {
+    /// The path and query, as sent.
+    pub target: String,
+    /// Headers by lowercase name.
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+impl Posted {
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).expect("a JSON body")
+    }
+
+    pub fn header(&self, name: &str) -> Option<String> {
+        self.headers.get(&name.to_ascii_lowercase()).cloned()
+    }
+}
+
+#[derive(Default)]
+struct State {
+    routes: Routes,
+    posts: Posts,
+    posted: Vec<Posted>,
+}
+
 pub struct FakeHost {
     addr: SocketAddr,
-    routes: Arc<Mutex<Routes>>,
+    routes: Arc<Mutex<State>>,
     log: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     accept: Option<std::thread::JoinHandle<()>>,
@@ -43,7 +75,7 @@ impl FakeHost {
         let listener: TcpListener = socket.into();
         let addr = listener.local_addr().expect("fake host addr");
         petard_ui::e2e_support::register_fake_host(&format!("http://{addr}"));
-        let routes = Arc::new(Mutex::new(Routes::new()));
+        let routes = Arc::new(Mutex::new(State::default()));
         let log = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let accept = {
@@ -87,12 +119,31 @@ impl FakeHost {
     }
 
     pub fn route(&self, path: &str, body: Value) {
-        self.routes.lock().unwrap().insert(path.to_string(), body);
+        self.routes
+            .lock()
+            .unwrap()
+            .routes
+            .insert(path.to_string(), body);
+    }
+
+    /// Answers POSTs to `path` with `replies` in order, the last one repeating.
+    pub fn script_post(&self, path: &str, replies: Vec<(u16, Value)>) {
+        assert!(!replies.is_empty());
+        self.routes
+            .lock()
+            .unwrap()
+            .posts
+            .insert(path.to_string(), replies);
+    }
+
+    /// Every POST so far, in arrival order.
+    pub fn posted(&self) -> Vec<Posted> {
+        self.routes.lock().unwrap().posted.clone()
     }
 
     /// Drops the route for `path`: requests for it get 404 again.
     pub fn unroute(&self, path: &str) {
-        self.routes.lock().unwrap().remove(path);
+        self.routes.lock().unwrap().routes.remove(path);
     }
 
     /// `METHOD /path?query` of every request so far.
@@ -252,7 +303,7 @@ fn close_without_time_wait(stream: &TcpStream) {
     let _ = socket2::SockRef::from(stream).set_linger(Some(Duration::ZERO));
 }
 
-fn serve(stream: TcpStream, routes: &Mutex<Routes>, log: &Mutex<Vec<String>>, stop: &AtomicBool) {
+fn serve(stream: TcpStream, routes: &Mutex<State>, log: &Mutex<Vec<String>>, stop: &AtomicBool) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut peek = [0u8; 8];
     if matches!(stream.peek(&mut peek), Ok(n) if n >= 7 && &peek[..7] == b"GET /ws") {
@@ -286,6 +337,7 @@ fn serve(stream: TcpStream, routes: &Mutex<Routes>, log: &Mutex<Vec<String>>, st
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("").to_string();
     let mut content_length = 0usize;
+    let mut headers = HashMap::new();
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line) {
@@ -293,6 +345,7 @@ fn serve(stream: TcpStream, routes: &Mutex<Routes>, log: &Mutex<Vec<String>>, st
             Ok(_) if line == "\r\n" || line == "\n" => break,
             Ok(_) => {
                 if let Some((k, v)) = line.split_once(':') {
+                    headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
                     if k.trim().eq_ignore_ascii_case("content-length") {
                         content_length = v.trim().parse().unwrap_or(0);
                     }
@@ -304,14 +357,30 @@ fn serve(stream: TcpStream, routes: &Mutex<Routes>, log: &Mutex<Vec<String>>, st
     let _ = reader.read_exact(&mut body);
     log.lock().unwrap().push(format!("{method} {target}"));
     let path = target.split('?').next().unwrap_or("");
-    let found = if method == "GET" {
-        routes.lock().unwrap().get(path).cloned()
-    } else {
-        None
+    let found = {
+        let mut state = routes.lock().unwrap();
+        match method.as_str() {
+            "GET" => state.routes.get(path).cloned().map(|v| (200, v)),
+            "POST" => {
+                state.posted.push(Posted {
+                    target: target.clone(),
+                    headers,
+                    body: body.clone(),
+                });
+                state.posts.get_mut(path).map(|script| {
+                    if script.len() > 1 {
+                        script.remove(0)
+                    } else {
+                        script[0].clone()
+                    }
+                })
+            }
+            _ => None,
+        }
     };
     let (status, payload) = match found {
-        Some(v) => ("200 OK", v.to_string()),
-        None => ("404 Not Found", "{}".to_string()),
+        Some((code, v)) => (status_line(code), v.to_string()),
+        None => ("404 Not Found".to_string(), "{}".to_string()),
     };
     let mut stream = reader.into_inner();
     let _ = write!(
@@ -325,6 +394,16 @@ fn serve(stream: TcpStream, routes: &Mutex<Routes>, log: &Mutex<Vec<String>>, st
     let mut rest = [0u8; 64];
     while matches!(stream.read(&mut rest), Ok(n) if n > 0) {}
     close_without_time_wait(&stream);
+}
+
+fn status_line(code: u16) -> String {
+    let reason = match code {
+        200 => "OK",
+        400 => "Bad Request",
+        409 => "Conflict",
+        _ => "Status",
+    };
+    format!("{code} {reason}")
 }
 
 #[cfg(test)]
