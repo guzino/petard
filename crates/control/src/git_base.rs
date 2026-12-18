@@ -407,6 +407,13 @@ fn max_tree_entries() -> usize {
     MAX_TREE_ENTRIES
 }
 
+/// What [`GitBase::size_under`] counted: a tree's whole size, or the counts at which
+/// it passed the limit.
+enum Sized {
+    Whole((usize, usize)),
+    Over((usize, usize)),
+}
+
 #[derive(Clone)]
 struct TreeEntry {
     mode: String,
@@ -628,31 +635,71 @@ impl GitBase {
     /// and counted once (memoised by id), so a tree that lists one subtree many times,
     /// nested (a chain of 40 trees each naming the next twice is 2^40 directories in
     /// 40 objects), is sized in time linear in its objects, not its paths.
+    ///
+    /// Sizing stops as soon as the files counted pass `limit.0` or the entries pass
+    /// `limit.1` (#1016 follow-up: a commit of 200,000 distinct directories is 200,000
+    /// objects to read, 7.3 s under the state lock). The counts are then the ones reached
+    /// so far, already over the limit: "at least", not the tree's whole size.
     pub(crate) fn tree_size(
         &mut self,
         oid: &str,
         depth: usize,
         memo: &mut HashMap<String, (usize, usize)>,
+        limit: (usize, usize),
     ) -> Option<(usize, usize)> {
+        match self.size_under(oid, depth, memo, limit, (0, 0))? {
+            Sized::Whole(size) | Sized::Over(size) => Some(size),
+        }
+    }
+
+    /// [`Self::tree_size`] of `oid`, with `above` counted by the trees on the way to it:
+    /// every count is positive, so once `above` plus what this tree has counted passes
+    /// `limit`, so does the whole tree, and nothing more is read. Only whole sizes are
+    /// memoised.
+    fn size_under(
+        &mut self,
+        oid: &str,
+        depth: usize,
+        memo: &mut HashMap<String, (usize, usize)>,
+        limit: (usize, usize),
+        above: (usize, usize),
+    ) -> Option<Sized> {
         if depth > 256 {
             return None;
         }
         if let Some(size) = memo.get(oid) {
-            return Some(*size);
+            return Some(Sized::Whole(*size));
         }
         let (mut files, mut entries) = (0usize, 0usize);
+        let over = |files: usize, entries: usize| {
+            above.0.saturating_add(files) > limit.0 || above.1.saturating_add(entries) > limit.1
+        };
         for entry in self.tree(oid)? {
             entries = entries.saturating_add(1);
             if entry.mode == "40000" {
-                let (f, n) = self.tree_size(&entry.oid, depth + 1, memo)?;
+                let under = (
+                    above.0.saturating_add(files),
+                    above.1.saturating_add(entries),
+                );
+                let ((f, n), whole) =
+                    match self.size_under(&entry.oid, depth + 1, memo, limit, under)? {
+                        Sized::Whole(size) => (size, true),
+                        Sized::Over(size) => (size, false),
+                    };
                 files = files.saturating_add(f);
                 entries = entries.saturating_add(n);
+                if !whole {
+                    return Some(Sized::Over((files, entries)));
+                }
             } else {
                 files = files.saturating_add(1);
             }
+            if over(files, entries) {
+                return Some(Sized::Over((files, entries)));
+            }
         }
         memo.insert(oid.to_string(), (files, entries));
-        Some((files, entries))
+        Some(Sized::Whole((files, entries)))
     }
 
     /// `None` when a walk of the whole base tree would visit more than
@@ -660,8 +707,9 @@ impl GitBase {
     /// [`Self::tree_size`], so the refusal costs one read of each tree object.
     fn check_walk_size(&mut self) -> Option<()> {
         let root = self.root_tree.clone();
-        let (_, entries) = self.tree_size(&root, 0, &mut HashMap::new())?;
-        (entries <= max_tree_entries()).then_some(())
+        let max = max_tree_entries();
+        let (_, entries) = self.tree_size(&root, 0, &mut HashMap::new(), (usize::MAX, max))?;
+        (entries <= max).then_some(())
     }
 
     /// Counts one entry of a walk; `None` past [`MAX_TREE_ENTRIES`].
@@ -837,12 +885,18 @@ pub fn tree_files(root: &Path, commit: &str) -> Option<TreeFiles> {
 /// every entry a walk visits, directories included (each as often as a tree lists it).
 /// Sized from the tree objects, each read once, so a tree naming 2^40 directories costs
 /// its 40 objects. For a submodule's checkout `root` is its directory, `git_dir` its
-/// repository. `None` when an object cannot be read or verified.
-pub fn tree_size_in(root: &Path, git_dir: &Path, commit: &str) -> Option<(usize, usize)> {
+/// repository. `None` when an object cannot be read or verified. Sizing stops once
+/// the files pass `limit.0` or the entries `limit.1` ([`GitBase::tree_size`]).
+pub fn tree_size_in(
+    root: &Path,
+    git_dir: &Path,
+    commit: &str,
+    limit: (usize, usize),
+) -> Option<(usize, usize)> {
     let started = Instant::now();
     let size = GitBase::open_in(root, git_dir, commit, None).and_then(|mut base| {
         let tree = base.root_tree.clone();
-        base.tree_size(&tree, 0, &mut HashMap::new())
+        base.tree_size(&tree, 0, &mut HashMap::new(), limit)
     });
     extend_budget(started.elapsed());
     size
@@ -863,7 +917,8 @@ pub fn tree_entries_in(
     let started = Instant::now();
     let read = GitBase::open_in(root, git_dir, commit, None).and_then(|mut base| {
         let tree = base.root_tree.clone();
-        let (_, visited) = base.tree_size(&tree, 0, &mut HashMap::new())?;
+        let (_, visited) =
+            base.tree_size(&tree, 0, &mut HashMap::new(), (usize::MAX, max_visits))?;
         if visited > max_visits {
             return None;
         }
@@ -1225,8 +1280,83 @@ mod tests {
         assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
         let mut base = GitBase::open(&dir, &commit).unwrap();
         let root = base.root_tree.clone();
-        let (files, entries) = base.tree_size(&root, 0, &mut HashMap::new()).unwrap();
+        let (files, entries) = base
+            .tree_size(&root, 0, &mut HashMap::new(), (usize::MAX, usize::MAX))
+            .unwrap();
         assert_eq!((files, entries), (0, (1usize << 41) - 2));
+    }
+
+    /// #1016 follow-up: a commit of 200,000 distinct directories (each its own tree
+    /// object) took 7.3 s to size under the state lock, at every register and restart,
+    /// as sizing read every object before comparing with the cap. Sizing stops once the
+    /// count passes the limit: a submodule's at the file cap, the project tree's at its
+    /// entry cap, each after reading only the objects up to that point.
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_of_200k_distinct_directories_is_refused_in_bounded_time() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let dir = crate::review::test_support::scratch("git-base-distinct");
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "a")
+                .env("GIT_AUTHOR_EMAIL", "a@b.invalid")
+                .env("GIT_COMMITTER_NAME", "a")
+                .env("GIT_COMMITTER_EMAIL", "a@b.invalid")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q"]);
+        // One blob in 200,000 distinct directories `dNNN/eNNNNNN/`, by fast-import.
+        let mut stream = String::from("blob\nmark :1\ndata 2\nx\n");
+        stream.push_str(
+            "commit refs/heads/main\ncommitter a <a@b.invalid> 0 +0000\ndata 8\ndistinct\n",
+        );
+        for i in 0..200_000 {
+            stream.push_str(&format!("M 100644 :1 d{:03}/e{i:06}/f.c\n", i / 1000));
+        }
+        let mut child = Command::new("git")
+            .args(["fast-import", "--quiet"])
+            .current_dir(&dir)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stream.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        let commit = git(&["rev-parse", "refs/heads/main"]);
+        let git_dir = dir.join(".git");
+
+        let started = std::time::Instant::now();
+        let (files, entries) = tree_size_in(&dir, &git_dir, &commit, (20_000, 80_000)).unwrap();
+        let elapsed = started.elapsed();
+        eprintln!("DISTINCT 200k: submodule sizing stopped at {files} files in {elapsed:?}");
+        assert!(files > 20_000 && files < 30_000, "{files} {entries}");
+        assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+
+        TEST_MAX_TREE_ENTRIES.with(|m| m.set(Some(50_000)));
+        let started = std::time::Instant::now();
+        assert!(tree_files(&dir, &commit).is_none());
+        assert!(base_rules(&dir, &commit).is_none());
+        let elapsed = started.elapsed();
+        TEST_MAX_TREE_ENTRIES.with(|m| m.set(None));
+        eprintln!("DISTINCT 200k: project tree refused at 50,000 entries in {elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+        // Unbounded, the whole tree is counted: every directory and file.
+        let mut base = GitBase::open_with(&dir, &commit, None).unwrap();
+        let root = base.root_tree.clone();
+        let whole = base
+            .tree_size(&root, 0, &mut HashMap::new(), (usize::MAX, usize::MAX))
+            .unwrap();
+        assert_eq!(whole, (200_000, 200 + 200_000 * 2));
     }
 
     /// #1015 round 7: a tree listing one subtree many times, nested, names millions of
