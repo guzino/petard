@@ -23,9 +23,9 @@ pub fn id(i: usize) -> String {
     format!("t{i:02}")
 }
 
-/// The tab title of session `i`: its program, without the directory.
+/// The start of session `i`'s tab title (its program, without the directory).
 pub fn title_prefix(i: usize) -> String {
-    format!("step{i:02}.sh")
+    format!("step{i:02}")
 }
 
 /// Session `i` (1 is the oldest); `waiting` marks it as waiting for input.

@@ -259,7 +259,7 @@ fn draw_regions_section(
         return;
     }
 
-    // Filter segments in explicit LTR order (the kit control wraps onto extra rows when narrow).
+    // Filter segments in explicit LTR order (one row; when narrow they scroll inside the track).
     let options: Vec<SegmentOption<'_, RegionFilter>> = RegionFilter::ALL
         .iter()
         .map(|&(flt, label)| SegmentOption::new(flt, label))
@@ -271,9 +271,13 @@ fn draw_regions_section(
         &mut state.region_filter,
         &options,
     );
-    // Per-segment rects: a wrapped (two-row) track is intended, each segment stays one line.
+    // As much of each segment as shows: the track is one row, and segments scrolled out of
+    // it are clipped to it, never drawn past the column.
     for r in seg.segment_rects {
-        report.record("rail", col_rect, r);
+        let shown = r.intersect(seg.rect);
+        if shown.is_positive() {
+            report.record("rail", col_rect, shown);
+        }
     }
 
     let live_maps = model.live.as_ref().is_some_and(|l| l.maps_loaded);
@@ -619,9 +623,13 @@ fn draw_activity_section(
         .collect();
     let seg =
         shell::themed_segmented_control(ui, t, "memory_op_filter", &mut state.op_filter, &options);
-    // Per-segment rects: a wrapped (two-row) track is intended, each segment stays one line.
+    // As much of each segment as shows: the track is one row, and segments scrolled out of
+    // it are clipped to it, never drawn past the column.
     for r in seg.segment_rects {
-        report.record("rail", col_rect, r);
+        let shown = r.intersect(seg.rect);
+        if shown.is_positive() {
+            report.record("rail", col_rect, shown);
+        }
     }
 
     let filtered = filtered_ops(model, state);

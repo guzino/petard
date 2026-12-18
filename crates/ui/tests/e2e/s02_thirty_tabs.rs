@@ -29,11 +29,15 @@ fn with_tabs(size: WindowSize) -> (FakeHost, Harness<'static, E2eApp>) {
     (host, h)
 }
 
-/// The tab button named `title` is in the AccessKit tree with a box inside the window. (A
-/// selected agent's chat also shows its name, as a plain label.)
+/// The tab button named `title` is in the AccessKit tree with a box inside the window, and
+/// its title is painted whole there. (Tabs scrolled out of the strip keep their AccessKit
+/// node, so the box alone does not say the tab shows. A selected agent's chat also shows its
+/// name, as a plain label.)
 fn on_screen(h: &Harness<'_, E2eApp>, size: WindowSize, title: &str) -> bool {
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size.points());
-    support::button_bounds(h, title).is_some_and(|r| r.width() > 4.0 && screen.contains_rect(r))
+    support::button_bounds(h, title).is_some_and(|r| {
+        r.width() > 4.0 && screen.contains_rect(r) && support::painted_whole_in(h, title, r)
+    })
 }
 
 fn the_selected_tab_shows(size: WindowSize) {
@@ -55,7 +59,9 @@ fn the_selected_tab_shows(size: WindowSize) {
         egui::pos2(0.0, first.top() - 6.0),
         egui::pos2(size.points().x, first.bottom() + 6.0),
     );
-    let overlaps = support::overlaps(&h, strip);
+    // What shows: tabs scrolled out of the strip keep AccessKit nodes with their full boxes
+    // (for keyboard focus), so compare the painted, clipped titles, not the node boxes.
+    let overlaps = support::painted_overlaps(&h, strip);
     assert!(overlaps.is_empty(), "overlapping tabs: {overlaps:#?}");
     assert!(
         support::button_bounds(&h, "New Agent").is_none(),

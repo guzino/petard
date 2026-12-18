@@ -1503,9 +1503,26 @@ fn dot(ui: &mut Ui, color: Color32) {
 }
 
 /// Widest a session tab's title is drawn; the tooltip has the whole command.
-const TAB_TITLE_MAX_W: f32 = 128.0;
+const TAB_TITLE_MAX_W: f32 = 48.0;
 
-/// A session's tab title: its command from the program on (leading `VAR=value` settings
+/// A command on one line with nothing dropped: the status line shows exactly what runs
+/// (`VAR=value` settings, `env`, the program's directory). Line breaks, tabs and other
+/// control characters show as escapes (`\n`), so a second line cannot hide.
+fn one_line(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    for c in command.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A session's tab title (the tabs only; the status line shows the whole command): its command from the program on (leading `VAR=value` settings
 /// and `env` dropped, the program without its directory), on one line.
 fn tab_title(command: &str) -> String {
     let words: Vec<&str> = command.split_whitespace().collect();
@@ -1530,12 +1547,10 @@ fn tab_title(command: &str) -> String {
     out.join(" ")
 }
 
-/// Width of the close icon slot after a finished session's sub-tab.
-const TAB_CLOSE_W: f32 = 18.0;
-
-/// The session tabs in the Terminal header, newest first, in the kit's one-row tab strip:
-/// status dot, title, and for a finished session a close icon on hover (as the agent tabs
-/// have). Middle-click also closes. The selected tab scrolls into view when it changes.
+/// The session tabs in the Terminal header, newest first, in the kit's one-row tab strip.
+/// Each tab is a status dot and a short title (the whole command in the tooltip); on a
+/// finished session the dot turns into a close icon while the tab is hovered or selected.
+/// Middle-click also closes. The selected tab scrolls into view when it changes.
 fn session_tabs(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
     if state.sessions.is_empty() {
         return;
@@ -1543,71 +1558,43 @@ fn session_tabs(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
     let mut pick = None;
     let mut close = None;
     let height = shell::CONTROL_HEIGHT;
-    let font = FontId::proportional(12.5);
     shell::themed_tab_strip(
         ui,
         "terminal_session_tabs",
         height,
         Some(t.bg_island),
         |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = 2.0;
             let mut active = None;
             for s in state.sessions.iter().rev() {
                 let selected = state.selected.as_deref() == Some(s.id.as_str());
-                let title =
-                    widgets::fit_single_line(ui, &tab_title(&s.command), &font, TAB_TITLE_MAX_W);
-                let row = ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    dot(ui, s.status().color());
-                    let hint = if s.running {
-                        "Stop it to close its tab"
-                    } else {
-                        "Middle-click or the close icon closes it"
-                    };
-                    let resp = widgets::themed_selectable(ui, t, selected, &title, false)
+                let hint = if s.running {
+                    "Stop it to close its tab"
+                } else {
+                    "Middle-click or the close icon closes it"
+                };
+                let tab = shell::themed_tab(
+                    ui,
+                    t,
+                    selected,
+                    &tab_title(&s.command),
+                    s.status().color(),
+                    !s.running,
+                    TAB_TITLE_MAX_W,
+                );
+                let resp =
+                    tab.tab
                         .on_hover_text(format!("{}\n{}. {hint}", s.command, s.status().label()));
-                    if resp.middle_clicked() {
-                        close = Some(s.id.clone());
-                    } else if resp.clicked() {
-                        pick = Some(s.id.clone());
-                    }
-                    if !s.running {
-                        // A local close icon like the agent tabs' (chat header): shown while
-                        // the tab is hovered or selected, kit tokens and a vector glyph.
-                        let (rect, cresp) = ui.allocate_exact_size(
-                            Vec2::new(TAB_CLOSE_W, shell::CONTROL_HEIGHT - 1.0),
-                            Sense::click(),
-                        );
-                        cresp.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close tab")
-                        });
-                        let show = selected || ui.rect_contains_pointer(resp.rect.union(rect));
-                        if show && ui.is_rect_visible(rect) {
-                            let p = ui.painter();
-                            if cresp.hovered() {
-                                p.circle_filled(rect.center(), 7.0, palette::SURFACE_3);
-                            }
-                            let ink = if cresp.hovered() {
-                                palette::TEXT_HEADING
-                            } else {
-                                palette::TEXT_MUTED
-                            };
-                            palette::paint_glyph_icon(
-                                p,
-                                rect.center(),
-                                palette::GlyphIcon::Close,
-                                ink,
-                            );
-                        }
-                        if cresp.on_hover_text("Close tab").clicked() {
-                            close = Some(s.id.clone());
-                        }
-                    }
-                });
+                if tab.close.is_some_and(|c| c.clicked()) || resp.middle_clicked() {
+                    close = Some(s.id.clone());
+                } else if resp.clicked() {
+                    pick = Some(s.id.clone());
+                }
+                let row = resp;
                 if selected {
                     active = Some((
                         egui::Id::new(("terminal_tab", &s.id, s.started_unix_ms)),
-                        row.response.rect,
+                        row.rect,
                     ));
                 }
             }
@@ -1726,7 +1713,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
                 ui.add_space(4.0);
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!("$ {}", tab_title(&session.command)))
+                        RichText::new(format!("$ {}", one_line(&session.command)))
                             .font(FontId::monospace(11.5))
                             .color(t.muted),
                     )
@@ -2499,7 +2486,7 @@ mod tests {
             let texts = texts_at(width, &mut state);
             let has = |want: &str| texts.iter().any(|(s, _)| s.contains(want));
             for want in [
-                "cargo build",
+                "cargo",
                 "ssh-add",
                 "needs you",
                 "loading key",
@@ -2608,7 +2595,8 @@ mod tests {
             });
             if pass == 0 {
                 at = out.shapes.iter().find_map(|c| match &c.shape {
-                    egui::Shape::Text(ts) if ts.galley.text() == "cargo build" => {
+                    // The tab's title, cut to the tab's width.
+                    egui::Shape::Text(ts) if ts.galley.text().starts_with("cargo") => {
                         Some(ts.galley.rect.translate(ts.pos.to_vec2()).center())
                     }
                     _ => None,
@@ -2873,5 +2861,40 @@ mod tests {
         ] {
             assert_eq!(tab_title(command), want, "{command:?}");
         }
+    }
+
+    /// The status line shows the command exactly as it runs: settings such as
+    /// `LD_PRELOAD=...`, `env` and the program's directory are never dropped there (only the
+    /// tab title is short), and a line break cannot hide a second line.
+    #[test]
+    fn the_status_line_shows_the_whole_command() {
+        for command in [
+            "LD_PRELOAD=/tmp/x.so ls",
+            "/tmp/p/git status",
+            "env PATH=/tmp/p:/usr/bin git push",
+        ] {
+            let mut s = summary(true, false, None);
+            s.command = command.into();
+            let mut state = TerminalTabState {
+                sessions: vec![s],
+                selected: Some("t1".into()),
+                ..Default::default()
+            };
+            let texts = texts_at(620.0, &mut state);
+            let want = format!("$ {command}");
+            assert!(
+                texts.iter().any(|(t, _)| *t == want),
+                "{command:?}: the status line shows {want:?}; painted: {texts:?}"
+            );
+            let short: String = tab_title(command).chars().take(3).collect();
+            assert!(
+                texts
+                    .iter()
+                    .any(|(t, _)| t.starts_with(&short) && !t.starts_with('$')),
+                "{command:?}: the tab keeps its short title"
+            );
+        }
+        assert_eq!(one_line("ls\nrm -rf x\t\u{7}"), "ls\\nrm -rf x\\t\\u{7}");
+        assert_eq!(one_line("a  \\b 'c'"), "a  \\b 'c'");
     }
 }

@@ -431,6 +431,7 @@ fn draw_dock_tab_strip(
                     crate::dock::DockTab::Context => context_dot,
                     crate::dock::DockTab::Terminal => terminal_dot,
                 },
+                terminal_open,
                 &mut |ui, slot| {
                     if terminal_open {
                         crate::terminal_tab::header_controls(ui, t, terminal, slot);

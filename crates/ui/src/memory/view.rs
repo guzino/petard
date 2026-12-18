@@ -953,8 +953,13 @@ pub(super) fn draw_drawer_tabs(
         &options,
     );
     report.record_ltr("drawer_tabs", vec![seg.rect]);
+    // As much of each segment as shows: the track is one row, and segments scrolled out of
+    // it are clipped to it, never drawn past the column.
     for r in seg.segment_rects {
-        report.record("drawer", col_rect, r);
+        let shown = r.intersect(seg.rect);
+        if shown.is_positive() {
+            report.record("drawer", col_rect, shown);
+        }
     }
 }
 
