@@ -24,16 +24,9 @@ pub(crate) const MAX_WORKER_MESSAGES: usize = 120;
 /// Longest tool argument / result preview stored on a step.
 const PREVIEW_CHARS: usize = 512;
 
-fn preview(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut out: String = trimmed.chars().take(PREVIEW_CHARS).collect();
-    if trimmed.chars().count() > PREVIEW_CHARS {
-        out.push_str("...");
-    }
-    Some(out)
+/// A tool call's arguments or result as its step's preview, secret-scrubbed (#1032).
+fn preview(v: &Value) -> Option<String> {
+    crate::tool_output::preview(v, PREVIEW_CHARS)
 }
 
 fn now_ms() -> u64 {
@@ -167,10 +160,10 @@ pub(crate) fn step_start(
         id: call_id.to_string(),
         op_id: None,
         round,
-        name: name.to_string(),
+        name: crate::tool_output::shown_name(name),
         status: "running".into(),
         duration_ms: None,
-        args_preview: serde_json::to_string(args).ok().and_then(|s| preview(&s)),
+        args_preview: preview(args),
         output_preview: None,
         extra_content: None,
         edit: crate::tool_output::edit_preview(name, args),
@@ -210,7 +203,7 @@ pub(crate) fn step_end(
     }
     .into();
     step.duration_ms = Some(duration_ms);
-    step.output_preview = serde_json::to_string(result).ok().and_then(|s| preview(&s));
+    step.output_preview = preview(result);
     // The full output, for "Show full output" (#982).
     if crate::tool_output::exceeds_preview(result, PREVIEW_CHARS) {
         if let Some(project) = st.project.as_ref().map(|p| p.id.clone()) {
