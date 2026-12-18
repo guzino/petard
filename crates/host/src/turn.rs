@@ -7284,7 +7284,7 @@ mod terminal_token_scope_tests {
             format!("git fetch {url}"),
             format!("git clone {url} cl"),
             format!("git pull {url} main"),
-            format!("git submodule update --init"),
+            "git submodule update --init".to_string(),
             "git fetch origin".to_string(),
             format!("git -c url.{url}/.insteadOf=https://github.com/ ls-remote https://github.com/o/r"),
             format!("git -c url.{to_redirect}.insteadOf=https://github.com/ ls-remote https://github.com/o/r"),

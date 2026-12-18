@@ -6548,7 +6548,10 @@ b" }),
         state.lock().await.workspace = ws.clone();
 
         // 1. Start an async clone with embedded credentials; verify 202 + zero token leak + cancel.
-        let secret = "ghp_AsyncSecretToken777";
+        // Another host's token: a GitHub token that can write is refused for every host
+        // (#1000 review).
+        let secret_owned = format!("{}-{}", "glpat", "AsyncSecretToken777");
+        let secret = secret_owned.as_str();
         let (code, resp) = handle_project_create(
             &state,
             &json!({
