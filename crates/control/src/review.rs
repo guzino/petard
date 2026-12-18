@@ -12567,8 +12567,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn crafted_submodules_and_many_gitlinks_to_one_commit_stay_bounded() {
-        // Eight submodules each naming 2,000 files, each under a chain of 29 directories
-        // (one object per level): 60,000 entries to walk apiece.
+        // Eight submodules each naming 2,000 files, each under a chain of directories (one
+        // object per level): 60,000 entries to walk for the first two, 400,000 for the
+        // others.
         let env = Env::new("review-1029-crafted");
         env.write("src/a.c", &c_source("<="));
         for k in 0..8 {
@@ -12589,7 +12590,7 @@ mod tests {
             };
             let blob = git(&sub, None, &["hash-object", "-w", "README"]).unwrap();
             let mut tree = mktree(format!("100644 blob {}\tf.c\n", blob.trim()));
-            for _ in 0..29 {
+            for _ in 0..if k < 2 { 29 } else { 199 } {
                 tree = mktree(format!("040000 tree {tree}\td\n"));
             }
             let listing: String = (0..2_000)
