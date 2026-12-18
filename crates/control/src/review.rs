@@ -637,6 +637,30 @@ fn rehash_rev_manifests(session: &mut Session, old_baseline: &Manifest) -> Revie
     Ok(())
 }
 
+/// The paths where the working tree (`live`, with its live link changes) differs from
+/// revision `n`: files, and links added, removed or retargeted since it was frozen
+/// (#1035), in order.
+fn rev_changed_paths(session: &Session, n: u32, live: &Manifest) -> Vec<String> {
+    let Some(rec) = session.revs.get(&n) else {
+        return Vec::new();
+    };
+    let mut out: BTreeSet<String> = changed_paths(&rec.manifest, live).into_iter().collect();
+    let frozen: BTreeMap<String, Option<String>> = link_changes(session, TreeRef::Rev(n))
+        .into_iter()
+        .map(|l| (l.rel, l.target))
+        .collect();
+    let now: BTreeMap<String, Option<String>> = live_link_changes(session)
+        .into_iter()
+        .map(|l| (l.rel, l.target))
+        .collect();
+    for rel in frozen.keys().chain(now.keys()) {
+        if frozen.get(rel) != now.get(rel) {
+            out.insert(rel.clone());
+        }
+    }
+    out.into_iter().collect()
+}
+
 fn changed_paths(a: &Manifest, b: &Manifest) -> Vec<String> {
     let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
     keys.into_iter()
@@ -2018,7 +2042,7 @@ impl ReviewStore {
         let latest_rec = session.revs.get(&latest);
         let working_tree_dirty = latest_rec.is_some_and(|r| r.tree_hash != live.tree_hash);
         let changed_since_proposed = latest_rec
-            .map(|r| changed_paths(&r.manifest, &live.manifest))
+            .map(|_| rev_changed_paths(session, latest, &live.manifest))
             .unwrap_or_default();
 
         let project_id = session.state.project_id.as_str();
@@ -2111,7 +2135,7 @@ impl ReviewStore {
             return Err(stale(Vec::new()));
         };
         if revision != latest {
-            return Err(stale(changed_paths(&rec.manifest, &live.manifest)));
+            return Err(stale(rev_changed_paths(session, latest, &live.manifest)));
         }
         let current = history_status(&session.state.history, latest);
         if current != ProjectionStatus::Proposed
@@ -2120,7 +2144,7 @@ impl ReviewStore {
             return Err(not_proposed(latest, current));
         }
         if rec.tree_hash != live.tree_hash {
-            return Err(stale(changed_paths(&rec.manifest, &live.manifest)));
+            return Err(stale(rev_changed_paths(session, latest, &live.manifest)));
         }
         if let Some(approval) = approval {
             check_signed_tree(session, approval, TreeRef::Rev(latest), &live.manifest)?;
@@ -2188,18 +2212,12 @@ impl ReviewStore {
             return Err(not_proposed(latest, current));
         }
         if revision.is_some_and(|asked| asked != latest) {
-            let rec = self
-                .session
-                .as_ref()
-                .expect("session")
-                .revs
-                .get(&latest)
-                .expect("latest rev");
+            let session = self.session.as_ref().expect("session");
             let live = self.live.as_ref().expect("refreshed");
             return Err(ReviewError::conflict(json!({
                 "reason": "stale",
                 "current_rev": latest,
-                "changed_files": changed_paths(&rec.manifest, &live.manifest),
+                "changed_files": rev_changed_paths(session, latest, &live.manifest),
             })));
         }
         let frozen = self
@@ -2848,14 +2866,14 @@ impl ReviewStore {
             return Err(stale(Vec::new()));
         };
         if revision != latest {
-            return Err(stale(changed_paths(&rec.manifest, &live.manifest)));
+            return Err(stale(rev_changed_paths(session, latest, &live.manifest)));
         }
         let current = history_status(&session.state.history, latest);
         if current != ProjectionStatus::Proposed {
             return Err(not_proposed(latest, current));
         }
         if rec.tree_hash != live.tree_hash {
-            return Err(stale(changed_paths(&rec.manifest, &live.manifest)));
+            return Err(stale(rev_changed_paths(session, latest, &live.manifest)));
         }
         let rec = rec.clone();
         let root = session.root_base();
@@ -12001,6 +12019,36 @@ mod tests {
         store.mark_dirty();
         let b = store.test_stamp().1.unwrap();
         assert_ne!(a, b, "state B is not state A");
+    }
+
+    /// #1035 follow-up: a link moved since the revision was frozen is named in the view's
+    /// `changed_since_proposed` and in `stale`'s `changed_files`, as a file is. aebb's
+    /// A/B pair: B retargets `tools/run`, removes `tools/t` and adds `tools/s\ntools/t`.
+    #[cfg(unix)]
+    #[test]
+    fn moved_links_are_named_as_changed_since_proposed() {
+        use std::os::unix::fs::symlink;
+        let (env, mut store) = tool_links("review-1035-moved-links", false);
+        retarget(&env, "tools/run", "o\ntools/s");
+        symlink("y", env.root.join("tools/t")).unwrap();
+        store
+            .propose(&IrGraph::new(), &[], &args("state A"))
+            .unwrap();
+        retarget(&env, "tools/run", "o");
+        fs::remove_file(env.root.join("tools/t")).unwrap();
+        fs::create_dir_all(env.root.join("tools/s\ntools")).unwrap();
+        symlink("y", env.root.join("tools/s\ntools/t")).unwrap();
+        let want = vec![
+            "tools/run".to_string(),
+            "tools/s\ntools/t".to_string(),
+            "tools/t".to_string(),
+        ];
+        let view = live_view(&mut store);
+        assert!(view.working_tree_dirty);
+        assert_eq!(view.changed_since_proposed, want);
+        let err = store.approve(1, None, None).unwrap_err();
+        assert_eq!(reason(&err), "stale", "{}", err.body);
+        assert_eq!(err.body["changed_files"], json!(want));
     }
 
     /// A fresh store loading a project without a base commit from disk.
