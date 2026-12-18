@@ -3297,6 +3297,104 @@ async fn cc5_cc9_mutation_gate_reject_records_rejected_resolution_and_stops_tool
     assert_eq!(steps_json[0]["status"], "stopped");
 }
 
+/// #1032: a Mutation Gate call whose arguments hold secrets shows them redacted in the
+/// gate's summary, in the chat's `gate_resolutions` and in the saved `chat.json`; the
+/// address the card shows is kept.
+#[tokio::test]
+async fn gate_summaries_hide_secrets_in_chat_and_on_disk() {
+    // Built at run time, so no line of this file looks like a real credential.
+    let pat = format!("gh{}{}", "p_", "Zq7Lm2Rx9Tb4Kd8Wf3Hs6Jn1Pv5Yc0Ga2Ue7");
+    let pw = "hunter2-Opal-Tide".to_string();
+    let (control, _mcp_calls) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (409, json!({ "reason": "running" }))).await;
+    let steps = vec![
+        provider::ScriptStep {
+            text: None,
+            tool_calls: vec![provider::ScriptToolCall {
+                id: Some("call-write-secret".into()),
+                name: "write_memory".into(),
+                arguments: json!({
+                    "addr": "0x401000",
+                    "data": "9090",
+                    "note": format!("push with {pat}"),
+                    "password": pw,
+                }),
+            }],
+            ..Default::default()
+        },
+        provider::ScriptStep {
+            text: Some("unreachable".into()),
+            tool_calls: vec![],
+            ..Default::default()
+        },
+    ];
+    let mut st = HostState::new(control, std::env::temp_dir(), ModelConfig::scripted(steps));
+    st.surface_url = surface_url;
+    st.debugger.attached = true;
+    st.debugger.pid = Some(6164);
+    st.run.default_mode = Mode::MutationGate;
+    let state = Arc::new(Mutex::new(st));
+    let turn_id = {
+        let mut st = state.lock().await;
+        st.push_chat_msg("user", "patch it".into(), None, None);
+        let aid = push_turn_placeholder(&mut st, true);
+        assert!(spawn_chat_turn_locked(
+            &mut st,
+            &state,
+            "patch it".into(),
+            Some(aid)
+        ));
+        st.run.turn_id.clone().unwrap()
+    };
+    let leak = |text: &str| text.contains(&pat) || text.contains(&pw);
+
+    let pause_id = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let run = state.lock().await.run_json();
+            if run["state"] == "paused" && run["pause"]["memory_preview"].is_object() {
+                let summary = run["pause"]["summary"].as_str().unwrap().to_string();
+                assert!(!leak(&summary), "pause summary: {summary}");
+                assert!(summary.contains("[redacted]"), "{summary}");
+                break run["pause_id"].as_u64().unwrap();
+            }
+            assert!(Instant::now() < deadline, "did not pause at gate: {run}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let (code, out) = handle_run_control(
+        &state,
+        &json!({
+            "action": "stop",
+            "request_id": rid(),
+            "turn_id": turn_id,
+            "pause_id": pause_id,
+        }),
+    )
+    .await;
+    assert_eq!(code, 200, "{out}");
+
+    let st = state.lock().await;
+    let grs: Vec<GateResolution> = st
+        .chat
+        .iter()
+        .flat_map(|m| m.gate_resolutions.clone())
+        .collect();
+    assert_eq!(grs.len(), 1, "{grs:?}");
+    let summary = grs[0].summary.clone().unwrap_or_default();
+    assert!(!leak(&summary), "gate_resolutions summary: {summary}");
+    assert!(summary.contains("0x401000"), "{summary}");
+    assert_eq!(grs[0].addr, Some(json!("0x401000")));
+
+    let dir = std::env::temp_dir().join(format!("petard-1032b-{}-{}", std::process::id(), rid()));
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::project_store::save_project_chat(&dir, &st.chat).unwrap();
+    let saved = std::fs::read_to_string(dir.join(".petard").join("chat.json")).unwrap();
+    assert!(saved.contains("gate_resolutions"), "{saved}");
+    assert!(!leak(&saved), "chat.json: {saved}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn empty_reply(reasoning_tokens: u32) -> Value {
     json!({
         "choices": [{

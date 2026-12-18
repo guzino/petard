@@ -138,6 +138,89 @@ fn key(k: &str) -> String {
     }
 }
 
+/// `v` with every string scrubbed ([`scrub`]), every key shown as [`key`] shows it, and
+/// the value of a key that names a secret `[redacted]` (#1032). For a call's arguments
+/// where they are kept as text: a gate's summary in chat and in the audit.
+pub(crate) fn scrub_json(v: &Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(scrub(s)),
+        Value::Array(items) => Value::Array(items.iter().map(scrub_json).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, val)| {
+                    let shown = key(k);
+                    let val = if text_guard::names_secret(k) || text_guard::names_secret(&shown) {
+                        Value::String(REDACTED.into())
+                    } else {
+                        scrub_json(val)
+                    };
+                    (shown, val)
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// `s` scrubbed in place ([`scrub`]).
+fn scrub_in_place(s: &mut String) {
+    let out = scrub(s);
+    if out != *s {
+        *s = out;
+    }
+}
+
+/// A chat message as it is written to disk (`chat.json`, a chat archive): every field
+/// that holds a tool call's arguments or result, or a person's answer to one, scrubbed
+/// (#1032). The step previews, a gate's summary, the todo list, `ask_user` cards (a
+/// question's text, header and options, and the answers, keyed by the scrubbed question
+/// as the card shows it) and delegated workers' task, summary and error. The open chat
+/// in memory keeps what the tools gave; the edit previews are scrubbed where they are
+/// made, and `extra_content` (a provider's opaque replay data) is kept as it is.
+pub(crate) fn chat_message_for_disk(m: &crate::ChatMessage) -> crate::ChatMessage {
+    let mut m = m.clone();
+    for step in &mut m.tool_steps {
+        scrub_in_place(&mut step.name);
+        for p in [&mut step.args_preview, &mut step.output_preview]
+            .into_iter()
+            .flatten()
+        {
+            scrub_in_place(p);
+        }
+    }
+    for g in &mut m.gate_resolutions {
+        if let Some(s) = g.summary.as_mut() {
+            scrub_in_place(s);
+        }
+    }
+    for t in &mut m.todos {
+        scrub_in_place(&mut t.content);
+    }
+    for card in &mut m.asks {
+        for q in &mut card.questions {
+            scrub_in_place(&mut q.question);
+            scrub_in_place(&mut q.header);
+            for o in &mut q.options {
+                scrub_in_place(&mut o.label);
+                scrub_in_place(&mut o.description);
+            }
+        }
+        if let Some(answers) = card.answers.as_mut() {
+            *answers = answers
+                .iter()
+                .map(|(q, a)| (scrub(q), scrub_json(a)))
+                .collect();
+        }
+    }
+    for d in &mut m.delegations {
+        scrub_in_place(&mut d.task_summary);
+        for s in [&mut d.summary, &mut d.error].into_iter().flatten() {
+            scrub_in_place(s);
+        }
+    }
+    m
+}
+
 fn scalar(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -634,5 +717,81 @@ mod tests {
         assert_eq!(ids.len(), 3);
         let other = Store::default().insert("p", "t", "x".into());
         assert!(!ids.contains(&other), "each store numbers its own ids");
+    }
+
+    /// #1032: what a chat message keeps from tool calls is scrubbed on its way to disk:
+    /// the step previews, a gate's summary, todos, `ask_user` cards (answers keyed as the
+    /// questions show) and delegated workers' task and summary. A plain message is
+    /// written as it is.
+    #[test]
+    fn chat_messages_are_scrubbed_for_disk() {
+        let pat = format!("gh{}{}", "p_", "Zq7Lm2Rx9Tb4Kd8Wf3Hs6Jn1Pv5Yc0Ga2Ue7");
+        let with = |s: &str| format!("{s} {pat}");
+        let mut m: crate::ChatMessage =
+            serde_json::from_value(json!({ "role": "assistant", "text": "" })).unwrap();
+        m.tool_steps.push(
+            serde_json::from_value(json!({
+                "id": "c1", "round": 1, "name": "exec", "status": "ok",
+                "args_preview": json!({ "cmd": with("git push") }).to_string(),
+                "output_preview": json!({ "stdout": with("token") }).to_string(),
+            }))
+            .unwrap(),
+        );
+        m.gate_resolutions.push(crate::GateResolution {
+            pause_id: Some(1),
+            tool: Some("exec".into()),
+            decision: Some("approved".into()),
+            summary: Some(json!({ "cmd": with("curl -H") }).to_string()),
+            addr: None,
+            len: None,
+            op_id: None,
+        });
+        m.todos.push(crate::todos::Todo {
+            content: with("rotate"),
+            status: crate::todos::TodoStatus::Pending,
+        });
+        let question = with("Use this token?");
+        let mut answers = serde_json::Map::new();
+        answers.insert(question.clone(), json!(with("yes, and also")));
+        m.asks.push(crate::ask_user::AskCard {
+            call_id: "a1".into(),
+            questions: vec![crate::ask_user::AskQuestion {
+                question: question.clone(),
+                header: with("Token"),
+                multi_select: false,
+                options: vec![crate::ask_user::AskOption {
+                    label: with("this one"),
+                    description: with("the"),
+                }],
+            }],
+            answers: Some(answers),
+            cancelled: false,
+        });
+        let disk = chat_message_for_disk(&m);
+        let text = serde_json::to_string(&disk).unwrap();
+        assert!(!text.contains(&pat), "{text}");
+        let card = &disk.asks[0];
+        assert!(
+            card.answers
+                .as_ref()
+                .unwrap()
+                .contains_key(&card.questions[0].question),
+            "answers stay keyed by the question as it shows: {card:?}"
+        );
+        assert_eq!(
+            m.todos[0].content,
+            with("rotate"),
+            "the open chat is untouched"
+        );
+
+        let mut plain: crate::ChatMessage = serde_json::from_value(json!({
+            "role": "assistant", "text": "Patched the off-by-one at 0x401136."
+        }))
+        .unwrap();
+        plain.todos.push(crate::todos::Todo {
+            content: "rebuild and rerun the repro".into(),
+            status: crate::todos::TodoStatus::InProgress,
+        });
+        assert_eq!(chat_message_for_disk(&plain), plain);
     }
 }

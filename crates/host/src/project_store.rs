@@ -277,10 +277,17 @@ pub fn load_project_meta(project_dir: &Path) -> Result<ProjectMeta> {
     serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))
 }
 
+/// Saves the chat as `chat.json`, scrubbed for disk (#1032,
+/// [`crate::tool_output::chat_message_for_disk`]).
 pub fn save_project_chat(project_dir: &Path, chat: &[ChatMessage]) -> Result<()> {
     if !project_dir.is_dir() {
         return Ok(());
     }
+    let chat: Vec<ChatMessage> = chat
+        .iter()
+        .map(crate::tool_output::chat_message_for_disk)
+        .collect();
+    let chat = chat.as_slice();
     if chat.len() <= MAX_PERSISTED_CHAT {
         return write_json_atomic(&chat_path(project_dir), &chat);
     }
