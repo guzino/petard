@@ -606,27 +606,7 @@ impl GitBase {
             return Some(entries.clone());
         }
         let body = self.object(oid, "tree", MAX_OBJECT_BYTES)?;
-        let raw_len = oid.len() / 2;
-        let mut entries = Vec::new();
-        let mut rest = body.as_slice();
-        while !rest.is_empty() {
-            let sp = rest.iter().position(|b| *b == b' ')?;
-            let mode = std::str::from_utf8(&rest[..sp]).ok()?.to_string();
-            rest = &rest[sp + 1..];
-            let nul = rest.iter().position(|b| *b == 0)?;
-            let name = rest[..nul].to_vec();
-            rest = &rest[nul + 1..];
-            if rest.len() < raw_len {
-                return None;
-            }
-            let child = hex(&rest[..raw_len]);
-            rest = &rest[raw_len..];
-            entries.push(TreeEntry {
-                mode,
-                name,
-                oid: child,
-            });
-        }
+        let entries = parse_tree(&body, oid.len() / 2)?;
         self.trees.insert(oid.to_string(), entries.clone());
         Some(entries)
     }
@@ -811,6 +791,70 @@ pub fn object_id(kind: &str, body: &[u8], id_len: usize) -> Option<String> {
     Some(hex(ctx.finish().as_ref()))
 }
 
+/// The entries of a tree object's body, or `None` for any tree `git fsck` rejects (#1015
+/// round 5). Every reader of a tree (the base move, the baseline copy, the diff's old
+/// side, the rules) goes through here, so no two of them can read one tree two ways: git
+/// keeps the first of two equal names where a lookup stops at the first, and a map keeps
+/// the last. Refused:
+/// - a mode git does not write (`040000`, `100664`, ...): only `40000`, `100644`,
+///   `100755`, `120000` and `160000`;
+/// - an empty name, `.`, `..`, `.git` in any case, or a name with `/`;
+/// - two entries with the same name (whatever their modes);
+/// - entries out of git's order (names compared as bytes, a tree's name with a `/`
+///   after it);
+/// - an entry cut short (the body ends inside it). Nothing follows the last entry, as
+///   every byte belongs to one.
+fn parse_tree(body: &[u8], raw_len: usize) -> Option<Vec<TreeEntry>> {
+    let mut entries: Vec<TreeEntry> = Vec::new();
+    let mut names = std::collections::HashSet::new();
+    let mut prev_key: Option<Vec<u8>> = None;
+    let mut rest = body;
+    while !rest.is_empty() {
+        let sp = rest.iter().position(|b| *b == b' ')?;
+        let mode = std::str::from_utf8(&rest[..sp]).ok()?.to_string();
+        if !matches!(
+            mode.as_str(),
+            "40000" | "100644" | "100755" | "120000" | "160000"
+        ) {
+            return None;
+        }
+        rest = &rest[sp + 1..];
+        let nul = rest.iter().position(|b| *b == 0)?;
+        let name = rest[..nul].to_vec();
+        rest = &rest[nul + 1..];
+        if name.is_empty()
+            || name == b"."
+            || name == b".."
+            || name.eq_ignore_ascii_case(b".git")
+            || name.contains(&b'/')
+        {
+            return None;
+        }
+        if rest.len() < raw_len {
+            return None;
+        }
+        let child = hex(&rest[..raw_len]);
+        rest = &rest[raw_len..];
+        if !names.insert(name.clone()) {
+            return None;
+        }
+        let mut key = name.clone();
+        if mode == "40000" {
+            key.push(b'/');
+        }
+        if prev_key.as_ref().is_some_and(|p| *p >= key) {
+            return None;
+        }
+        prev_key = Some(key);
+        entries.push(TreeEntry {
+            mode,
+            name,
+            oid: child,
+        });
+    }
+    Some(entries)
+}
+
 fn is_oid(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -840,5 +884,156 @@ mod tests {
         let commit = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor x <x> 0 +0000\ncommitter x <x> 0 +0000\n\nFix the parser\n\nbody\n";
         assert_eq!(commit_subject(commit), "Fix the parser");
         assert_eq!(commit_subject(b"tree x\n"), "");
+    }
+
+    /// One raw tree entry (SHA-1 ids).
+    fn entry(mode: &str, name: &[u8], oid: &str) -> Vec<u8> {
+        let mut out = format!("{mode} ").into_bytes();
+        out.extend_from_slice(name);
+        out.push(0);
+        out.extend((0..20).map(|i| u8::from_str_radix(&oid[i * 2..i * 2 + 2], 16).unwrap()));
+        out
+    }
+
+    const BLOB_A: &str = "ce013625030ba8dba906f756967f9e9ca394464a";
+    const BLOB_B: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+    const TREE_E: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+    /// #1015 round 5: every tree `git fsck` rejects is refused by the one parser all
+    /// readers share, and a well-formed one (git's order, a file sorting before a tree
+    /// of a longer name) still reads.
+    #[test]
+    fn a_tree_git_fsck_rejects_is_refused() {
+        let body = |entries: &[Vec<u8>]| entries.concat();
+        let good = body(&[
+            entry("100644", b"a", BLOB_A),
+            entry("100644", b"a.c", BLOB_A),
+            entry("100755", b"b", BLOB_A),
+            entry("100644", b"d.c", BLOB_A),
+            entry("40000", b"d", TREE_E),
+            entry("120000", b"link", BLOB_B),
+            entry("160000", b"sub", BLOB_A),
+        ]);
+        let parsed = parse_tree(&good, 20).expect("a well-formed tree reads");
+        assert_eq!(parsed.len(), 7);
+        // git sorts a tree `d` as `d/`: after the file `d.c`, not before it.
+        let tree_order = body(&[
+            entry("100644", b"d.c", BLOB_A),
+            entry("40000", b"d", TREE_E),
+        ]);
+        assert!(parse_tree(&tree_order, 20).is_some());
+        let refused: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "duplicate, evil first",
+                body(&[
+                    entry("100644", b"c.c", BLOB_B),
+                    entry("100644", b"c.c", BLOB_A),
+                ]),
+            ),
+            (
+                "duplicate, a file and a tree",
+                body(&[entry("100644", b"c", BLOB_A), entry("40000", b"c", TREE_E)]),
+            ),
+            (
+                "unsorted",
+                body(&[
+                    entry("100644", b"b.c", BLOB_A),
+                    entry("100644", b"a.c", BLOB_A),
+                ]),
+            ),
+            (
+                "a tree sorted as a file",
+                body(&[
+                    entry("40000", b"d", TREE_E),
+                    entry("100644", b"d.c", BLOB_A),
+                ]),
+            ),
+            (
+                "zero-padded tree mode",
+                body(&[entry("040000", b"d", TREE_E)]),
+            ),
+            (
+                "group-writable mode",
+                body(&[entry("100664", b"a", BLOB_A)]),
+            ),
+            ("unknown mode", body(&[entry("100000", b"a", BLOB_A)])),
+            ("empty name", body(&[entry("100644", b"", BLOB_A)])),
+            ("dot", body(&[entry("40000", b".", TREE_E)])),
+            ("dot dot", body(&[entry("40000", b"..", TREE_E)])),
+            (".git", body(&[entry("40000", b".git", TREE_E)])),
+            (".GIT", body(&[entry("40000", b".GIT", TREE_E)])),
+            ("slash", body(&[entry("100644", b"a/b", BLOB_A)])),
+            ("cut short", {
+                let mut b = entry("100644", b"a", BLOB_A);
+                b.truncate(b.len() - 3);
+                b
+            }),
+            ("trailing bytes", {
+                let mut b = entry("100644", b"a", BLOB_A);
+                b.extend_from_slice(b"x");
+                b
+            }),
+            ("no NUL", b"100644 a".to_vec()),
+        ];
+        for (what, body) in refused {
+            assert!(parse_tree(&body, 20).is_none(), "{what}");
+        }
+    }
+
+    /// #1015 round 5 (tester a639, d1): the agent hand-writes a tree listing `c.c` twice.
+    /// `tree_files` and the baseline copy kept the last entry and the diff's old side
+    /// the first, so two readers saw two trees. Every reader refuses it.
+    #[cfg(unix)]
+    #[test]
+    fn every_reader_refuses_a_tree_with_duplicate_names() {
+        use std::process::Command;
+        let dir = crate::review::test_support::scratch("git-base-dup");
+        let run = |args: &[&str], input: Option<&[u8]>| -> String {
+            let mut cmd = Command::new("git");
+            cmd.args(args)
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "a")
+                .env("GIT_AUTHOR_EMAIL", "a@b.invalid")
+                .env("GIT_COMMITTER_NAME", "a")
+                .env("GIT_COMMITTER_EMAIL", "a@b.invalid")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped());
+            let mut child = cmd.spawn().unwrap();
+            if let Some(input) = input {
+                use std::io::Write as _;
+                child.stdin.take().unwrap().write_all(input).unwrap();
+            }
+            drop(child.stdin.take());
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        run(&["init", "-q"], None);
+        let on = run(&["hash-object", "-w", "--stdin"], Some(b"on\n"));
+        let off = run(&["hash-object", "-w", "--stdin"], Some(b"of\n"));
+        for (first, last) in [(&off, &on), (&on, &off)] {
+            let src = [
+                entry("100644", b"c.c", first),
+                entry("100644", b"c.c", last),
+            ]
+            .concat();
+            let src = run(
+                &["hash-object", "-t", "tree", "--literally", "-w", "--stdin"],
+                Some(&src),
+            );
+            let root = entry("40000", b"src", &src);
+            let root = run(
+                &["hash-object", "-t", "tree", "--literally", "-w", "--stdin"],
+                Some(&root),
+            );
+            let commit = run(&["commit-tree", &root, "-m", "dup"], None);
+            assert!(tree_files(&dir, &commit).is_none());
+            let out = dir.join(format!("copy-{first}"));
+            assert!(write_base_tree(&dir, &commit, &out).is_none());
+            assert!(read_base_files(&dir, &commit, [&"src/c.c".to_string()]).is_none());
+            assert!(base_rules(&dir, &commit).is_none());
+            let mut base = GitBase::open(&dir, &commit).expect("the commit itself reads");
+            assert!(base.file("src/c.c").is_none());
+        }
     }
 }
