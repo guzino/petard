@@ -377,8 +377,9 @@ pub struct BaseCommit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_not_adopted: Option<HeadNotAdopted>,
     /// The project's current `HEAD`, offered for the person's re-pin (#1015 round 7,
-    /// `POST /api/review/base/repin`) while this base commit cannot be read and verified
-    /// (`base_unverified`): nothing can be proposed or approved against it any more.
+    /// `POST /api/review/base/repin`) exactly when the route would take it: the base
+    /// commit's whole tree cannot be read and verified, so nothing can be proposed
+    /// against it (`base_unverified` is then set too). The re-pin does not adopt it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repin_head: Option<String>,
 }
@@ -1959,7 +1960,11 @@ impl ReviewStore {
                     reason: reason.to_string(),
                 }
             }),
-            repin_head: (base_unverified
+            // The very test `repin_base` refuses `base_readable` on, so it is offered
+            // exactly when it would be taken (a639 round 7: the commit object alone gone,
+            // with the rules still read, propose works and re-pin is refused).
+            repin_head: (session.rules().is_none()
+                && crate::git_base::is_git_dir(&session.state.root)
                 && git_dir_id(&session.state.root) == session.state.git_dir_id)
                 .then(|| read_git_head(&session.state.root))
                 .flatten(),
@@ -11962,6 +11967,45 @@ mod tests {
         env.write("src/later.c", "int later;\n");
         let _ = store.propose(&IrGraph::new(), &[], &args("r2"));
         assert_eq!(base_of(&store), Some(agents));
+    }
+
+    /// #1015 round 8 (a639): the view offered the re-pin when only the base commit object
+    /// was gone and no restart had happened, while propose worked and the re-pin answered
+    /// `base_readable`. The offer and the route use one test now: no offer, no re-pin,
+    /// propose works.
+    #[test]
+    fn the_repin_is_offered_exactly_when_the_route_takes_it() {
+        let env = Env::new("review-1015-offer");
+        env.write("src/a.c", &c_source("<="));
+        let head = env.commit_all();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", &c_source("<"));
+        let _ = live_view(&mut store);
+        env.write("src/b.c", "int b;\n");
+        agent_commit(&env, "agent");
+        let now = env.head();
+        fs::remove_file(
+            env.root
+                .join(".git/objects")
+                .join(&head[..2])
+                .join(&head[2..]),
+        )
+        .unwrap();
+        let view = live_view(&mut store);
+        assert_eq!(view.base_commit.unwrap().repin_head, None);
+        let e = store.repin_base("p1", &now, &IrGraph::new()).unwrap_err();
+        assert_eq!(reason(&e), "base_readable");
+        store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+        // After a restart the base reads no more: offered, and taken.
+        drop(store);
+        let mut store = env.reload_at(&head);
+        let view = live_view(&mut store);
+        assert!(view.base_unverified);
+        assert_eq!(view.base_commit.unwrap().repin_head, Some(now.clone()));
+        store.repin_base("p1", &now, &IrGraph::new()).unwrap();
     }
 
     /// #1015 round 7: the last reviewed content is used only if every file of it still

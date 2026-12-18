@@ -14,3 +14,4 @@ mod s04_ir_initial_view;
 mod s05_facts_controls;
 mod s06_review_long_report;
 mod s07_review_discard_selected;
+mod s08_review_repin;
