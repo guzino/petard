@@ -74,9 +74,15 @@ pub(super) struct Breakpoint {
 }
 
 /// Which hits end a `step_over`, `step_out` or `run_to` (#493) at its internal
-/// breakpoint: those of `tid` (any thread when `None`) whose `rsp` is `rsp` (the frame
-/// the operation returns to, so a deeper recursive return to the same address is passed
-/// by; any frame when `None`).
+/// breakpoint. With `rsp` (`step_over`, `step_out`): the hits whose `rsp` is `rsp`, the
+/// frame the operation returns to, so a deeper recursive return to the same address is
+/// passed by. The frame is its stack, not the OS thread: a goroutine, fiber or coroutine
+/// resumed on another thread returns there all the same (#997), and no other thread can
+/// have that `rsp` at that address while it does. That holds only while the thread that
+/// started the operation lives: once it has reached its exit (its PTRACE_EVENT_EXIT stop,
+/// before the kernel frees its tid for `pthread_join`), its stack can be another thread's
+/// (glibc caches thread stacks), so then only `tid`'s own hit counts, as before. Without
+/// `rsp` (`run_to`): the hits of `tid` (any thread when `None`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct TempStop {
     pub(super) tid: Option<i32>,
@@ -84,8 +90,13 @@ pub(super) struct TempStop {
 }
 
 impl TempStop {
-    pub(super) fn admits(&self, tid: i32, rsp: Option<u64>) -> bool {
-        self.tid.is_none_or(|t| t == tid) && self.rsp.is_none_or(|r| Some(r) == rsp)
+    /// `live`: whether a thread of the target has not reached its exit.
+    pub(super) fn admits(&self, tid: i32, rsp: Option<u64>, live: impl Fn(i32) -> bool) -> bool {
+        let own = self.tid.is_none_or(|t| t == tid);
+        match self.rsp {
+            Some(r) => Some(r) == rsp && (own || self.tid.is_some_and(&live)),
+            None => own,
+        }
     }
 }
 

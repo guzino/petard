@@ -24,6 +24,9 @@ pub struct DiffArtifact {
     pub deletions: usize,
     pub lines: Vec<DiffPreviewLine>,
     pub raw_text: String,
+    /// Why the card shows less than the edit: the host capped it, or (an older host) its
+    /// arguments were cut. Never filled from the tool's output (#982).
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -104,7 +107,6 @@ pub fn extract_turn_extras(
     let mut diffs = Vec::new();
     let mut images = Vec::new();
     let mut strips = Vec::new();
-    let mut seen_diff_paths = std::collections::HashSet::new();
     let mut seen_img_paths = std::collections::HashSet::new();
 
     for step in steps {
@@ -113,20 +115,18 @@ pub fn extract_turn_extras(
         let ok = status_str.eq_ignore_ascii_case("ok") || status_str.eq_ignore_ascii_case("done");
 
         if matches!(name, "workspace_patch" | "workspace_write") && ok {
-            let parsed_args = step
-                .args_preview
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
-            let path = parsed_args
+            let edit = step_edit(step);
+            let path = edit
                 .as_ref()
-                .and_then(|v| v.get("path").and_then(|p| p.as_str()))
+                .map(|e| e.path.clone())
                 .or_else(|| {
                     step.summary.as_deref().and_then(|s| {
                         s.split_whitespace()
                             .find(|w| w.contains('/') || w.contains('.'))
+                            .map(str::to_string)
                     })
                 })
-                .unwrap_or("")
+                .unwrap_or_default()
                 .trim()
                 .to_string();
 
@@ -149,10 +149,9 @@ pub fn extract_turn_extras(
                         };
                         images.push(ImageArtifact { title, path, badge });
                     }
-                } else if seen_diff_paths.insert(path.clone()) {
-                    if let Some(diff) = build_diff_artifact(&path, parsed_args.as_ref(), step) {
-                        diffs.push(diff);
-                    }
+                } else {
+                    // One card per edit: two patches to one file are two changes (#982).
+                    diffs.push(build_diff_artifact(&path, edit.as_ref()));
                 }
             }
         } else if matches!(name, "exec_build" | "exec_test" | "run_binary") {
@@ -434,6 +433,13 @@ fn render_diff_card(ui: &mut Ui, diff: &DiffArtifact, out: &mut ArtifactOutput) 
                             );
                         }
                     }
+                    if let Some(note) = diff.note.as_deref() {
+                        ui.add_space(if diff.lines.is_empty() { 0.0 } else { 4.0 });
+                        ui.horizontal(|ui| {
+                            ui.add_space(10.0);
+                            ui.label(RichText::new(note).size(11.0).color(palette::TEXT_MUTED));
+                        });
+                    }
                 });
 
             ui.add_space(6.0);
@@ -607,18 +613,61 @@ fn is_image_path(path: &str) -> bool {
         || lower.ends_with(".webp")
 }
 
-fn build_diff_artifact(
-    path: &str,
-    parsed_args: Option<&serde_json::Value>,
-    step: &ChatToolStep,
-) -> Option<DiffArtifact> {
+/// The edit a `workspace_patch` / `workspace_write` step made, as far as it is known.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct StepEdit {
+    path: String,
+    old: Option<String>,
+    new: Option<String>,
+    note: Option<String>,
+}
+
+/// The step's edit: the host's structured `edit` first; else its arguments, when their
+/// preview parses whole; else only the path from the cut preview. Never the output.
+fn step_edit(step: &ChatToolStep) -> Option<StepEdit> {
+    let text =
+        |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+    if let Some(e) = step.edit.as_ref() {
+        let path = text(e, "path").filter(|p| !p.trim().is_empty())?;
+        let truncated = e
+            .get("truncated")
+            .and_then(|t| t.as_bool())
+            .unwrap_or(false);
+        return Some(StepEdit {
+            path,
+            old: text(e, "old").filter(|s| !s.is_empty()),
+            new: text(e, "new"),
+            note: truncated
+                .then(|| "Long edit: the card shows its start. Diff View has all of it.".into()),
+        });
+    }
+    let raw = step.args_preview.as_deref()?;
+    if let Ok(args) = serde_json::from_str::<serde_json::Value>(raw) {
+        let path = text(&args, "path").filter(|p| !p.trim().is_empty())?;
+        return Some(StepEdit {
+            path,
+            old: text(&args, "old_string"),
+            new: text(&args, "new_string").or_else(|| text(&args, "content")),
+            note: None,
+        });
+    }
+    let path = super::stream::extract_json_str_field(raw, "path")?;
+    Some(StepEdit {
+        path,
+        old: None,
+        new: None,
+        note: Some("The edit is too long to preview here. Diff View has it.".into()),
+    })
+}
+
+fn build_diff_artifact(path: &str, edit: Option<&StepEdit>) -> DiffArtifact {
     let mut lines = Vec::new();
     let mut additions = 0usize;
     let mut deletions = 0usize;
     let mut raw = String::new();
 
-    if let Some(args) = parsed_args {
-        if let Some(old) = args.get("old_string").and_then(|v| v.as_str()) {
+    if let Some(edit) = edit {
+        if let Some(old) = edit.old.as_deref() {
             for l in old.lines() {
                 deletions += 1;
                 if lines.len() < 12 {
@@ -632,11 +681,7 @@ fn build_diff_artifact(
                 raw.push('\n');
             }
         }
-        if let Some(new_s) = args
-            .get("new_string")
-            .or_else(|| args.get("content"))
-            .and_then(|v| v.as_str())
-        {
+        if let Some(new_s) = edit.new.as_deref() {
             for l in new_s.lines() {
                 additions += 1;
                 if lines.len() < 12 {
@@ -652,31 +697,17 @@ fn build_diff_artifact(
         }
     }
 
-    if lines.is_empty() {
-        let preview = step
-            .output_preview
-            .as_deref()
-            .or(step.summary.as_deref())
-            .unwrap_or("Updated file");
-        for l in preview.lines().take(6) {
-            additions += 1;
-            lines.push(DiffPreviewLine {
-                kind: DiffLineKind::Add,
-                text: l.to_string(),
-            });
-            raw.push_str("+ ");
-            raw.push_str(l);
-            raw.push('\n');
-        }
-    }
-
-    Some(DiffArtifact {
+    DiffArtifact {
         path: path.to_string(),
         additions,
         deletions,
         lines,
         raw_text: raw,
-    })
+        note: match edit {
+            Some(e) => e.note.clone(),
+            None => Some("The edit is not available here. Diff View has it.".into()),
+        },
+    }
 }
 
 fn build_console_label(step: &ChatToolStep) -> String {
@@ -760,7 +791,51 @@ mod tests {
             class: None,
             summary: None,
             links: vec![],
+            edit: None,
+            output_ref: None,
         }
+    }
+
+    /// #982 M3: a long patch's arguments preview is cut, so the card takes the host's
+    /// structured edit; it never shows the tool's output as if it were the change.
+    #[test]
+    fn diff_cards_use_the_structured_edit_never_the_output() {
+        let mut cut = mk_step(
+            "workspace_patch",
+            "ok",
+            r#"{"path":"src/a.c","old_string":"int x = 1;\nint y"#,
+            5,
+        );
+        cut.output_preview = Some(r#"{"ok":true,"bytes_written":120,"path":"src/a.c"}"#.into());
+        let (diffs, _, _) = extract_turn_extras(std::slice::from_ref(&cut));
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].path, "src/a.c");
+        assert!(
+            diffs[0]
+                .lines
+                .iter()
+                .all(|l| !l.text.contains("bytes_written")),
+            "the output is not the change: {:?}",
+            diffs[0].lines
+        );
+        assert!(
+            diffs[0].note.is_some(),
+            "the card says the edit is not shown"
+        );
+
+        let mut whole = cut.clone();
+        whole.edit = Some(serde_json::json!({
+            "path": "src/a.c", "old": "int x = 1;", "new": "int x = 2;\nint z = 3;",
+            "write": false, "replace_all": false, "truncated": true
+        }));
+        let (diffs, _, _) = extract_turn_extras(&[whole.clone(), whole]);
+        assert_eq!(diffs.len(), 2, "two edits to one file are two cards");
+        assert_eq!((diffs[0].additions, diffs[0].deletions), (2, 1));
+        assert_eq!(diffs[0].lines[0].text, "int x = 1;");
+        assert!(diffs[0]
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("Long edit")));
     }
 
     #[test]

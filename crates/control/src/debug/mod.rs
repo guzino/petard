@@ -900,6 +900,24 @@ pub(super) struct PendingLine {
     module: Resolver,
 }
 
+/// A session dropped with live targets (a test that failed mid-run, a state let go)
+/// kills and reaps them (#997): left traced by nobody, they stayed parked in their stop
+/// for good, a zombie leader in `ps` when only its exit stop was left, where the next
+/// tests counting their own children found it.
+impl Drop for DebugSession {
+    fn drop(&mut self) {
+        let targets = std::mem::take(&mut self.targets);
+        if targets.is_empty() {
+            return;
+        }
+        crate::tracer::run_blocking(move || {
+            for (pid, slot) in &targets {
+                launch::kill_and_reap(*pid, slot);
+            }
+        });
+    }
+}
+
 impl DebugSession {
     pub fn new() -> Self {
         Self {
