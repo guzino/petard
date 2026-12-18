@@ -1,12 +1,12 @@
-# Host / surface HTTP routes (B0)
+# Host and surface HTTP routes
 
 **Auth:** loopback only. Surface publishes `:7410` on the Docker host; `petard-host` binds `:7420` inside the container. Do not expose host on non-loopback without auth (out of scope).
 
-**Network exposure (SEC-0).** Both compose files publish MCP `:7400` and surface `:7410` on `127.0.0.1` only (`127.0.0.1:7400:7400`, `127.0.0.1:7410:7410`), so other machines on the LAN cannot reach them. Inside the container both still listen on `0.0.0.0` so Docker port forwarding works. Any local process on the Docker host can still call them:
+**Network exposure.** Both compose files publish MCP `:7400` and surface `:7410` on `127.0.0.1` only (`127.0.0.1:7400:7400`, `127.0.0.1:7410:7410`), so other machines on the LAN cannot reach them. Inside the container both still listen on `0.0.0.0` so Docker port forwarding works. Any local process on the Docker host can still call them:
 
 - **MCP `:7400` is outside the host Mutation Gate.** It is unauthenticated JSON-RPC. A client that connects to it directly bypasses host run control (step modes, gate pauses, Stop). Only `petard-host` should connect to it.
 - **Surface `:7410` routes are open to local callers**, except the host-only routes guarded by `PETARD_HOST_TOKEN` ([Bottom bar run control](#bottom-bar-run-control-surface-7410)) and the human-only routes, which must be signed by the desktop app ([Human-only routes](#human-only-routes-signed-by-the-desktop-app-778)). Read-only routes and routes the agent may also take (`POST /api/snapshots`) stay unguarded on purpose.
-- MCP auth on `:7400` is deferred to Memory tab phase M5.
+- MCP `:7400` has no authentication yet.
 - **Secrets and the agent's shell.** Agent commands do not find the host token, the model keys or other credentials in their environment or in the daemons' `/proc` files (#772); see [isolation.md](isolation.md#secrets-and-the-agents-shell-772).
 
 ### Human-only routes: signed by the desktop app (#778)
@@ -83,9 +83,9 @@ The desktop app and agents should prefer **surface** proxies (`/api/host/*`, `/a
 | GET | `/api/host/last_error` | `GET /last_error` | Same snapshot |
 | POST | `/api/host/start` | `POST /start` | Human-only, signed: attach / stub turn |
 | POST | `/api/host/stop` | `POST /stop` | Human-only, signed: cancel turn |
-| GET/POST | `/api/host/workspace/list` | `GET /workspace/list` | B4 (GET) |
-| GET | `/api/host/workspace/read` | `GET /workspace/read` | B4 |
-| POST | `/api/host/workspace/write` | `POST /workspace/write` | B4 |
+| GET/POST | `/api/host/workspace/list` | `GET /workspace/list` | List project files |
+| GET | `/api/host/workspace/read` | `GET /workspace/read` | Read a project file |
+| POST | `/api/host/workspace/write` | `POST /workspace/write` | Write a project file |
 | GET/POST | `/api/project` | `/project` | Create / get project |
 | GET/POST | `/api/chat` | `/chat` | Chat history / send |
 | GET | `/events/recent` | — | Live op event bus snapshot (Debugger Console seed when WS is down) |
@@ -493,7 +493,7 @@ When `needs_full` is true, clients should refetch `GET /api/ir`.
 
 ---
 
-## Projected Diffs & Human Review API (R2)
+## Projected Diffs and Human Review API
 
 `petard-control` (`:7410`) owns `Projection` state, per-project baselines (`/review/projects/<project_id>/baseline/`), immutable revisions (`/review/projects/<project_id>/revs/rev-<N>/`), constraints, snapshots, and the frozen-tree read (`GET .../export-files`) that Export reads from. `petard-host` (`:7420`) owns project session/touch notifications, constraint prompt injection, test outcome recording, and turning human review decisions into agent feedback.
 
@@ -513,7 +513,7 @@ Query params:
 - `scope`: `cumulative` (default) | `delta` | `since_rev`
 - `rev`: optional revision number `N` (default: latest proposed or live working projection)
 - `base`: optional base revision `K` (used when `scope=since_rev`)
-- `etag`: optional previously seen `"<rev>:<status>:<tree_hash>"` — returns `304 Not Modified` on match.
+- `etag`: optional previously seen `"<rev>:<status>:<tree_hash>"`: the response is `304 Not Modified` on match.
 
 Returns `ProjectionView` (checked-in fixtures: `fixtures/review/projection-rev3.json` and `fixtures/review/projection-rev3-delta.json`):
 
@@ -726,19 +726,19 @@ Every path is checked again in the app; a path that would leave the folder (`..`
 
 ### `POST /api/review/session` and `POST /api/review/touch` (surface, host-only)
 
-- `POST /api/review/session`: `{ "project_id": "…", "root": "/workspace/projects/…", "git_head": "optional-sha" }` — scopes control's projector to the active project root and captures `/review/projects/<project_id>/baseline/` (ignoring `.git`, `.petard`, `target`, `build`, `*.o`, `*.so`, toolchain outputs).
+- `POST /api/review/session`: `{ "project_id": "…", "root": "/workspace/projects/…", "git_head": "optional-sha" }`: scopes control's projector to the active project root and captures `/review/projects/<project_id>/baseline/` (ignoring `.git`, `.petard`, `target`, `build`, `*.o`, `*.so`, toolchain outputs).
   - A host route (#1015): with `PETARD_HOST_TOKEN` set it needs `X-Petard-Host-Token` (`401 {"error": "host_token"}` otherwise), as the routes under [Bottom bar run control](#bottom-bar-run-control-surface-7410) do; petard-host sends it.
   - The base commit is captured once, when the project is first registered, and stays pinned. Registering the same project and root again keeps the open session as it is: it never moves the base, never takes `git_head` from the request, and never records another `.git`. The base moves only to a `HEAD` whose tree is a revision the person approved with a signature that still verifies; see [isolation.md](isolation.md#approvals-are-signed-export-checks-the-signature-against-the-tree-it-exports-782). A baseline captured under older rules is captured again at the same commit.
-- `POST /api/review/touch`: `{ "path": "src/bugsum.c", "op_id": "op-15" }` — marks working tree dirty and schedules a 400 ms debounced live working diff (`status = "evolving"`) + `projection_updated` WS event.
+- `POST /api/review/touch`: `{ "path": "src/bugsum.c", "op_id": "op-15" }`: marks working tree dirty and schedules a 400 ms debounced live working diff (`status = "evolving"`) + `projection_updated` WS event.
 
 ### Constraints & Snapshots (surface `:7410`)
 
 - `GET /api/constraints`: `{ "hash": "<hex>", "constraints": [ ConstraintItem ] }` (host re-checks `hash` between tool rounds for mid-turn constraint nudges).
 - `POST /api/constraints`: `{ "key": "optional", "kind": "contract|intent", "text": "...", "target": "optional", "expression": "optional", "memory": { "target_id": "pid:40", "addr": 4210688, "len": 16, "rule": "no_agent_write|value_eq|value_in|invariant", "expr": "optional", "region": "optional" } }` - creates a `human`-authored IR constraint (optional `memory` block is validated and enforced on the agent: `no_agent_write` refuses its memory writes, value rules are checked at every stop, see [tools.md](tools.md#apply_constraint--record_test--record_trace--snapshot_sandbox); links `ConstrainedBy` to the containing `MemoryRegion` node) and broadcasts `constraint_changed`. Also queryable by the agent via MCP `list_memory_guards`.
-- `DELETE /api/constraints/:id`: human-only — retires the constraint (`active = false` in IR, preserving audit trail) and broadcasts `constraint_changed`.
+- `DELETE /api/constraints/:id`: human-only. Retires the constraint (`active = false` in IR, preserving audit trail) and broadcasts `constraint_changed`.
 - `GET /api/snapshots`: wraps `SnapshotStore::list()`.
-- `POST /api/snapshots`: `{ "id": "optional", "note": "…" }` — wraps `SnapshotStore::create()`.
-- `POST /api/snapshots/:id/restore`: human-only — wraps `SnapshotStore::restore()`. Returns `409 Conflict` while a live debuggee target is attached.
+- `POST /api/snapshots`: `{ "id": "optional", "note": "…" }`: wraps `SnapshotStore::create()`.
+- `POST /api/snapshots/:id/restore`: human-only. Wraps `SnapshotStore::restore()`. Returns `409 Conflict` while a live debuggee target is attached.
 
 ### Review WebSocket events (`ws://127.0.0.1:7410/ws`)
 
@@ -1017,4 +1017,4 @@ Through petard-control: `/api/host/test/script` and `/api/host/test/script/input
 
 ## MCP bridge
 
-Stdio MCP server: `examples/petard_mcp.py` (B1). Cursor snippet: [docs/cursor-mcp-petard-host.md](cursor-mcp-petard-host.md). Dogfood workflow: [docs/dogfood-mcp-drive.md](dogfood-mcp-drive.md).
+Stdio MCP server: `examples/petard_mcp.py`. Cursor configuration: [cursor-mcp-petard-host.md](cursor-mcp-petard-host.md). End-to-end procedure: [dogfood-mcp-drive.md](dogfood-mcp-drive.md).

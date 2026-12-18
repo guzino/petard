@@ -1,32 +1,28 @@
-# Dogfood: drive petard from Project agents (B3)
+# Drive Petard from an MCP client
 
-How the Software Engineer (or any Cursor agent on MAS-1) validates in-IDE development **through petard-host**, without relying only on hand chat in the Petard desktop app.
+This procedure checks a Petard stack end to end through petard-host's MCP bridge, without typing in the desktop app.
 
 ## Prerequisites
 
-1. `docker compose up --build` in `C:\Users\Public\repos\petard`
-2. Optional live model: gitignored `.env` with `PETARD_MODEL_PROVIDER=xai|openai|openrouter|gemini` + key (see `.env.example`)
-3. Cursor MCP config includes **petard-host** ([cursor-mcp-petard-host.md](cursor-mcp-petard-host.md))
-4. Optional: run the Petard desktop app (`cargo run -p petard-ui --release`) if a human wants to watch the Debugger Console, IR Graph, or Human Review (not required for the drive path)
+1. Start the sandbox with `docker compose up --build` in your checkout.
+2. Optional: for a live model, set `PETARD_MODEL_PROVIDER` (`xai`, `openai`, `openrouter` or `gemini`) and a key in `.env`. See `.env.example`.
+3. Add the **petard-host** server to your MCP client ([cursor-mcp-petard-host.md](cursor-mcp-petard-host.md)).
+4. Optional: run the desktop app (`cargo run -p petard-ui --release`) to watch the Debugger Console, the IR Graph and Human Review. The procedure does not need it.
 
-## Drive path (MCP)
+## Procedure
 
-1. `petard_host_status` - confirm `status` idle/ok; note `provider` / `provider_ready`
-2. No attach step: `petard_host_attach` (`POST /api/host/start`, a stub turn) is a human-only route that must be signed by the desktop app (#778), so this unsigned bridge gets `401`. The chat turn in step 4 connects to the debugger on its own.
-3. `petard_project_create` with `kind=chat`, `name=dogfood-…`
-4. `petard_chat` with a fixed prompt, e.g. `Reset, launch /usr/local/bin/hello, get_regs, project.`
-5. `petard_events_recent` - assert new `op_started` / `op_ended` rows
-6. For file proof (B4): `petard_workspace_write` → `petard_workspace_read` → `petard_workspace_list`
+1. Call `petard_host_status`. Check that `status` is idle or ok, and note `provider` and `provider_ready`.
+2. Skip `petard_host_attach`. It calls `POST /api/host/start`, a human-only route that the desktop app must sign (#778), so this unsigned bridge gets `401`. The chat turn in step 4 connects to the debugger on its own.
+3. Call `petard_project_create` with `kind=chat` and a name such as `dogfood-1`.
+4. Call `petard_chat` with a fixed prompt, for example `Reset, launch /usr/local/bin/hello, get_regs, project.`
+5. Call `petard_events_recent`, and check for new `op_started` and `op_ended` rows.
+6. To check the workspace tools, call `petard_workspace_write`, then `petard_workspace_read` and `petard_workspace_list`.
 
-Offline CI/script equivalent: `python examples/smoke_petard_mcp_drive.py` (B2) and `python examples/smoke_workspace_fs.py` (B4). They sign the attach with a test key when `PETARD_TEST_HUMAN_KEY` is set and the stack trusts its public key, and skip it otherwise (see `examples/_human_sign.py`).
+`python examples/smoke_petard_mcp_drive.py` and `python examples/smoke_workspace_fs.py` run the same checks as scripts. They sign the attach with a test key when `PETARD_TEST_HUMAN_KEY` is set and the stack trusts its public key, and skip it otherwise (see `examples/_human_sign.py`).
 
-## What success looks like
+## Expected result
 
-- `/events/recent` gains ops from host tool calls without opening Cursor's control MCP bridge
-- The Agents chat pane in the desktop app (if open) shows the same turn the agent drove
-- Workspace tools only see `/workspace/projects/<id>/` for the active project
-- Model chat can call `workspace_list` / `workspace_read` / `workspace_write` (host tool list); those ops also reach the event feed via `/events/host_op`
-
-## Out of scope
-
-Replacing petard-host's model loop with Cursor's; Firecracker; non-loopback host exposure.
+- `/events/recent` has ops from the host's tool calls, without Cursor's control MCP bridge.
+- If the desktop app is open, its Agents page shows the same turn.
+- The workspace tools see only `/workspace/projects/<id>/` of the active project.
+- A model turn can call `workspace_list`, `workspace_read` and `workspace_write`. Those ops also reach the event feed through `/events/host_op`.

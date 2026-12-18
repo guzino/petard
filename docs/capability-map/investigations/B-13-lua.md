@@ -23,7 +23,7 @@ Without a debugger it prints `done nil table: 0x… 1` and exits 0: no allocatio
 3. Force `l_alloc` to return NULL without running it: `evaluate "*(u64)rsp"` for the return address, then `set_regs {rip: ret, rsp: rsp+8, rax: 0}`.
 4. Remove both breakpoints, `continue`: **SIGSEGV** in `luaH_getshortstr+0x18` (ltable.c:774) ← `reinsert` ← `luaH_resize` (ltable.c:585). The crash is the same on every run.
 
-A Python driver (18 MCP calls) does steps 1-4. It lives in the scratchpad and is not part of the repo.
+A Python driver (18 MCP calls) does steps 1-4. It is a local driver script, not in the repo.
 
 ## Investigation log
 

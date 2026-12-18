@@ -1,14 +1,14 @@
 # Security policy
 
-Petard gives an AI agent a real debugger, memory writes and a shell inside a sandbox, and keeps a human gate in front of every change that leaves it. Reports that break those guarantees are very welcome.
+Petard gives an AI agent a real debugger, memory writes and a shell inside a sandbox, and keeps a human gate in front of every change that leaves it. We want to hear about anything that breaks those guarantees.
 
 ## Reporting a vulnerability
 
-Please report privately through GitHub's private vulnerability reporting: open the repository's **Security** tab and click **Report a vulnerability**. This opens a private advisory that only you and the maintainers can see.
+Report privately through GitHub's private vulnerability reporting: open the repository's **Security** tab and click **Report a vulnerability**. This opens a private advisory that only you and the maintainers can see.
 
 Until private vulnerability reporting is available, open an issue that says only that you have a security report to share, with no details, and the maintainer will arrange a private channel. The **Private contact request** issue form is for this.
 
-Please do not describe a vulnerability in a public issue, pull request or discussion.
+Do not describe a vulnerability in a public issue, pull request or discussion.
 
 A useful report includes:
 
@@ -18,7 +18,7 @@ A useful report includes:
 
 ## Supported versions
 
-Petard is a small project in preview. Fixes land on `main` and go out in the next preview release. Only the latest `main` and the latest preview release are supported; please check that your finding still reproduces on one of them.
+Petard is a small project in preview. Fixes land on `main` and go out in the next preview release. Only the latest `main` and the latest preview release are supported. Check that your finding still reproduces on one of them.
 
 ## What to expect
 
@@ -38,12 +38,11 @@ The guarantees Petard makes are the ones described in [docs/isolation.md](docs/i
 
 These are documented in [docs/isolation.md](docs/isolation.md) and tracked. Reports that only restate them will be closed as duplicates; a way around a fix, once one has landed, is welcome.
 
-- **The review store is writable by the agent's uid (#782, fix in review).** A shell can edit `/review/state.json`, swap a frozen revision's tree, or doctor a snapshot that a later restore reads back, without any route.
-- **The GitHub read token is visible to agent code while a `terminal` git command runs (#804 item 1).** This is accepted: the token is read-only and can't change anything. Whether a fine-grained token has a write permission cannot be read from the token, so Petard tells the person to give it none and cannot enforce it.
+- **The review store is writable by the agent's uid.** Approvals are signed, and Export checks the signature against the tree it exports (#782), so an edited `state.json` or a swapped frozen tree is never exported. Two things still rest on the store: after a control restart the stored session (base commit, baseline manifest, `.git` identity, baseline links) is read back and trusted, and a doctored snapshot that the person restores brings in its IR and files. See [docs/isolation.md](docs/isolation.md#approvals-are-signed-export-checks-the-signature-against-the-tree-it-exports-782).
+- **The GitHub read token during the person's clone or Fetch (#804 item 1).** No `terminal` command gets a git credential. While a clone or Fetch the person started runs, the token is in a temporary file read by a git process of the agent's uid, so an agent command already running could read it. This is accepted: the token is read-only. Whether a fine-grained token has a write permission cannot be read from the token, so Petard tells the person to give it none and cannot enforce it.
 - **Same-uid stand-ins and replay.** The agent runs as the same uid as both daemons, so a stand-in can kill a daemon and listen on its port. It receives what the desktop app sends next (for example a model key typed in Settings), and can replay a captured signed request to the real daemon within the 60 s window, with the limits described in [docs/isolation.md](docs/isolation.md#human-only-routes-are-signed-by-the-desktop-app-778). A same-uid ptrace of a daemon is refused (#775).
 - **Unsigned chat.** `POST /chat` and `/chat/steer` (the person's messages to the agent) are not signed yet; a steer also answers an open `ask_user` question.
-- **Remaining #772 gaps, tracked in #797** (see [Secrets and the agent's shell](docs/isolation.md#secrets-and-the-agents-shell-772)):
-  - `PETARD_GIT_PASS` in git's environment: during a git network command run through `terminal`, or a project clone, the GitHub read token is in the environment of git and its helpers, which are dumpable processes of the agent's uid, so another agent command can read it from `/proc/<pid>/environ` while git runs;
+- **Remaining #772 gaps, tracked in #804** (see [Secrets and the agent's shell](docs/isolation.md#secrets-and-the-agents-shell-772)):
   - proxy credentials in a project clone's `git` and `git-remote-https`, visible the same way while the clone runs;
   - the residual rule: a credential in a harmless-named variable the policy does not know (say `MY_SERVICE_URL=https://host/?apikey=...`) still reaches the daemons' environment, and so launched targets, build tools and, if allowlisted, agent commands;
   - the startup window: for a few milliseconds before the entrypoint re-execs and the daemons become non-dumpable, their `/proc/<pid>/environ` still holds the secrets, and no startup gate holds the listeners closed.

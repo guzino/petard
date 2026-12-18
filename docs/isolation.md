@@ -1,12 +1,12 @@
-# Isolation backends (Phase 3)
+# Isolation
 
 Petard records the isolation backend on the IR as `sandbox_backend`. The control process itself still runs Linux+ptrace; the backend names the sandbox that wraps it.
 
 | Backend | How to run | Notes |
 |---------|------------|-------|
-| `docker` (default) | `docker compose up --build` | Phase 0-2 path. MCP `7400` and surface `7410` published on `127.0.0.1`, bind mounts for workspace/review. |
-| `strong-docker` | `docker compose -f docker-compose.yml -f docker-compose.strong.yml up --build` | Equivalent hardening without Firecracker: `network_mode: none` (MCP only via published port from the base file - use the strong overlay on Linux Engine), tighter tmpfs, no outbound. On Docker Desktop, prefer documented limits in README. |
-| `firecracker` | Linux host with KVM; see `sandbox/firecracker/` | MicroVM option. Not available on Docker Desktop / Windows MAS-1 without nested virt. |
+| `docker` (default) | `docker compose up --build` | MCP `7400` and surface `7410` are published on `127.0.0.1`, with bind mounts for `workspace` and `review`. |
+| `strong-docker` | `docker compose -f docker-compose.yml -f docker-compose.strong.yml up --build` | Hardening without Firecracker: `network_mode: none`, tighter tmpfs and no outbound network. MCP is reachable only through the port the base file publishes. Use it with Docker Engine on Linux. |
+| `firecracker` | Linux host with KVM; see `sandbox/firecracker/` | A microVM. Not available on Docker Desktop or Windows without nested virtualization. |
 
 Set the label the control process records:
 
@@ -37,7 +37,7 @@ Inside the container both still listen on `0.0.0.0`, which Docker port forwardin
 
 - MCP `:7400` is unauthenticated and sits outside the host Mutation Gate. A client that connects directly skips host run control, so only `petard-host` should use it.
 - Surface `:7410` routes are open to local callers except the host-only routes guarded by `PETARD_HOST_TOKEN` and the human-only routes below (see `docs/host-surface-api.md`).
-- MCP auth on `:7400` is deferred to Memory tab phase M5.
+- MCP `:7400` has no authentication yet.
 
 ## Human-only routes are signed by the desktop app (#778)
 
@@ -109,7 +109,7 @@ petard-control, petard-host, the agent's `terminal` commands, `continue` trigger
 **Known gaps:**
 
 - **The read token and the clean home during the person's clone or Fetch (#804 item 1, #1014, #1000, #1031).** The sandbox holds no git credential: no `terminal` command gets one ([below](#no-vcs-write-credential-979)). The git runs with a credential are the clone (`POST /project`) and the Fetch (`POST /projects/:id/fetch`) the person starts, run by petard-host through a credential helper scoped to the URL's host (`crates/host/src/mount.rs`, `ScopedCredential`). The token is in no environment variable or argument, but in a private temporary file the helper reads, removed when git exits. That file, and the private home the git runs in (`CleanGit`), are under `TMPDIR` (`/workspace/.petard/tmp`), and that git is a process of the same uid as agent commands; the container has no directory that uid cannot write. So an agent command already running in another project could, during the clone or Fetch, read the token file, write into the clean home (a Fetch's mirror included), or trace the git process. What the agent left *before* the run changes nothing (below), and no hook runs: the hooks path is the null device, since a `post-checkout` planted in the clean home used to run in the clone (#1031). A second uid for petard-host would close this.
-- **Proxy credentials in the clone's git.** A project clone's `git`, and the `git-remote-https` it starts, get the proxy variables on their command, credentials included. Both are dumpable processes of the agent's uid, so their `/proc/<pid>/environ` shows the proxy credentials while the clone runs: the same class as `PETARD_GIT_PASS` above.
+- **Proxy credentials in the clone's git.** A project clone's `git`, and the `git-remote-https` it starts, get the proxy variables on their command, credentials included. Both are dumpable processes of the agent's uid, so their `/proc/<pid>/environ` shows the proxy credentials while the clone runs: the same class as the token file above.
 
 **Human-only routes.** Hiding the host token and the model keys does not by itself keep the agent from acting as the person: the surface and petard-host listen where agent commands can connect. Approve, reject, discarding hunks, constraint add and retirement, snapshot restore, Export, the GitHub read token hand-off, the model settings (`POST /model`, which could send the key to any `base_url`) and the other human-only routes are therefore signed by the desktop app with a key the container never holds (#778, [above](#human-only-routes-are-signed-by-the-desktop-app-778)). `PETARD_HUMAN_PUBKEY` is a public key, not a secret: the seal and the entrypoint's re-exec leave it in place, so both daemons' verifiers are configured. `terminal` commands and `continue` triggers do not get it, like every `PETARD_*` variable. Everything else a daemon starts inherits its sealed environment: targets started with `run_binary` or `launch`, and the compilers, test runners and test binaries of `exec_build` and `exec_test`. They do see it and the other `PETARD_*` settings left there: the image's `PETARD_HOST_URL`, `PETARD_HOST_BIND`, `PETARD_CONTROL`, `PETARD_SANDBOX` and `PETARD_*_TIMEOUT_SECS` timeouts, and the model settings `docker-compose.yml` passes (`PETARD_MODEL_PROVIDER`, `PETARD_MODEL`, `PETARD_MODEL_NAME`, `PETARD_MODEL_FAST`, `PETARD_MODEL_BASE_URL`, `PETARD_REASONING_EFFORT`, `PETARD_MODEL_MAX_ROUNDS`). None of these is a secret; a `PETARD_MODEL_BASE_URL` with userinfo in it is sealed like any other such value.
 
@@ -137,9 +137,9 @@ Full Firecracker needs:
 - `firecracker` binary + kernel + rootfs with petard-control
 - vsock or forwarded TCP for MCP
 
-Until that host exists, **strong-docker** is the supported equivalent for Phase 3: same control process, stronger container boundary, same MCP/IR surface. The Firecracker tree under `sandbox/firecracker/` is the bring-up sketch for Linux KVM.
+Until such a host is set up, **strong-docker** is the supported alternative: the same control process and MCP and IR surface, with a stronger container boundary. `sandbox/firecracker/` holds a bring-up sketch for Linux KVM.
 
-## What Phase 3 does not claim
+## Limits
 
-- Snapshots still do not capture a live ptrace memory image.
-- Firecracker is optional; default remain docker compose on developer machines (including Windows + Docker Desktop).
+- Snapshots do not capture a live ptrace memory image.
+- Firecracker is optional. The default on developer machines, Windows with Docker Desktop included, is Docker Compose.
