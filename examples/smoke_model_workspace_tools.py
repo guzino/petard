@@ -98,7 +98,6 @@ def main() -> int:
         t == "workspace_list" for t in new_tools
     ), new_tools
 
-    # File must exist via host FS API
     url = (
         SURFACE
         + "/api/host/workspace/read?"

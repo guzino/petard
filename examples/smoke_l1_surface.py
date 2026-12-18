@@ -86,7 +86,6 @@ def smoke_bridge() -> None:
     proc.stdin.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
     proc.stdin.flush()
 
-    # Read framed response
     headers: dict[str, str] = {}
     while True:
         line = proc.stdout.readline()

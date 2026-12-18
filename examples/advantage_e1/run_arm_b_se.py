@@ -85,7 +85,6 @@ def main() -> int:
         shutil.rmtree(WORK)
     shutil.copytree(HERE, WORK, ignore=shutil.ignore_patterns("*.py", "__pycache__"))
 
-    # Read (SE)
     for name in ("TASK.md", "window.c", "main.c", "tests/script.txt", "tests/expected.txt"):
         _ = (WORK / name).read_text(encoding="utf-8")
         evidence["tool_counts"]["editor_reads"] += 1

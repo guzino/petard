@@ -1,4 +1,4 @@
-# Firecracker sandbox sketch (Phase 3)
+# Firecracker sandbox sketch
 
 Optional stronger isolation when a Linux+KVM host is available. Docker Desktop on Windows does **not** run this path.
 
@@ -19,6 +19,6 @@ sandbox/firecracker/
 4. Start Firecracker; from the host, connect the agent to the forwarded MCP endpoint.
 5. Export `PETARD_SANDBOX=firecracker` (or `--sandbox-backend firecracker`) so IR provenance records the backend.
 
-## Equivalent today
+## Until then
 
-Use `docker-compose.strong.yml` overlay (`PETARD_SANDBOX=strong-docker`) until a KVM host is wired. The MCP tool surface is identical.
+Use the default Docker sandbox. The `docker-compose.strong.yml` overlay (`PETARD_SANDBOX=strong-docker`) labels the backend, shrinks `/tmp` and turns Go module downloads off; it is not a stronger boundary than the default container (see `docs/isolation.md`). The MCP tool surface is the same in every backend.

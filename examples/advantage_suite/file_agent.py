@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # Copyright 2026 Guzino (https://github.com/guzino)
 # SPDX-License-Identifier: Apache-2.0
-"""Fair Cursor/file Arm B: OpenAI-compatible tool loop (no debugger).
+"""Arm B: a file-only agent with an OpenAI-compatible tool loop and no debugger.
 
-Uses the same provider/model env as petard-host (xAI grok-4.7, reasoning high, by default).
+Uses the provider and model set in .env, the same settings petard-host reads.
 Never logs API keys.
 """
 
@@ -358,7 +358,6 @@ def run_file_agent(
             msg = choice.get("message") or {}
             finish = choice.get("finish_reason") or "stop"
             tool_calls = msg.get("tool_calls") or []
-            # Keep assistant message (may include tool_calls).
             assistant: dict[str, Any] = {"role": "assistant"}
             if msg.get("content"):
                 assistant["content"] = msg["content"]

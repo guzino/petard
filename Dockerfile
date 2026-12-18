@@ -86,7 +86,7 @@ RUN mkdir -p /usr/local/go \
 
 # --- runtime sandbox base (everything but the Petard binaries) ---
 # Root stays read-only at compose time; compilers live in the image.
-# Build artifacts + cargo/npm/pip caches + build tmp go under writable /workspace (T0).
+# Build artifacts, the cargo, npm and pip caches and build temp files go under writable /workspace.
 FROM debian:bookworm-slim AS runtime-base
 
 ARG PETARD_RUST_NATIVE_DEPS=1

@@ -33,7 +33,7 @@ services:
     environment:
       RUST_LOG: petard_control=info,petard_host=info
       PETARD_SANDBOX: docker
-      # H2 model provider (defaults keep stub/offline). Set in gitignored `.env`.
+      # Model provider; the default is the offline stub. Set in the gitignored `.env`.
       PETARD_MODEL_PROVIDER: ${PETARD_MODEL_PROVIDER:-stub}
       PETARD_MODEL_API_KEY: ${PETARD_MODEL_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
@@ -52,15 +52,14 @@ services:
       # No `init: true`: an init as PID 1 keeps these secrets readable at /proc/1/environ
       # for every agent command; the entrypoint drops them itself (#772).
       # The desktop app's public signing key (Settings > Connection > Human signing key).
-      # Without it approve, reject, restore, git and model settings are refused (#778).
+      # Without it approve, reject, restore, Export, Fetch and model settings are refused (#778).
       PETARD_HUMAN_PUBKEY: ${PETARD_HUMAN_PUBKEY:-}
       # Rust/Cargo build & test timeouts (seconds) and optional parallelism cap.
       PETARD_BUILD_TIMEOUT_SECS: ${PETARD_BUILD_TIMEOUT_SECS:-600}
       PETARD_TEST_TIMEOUT_SECS: ${PETARD_TEST_TIMEOUT_SECS:-900}
       CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-default}
       TMPDIR: /workspace/.petard/tmp
-    # Isolation defaults for Phase 0. ptrace requires SYS_PTRACE.
-    # I2 git clone needs outbound HTTPS (default bridge NAT).
+    # ptrace needs SYS_PTRACE.
     cap_drop:
       - ALL
     cap_add:
@@ -69,11 +68,11 @@ services:
     security_opt:
       - seccomp=./seccomp/ptrace.json
       - no-new-privileges:true
-    # Isolated compose network. Host still reaches MCP via loopback-published 7400.
-    # Outbound internet is not required for Phase 0; tighten further later.
+    # Isolated compose network with outbound NAT, which a project clone or Fetch needs.
+    # The host reaches MCP through the loopback-published 7400.
     networks:
       - petard_net
-    # read_only rootfs (T0): compilers are in the image; builds/caches under /workspace volume.
+    # Read-only root: compilers are in the image; builds and caches go under /workspace.
     read_only: true
     # /tmp is exec (Docker's tmpfs default is noexec): agents and build scripts write
     # probe binaries there literally, ignoring TMPDIR, and noexec made them fail with
@@ -83,7 +82,7 @@ services:
       - /tmp:exec,size=128m,mode=1777
       - /home/petard:size=32m,mode=1777
     # User namespaces: Docker Engine on Linux can enable userns-remap.
-    # Docker Desktop on Windows/macOS does not offer full userns; see README.
+    # Docker Desktop on Windows and macOS does not offer full userns.
     restart: unless-stopped
 
 networks:
