@@ -4187,7 +4187,11 @@ mod tests {
         .unwrap();
         let rel = build_go(&root, &json!({ "output": "rel" })).await.unwrap();
         assert_eq!(rel["ok"], false, "{rel}");
-        let gopath_src = workspace_dir(&root).join(".go").join("src").join("example.com").join("x");
+        let gopath_src = workspace_dir(&root)
+            .join(".go")
+            .join("src")
+            .join("example.com")
+            .join("x");
         fs::create_dir_all(&gopath_src).unwrap();
         fs::write(
             gopath_src.join("x.go"),
@@ -4209,7 +4213,9 @@ mod tests {
             "package main\n\nfunc main() {\n\tfor i := range 2 {\n\t\tprintln(i)\n\t}\n}\n",
         )
         .unwrap();
-        let single = build_go(&root, &json!({ "output": "single" })).await.unwrap();
+        let single = build_go(&root, &json!({ "output": "single" }))
+            .await
+            .unwrap();
         assert_eq!(single["ok"], true, "{single}");
         let bin = fs::read(root.join("single")).unwrap();
         let wanted = root.join("main.go").display().to_string();
@@ -4318,7 +4324,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(single["ok"], true, "{single}");
-        assert_eq!(single["command"][5], "./main.go", "{single}");
+        assert_eq!(single["command"][2], "-overlay", "{single}");
+        assert_eq!(single["command"][7], "./main.go", "{single}");
 
         let e = exec_test(&root, ToolchainProfile::GoStable, &json!({}))
             .await
