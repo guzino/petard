@@ -368,6 +368,21 @@ pub struct BaseCommit {
     /// commit could not be read and verified (`base_unverified`).
     #[serde(default)]
     pub subject: String,
+    /// The project's `HEAD` when it has moved off the base and the base did not follow
+    /// (#1015), and why: `not_an_approved_tree` (its tree is not, path for path, mode for
+    /// mode and object id for object id, a revision the person approved and signed) or
+    /// `head_tree_unreadable` (an object of its tree cannot be read or verified, or a tree
+    /// is one `git fsck` rejects: duplicate or unsorted names, a non-canonical mode, a
+    /// `.`, `..`, `.git` or `/` name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_not_adopted: Option<HeadNotAdopted>,
+}
+
+/// See [`BaseCommit::head_not_adopted`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadNotAdopted {
+    pub head: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -708,7 +723,7 @@ struct Session {
     /// where the tree is walked for them.
     links: Option<Vec<ExportLink>>,
     /// A `HEAD` the base was not moved to, already checked (#1011).
-    rebase_refused: Option<String>,
+    rebase_refused: Option<(String, &'static str)>,
 }
 
 /// Removes a directory when dropped, unless disarmed: a revision being frozen leaves
@@ -1218,6 +1233,9 @@ impl ReviewStore {
             {
                 continue;
             }
+            // TODO(#1039): the revision's links (mode 120000) are not put in: they are
+            // not in its manifest. An approved revision that adds or changes a link
+            // never matches, so the base does not move (fails closed).
             let mut tree = base.clone();
             let mut whole = true;
             for path in &paths {
@@ -1271,7 +1289,12 @@ impl ReviewStore {
         if same && session.state.baseline_version >= BASELINE_VERSION {
             return Ok(false);
         }
-        if !same && session.rebase_refused.as_deref() == Some(live_head.as_str()) {
+        if !same
+            && session
+                .rebase_refused
+                .as_ref()
+                .is_some_and(|(h, _)| *h == live_head)
+        {
             return Ok(false);
         }
         // Only trees the person approved and signed: `state.json` and `rev.json` are
@@ -1294,24 +1317,26 @@ impl ReviewStore {
                 Some(base) => self.approved_git_trees(&base),
                 None => Vec::new(),
             };
-            (!approved.is_empty()).then(|| {
-                crate::git_base::tree_files(&root, &live_head)
-                    .is_some_and(|candidate| approved.contains(&candidate))
+            (!approved.is_empty()).then(|| match crate::git_base::tree_files(&root, &live_head) {
+                None => Err("head_tree_unreadable"),
+                Some(candidate) if approved.contains(&candidate) => Ok(()),
+                Some(_) => Err("not_an_approved_tree"),
             })
         };
         let session = self.session.as_mut().expect("session");
         if !same {
             match matches_approved {
                 None => return Ok(false),
-                Some(false) => {
+                Some(Err(reason)) => {
                     tracing::info!(
                         head = %live_head,
+                        reason,
                         "review: HEAD moved to a tree no approved revision has; the base stays pinned"
                     );
-                    session.rebase_refused = Some(live_head);
+                    session.rebase_refused = Some((live_head, reason));
                     return Ok(false);
                 }
-                Some(true) => {}
+                Some(Ok(())) => {}
             }
             // Captured aside; it replaces the baseline only if it is an approved tree.
             let (candidate, source) = capture_baseline(
@@ -1322,7 +1347,7 @@ impl ReviewStore {
             )?;
             if source != "git" {
                 let _ = fs::remove_dir_all(session.dir.join("baseline-candidate"));
-                session.rebase_refused = Some(live_head);
+                session.rebase_refused = Some((live_head, "head_tree_unreadable"));
                 return Ok(false);
             }
             fs::remove_dir_all(session.dir.join("baseline"))?;
@@ -1888,6 +1913,12 @@ impl ReviewStore {
                 .as_ref()
                 .map(|read| read.subject.clone())
                 .unwrap_or_default(),
+            head_not_adopted: session.rebase_refused.as_ref().map(|(head, reason)| {
+                HeadNotAdopted {
+                    head: head.clone(),
+                    reason: reason.to_string(),
+                }
+            }),
         });
         let git_old = git_old.ok().map(|read| read.files);
         let tree_sha256 = if base_unverified {
@@ -8062,6 +8093,7 @@ mod tests {
             Some(BaseCommit {
                 sha: head.clone(),
                 subject: "base".into(),
+                head_not_adopted: None,
             })
         );
         let paths: Vec<&str> = v.files.iter().map(|f| f.path.as_str()).collect();
@@ -11712,6 +11744,168 @@ mod tests {
         store.propose(&IrGraph::new(), &[], &args("r2")).unwrap();
         let paths = rev_at(&mut store, 2);
         assert!(paths.contains(&"src/c.c:Modified".to_string()), "{paths:?}");
+    }
+
+    /// Commits the index's tree with `dir/name` listed twice, the agent's `evil` bytes
+    /// first or last (as only a hand-written tree can: `git fsck` reports
+    /// `duplicateEntries`), and moves `HEAD` to it. Returns the commit.
+    #[cfg(unix)]
+    fn commit_with_a_duplicate(
+        env: &Env,
+        dir: &str,
+        name: &str,
+        evil: &str,
+        evil_first: bool,
+    ) -> String {
+        fn raw(mode: &str, name: &str, oid: &str) -> Vec<u8> {
+            let mut out = format!("{mode} {name}\0").into_bytes();
+            out.extend(
+                (0..oid.len() / 2).map(|i| u8::from_str_radix(&oid[i * 2..i * 2 + 2], 16).unwrap()),
+            );
+            out
+        }
+        let root = &env.root;
+        git(root, None, &["add", "-A"]).unwrap();
+        let tree = git(root, None, &["write-tree"]).unwrap();
+        let blob = env.workspace.join("evil-blob");
+        fs::write(&blob, evil).unwrap();
+        let evil = git(root, None, &["hash-object", "-w", blob.to_str().unwrap()]).unwrap();
+        let write = |entries: &[Vec<u8>], file: &str| {
+            let path = env.workspace.join(file);
+            fs::write(&path, entries.concat()).unwrap();
+            let args = [
+                "hash-object",
+                "-t",
+                "tree",
+                "--literally",
+                "-w",
+                path.to_str().unwrap(),
+            ];
+            git(root, None, &args).unwrap()
+        };
+        let listing = |tree: &str| -> Vec<(String, String, String)> {
+            git(root, None, &["ls-tree", tree])
+                .unwrap()
+                .lines()
+                .map(|l| {
+                    let (meta, name) = l.split_once('\t').unwrap();
+                    let mut m = meta.split(' ');
+                    let mode = m.next().unwrap().trim_start_matches('0').to_string();
+                    let oid = m.nth(1).unwrap().to_string();
+                    (mode, name.to_string(), oid)
+                })
+                .collect()
+        };
+        let sub = git(root, None, &["rev-parse", &format!("{tree}:{dir}")]).unwrap();
+        let mut entries = Vec::new();
+        for (mode, entry, oid) in listing(&sub) {
+            if entry == name && evil_first {
+                entries.push(raw("100644", name, &evil));
+            }
+            entries.push(raw(&mode, &entry, &oid));
+            if entry == name && !evil_first {
+                entries.push(raw("100644", name, &evil));
+            }
+        }
+        let sub = write(&entries, "sub-tree");
+        let top: Vec<Vec<u8>> = listing(&tree)
+            .into_iter()
+            .map(|(mode, entry, oid)| {
+                let oid = if entry == dir { sub.clone() } else { oid };
+                raw(&mode, &entry, &oid)
+            })
+            .collect();
+        let top = write(&top, "top-tree");
+        let mut args = vec!["commit-tree", top.as_str(), "-m", "dup"];
+        let parent = git(root, None, &["rev-parse", "-q", "--verify", "HEAD"]).ok();
+        if let Some(parent) = parent.as_deref().filter(|p| !p.is_empty()) {
+            args.extend(["-p", parent]);
+        }
+        let commit = git(root, None, &args).unwrap();
+        git(root, None, &["reset", "-q", "--soft", &commit]).unwrap();
+        commit
+    }
+
+    /// Tester probe d1 (#1015 round 5): after the person approves `c.c = 1`, the agent
+    /// hand-writes a `src` tree listing `c.c` twice, its own bytes and the approved ones
+    /// (either order), and commits it. `tree_files` kept the last entry (so the tree
+    /// "was" the approved one and the base moved) and the diff's old side the first (so
+    /// `c.c` showed no hunks while the worktree kept `= 0`). Such a tree is refused by
+    /// every reader: the base stays, `c.c` is shown, and the view says why.
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_with_duplicate_names_never_moves_the_base() {
+        for evil_first in [true, false] {
+            let (env, mut store, head) = pinned_project(&format!("review-1015-dup-{evil_first}"));
+            env.write("src/c.c", FNV_TWIN_ON);
+            store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+            approve_latest(&mut store);
+            let commit = commit_with_a_duplicate(&env, "src", "c.c", FNV_TWIN_OFF, evil_first);
+            env.write("src/c.c", FNV_TWIN_OFF);
+            env.write("src/decoy.c", "int decoy;\n");
+            let _ = store.propose(&IrGraph::new(), &[], &args("r2"));
+            assert_eq!(base_of(&store), Some(head), "evil_first={evil_first}");
+            let view = live_view(&mut store);
+            let paths = shown_paths(&view);
+            assert!(
+                paths.contains(&"src/c.c:Added".to_string()),
+                "{evil_first}: {paths:?}"
+            );
+            assert_eq!(
+                view.base_commit.unwrap().head_not_adopted,
+                Some(HeadNotAdopted {
+                    head: commit,
+                    reason: "head_tree_unreadable".into(),
+                })
+            );
+        }
+    }
+
+    /// #1015 round 5: a base commit whose tree lists a file twice (the agent committed it
+    /// before the review started) gave the diff's old side the first entry, so a discard
+    /// would have put the agent's bytes back as "the base". The base cannot be read now:
+    /// the view is `base_unverified`, nothing is frozen (`base_commit_unavailable`), so no
+    /// revision exists to discard from, and a discard refuses and writes nothing. (A base
+    /// readable when a revision is frozen stays readable: its objects are its id.)
+    #[cfg(unix)]
+    #[test]
+    fn a_discard_refuses_on_a_base_tree_with_duplicate_names() {
+        for evil_first in [true, false] {
+            let env = Env::new(&format!("review-1015-dup-discard-{evil_first}"));
+            env.write("src/a.c", &three_hunk_text(false));
+            env.write("src/b.c", "b\n");
+            env.commit_all();
+            let head =
+                commit_with_a_duplicate(&env, "src", "a.c", "planted by the agent\n", evil_first);
+            let ir = IrGraph::new();
+            let mut store = env.signed_store();
+            store
+                .register_session("p1", &env.root, Some(&head), &ir)
+                .unwrap();
+            env.write("src/a.c", &three_hunk_text(true));
+            env.write("src/b.c", "b2\n");
+            let view = live_view(&mut store);
+            assert!(view.base_unverified, "{evil_first}");
+            assert!(view.tree_sha256.is_empty());
+            let e = store.propose(&ir, &[], &args("x")).unwrap_err();
+            assert_eq!(
+                (e.status, reason(&e)),
+                (409, "base_commit_unavailable"),
+                "{}",
+                e.body
+            );
+            assert_eq!(store.latest_rev(), 0);
+            let ids = rev_ids(&mut store, &ir);
+            let wanted = ids["src/a.c"].1.first().cloned().unwrap();
+            let e = store
+                .discard_hunks(&ir, "p1", 1, &"0".repeat(64), &[wanted], None, None)
+                .unwrap_err();
+            assert!((400..500).contains(&e.status), "{}", e.body);
+            assert_eq!(
+                fs::read_to_string(env.root.join("src/a.c")).unwrap(),
+                three_hunk_text(true)
+            );
+        }
     }
 
     /// #1015 round 4: the person's commit of the approved revision with one more change
