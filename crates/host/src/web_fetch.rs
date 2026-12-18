@@ -458,7 +458,7 @@ fn extract_html_title(html: &str) -> Option<String> {
     }
 }
 
-/// Convert HTML to readable plain text without pulling in an external DOM crate.
+/// HTML to plain text, without a DOM crate.
 pub(crate) fn html_to_text(html: &str) -> String {
     let bytes = html.as_bytes();
     let mut out = String::with_capacity(html.len().min(32_768));

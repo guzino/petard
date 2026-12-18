@@ -198,7 +198,7 @@ pub fn resumes_target(tool: &str) -> bool {
     )
 }
 
-/// Fault-safe structured preview of a gated `write_memory` call (M1.4).
+/// Fault-safe structured preview of a gated `write_memory` call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryPreview {
     pub target: String,

@@ -1,7 +1,7 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Host turn runners: offline stub sequence and live model tool loop (H2).
+//! Host turn runners: offline stub sequence and live model tool loop.
 
 use crate::provider::{self, ChatMsg, CompletionOutcome, ModelConfig};
 use crate::review_client::{self, ConstraintSet};
@@ -489,7 +489,7 @@ async fn gate_with(
         armed: true,
     };
     if let Some((surface_url, pid, write_args)) = preview_ctx {
-        // Fault-safe lock-free preview outside HostState lock.
+        // The preview is fetched outside the HostState lock.
         let preview = cancellable(cancel, async {
             Ok(review_client::fetch_memory_preview(&surface_url, pid, &write_args).await)
         })
@@ -2136,7 +2136,7 @@ async fn model_turn_inner(
     let mut speculative: Option<SpeculativeRebuild> = None;
     let hard_break = state.lock().await.run.hard_break_on_fix_loop_close;
 
-    // Helper: record host-local verify signal after each tool result.
+    // Records the host-local verify signal after each tool result.
     let note_tool_result = |name: &str,
                             args: &Value,
                             result: &Value,
@@ -2246,7 +2246,7 @@ async fn model_turn_inner(
             if round >= cfg.max_rounds {
                 break;
             }
-            // P4: after live proof, cap further LLM rounds and let the host finish the
+            // After live proof, cap further LLM rounds and let the host finish the
             // promote itself. The cap only applies when there is a host-local step to run;
             // without one (the agent builds and tests with `terminal`), stopping here would
             // leave the turn with nothing to do, so the model keeps driving.
@@ -2783,8 +2783,8 @@ async fn model_turn_inner(
                 if name == "exec_test" {
                     record_exec_test_outcome(&mut client, &args_for_note, &result).await;
                 }
-                // P3: after live proof + promote, start background rebuild while other
-                // tools in this batch (and any model think) continue.
+                // After live proof and promote, start a background rebuild while the other
+                // tools in this batch (and any model round) continue.
                 if provider::is_workspace_write_tool(&name)
                     && turn_tools.iter().any(|t| t == "write_memory")
                     && last_build_args.is_some()
@@ -2868,7 +2868,7 @@ async fn model_turn_inner(
             }
 
             if !is_scripted {
-                // P2/P4 host-local: after live proof + promote, rebuild/golden/project without LLM.
+                // After live proof and promote, the host runs rebuild, golden and project itself.
                 if let Some(action) = provider::host_local_mechanical_action(
                     &turn_tools,
                     run_binary_ok_after_write,
@@ -2930,7 +2930,7 @@ async fn model_turn_inner(
                     }
                 }
 
-                // Mid-turn hot-path: live proof done -- ask for promote only; host closes the rest.
+                // Live proof done: ask only for the promote; the host closes the rest.
                 if !hot_path_fired && !closed {
                     if let Some(nudge) = provider::hot_path_after_live_proof(
                         &turn_tools,
@@ -4863,8 +4863,8 @@ async fn run_host_local_mechanical(
             did += 1;
         }
     }
-    // P4: when the caller will break the model loop, skip the note that invites
-    // another LLM round for a "short final reply".
+    // When the caller breaks the model loop, skip the note that invites another LLM
+    // round for a "short final reply".
     if did > 0 && inject_user_note {
         messages.push(ChatMsg::user(format!(
             "Host-local policy ran {did} mechanical step(s) (rebuild/golden/project) without an LLM round. \
@@ -5044,7 +5044,7 @@ type ToolOutcome = (String, String, Value, bool, Option<String>, String, bool);
 /// Run one tool call and post its host op (#855). A host-local or external MCP tool the
 /// call ran posts `phase: "started"` before it runs and `"ended"` after
 /// (`crate::host_ops`); a host-local call answered without running (detached, the todo
-/// list, `ask_user`, a skip at the gate) posts the one-shot form, as before. Both carry
+/// list, `ask_user`, a skip at the gate) posts the one-shot form. Both carry
 /// the coordinator's agent id.
 #[allow(clippy::too_many_arguments)]
 async fn execute_one_tool(
@@ -6779,7 +6779,7 @@ mod tests {
         assert_eq!(msg.round_explanations[0].duration_ms, Some(820));
     }
 
-    // ---- #1001: two calls held at once (two workers in Mutation Gate) ----
+    // #1001: two calls held at once (two workers in Mutation Gate).
 
     async fn wait_until<F: Fn(&HostState) -> bool>(state: &Arc<Mutex<HostState>>, f: F) {
         for _ in 0..1000 {
@@ -6825,8 +6825,7 @@ mod tests {
 
     /// Run `action` on the call the person sees, while a second call is also held. The
     /// decision lands on the shown call, the other is then shown on its own, and each
-    /// gate gets only its own decision. Before #1001 the newer pause replaced the shown
-    /// one and the older, hidden call took the decision (40 of 40 runs).
+    /// gate gets only its own decision.
     async fn two_held_calls(action: &str) -> (GatePass, GatePass, String, String) {
         let state = gated_turn().await;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -6920,7 +6919,7 @@ mod tests {
         assert_eq!(b.await.unwrap(), GatePass::Deny("no".into()));
     }
 
-    /// #1001 (round 3): a worker's approved call spends its approval with the decision,
+    /// #1001: a worker's approved call spends its approval with the decision,
     /// in the gate, so a worker aborted right after leaves nothing for another call.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_workers_approval_is_spent_with_its_decision() {
@@ -6961,9 +6960,9 @@ mod tests {
         assert_eq!(st.run.ungated_intrusive, 1, "no approval was left behind");
     }
 
-    /// #1001 (round 2): a worker cancelled, or its task aborted, while its call is the one
-    /// shown takes its pause off the screen, so the next held call shows and can be
-    /// decided. Before, every other gated call queued behind the dead pause for good.
+    /// #1001: a worker cancelled, or its task aborted, while its call is the one shown
+    /// takes its pause off the screen, so the next held call shows and can be decided
+    /// instead of queueing behind a dead pause.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_abandoned_held_call_does_not_block_the_next_one() {
         for abort in [false, true] {
@@ -7213,7 +7212,7 @@ mod resolution_tests {
         );
     }
 
-    /// #817 self-attack: a Stop (cancel) that lands after `launch` still resets.
+    /// #817: a Stop (cancel) that lands after `launch` still resets.
     #[tokio::test]
     async fn a_cancelled_stub_turn_resets_the_debugger() {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -7227,7 +7226,7 @@ mod resolution_tests {
         );
     }
 
-    /// #817 self-attack: when control goes away mid-turn, the cleanup reset fails at
+    /// #817: when control goes away mid-turn, the cleanup reset fails at
     /// once (it does not hang the turn) and the original error is the one reported.
     #[tokio::test]
     async fn a_lost_control_connection_reports_its_own_error_not_the_cleanups() {
@@ -7247,7 +7246,7 @@ mod resolution_tests {
         assert!(err.contains("closed MCP connection"), "{err:?}");
     }
 
-    /// #817 self-attack: a turn that fails before `launch` sends no extra reset.
+    /// #817: a turn that fails before `launch` sends no extra reset.
     #[tokio::test]
     async fn a_stub_turn_that_never_launched_sends_no_cleanup_reset() {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -7674,7 +7673,7 @@ mod git_credential_tests {
     }
 }
 
-/// #979, #1014, #1000 (testers aebb and a551): the sandbox holds no git credential. With the
+/// #979, #1014, #1000: the sandbox holds no git credential. With the
 /// person's read token stored, no terminal command sends an Authorization header to any
 /// host, github.com included, and no command can make git hand the token to a script:
 /// `credential fill`, `submodule foreach`, an `ext::` transport, a helper from an
@@ -7951,8 +7950,8 @@ mod terminal_no_credential_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// a551's F1 (`submodule foreach`) and F2 (`ext::`), and the self-attacks: no script a
-    /// terminal git runs can read the token, whatever runs it.
+    /// `submodule foreach`, `ext::` and the other routes: no script a terminal git runs
+    /// can read the token, whatever runs it.
     #[tokio::test]
     async fn no_terminal_command_can_make_git_hand_over_the_token() {
         if !have_git() {

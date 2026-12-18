@@ -4,15 +4,11 @@
 
 **Agent-native debugging workspace: you direct and review, the agent debugs live processes.**
 
-> **Documentation:** Browse the [Petard GitHub Wiki](https://github.com/guzino/petard/wiki) for guided walkthroughs, screenshots, and references: [Quick Start](https://github.com/guzino/petard/wiki/Quick-Start) | [Architecture](https://github.com/guzino/petard/wiki/Architecture-Overview) | [Chat & Composer](https://github.com/guzino/petard/wiki/Chat-and-Composer) | [Memory Tab & Mutation Gate](https://github.com/guzino/petard/wiki/Memory-Tab-and-Mutation-Gate) | [Human Review & Console](https://github.com/guzino/petard/wiki/Review-and-Console) | [Host API & MCP](https://github.com/guzino/petard/wiki/Host-API-and-MCP-Tools)
-
 An AI agent works inside an isolated Linux sandbox. It builds the program, runs it under a real ptrace debugger (breakpoints, stepping, registers, reading and writing live memory), keeps a live **Semantic IR Graph** of the process, and proposes each fix as a frozen, evidenced revision. You approve it, or reject it with a note and an optional rule the agent must follow next time.
 
-Product name: **Petard**. Private repo: `guzino/petard`.
+## Who Petard is for
 
-### Who Petard Is Built For
-
-Petard is designed specifically for engineers working on systems/low-level software, security-sensitive and memory-unsafe code, state-dependent or concurrency bugs, binary/reverse-engineering tasks, and regulated high-accountability codebases. Rather than acting as a file-centric editor, Petard pairs isolated live-process debugging with evidenced, human-reviewed projected diffs. See [docs/use-cases.md](docs/use-cases.md) for target domains, market fit, and product direction.
+Petard is for engineers who work on systems and low-level software, memory-unsafe or security-sensitive code, state-dependent and concurrency bugs, reverse engineering, and regulated codebases. It is not a file-centric editor: it pairs live-process debugging in a sandbox with projected diffs that a person reviews. [docs/use-cases.md](docs/use-cases.md) describes the target domains.
 
 ---
 
@@ -32,7 +28,14 @@ Petard is designed specifically for engineers working on systems/low-level softw
                                                    ./workspace -> /workspace   ./review -> /review
 ```
 
-- **Petard desktop app** (`crates/ui`, binary `petard-ui`, egui). The only human UI. Left nav: **Agents** (chat stream, tool timeline, inline Mutation Gate, follow-up queue, mid-turn steer, Context Chips), **Memory** (live `/proc/<pid>/maps` rail, virtualized hex+ASCII canvas, registers/stack/eval, op byte ledger, Memory Guards), **IR Graph** (live `GET /api/ir`), **Console** (Debugger Console from `/ws`), plus a **Facts** stub. The **Human Review** pane docks beside every page.
+- **Petard desktop app** (`crates/ui`, binary `petard-ui`, egui). The only human UI. The left nav has five pages:
+  - **Agents**: the chat stream, tool timeline, inline Mutation Gate, follow-up queue, mid-turn steer and Context Chips.
+  - **Memory**: the live `/proc/<pid>/maps` rail, a hex and ASCII view, registers, stack and eval, the op byte ledger and Memory Guards.
+  - **IR Graph**: the live Semantic IR from `GET /api/ir`.
+  - **Facts**: the workspace's guidelines, rules, commands and skills, agents, docs and tools.
+  - **Console**: the Debugger Console, fed from `/ws`.
+
+  The **Human Review** pane docks beside every page.
 - **`petard-control`** (`crates/control`). MCP server on `:7400` with the debugger, memory, IR, `project`, `record_test`, constraint, and snapshot tools. Surface on `:7410` serves the JSON/WS API the app uses: IR, review, constraints, snapshots, the live op feed, `/review/*` files, and proxies to the host. It serves no HTML.
 - **`petard-host`** (`crates/host`). Runs in the same container on loopback `:7420`. Mounts projects under `/workspace/projects/<id>/`, runs build toolchains, drives the model tool loop (offline stub or an OpenAI-compatible provider), injects active constraints into the system prompt, and turns review decisions into revision turns.
 
@@ -62,25 +65,24 @@ cargo run -p petard-ui --release   # desktop app (on the host machine)
 
 The sandbox image is also published as `ghcr.io/guzino/petard-control` (linux/amd64) once a release exists; until then `docker compose pull` fails with `denied`, so build it as above.
 
-Windows toolchain notes for the app: [docs/rust-ui-migration.md](docs/rust-ui-migration.md).
+To build the app on Windows, see [Windows toolchain](docs/quickstart.md#windows-toolchain).
 
 Human-only actions (approve, reject, constraint retirement, snapshot restore, export, model settings, the GitHub read token) must be signed by the desktop app. On first run the app creates its signing key on this machine; copy the `PETARD_HUMAN_PUBKEY=...` line from **Settings > Connection > Human signing key** into `.env` and restart the stack. Until then the stack refuses those actions. Details: [docs/isolation.md](docs/isolation.md#human-only-routes-are-signed-by-the-desktop-app-778).
 
-In the app, open **Agents**, click **Attach** (stub host turn), then **New chat project** and send a message. The turn's ops stream into the Console, the IR Graph updates live, and the proposed revision appears in Human Review.
+In the app, click **New Project**, then **Create**, and send a message in **Agents**. The turn's ops stream into the Console, the IR Graph updates live, and the proposed revision appears in Human Review.
 
-Repo upload and GitHub projects are created through the API:
+Chat and upload projects can also be created through the API. An upload takes `zip_base64`, or a workspace-relative zip path in `source`, such as `uploads/repo.zip`:
 
 ```bash
-# kind: chat | upload | github; upload takes zip_base64 or a workspace-relative zip path in "source" (e.g. uploads/repo.zip)
 curl -X POST http://127.0.0.1:7410/api/project -H "Content-Type: application/json" \
-  -d '{"name":"petard","kind":"github","source":"https://github.com/guzino/petard.git"}'
+  -d '{"name":"demo","kind":"upload","source":"uploads/repo.zip"}'
 ```
 
-A private GitHub repository is cloned with the GitHub read token set in **Settings > Connection** ([GitHub read token](docs/quickstart.md#github-read-token)). A token given in the request instead must be a fine-grained `github_pat_…` one, or the clone is refused.
+A GitHub clone is a human-only action: the desktop app signs it, and an unsigned clone request gets `401`. A private repository is cloned with the GitHub read token set in **Settings > Connection** ([GitHub read token](docs/quickstart.md#github-read-token)). A token given in the request instead must be a fine-grained `github_pat_…` one, or the clone is refused.
 
 ### Real model provider
 
-Default is **stub** (no network, CI-safe). For a live OpenAI-compatible tool loop, the simplest way is the desktop app: **Settings > Run** sets the provider, models, base URL, round budget and API key, **Test** makes a real authenticated call and shows the provider's answer, and **Apply** takes effect without a restart. The key is never written to `settings.json`, logs or diagnostics. On Windows it is saved in Windows Credential Manager and comes back after an app restart; elsewhere it is held in the app's memory and must be typed again after the app restarts. Once model settings have been applied in the app, they and the key are re-sent automatically when the host restarts. Settings wins over `.env` while the host runs.
+The default provider is **stub**: an offline scripted model with no network access. For a live OpenAI-compatible tool loop, use the desktop app: **Settings > Run** sets the provider, models, base URL, round budget and API key, **Test** makes a real authenticated call and shows the provider's answer, and **Apply** takes effect without a restart. The key is never written to `settings.json`, logs or diagnostics. On Windows it is saved in Windows Credential Manager and comes back after an app restart; elsewhere it is held in the app's memory and must be typed again after the app restarts. Once model settings have been applied in the app, they and the key are re-sent automatically when the host restarts. Settings wins over `.env` while the host runs.
 
 To configure it through the environment instead (CI, compose without the app):
 
@@ -161,9 +163,10 @@ Every `tools/call` hits the same control process the app watches, so ops show up
 ## Tests and smoke
 
 ```bash
-cargo test -p petard-host -p petard-ui           # native
-docker run --rm -v "$PWD:/src" -w /src rust:1.88-bookworm cargo test -p petard-control   # ptrace needs Linux
+cargo test -p petard-host -p petard-ui    # native, on any OS
 ```
+
+`cargo test -p petard-control` needs Linux and ptrace. Run it inside the sandbox image with the compose file's isolation, as CI does; see [docs/ci.md](docs/ci.md#what-runs).
 
 GitHub Actions runs fmt, clippy and both test suites inside the sandbox image on every PR and push to `main`; see [docs/ci.md](docs/ci.md).
 
@@ -190,14 +193,13 @@ python examples/smoke_toolchain_c.py
 ## Docs
 
 - Quickstart, from a fresh clone to a first debugging session: [docs/quickstart.md](docs/quickstart.md)
-- Guided manual, screenshots, and architecture: [Petard GitHub Wiki](https://github.com/guzino/petard/wiki)
-- Use cases, market fit, and product direction: [docs/use-cases.md](docs/use-cases.md)
+- Target domains: [docs/use-cases.md](docs/use-cases.md)
 - MCP tools: [docs/tools.md](docs/tools.md)
 - Surface and host HTTP, review API: [docs/host-surface-api.md](docs/host-surface-api.md)
 - Sandbox toolchains: [docs/sandbox-toolchains.md](docs/sandbox-toolchains.md)
 - Isolation backends: [docs/isolation.md](docs/isolation.md)
 - CI (GitHub Actions): [docs/ci.md](docs/ci.md)
-- Native UI releases: [docs/rust-ui-migration.md](docs/rust-ui-migration.md)
+- Desktop app builds and release archives: [docs/ci.md](docs/ci.md#release-archives)
 - Review directory layout: [review/README.md](review/README.md)
 - Reporting a vulnerability: [SECURITY.md](SECURITY.md)
 - Contributing and conduct: [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)

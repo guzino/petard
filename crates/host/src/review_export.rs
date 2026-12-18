@@ -697,7 +697,7 @@ mod tests {
         }
     }
 
-    /// #978 review: the agent writes the summary, so nothing in it may set the commit's
+    /// #978: the agent writes the summary, so nothing in it may set the commit's
     /// author, date or subject under `git am` (in-body `From:` / `Subject:` / `Date:`
     /// headers, `[PATCH]`, a line of control characters before them, scissors lines with
     /// `--scissors`). The author stays Petard's and the subject the summary's first line.

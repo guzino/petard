@@ -51,7 +51,7 @@ The cargo registry and the dependency artifacts in the target dir are kept as on
 
 ## When a run does not start
 
-Sometimes GitHub does not deliver the event for a PR's first push, and no CI run appears. To start one, push a new commit to the branch (an empty commit works: `git commit --allow-empty`). Someone with write access can also run the workflow on the branch from the Actions tab ("Run workflow"). This only works once the `workflow_dispatch` trigger is on `main`.
+Sometimes GitHub does not deliver the event for a PR's first push, and no CI run appears. To start one, push a new commit to the branch (an empty commit works: `git commit --allow-empty`). Someone with write access can also run the workflow on the branch from the Actions tab ("Run workflow").
 
 ## Desktop app and host on three OSes
 
@@ -107,7 +107,7 @@ Scenarios run one at a time, because the endpoint switch is process-wide.
 - A snapshot passes when at most 0.05% of its pixels differ. dify's per-pixel threshold already ignores anti-aliasing noise.
 - When there is no wgpu adapter, or no image for this OS yet, the step prints `[e2e] SNAPSHOT SKIPPED <name>: <reason>` and the rest of the scenario still runs. The line goes straight to stderr, so it shows on a normal run, not only with `--nocapture`. The test log's first e2e line names the adapter: `[e2e] wgpu adapter: …` or `[e2e] wgpu: no adapter (…)`. `PETARD_E2E_NO_WGPU=1` turns the renderer off.
 - **Windows:** WARP, "Microsoft Basic Render Driver" (DX12, CPU), is built into Windows. Snapshots are checked in for it.
-- **Linux sandbox image and the test VM:** no Vulkan ICD and no Mesa (lavapipe or llvmpipe) are installed, so snapshot steps are skipped there.
+- **Linux sandbox image, and a Linux host with Docker but no GPU stack:** no Vulkan ICD and no Mesa (lavapipe or llvmpipe) are installed, so snapshot steps are skipped there.
 
 **Updating snapshots.** Run `UPDATE_SNAPSHOTS=1 cargo test -p petard-ui --test e2e` on the OS whose images changed, look at every changed PNG, and commit the images with the change that caused them.
 
@@ -133,7 +133,7 @@ Scenarios run one at a time, because the endpoint switch is process-wide.
 
 `cargo test -p petard-ui --test e2e_stack` drives the same real app against a real Petard stack (#983), with the scripted provider standing in for the model. Every scenario is `#[ignore]`, so a plain `cargo test` skips them: they need docker and a sandbox image. The test binary runs on a host with docker, outside any container, since each scenario starts its own container.
 
-On a host with docker and no Rust toolchain (the test VM), use the script, from a checkout of the branch:
+On a Linux host with Docker and no Rust toolchain, use the script, from a checkout of the branch:
 
 ```sh
 PETARD_E2E_STACK_IMAGE=petard-control:<tag> scripts/e2e-stack.sh

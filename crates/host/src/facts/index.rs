@@ -752,8 +752,6 @@ pub fn list_view(index: &FactsIndex) -> FactsIndex {
     v
 }
 
-// ---- MCP configs (display only) ----
-
 const SECRET_HINTS: [&str; 7] = [
     "token", "secret", "password", "passwd", "key", "auth", "bearer",
 ];

@@ -87,7 +87,7 @@ Read from `crates/control/src` on 2026-12-05. Symbol work lives in `symbols.rs` 
 
 **Sandbox image**
 
-- Debian bookworm with gcc/g++, Rust 1.91.1, Python 3, Node (`Dockerfile:65-93`). No gdb, no Go, no JDK, no `-dbgsym` packages, no debuginfod client. The root filesystem is read-only (`docker-compose.yml:68`), and the strong overlay sets `network_mode: none` (`docs/isolation.md:8`).
+- Debian bookworm with gcc/g++, Rust 1.91.1, Python 3, Node (`Dockerfile:65-93`). No gdb, no JDK, no `-dbgsym` packages, no debuginfod client. The root filesystem is read-only (`docker-compose.yml:68`). Since then the image has gained Go 1.27.4 ([ci.md](../ci.md#what-runs)). The strong overlay keeps the base network and only turns Go module downloads off ([isolation.md](../isolation.md)).
 
 ## Entries
 
@@ -126,7 +126,7 @@ Read from `crates/control/src` on 2026-12-05. Symbol work lives in `symbols.rs` 
 - **Who has it:** gdb, lldb, delve (build-id path), elfutils `eu-stack`, perf, Rust std backtrace (build-id + debuglink, CRC not checked).
 - **Unblocks bugs:** bugs that cross into distro libraries: libc allocator state, libevent internals (unbound #1292 sits inside libevent `evmap_io_active_`; whether its libevent was a distro build is unverified), openssl.
 - **Agent angle:** Add a `debug_info_status` tool listing each module with `{build_id, debug_source: inline|build-id|debuglink|debuginfod|minidebuginfo|none}` so the agent asks the human for the missing package instead of guessing. Add an optional host-side `fetch_debuginfo(build_id)` that the host (not the sandbox) performs.
-- **Sandbox constraints:** the rootfs is read-only, so debug files must be baked into the image (`apt install libc6-dbg` etc.) or mounted read-only under `/workspace/.debug`. The strong overlay has no network, so debuginfod has to be proxied by `petard-host` from an allowlisted server and the downloaded file checked against the build-id. Record the fetch as evidence (see C-BIN-26).
+- **Sandbox constraints:** the rootfs is read-only, so debug files must be baked into the image (`apt install libc6-dbg` etc.) or mounted read-only under `/workspace/.debug`. debuginfod would be proxied by `petard-host` from an allowlisted server, with the downloaded file checked against the build-id. Record the fetch as evidence (see C-BIN-26).
 - **Scores:** U=2? D=3 X=0 C=2 -> **P=3.5**
 - **Sources:** [gdb Separate Debug Files](https://sourceware.org/gdb/current/onlinedocs/gdb.html/Separate-Debug-Files.html); [gdb Debuginfod](https://sourceware.org/gdb/current/onlinedocs/gdb.html/Debuginfod.html); [Rust std elf.rs](https://doc.rust-lang.org/src/std/backtrace/src/symbolize/gimli/elf.rs.html).
 

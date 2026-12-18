@@ -1,7 +1,7 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Chat attachments (issue #173): files and images sent with a user message.
+//! Chat attachments (#173): files and images sent with a user message.
 //!
 //! `POST /chat` takes an optional `attachments` array:
 //! - `{ "kind": "workspace_file", "path": "src/bugsum.c" }`: a file in the project (read in
@@ -14,7 +14,7 @@
 //! Everything is validated before the turn starts (count, sizes, image types, the workspace
 //! jail). Uploaded bytes are staged under `.petard/attachments/` in the project, never in
 //! `chat.json`, settings or Recent Projects: the user message keeps only [`ChatAttachment`]
-//! metadata. Vision models get images as content parts; other models get an honest text
+//! metadata. Vision models get images as content parts; other models get a text
 //! note. Text files are inlined (bounded) so any model can read them.
 
 use crate::facts::store;

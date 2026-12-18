@@ -1,7 +1,7 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Petard agent host: session, stub/model turns (H2), project mounts, chat → MCP tools.
+//! Petard agent host: session, stub/model turns, project mounts, chat → MCP tools.
 
 mod ask_user;
 mod attachments;
@@ -376,15 +376,15 @@ struct HostState {
     last_error: Option<String>,
     turns_completed: u64,
     ops_started: u64,
-    /// Model chat-completion rounds in the last finished turn (P1 metric).
+    /// Model chat-completion rounds in the last finished turn.
     last_model_rounds: u32,
     /// Tool-loop iterations (same as rounds that executed tools or nudges).
     last_tool_loop_iterations: u32,
     skipped_redundant_inspects: u32,
     hot_path_nudges: u32,
-    /// P2: rounds routed to PETARD_MODEL_FAST after live proof.
+    /// Rounds routed to PETARD_MODEL_FAST after live proof.
     fast_model_rounds: u32,
-    /// P2: host-local promote/golden/project steps executed without an LLM round.
+    /// Host-local promote/golden/project steps executed without an LLM round.
     host_local_mechanical_ops: u32,
     /// Approx chars in the last context pack (budget check).
     last_context_pack_chars: u32,
@@ -420,19 +420,19 @@ struct HostState {
     /// Next turn only. Taken when that turn spawns. Does not change `model`.
     turn_model: Option<String>,
     turn_effort: Option<String>,
-    /// P3: fingerprint / object-cache hits on exec_build.
+    /// Fingerprint / object-cache hits on exec_build.
     build_cache_hits: u32,
-    /// P3: real compiles (cache miss / partial / link).
+    /// Real compiles (cache miss / partial / link).
     build_cache_misses: u32,
-    /// P3: wall ms of last exec_build.
+    /// Wall ms of the last exec_build.
     last_build_ms: u64,
-    /// P3: hit | partial | link | miss from last exec_build.
+    /// hit | partial | link | miss from the last exec_build.
     last_build_cache: Option<String>,
-    /// P3: background rebuilds started after promote.
+    /// Background rebuilds started after promote.
     speculative_rebuilds: u32,
-    /// P3: speculative rebuilds joined instead of cold wait.
+    /// Speculative rebuilds joined instead of a cold wait.
     speculative_rebuild_joined: u32,
-    /// P3: real compiles this turn (non-hit).
+    /// Real compiles this turn (non-hit).
     rebuilds_this_turn: u32,
     /// Trace node ids recorded for this turn's `sweep` runs; attached to `project`.
     turn_sweep_evidence: Vec<String>,
@@ -498,7 +498,7 @@ struct HostState {
     /// Fires once the latest `run_gate` push has been answered by control. A released turn
     /// waits on it so `/events/recent` lists the approval before the call it released.
     gate_ack: Option<oneshot::Receiver<()>>,
-    /// B4: async project clone jobs (bounded history; active job carries a cancel channel).
+    /// Async project clone jobs (bounded history; the active job carries a cancel channel).
     jobs: std::collections::BTreeMap<String, ProjectJobEntry>,
     /// Last Facts index for the active project (`GET /facts`).
     facts: facts::FactsCache,
@@ -1390,8 +1390,8 @@ fn ensure_publisher(st: &mut HostState) {
 /// Bumps `run.seq` and queues `POST /events/agent_state {run, gate?}` for control.
 /// Non-blocking; one worker keeps pushes in `seq` order. A gate push leaves `gate_ack`
 /// behind for the turn it releases.
-/// Records a resolved Mutation Gate on the active turn's assistant `ChatMessage` (CC-5)
-/// so the UI renders compact emerald/red gate audit pills live.
+/// Records a resolved Mutation Gate on the active turn's assistant `ChatMessage`, so the
+/// UI shows its gate audit pill live.
 fn record_gate_resolution(st: &mut HostState, gate: &Value) {
     if gate.get("reason").and_then(Value::as_str) != Some("mutation_gate") {
         return;
@@ -1676,8 +1676,8 @@ pub(crate) async fn control_debug(
 
 /// `host-<boot>-<n>`: unique across host restarts, so the desktop app sees a restarted
 /// host as a new session and re-applies the provider and key it holds. A plain counter
-/// restarted at `host-1` after every container rebuild, the app thought nothing had
-/// changed, and the host silently stayed on the `.env` provider.
+/// restarts at `host-1` after every container rebuild, so the app would see no change and
+/// the host would stay on the `.env` provider.
 fn new_session_id() -> String {
     static N: AtomicU64 = AtomicU64::new(1);
     static BOOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -1711,12 +1711,12 @@ fn parse_ephemeral_auth(body: &Value) -> Option<mount::CloneAuth> {
 }
 
 /// The credential a clone of `clean_url` uses (#979). A GitHub token that can write
-/// (classic, OAuth, app) is refused for every host (#1000 review): a percent-encoded or
+/// (classic, OAuth, app) is refused for every host (#1000): a percent-encoded or
 /// raw-IP spelling can still reach GitHub. A GitHub repository is cloned with the person's
 /// read-only token: one given in the request or the URL must be a fine-grained token
 /// ([`github_auth::check_read_token`]); without one, the stored read token is used, or
-/// none for a public repository. Another host gets what the request gave, as before: its
-/// scope cannot be read from the token.
+/// none for a public repository. Another host gets what the request gave: its scope
+/// cannot be read from the token.
 fn clone_credential(
     clean_url: &str,
     given: Option<mount::CloneAuth>,
@@ -1732,7 +1732,7 @@ fn clone_credential(
         ));
     }
     // github.com and www.github.com in any spelling git still reaches them by (case,
-    // trailing dot, port) take the read-token rule (#1000 review).
+    // trailing dot, port) take the read-token rule (#1000).
     if !github_repo::is_github_url(clean_url) {
         return Ok(given);
     }
@@ -3310,7 +3310,7 @@ fn human_route(method: &str, path: &str) -> bool {
 /// `POST /project` that clones (`clone`, `github`, or any kind but the three that fetch
 /// nothing): only the person may start it, because petard-host clones a GitHub URL with
 /// their read token, and an agent's unsigned request could otherwise pull any private
-/// repository the token reads into the sandbox (#1031 review). Chat, local and upload
+/// repository the token reads into the sandbox (#1031). Chat, local and upload
 /// projects stay unsigned; a body that is not JSON counts as a clone.
 fn project_create_is_human(method: &str, path: &str, body: &[u8]) -> bool {
     if method != "POST" || path != "/project" {
@@ -3953,7 +3953,6 @@ async fn run_clone_job(
     let id = project_store::generate_project_id(&name);
     let dest = mount::project_dir(&workspace, &id);
 
-    // Transition to running.
     {
         let mut st = state.lock().await;
         if let Some(entry) = st.jobs.get_mut(&job_id) {
@@ -4741,7 +4740,7 @@ async fn handle_project_fetch(
     }
     // Opened once here, every component without following a link, and held: the Fetch
     // writes only through this descriptor, so a folder swapped for a link (or another
-    // repository) while the remote is fetched is never written (#1031 review).
+    // repository) while the remote is fetched is never written (#1031).
     let held = match project_fetch::open_project(&workspace, &project_id) {
         Ok(held) => held,
         Err(err) => return (err.status, err.to_json()),
@@ -5607,7 +5606,7 @@ async fn main() -> Result<()> {
 mod clone_credential_tests {
     use super::*;
 
-    /// #1000 review (tester's p1000 probe): every spelling of github.com git still reaches
+    /// #1000: every spelling of github.com git still reaches
     /// takes the read-token rule: a classic token is refused and the stored read token is
     /// used, never a GitHub token sent past the check.
     #[test]
@@ -5713,7 +5712,7 @@ mod clone_credential_tests {
         );
     }
 
-    /// #1000 review: a token that can write is refused for every host (a percent-encoded
+    /// #1000: a token that can write is refused for every host (a percent-encoded
     /// or raw-IP spelling can still reach GitHub), and the stored read token goes only to
     /// github.com and www.github.com, not any other `*.github.com`.
     #[test]
@@ -6574,7 +6573,7 @@ y",
         );
         assert!(project_store::meta_path(&proj_dir).is_file());
 
-        // Add a user chat message so we can verify chat persistence across close + reopen.
+        // A user chat message, to check chat persistence across close and reopen.
         {
             let mut st = state.lock().await;
             st.push_chat_msg("user", "inspect sum_array".into(), None, None);
@@ -6894,7 +6893,7 @@ b" }),
         }
     }
 
-    /// #1031 (ab3d #1034 item 1): a clone made here records its URL as the project's Fetch
+    /// #1031: a clone made here records its URL as the project's Fetch
     /// origin, in memory; other projects (and a failed clone) record none, and the status
     /// names the open project's origin.
     #[tokio::test]
@@ -6962,7 +6961,7 @@ b" }),
 
         // 1. Start an async clone with embedded credentials; verify 202 + zero token leak + cancel.
         // Another host's token: a GitHub token that can write is refused for every host
-        // (#1000 review).
+        // (#1000).
         let secret_owned = format!("{}-{}", "glpat", "AsyncSecretToken777");
         let secret = secret_owned.as_str();
         let (code, resp) = handle_project_create(
@@ -6986,13 +6985,11 @@ b" }),
         );
         let job_id = resp["job"]["job_id"].as_str().unwrap().to_string();
 
-        // Poll GET /project/jobs/:id
         let (code, polled) = handle_project_job_get(&state, &job_id).await;
         assert_eq!(code, 200, "{polled}");
         assert_eq!(polled["job"]["job_id"], job_id);
         assert!(!polled.to_string().contains(secret));
 
-        // Cancel POST /project/jobs/:id/cancel
         let (code, cancel_resp) = handle_project_job_cancel(&state, &job_id).await;
         assert_eq!(code, 200, "{cancel_resp}");
 

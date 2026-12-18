@@ -13,7 +13,7 @@ This guide takes you from a fresh clone to a first debugging session. You build 
 | About 10 GB free disk | the sandbox | The image is 2.4 GB; the build needs more while it runs. See [Measured](#measured). |
 | git | the clone | |
 | Python 3.8+ | step 3 | Standard library only, nothing to install. |
-| Rust (rustup, stable) | the desktop app only | The sandbox image installs its own Rust 1.91.1 (`PETARD_RUST_VERSION`). For the app, use 1.91.1 or newer. On Windows you also need the Visual Studio 2022 Build Tools; see [rust-ui-migration.md](rust-ui-migration.md). |
+| Rust (rustup, stable) | the desktop app only | The sandbox image installs its own Rust 1.91.1 (`PETARD_RUST_VERSION`). For the app, use 1.91.1 or newer. On Windows you also need the Visual Studio 2022 Build Tools; see [Windows toolchain](#windows-toolchain). |
 
 ### Kernel, ptrace and seccomp
 
@@ -41,6 +41,15 @@ You do not need `--privileged`, and you do not need to change any host setting, 
 ```bash
 chmod -R a+rwX workspace review
 ```
+
+### Windows toolchain
+
+To build the desktop app on Windows, install the MSVC toolchain from signed installers only:
+
+- [rustup](https://rust-lang.org/tools/install), with the `x86_64-pc-windows-msvc` host;
+- the [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/downloads/) with the **Desktop development with C++** workload, which provides `link.exe` and the Windows SDK.
+
+Smart App Control blocks unsigned build-script executables with `os error 4551`. If you see that error, set Smart App Control to **Off** or **Evaluation** in Windows Security.
 
 ## 1. Clone
 
@@ -135,7 +144,7 @@ Run the app on the same machine as Docker:
 cargo run -p petard-ui --release
 ```
 
-The first build of the app takes several minutes. The app is developed and tested on Windows. Linux and macOS builds of the app are not covered by CI yet.
+The first build of the app takes several minutes. The app is developed on Windows; the `desktop.yml` workflow also builds and tests it on Linux and macOS ([ci.md](ci.md#desktop-app-and-host-on-three-oses)).
 
 1. **Trust the app's signing key.**
    - Open **Settings > Connection > Human signing key** and copy the `PETARD_HUMAN_PUBKEY=...` line into `.env`.

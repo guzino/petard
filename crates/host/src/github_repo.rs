@@ -29,7 +29,7 @@ pub fn parse_github_repo(source: &str) -> Option<(String, String)> {
 /// Whether `host` is GitHub in any spelling git would still reach it by: any case, a
 /// trailing dot, a default port (`:443`, `:80`, `:22`), a `www.` prefix, or a subdomain of
 /// `github.com`. The read-token rule keys on this, so no spelling slips a classic token
-/// past it (#1000 review).
+/// past it (#1000).
 pub fn is_github_host(host: &str) -> bool {
     let mut h = host.trim().to_ascii_lowercase();
     if let Some(at) = h.rfind('@') {
@@ -46,7 +46,7 @@ pub fn is_github_host(host: &str) -> bool {
     }
     let h = h.trim_end_matches('.');
     // GitHub's git host only: the stored read token goes to no other `*.github.com`
-    // (#1000 review).
+    // (#1000).
     h == "github.com" || h == "www.github.com"
 }
 

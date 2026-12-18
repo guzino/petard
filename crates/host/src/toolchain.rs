@@ -1,8 +1,8 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Allowlisted project builds/runs/tests (T1-T4). Artifacts stay under /workspace.
-//! P3: fingerprint skip + per-TU object cache for c-gnu multi-TU builds.
+//! Allowlisted project builds, runs and tests. Artifacts stay under /workspace.
+//! Multi-TU c-gnu builds skip on an unchanged fingerprint and cache objects per TU.
 
 use crate::exec_test::{self, TestKind, TestRequest, TestSummary};
 use anyhow::{anyhow, bail, Context, Result};
@@ -814,7 +814,6 @@ async fn build_c(project_root: &Path, args: &Value) -> Result<Value> {
         }
     }
 
-    // Per-TU object cache under .petard/obj/
     let obj_dir = resolve_in_project(project_root, ".petard/obj")?;
     std::fs::create_dir_all(&obj_dir).context("create .petard/obj")?;
     let mut objects: Vec<PathBuf> = Vec::new();
@@ -1598,8 +1597,8 @@ pub(crate) fn in_other_cargo_workspace(project_root: &Path, cwd: &Path) -> bool 
 /// project. Cargo would read that manifest and build in its workspace; the structured build
 /// and test tools look no further than the project. A `package.workspace` pointer to a
 /// directory without a manifest, or to a path that is not a directory, is refused as
-/// dangling. Any other manifest cargo itself
-/// refuses is left to cargo, whose error names it.
+/// dangling. Any other manifest cargo itself refuses is left to cargo, whose error names
+/// it.
 fn ensure_cargo_workspace_in_project(project_root: &Path) -> Result<()> {
     // Cargo writes everywhere below `target` (CARGO_BUILD_TARGET_DIR): a link there, at
     // any depth, leading out of the project, dangling or not, would put the build
@@ -2801,8 +2800,8 @@ mod tests {
     }
 
     /// #694: the lookup walks above the project root like cargo's `find_root`. A root found
-    /// there keeps a nested package's artifacts in the project (they used to go to that
-    /// root's `target/`), and the structured build / test tools refuse it.
+    /// there keeps a nested package's artifacts in the project, not in that root's
+    /// `target/`, and the structured build / test tools refuse it.
     #[tokio::test]
     async fn cargo_workspace_root_above_the_project_root() {
         let t = Tree::new();
@@ -3151,8 +3150,8 @@ mod tests {
         ensure_cargo_workspace_in_project(&proj).unwrap();
         assert!(!other("tools/t"));
 
-        // Between a nested package and a nested workspace in the project: the lookup used
-        // to skip it and find that workspace, leaving the terminal unpinned.
+        // Between a nested package and a nested workspace in the project: skipping it would
+        // find that workspace and leave the terminal unpinned.
         t.package("x/proj", "root", "[workspace]\n");
         t.manifest("x/proj/a", "[workspace]\nmembers = [\"b/t\"]\n");
         t.manifest("x/proj/a/b", "[workspace\n");
@@ -3329,8 +3328,8 @@ mod tests {
 
     /// #713: cargo also refuses a manifest on its lookup whose `workspace.default-members`
     /// is not a list of strings, or whose package has no `name`, an empty one, or no
-    /// targets; it stops there. Petard used to walk on past it to a root above and refuse
-    /// the project as a member of that workspace; it now leaves the error to cargo.
+    /// targets; it stops there. Petard leaves that error to cargo rather than walking on to a
+    /// root above and refusing the project as a member of that workspace.
     #[tokio::test]
     async fn cargo_workspace_lookup_stops_at_a_package_cargo_refuses() {
         let package = "[package]\nname = \"x\"\nversion = \"0.1.0\"\n";
@@ -4189,7 +4188,7 @@ mod tests {
         .unwrap();
 
         // Control: with the outer go.mod in place throughout and only the early check
-        // skipped, Go builds the outside package. This is what the race used to reach.
+        // skipped, Go builds the outside package: what the race reaches without the overlay.
         let outer = base.join("go.mod");
         fs::write(&outer, "module example.com/outer\n\ngo 1.22\n").unwrap();
         let mut plain = Command::new("go");
@@ -4598,7 +4597,7 @@ mod output_links {
             fs::remove_dir_all(outside.join("dbg")).unwrap();
             ensure_cargo_workspace_in_project(&root).unwrap_err();
             // A link that stays in the project is refused too: what lies behind it is
-            // not walked. Here a link out does: `elsewhere/deps` (#954 round 3).
+            // not walked. Here a link out does: `elsewhere/deps` (#954).
             fs::remove_file(&link).unwrap();
             fs::create_dir_all(root.join("elsewhere")).unwrap();
             symlink(outside.join("x"), root.join("elsewhere").join("deps")).unwrap();
@@ -4709,7 +4708,7 @@ mod output_links {
     }
 
     /// The registry zone is the workspace's own `.cargo/registry` as real directories: a
-    /// `.cargo` or `registry` that is a link moves nothing into it (#972 review).
+    /// `.cargo` or `registry` that is a link moves nothing into it (#972).
     #[cfg(unix)]
     #[test]
     fn a_registry_reached_through_a_link_is_not_the_registry() {
@@ -4754,7 +4753,7 @@ mod output_links {
 
     /// The `out` of a build script only at cargo's layout: `<profile>/build/<pkg>/out` or
     /// `<triple>/<profile>/build/<pkg>/out`, the profile not one of cargo's other
-    /// directories (#972 review).
+    /// directories (#972).
     #[cfg(unix)]
     #[test]
     fn build_script_links_need_cargos_layout() {
@@ -4809,7 +4808,7 @@ mod output_links {
         junction(&root.join("target\\debug\\deps"), &registry);
         ensure_cargo_workspace_in_project(&root).unwrap_err();
         fs::remove_dir(root.join("target\\debug\\deps")).unwrap();
-        // A junctioned `.cargo` is not the registry (#972 review).
+        // A junctioned `.cargo` is not the registry (#972).
         fs::remove_dir(out.join("cxx")).unwrap();
         let home = registry.parent().unwrap().to_path_buf();
         fs::remove_dir_all(&home).unwrap();
@@ -4853,7 +4852,7 @@ mod output_links {
     }
 
     /// A directory under `target` that cannot be read could hide a link: refused, not
-    /// skipped (#954 round 3). Root with CAP_DAC_OVERRIDE reads it anyway: skipped then.
+    /// skipped (#954). Root with CAP_DAC_OVERRIDE reads it anyway: skipped then.
     #[cfg(unix)]
     #[test]
     fn an_unreadable_directory_under_target_is_refused() {
@@ -4952,7 +4951,7 @@ mod output_links {
         fs::create_dir_all(root.join("target")).unwrap();
         junction(&root.join("target").join("debug"), &outside.join("dbg"));
         ensure_cargo_workspace_in_project(&root).unwrap_err();
-        // An in-project hop, then a junction out behind it (round 3).
+        // An in-project hop, then a junction out behind it.
         fs::remove_dir(root.join("target").join("debug")).unwrap();
         fs::create_dir_all(root.join("elsewhere")).unwrap();
         junction(&root.join("elsewhere").join("deps"), &outside.join("x"));

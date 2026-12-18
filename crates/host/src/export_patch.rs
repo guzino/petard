@@ -210,8 +210,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-// ---- Text hunks ---------------------------------------------------------------------
-
 fn lines(bytes: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
     let mut start = 0;
@@ -395,8 +393,6 @@ fn text_hunks(out: &mut Vec<u8>, old: &[u8], new: &[u8]) {
     }
 }
 
-// ---- Binary hunks -------------------------------------------------------------------
-
 const B85: &[u8; 85] =
     b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
 
@@ -449,8 +445,6 @@ fn zlib_stored(data: &[u8]) -> Vec<u8> {
     out
 }
 
-// ---- Names and mail text ------------------------------------------------------------
-
 /// A path as git writes it: C-quoted when it holds a control character, `"`, `\` or a
 /// byte above 0x7f.
 fn quote(name: &str) -> String {
@@ -501,7 +495,7 @@ fn one_line(text: &str) -> String {
 
 /// An RFC 2047 encoded word when the text is not plain ASCII, or when it holds `=?`: the
 /// summary is the agent's text, and `git am` would decode an encoded word in it into other
-/// text, so the commit subject would not be what the person saw (#978 follow-up).
+/// text, so the commit subject would not be what the person saw (#978).
 fn header_text(text: &str) -> String {
     if !text.contains("=?") && text.bytes().all(|b| (0x20..0x7f).contains(&b)) {
         text.to_string()
@@ -681,7 +675,7 @@ mod tests {
         assert_eq!(quote("a/\u{e9}\t\"x"), "\"a/\\303\\251\\t\\\"x\"");
     }
 
-    /// The subject `git mailinfo` reads from the patch for `subject` (#978 follow-up).
+    /// The subject `git mailinfo` reads from the patch for `subject` (#978).
     fn mailinfo_subject(subject: &str) -> String {
         let patch = format_patch(
             &[],

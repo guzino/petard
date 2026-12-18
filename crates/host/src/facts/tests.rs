@@ -558,8 +558,6 @@ fn percent_decode_is_strict() {
     assert_eq!(percent_decode("%4"), None);
 }
 
-// ---- HTTP routes ----
-
 async fn call(state: &Arc<Mutex<HostState>>, m: &str, p: &str, q: &str) -> Reply {
     handle(state, m, p, q, &Value::Null).await
 }
@@ -731,8 +729,6 @@ async fn scan_epoch_stays_monotonic_across_project_switches() {
     let _ = fs::remove_dir_all(&a);
     let _ = fs::remove_dir_all(&b);
 }
-
-// ---- Prompt compiler, scoped attach, facts_read ----
 
 const LINKED_FACTS_JSON: &str = r#"{"version":1,"linked":[".github/copilot-instructions.md",".cursor/rules/always.mdc",".cursor/rules/glob.mdc",".cursor/rules/ask.mdc",".cursorrules",".cursor/skills/wiki/SKILL.md",".cursor/commands/review.md"]}"#;
 
@@ -1271,8 +1267,6 @@ fn facts_read_serves_enabled_linked_items_only() {
     }
     let _ = fs::remove_dir_all(&root);
 }
-
-// ---- Override and import routes ----
 
 async fn send(state: &Arc<Mutex<HostState>>, m: &str, p: &str, q: &str, body: Value) -> Reply {
     handle(state, m, p, q, &body).await

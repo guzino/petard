@@ -10,7 +10,7 @@ Fixes #
 
 - [ ] Bug fix: a test that fails before the change and passes after it (show both)
 - [ ] `cargo fmt --all --check`
-- [ ] `cargo clippy -p petard-control -p petard-host --all-targets -- -D warnings`
+- [ ] `cargo clippy -p petard-control -p petard-host -p petard-ui --all-targets -- -D warnings`
 - [ ] `cargo test -p petard-host -p petard-ui` and `cargo test -p petard-control` (Linux / Docker)
 - [ ] Relevant `examples/smoke_*.py` scripts against `docker compose up --build`
 - [ ] UI change: screenshots attached
@@ -18,7 +18,7 @@ Fixes #
 
 ## Security review
 
-- [ ] Touches human-only routes (approve, reject, constraints, snapshot restore, Commit / Create PR, model settings, signing)
+- [ ] Touches human-only routes (approve, reject, constraints, snapshot restore, Export, model settings, the GitHub read token, signing)
 - [ ] Touches the sandbox boundary (seccomp, compose, entrypoint, environment or secret handling, published ports, `/review` or `/workspace` permissions)
 
 If either box is checked, say what changed and ask for a security review. See SECURITY.md and docs/isolation.md.

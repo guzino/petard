@@ -1,43 +1,25 @@
-# Petard: Use Cases, Market Fit, and Product Direction
+# Petard use cases
 
-## Core Advantage
+Petard is for engineering work where an agent has to inspect or change a live process, and a person still has to review exactly what changed. The agent owns the debugger and process control inside an isolated sandbox. The person reviews projected source diffs that carry their provenance, runtime evidence and test results.
 
-Petard is built for engineering work where an agent must inspect or modify live process state, and a human must still be able to review exactly what changed. The agent owns the debugger and process control inside an isolated environment; the human reviews projected source diffs backed by provenance, runtime evidence, and test results.
+## Target domains
 
-## Strong Use Cases
-
-| Use case | Why Petard fits | Why existing agents are weaker |
+| Domain | What Petard gives the agent | What a file-only agent has instead |
 |---|---|---|
-| **Systems / low-level code** (kernels, drivers, runtimes, compilers, databases) | Bugs are often about memory layout, pointers, races, or unexpected runtime values. The agent can set breakpoints, read memory, patch live state, and then promote the fix to source. | File-only agents mostly guess from logs or source and rebuild. |
-| **Security-sensitive or memory-unsafe code** | The agent can examine actual heap and stack state, verify exploit conditions, and produce a minimal projected patch with provenance. | Hard to trust an agent that cannot inspect the real process. |
-| **Hard-to-reproduce or state-dependent bugs** | The agent keeps the process under debugger control across steps instead of repeating edit -> rebuild -> hope. | Most agents lose runtime state between runs. |
-| **Regulated or high-accountability environments** (finance, medical, aerospace tooling, defense) | Every change arrives as a projected diff with evidence and provenance. Isolation limits blast radius. | Black-box agent edits are difficult to audit. |
-| **Performance or concurrency debugging** | The agent can stop at the right moment, inspect shared state, and test a hypothesis in memory before changing source. | Terminal output and static analysis are usually insufficient. |
-| **Binary / reverse-engineering assisted work** | The agent controls the process and can correlate runtime behavior with projected source or Semantic IR. | Pure source agents cannot attach and inspect live processes. |
+| **Systems and low-level code** (kernels, drivers, runtimes, compilers, databases) | These bugs are often about memory layout, pointers, races or unexpected runtime values. The agent sets breakpoints, reads memory, patches live state, and then promotes the fix to source. | Logs and source, and a rebuild after each guess. |
+| **Security-sensitive or memory-unsafe code** | The agent examines the real heap and stack, verifies exploit conditions, and proposes a minimal patch with its provenance. | No view of the real process, so its claims are hard to check. |
+| **Hard-to-reproduce or state-dependent bugs** | The process stays under debugger control across steps, instead of an edit, rebuild and retry loop. | Runtime state is lost between runs. |
+| **Regulated or high-accountability environments** (finance, medical, aerospace tooling, defense) | Every change arrives as a projected diff with evidence and provenance. The sandbox limits what the agent can reach. | Edits that are hard to audit. |
+| **Performance and concurrency debugging** | The agent stops at the moment that matters, inspects shared state, and tests a hypothesis in memory before it changes source. | Terminal output and static analysis. |
+| **Binary and reverse-engineering work** | The agent controls the process and correlates runtime behavior with projected source or the Semantic IR. | No way to attach to a live process. |
 
-## Where It Can Become Necessary
+## When live control matters
 
-- **When the cost of a wrong guess is high** (production incident, security fix, long rebuild). An agent that verifies against live process state before proposing source changes reduces expensive cycles.
-- **When auditability is mandatory.** The projected source diff plus provenance and evidence trail is the artifact reviewers and compliance need. A chat log of tool calls is not enough.
-- **When the agent must be allowed to be intrusive.** Isolation (container or microVM) combined with process control lets teams give the agent memory-write and debugger rights without exposing the host. That combination is rare in current tools.
-- **When the bug is not visible in the source alone.** Sticky state, corrupted structures, race conditions, and off-by-one memory issues are the exact cases where debugger ownership changes the outcome.
+- **A wrong guess is expensive:** a production incident, a security fix, a long rebuild. An agent that checks live process state before it proposes a source change saves rebuild cycles.
+- **The change must be auditable.** Reviewers and auditors need the projected diff with its provenance and evidence, not a chat log of tool calls.
+- **The agent must be allowed to be intrusive.** The sandbox (a container or a microVM) lets a team give the agent memory writes and debugger rights without exposing the host.
+- **The bug is not visible in the source.** Corrupted structures, stale state, races and off-by-one memory errors are the cases where owning the debugger changes the outcome.
 
-## Product-Need Angle
+## What Petard is not
 
-The market already has strong code-generation agents. The gap is agents that can close the loop on stateful, low-level, or high-stakes problems while still producing a reviewable, evidenced change.
-
-Petard becomes necessary when teams say:
-
-- "We cannot let an agent edit this code unless we can see exactly what it changed and why."
-- "Our bugs require looking at memory or process state; pure file agents waste too many cycles."
-- "We need the agent sandboxed, yet still able to debug aggressively."
-
-That focus is narrower than an "AI IDE for everything," and intentionally so: it addresses a concrete, underserved need across systems, security, infrastructure, binary analysis, and regulated software engineering.
-
-## Product Direction and Destination
-
-Petard is being built specifically for engineers working in these domains: systems and low-level infrastructure, security-sensitive and memory-unsafe codebases, hard-to-reproduce stateful and concurrency bugs, binary/reverse-engineering workflows, and regulated high-accountability environments.
-
-Its native desktop interface (Semantic IR Graph, Debugger Console, Projected Diffs & Human Review, and explicit human-only approval/constraint controls) is designed from the ground up as an agent-native environment crafted to outperform traditional file-centric IDEs and coding agents whenever live process control, isolation, and accountable review matter.
-
-> **Petard** - Agent-native development environment focused on process control, isolation, and accountable projection.
+Petard is not a general-purpose AI editor. Its desktop app is built around the Semantic IR Graph, the Debugger Console, Projected Diffs and Human Review, and the human-only approval and constraint controls. A feature belongs in Petard when it does better than a file-centric IDE or coding agent for one of the domains above.

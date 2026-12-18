@@ -282,8 +282,6 @@ impl Session {
         self.transcript().next_seq
     }
 
-    /// Input was sent (by a person or the agent) at or after `since`. Output alone does
-    /// not count: a background job's line is not an answer.
     /// Lines a person sent to stdin so far (the agent's do not count). Output alone never
     /// moves it, and a trim of the transcript cannot lose it.
     pub(crate) fn inputs(&self) -> u64 {

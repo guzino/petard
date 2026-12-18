@@ -2,6 +2,8 @@
 
 What Petard's debugger and process-state tooling can do, what it is missing, and in what order to build the missing pieces.
 
+This map is a snapshot. Its code references (`file:line`) were read at the commit that added it (#430), before `debug.rs` was split into `crates/control/src/debug/` (#647), so line numbers point into that commit, not into `main`.
+
 **Rule:** real bug investigations decide the order. Competitor research only makes sure no capability is missing from the list. A capability rises when bugs from the [bug corpus](bug-corpus.md) get stuck without it.
 
 ## Files
@@ -60,7 +62,7 @@ These are bugs in what Petard already claims to do, not missing capabilities. Fi
 
 | ID | Defect | Evidence | Status |
 |---|---|---|---|
-| C-EXE-15 | vfork children (`posix_spawn`, `system`, `popen`) get the original bytes written back before detach. A vfork child shares the parent's memory, so the parent's breakpoints are wiped while UI and IR still show them enabled. | `crates/control/src/debug.rs:3024-3047`; mechanism probed in the sandbox | fixed: lifted at `PTRACE_EVENT_VFORK`, re-planted at `VFORK_DONE`; test `breakpoints_survive_system_and_posix_spawn_vfork_children` |
+| C-EXE-15 | vfork children (`posix_spawn`, `system`, `popen`) get the original bytes written back before detach. A vfork child shares the parent's memory, so the parent's breakpoints are wiped while UI and IR still show them enabled. | `crates/control/src/debug/`; mechanism probed in the sandbox | fixed: lifted at `PTRACE_EVENT_VFORK`, re-planted at `VFORK_DONE`; test `breakpoints_survive_system_and_posix_spawn_vfork_children` |
 | C-EXE-18 | `attach` fails with EPERM in the default sandbox: Yama `ptrace_scope=1` and `CapEff=0` (`cap_add: SYS_PTRACE` reaches only the bounding set for a non-root user). No test covers `attach`. | probed by two researchers independently | partly: EPERM now names Yama and points to `launch`, attach to descendants has a test; attaching to terminal processes stays unsupported by decision (2026-12-05): it would also expose `petard-host` and its MCP servers; use `launch` |
 | C-EXE-17 | Exec events are ignored: breakpoints, symbols and maps keep describing the old image, and the next `continue` plants `0xCC` at old addresses. `attach` never sets `TRACEEXEC`. | code read, not reproduced | open |
 | C-EXE-16 | `seccomp/ptrace.json` denies syscalls ordinary programs use (`timer_create`, `setitimer`, `rt_sigtimedwait`, `getrusage`, `msync`, `shmget`, `sched_setaffinity`, `memfd_create`, `personality`, `pidfd_open`, `signalfd4`, `inotify_init1`, ...) while not filtering `clone` namespace flags. | probed | fixed: ordinary-program syscalls added, `clone` namespace flags filtered, `clone3` ENOSYS, `personality` with `ADDR_NO_RANDOMIZE`; probe and profile test |

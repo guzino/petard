@@ -368,7 +368,7 @@ fn rid() -> String {
     format!("rq-{}", N.fetch_add(1, Ordering::SeqCst))
 }
 
-/// `pause_id` is a JSON number on the wire (plan 3.3, PR-U `Option<u64>`).
+/// `pause_id` is a JSON number on the wire.
 fn pause_id(run: &Value) -> u64 {
     run["pause_id"]
         .as_u64()
@@ -1363,9 +1363,9 @@ async fn fast_forward_holds_at_post_project() {
 }
 
 // A live proof (`write_memory`) followed by rounds that give the host nothing to run
-// itself (the agent builds with `terminal`, not `exec_build`) used to hit the post-proof
-// round cap on every burst without calling the model: the turn spun forever, appending a
-// continue nudge each time, until the host ran out of memory.
+// itself (the agent builds with `terminal`, not `exec_build`) reach the post-proof round
+// cap on every burst without calling the model. The turn must not spin there, appending a
+// continue nudge each time, until the host runs out of memory.
 #[tokio::test]
 async fn post_proof_cap_without_a_host_local_step_lets_the_model_finish() {
     // The rig's budget is 8 rounds: the cap lands in the second burst, past the budget,
@@ -1545,7 +1545,7 @@ async fn gate_order_run(gate_delay: Option<Duration>) -> (Vec<String>, Vec<Durat
     (out, waits)
 }
 
-// Bug 3 (live acceptance check 19): the approval is recorded by control before the call it
+// Live acceptance check 19: the approval is recorded by control before the call it
 // releases reaches control, even when control is slow to record it.
 #[tokio::test]
 async fn run_gate_is_recorded_before_the_released_call() {
@@ -1580,7 +1580,7 @@ async fn wedged_control_delays_a_released_call_by_at_most_the_ack_timeout() {
     }
 }
 
-// Bug 4: the host starts before control's surface listens; `run.guard` still turns "on"
+// The host starts before control's surface listens; `run.guard` still turns "on"
 // once `/health` answers, without waiting for a turn.
 #[tokio::test]
 async fn guard_refresh_retries_until_control_listens() {
@@ -2118,7 +2118,7 @@ async fn m1_4_scripted_turn_forwards_meta_pauses_with_memory_preview_and_execute
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // After approval, write_memory ran with _meta correlation intact!
+    // After approval, write_memory ran with its _meta correlation.
     let calls = mcp_calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[1]["name"], "write_memory");
@@ -2167,7 +2167,7 @@ async fn m1_4_scripted_turn_reject_at_mutation_gate_never_executes_write_memory(
         st.run.turn_id.clone().unwrap()
     };
 
-    // Even with control returning 409, Mutation Gate MUST still pause with before_error!
+    // With control returning 409, Mutation Gate still pauses with before_error.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let run = state.lock().await.run_json();
@@ -2208,7 +2208,7 @@ async fn m1_4_scripted_turn_reject_at_mutation_gate_never_executes_write_memory(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(mcp_calls.lock().unwrap().is_empty());
-    // D-M16: stopped turn replaces the placeholder instead of leaving "Running model...".
+    // A stopped turn replaces the placeholder instead of leaving "Running model...".
     let st = state.lock().await;
     assert_eq!(st.chat.last().unwrap().text, "Turn stopped.");
 }
@@ -3164,7 +3164,7 @@ async fn c0_get_chat_since_rev_short_circuits_and_d10_defaults_agent_id() {
     assert_eq!(b2["agent_id"], "primary");
     assert!(b2.get("chat").is_none());
 
-    // D10 backward compatibility: legacy ChatMessage JSON defaults agent_id to "primary".
+    // Legacy ChatMessage JSON defaults agent_id to "primary".
     let legacy: ChatMessage = serde_json::from_value(json!({
         "role": "user",
         "text": "legacy message"
@@ -3353,7 +3353,7 @@ async fn cc5_cc9_mutation_gate_reject_records_rejected_resolution_and_stops_tool
     assert_eq!(grs[0]["addr"], "0x401000");
     assert_eq!(grs[0]["len"], 2);
 
-    // CC-9: stopped tool step must not remain "running".
+    // A stopped tool step does not stay "running".
     let steps_json = asst["tool_steps"].as_array().expect("tool_steps");
     assert_eq!(steps_json.len(), 1, "{asst}");
     assert_eq!(steps_json[0]["status"], "stopped");
@@ -3518,7 +3518,7 @@ fn chat_archives_are_written_scrubbed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #1032 (a551's re-test, failing first): a secret in JSON-escaped text, glued to `\"`,
+/// #1032: a secret in JSON-escaped text, glued to `\"`,
 /// doubly escaped or beside an escaped `\n`, in an old chat's previews and gate summary
 /// (whole JSON, or cut so it no longer parses), is scrubbed on load and on save; a
 /// preview that is JSON stays JSON.
@@ -3585,7 +3585,7 @@ fn escaped_secrets_in_old_previews_are_scrubbed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #1032 (a551's second re-test, failing first): a token before a lone trailing
+/// #1032: a token before a lone trailing
 /// backslash, as a 512-character preview can end, is scrubbed.
 #[test]
 fn a_token_before_a_trailing_backslash_is_scrubbed() {
@@ -3685,7 +3685,7 @@ fn old_json_previews_without_secrets_keep_their_bytes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #1032 (a4e7's re-test, failing first): a secret in the first of two values for one
+/// #1032: a secret in the first of two values for one
 /// key, at the top or nested, is not kept by the disk path's byte-keeping (a parsed value
 /// holds only the last).
 #[test]
@@ -4087,7 +4087,7 @@ async fn maps_and_runtime_info_run_after_get_regs() {
     }
 }
 
-// Facts H2/H3: compiled section after the playbook, facts_read, scoped attach after tool
+// Facts: compiled section after the playbook, facts_read, scoped attach after tool
 // results, and the change nudge after the agent edits AGENTS.md mid-turn.
 #[tokio::test]
 async fn facts_section_facts_read_scoped_attach_and_change_nudge_in_a_scripted_turn() {
@@ -4887,7 +4887,7 @@ async fn tool_calls_past_the_budget_start_another_burst() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// Issue #173: a chat message with a workspace file and an image reaches the scripted
+/// #173: a chat message with a workspace file and an image reaches the scripted
 /// (vision) model as text plus an image content part, the user message keeps attachment
 /// metadata only, the bytes can be fetched back, and bad attachments are a clean 400.
 #[tokio::test]
