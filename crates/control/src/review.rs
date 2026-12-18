@@ -2408,16 +2408,27 @@ impl ReviewStore {
             .as_ref()
             .and_then(|l| l.submodules_too_large.first())
         {
-            return Err(ReviewError::conflict(json!({
-                "reason": "submodule_too_large",
-                "error": format!(
+            let error = if large.scope == "all_submodules" {
+                format!(
+                    "submodule {} was not compared: with it the submodules would have {} \
+                     entries, more than the {} Review compares in all, so its checkout \
+                     cannot be shown to be the commit the base records",
+                    large.path, large.entries, large.max_entries
+                )
+            } else {
+                format!(
                     "submodule {} has {} entries, more than the {} Review compares, so its \
                      checkout cannot be shown to be the commit the base records",
                     large.path, large.entries, large.max_entries
-                ),
+                )
+            };
+            return Err(ReviewError::conflict(json!({
+                "reason": "submodule_too_large",
+                "error": error,
                 "path": large.path,
                 "entries": large.entries,
                 "max_entries": large.max_entries,
+                "scope": large.scope,
             })));
         }
         if let Some(path) = self
@@ -4699,6 +4710,8 @@ struct SubmoduleBase {
     excludes: Vec<String>,
     /// Its entry count when over [`MAX_SUBMODULE_ENTRIES`] (`entries` is then empty).
     too_large: Option<usize>,
+    /// Entries a walk of it visits: `entries` and every directory on their way.
+    visited: usize,
 }
 
 impl Session {
@@ -5033,6 +5046,7 @@ fn submodule_scan(
     }
     let mut out = Vec::new();
     let mut too_large = Vec::new();
+    let mut budget = SubmoduleBudget::default();
     for (path, oid) in subs {
         if !is_populated_dir(root, &path) {
             // Not checked out (or not a directory now; the root's scan shows that).
@@ -5040,7 +5054,7 @@ fn submodule_scan(
         }
         let clean = match oid {
             None => false,
-            Some(oid) => match submodule_is_clean(root, base, rules, &path, &oid, 0) {
+            Some(oid) => match submodule_is_clean(root, base, rules, &path, &oid, 0, &mut budget) {
                 Ok(clean) => clean,
                 Err(large) => {
                     too_large.push(large);
@@ -5086,10 +5100,27 @@ const MAX_SUBMODULE_ENTRIES: usize = 20_000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmoduleTooLarge {
     pub path: String,
-    /// Its entries (files, links and submodules); or, for a tree naming few of those
-    /// in more directories than 50 times the cap, every entry a walk would visit.
+    /// With `scope` `submodule`: its entries (files, links and submodules); or, for a
+    /// tree naming few of those in more directories than 50 times the cap, every entry a
+    /// walk would visit. With `scope` `all_submodules`: the entries of the submodules
+    /// compared before it plus its own.
     pub entries: usize,
     pub max_entries: usize,
+    /// `submodule`: this submodule alone is over the cap. `all_submodules`: the cap is
+    /// one budget for every submodule a view compares (#1029 round 3: eight under-cap
+    /// submodules took 4.5 s a view under the state lock), and comparing this one too
+    /// would go over it; submodules are compared in path order.
+    pub scope: String,
+}
+
+/// What a view's submodule comparisons have used of [`MAX_SUBMODULE_ENTRIES`] (files)
+/// and of its walk ceiling (every entry, directories included), over all submodules.
+#[derive(Default)]
+struct SubmoduleBudget {
+    files: usize,
+    visited: usize,
+    /// Once one submodule did not fit, no later one is compared either.
+    spent: bool,
 }
 
 /// Whether submodule `path`'s working tree is exactly commit `oid`'s tree (#1016).
@@ -5101,6 +5132,7 @@ fn submodule_is_clean(
     path: &str,
     oid: &str,
     depth: usize,
+    budget: &mut SubmoduleBudget,
 ) -> Result<bool, SubmoduleTooLarge> {
     if depth > 4 {
         return Ok(false);
@@ -5114,14 +5146,31 @@ fn submodule_is_clean(
             path: path.to_string(),
             entries,
             max_entries: MAX_SUBMODULE_ENTRIES,
+            scope: "submodule".into(),
         });
     }
+    let files = budget.files.saturating_add(sub.entries.len());
+    let visited = budget.visited.saturating_add(sub.visited);
+    if budget.spent
+        || files > MAX_SUBMODULE_ENTRIES
+        || visited > crate::git_base::count_ceiling(MAX_SUBMODULE_ENTRIES)
+    {
+        budget.spent = true;
+        return Err(SubmoduleTooLarge {
+            path: path.to_string(),
+            entries: files,
+            max_entries: MAX_SUBMODULE_ENTRIES,
+            scope: "all_submodules".into(),
+        });
+    }
+    budget.files = files;
+    budget.visited = visited;
     for (rel, (mode, want)) in &sub.entries {
         let full = format!("{path}/{rel}");
         let same = match mode.as_str() {
             "160000" => {
                 !is_populated_dir(root, &full)
-                    || submodule_is_clean(root, base, rules, &full, want, depth + 1)?
+                    || submodule_is_clean(root, base, rules, &full, want, depth + 1, budget)?
             }
             "120000" => match path_kind(root, &full) {
                 PathKind::Link(_) => fs::read_link(root.join(&full)).is_ok_and(|target| {
@@ -5181,7 +5230,12 @@ fn submodule_base(
     let sub = match crate::git_base::base_entries(sub_root, &git_dir, oid, MAX_SUBMODULE_ENTRIES)? {
         Ok(entries) => {
             let read = crate::git_base::base_rules_in(sub_root, &git_dir, oid)?;
+            let dirs: BTreeSet<&str> = entries
+                .keys()
+                .flat_map(|p| p.match_indices('/').map(move |(i, _)| &p[..i]))
+                .collect();
             SubmoduleBase {
+                visited: entries.len() + dirs.len(),
                 entries,
                 excludes: base_excludes(&read.ignores),
                 too_large: None,
@@ -5191,6 +5245,7 @@ fn submodule_base(
             entries: BTreeMap::new(),
             excludes: Vec::new(),
             too_large: Some(count),
+            visited: 0,
         },
     };
     let sub = Arc::new(sub);
@@ -11943,7 +11998,7 @@ mod tests {
         let json = serde_json::to_value(&view).unwrap();
         assert_eq!(
             json["submodules_too_large"],
-            json!([{ "path": "vendor/big", "entries": 20_001, "max_entries": 20_000 }]),
+            json!([{ "path": "vendor/big", "entries": 20_001, "max_entries": 20_000, "scope": "submodule" }]),
             "{json}"
         );
         assert!(view.skipped.unreviewed_changes, "{:?}", view.skipped);
@@ -11958,6 +12013,61 @@ mod tests {
         assert_eq!(err.body["path"], json!("vendor/big"));
         assert_eq!(err.body["entries"], json!(20_001));
         assert_eq!(err.body["max_entries"], json!(20_000));
+    }
+
+    /// #1029 round 3 (a8502648): eight submodules each under the cap took 17.3 s to
+    /// register and 4.5 s a view, under the state lock. The cap is one budget for all the
+    /// submodules a view compares: of three with 8,000 files each, two are compared
+    /// (16,000) and the third is not (`scope: all_submodules`); Export refuses.
+    #[cfg(unix)]
+    #[test]
+    fn the_submodule_entry_cap_is_one_budget_for_all_submodules() {
+        let env = Env::new("review-1016-budget");
+        env.write("src/a.c", &c_source("<="));
+        for name in ["s1", "s2", "s3"] {
+            let sub = env.root.join("vendor").join(name);
+            for i in 0..8_000 {
+                let dir = sub.join(format!("d{}", i / 1000));
+                if i % 1000 == 0 {
+                    fs::create_dir_all(&dir).unwrap();
+                }
+                fs::write(dir.join(format!("f{i}.c")), format!("int f{i};\n")).unwrap();
+            }
+            git(&sub, None, &["init", "-q"]).unwrap();
+            git(&sub, None, &["add", "-A"]).unwrap();
+            git(&sub, None, &["commit", "-q", "-m", name]).unwrap();
+        }
+        let mut store = env.signed_store();
+        let head = env.commit_all();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", &c_source("<"));
+        let started = Instant::now();
+        let view = live_view(&mut store);
+        eprintln!("SUBMODULE BUDGET 3 x 8000: view in {:?}", started.elapsed());
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(
+            json["submodules_too_large"],
+            json!([{
+                "path": "vendor/s3", "entries": 24_000, "max_entries": 20_000,
+                "scope": "all_submodules",
+            }]),
+            "{json}"
+        );
+        assert!(view.skipped.unreviewed_changes);
+        assert!(view.skipped.sample.contains(&"vendor/s3/".to_string()));
+        for compared in ["vendor/s1/", "vendor/s2/"] {
+            assert!(
+                !view.skipped.sample.contains(&compared.to_string()),
+                "{compared}"
+            );
+        }
+        let (why, path) = export_refusal(&mut store);
+        assert_eq!(
+            (why.as_str(), path),
+            ("submodule_too_large", json!("vendor/s3"))
+        );
     }
 
     /// #1029 round 2 (a8502648): a submodule commit whose tree is a chain of 40 trees,
@@ -12006,7 +12116,7 @@ mod tests {
         let json = serde_json::to_value(&view).unwrap();
         assert_eq!(
             json["submodules_too_large"],
-            json!([{ "path": "vendor/chain", "entries": (1u64 << 41) - 2, "max_entries": 20_000 }]),
+            json!([{ "path": "vendor/chain", "entries": (1u64 << 41) - 2, "max_entries": 20_000, "scope": "submodule" }]),
             "{json}"
         );
         assert!(view.skipped.unreviewed_changes);
