@@ -2988,8 +2988,10 @@ mod tests {
         assert_eq!(pick(|i| i.key_a = true), None);
         let view = five_hunk_view(2);
         let units = build_change_units(&view.files);
-        let mut state = ReviewViewState::default();
-        state.active_unit_id = Some("a2".into());
+        let mut state = ReviewViewState {
+            active_unit_id: Some("a2".into()),
+            ..Default::default()
+        };
         apply_shortcut_command(&mut state, &units, ReviewShortcut::SelectFile);
         assert_eq!(selection_plan(&view, &state).selected, ["a1", "a2", "a3"]);
         apply_shortcut_command(&mut state, &units, ReviewShortcut::ToggleReviewed);
