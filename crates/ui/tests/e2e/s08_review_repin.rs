@@ -67,6 +67,8 @@ fn repin(size: WindowSize) {
         "nothing can be signed against an unreadable base: {:?}",
         support::painted(&h, "Approve")
     );
+    let overlaps = support::painted_overlaps(&h, screen);
+    assert!(overlaps.is_empty(), "overlapping text: {overlaps:#?}");
     support::snapshot(&mut h, "s08-repin-button", size);
 
     // It asks first, and says what happens. Cancel sends nothing.
@@ -84,8 +86,6 @@ fn repin(size: WindowSize) {
             support::painted(&h, "content")
         );
     }
-    let overlaps = support::painted_overlaps(&h, screen);
-    assert!(overlaps.is_empty(), "overlapping text: {overlaps:#?}");
     support::snapshot(&mut h, "s08-repin-confirm", size);
     h.get_by_label("Cancel").click();
     support::settle(&mut h, 6);
