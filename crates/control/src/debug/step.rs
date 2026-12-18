@@ -854,6 +854,49 @@ impl DebugSession {
         }
     }
 
+    /// As thread `tid` resumes from a stop with `regs`, `deliver` its signal (#1012): the
+    /// call Petard is restarting (`Task::petard_restart`) is over unless this resume
+    /// makes it anew, from that call with `-ERESTARTNOHAND` and no handler of the
+    /// program's to run first (which ends it with EINTR). Its note goes, so the next call
+    /// the program makes with the same arguments from the same frame (a loop's) is a new
+    /// one, its timeout counted from its own start: kept, a stop of Petard's in that call
+    /// took its timeout for passed and ended it with 0, while a signal the program got
+    /// meanwhile ran its handler without the EINTR it would see natively.
+    pub(super) fn end_petard_restart_unless_into(
+        &mut self,
+        tid: i32,
+        regs: Option<&libc::user_regs_struct>,
+        deliver: Option<Signal>,
+    ) {
+        let Some(r) = self
+            .active_slot()
+            .ok()
+            .and_then(|s| s.tasks.get(tid))
+            .and_then(|t| t.petard_restart)
+        else {
+            return;
+        };
+        let into = regs.is_some_and(|regs| {
+            let call = (
+                regs.rip,
+                regs.orig_rax,
+                regs.rsp,
+                [regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9],
+            );
+            regs.rax as i64 == ERESTARTNOHAND && call == r.call
+        }) && !deliver.is_some_and(|sig| caught_by_program(tid, sig));
+        if into {
+            return;
+        }
+        if let Some(t) = self
+            .active_slot_mut()
+            .ok()
+            .and_then(|s| s.tasks.get_mut(tid))
+        {
+            t.petard_restart = None;
+        }
+    }
+
     /// Before thread `tid` is resumed (#907): when it sits in the stop of Petard's own
     /// SIGSTOP (a timed-out `continue`'s, or the all-stop's for another thread's stop)
     /// with nothing of the program's to deliver, and that SIGSTOP ended its call with
