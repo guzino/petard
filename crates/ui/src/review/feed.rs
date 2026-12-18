@@ -609,6 +609,8 @@ pub fn spawn_review_poller(slot: Arc<Mutex<ReviewFeedState>>, dirty: Arc<AtomicB
                     last_poll = Instant::now();
                     // Omit ETag when query parameters changed so we never accept a stale 304.
                     let send_etag = (!query_dirty && !ws_dirty).then_some(etag_seen.as_str());
+                    // Held through the fetch, so a park waits for this poll (see `hold`).
+                    let _held = crate::endpoints::hold();
                     let url = query.build_url(send_etag);
                     match fetch_review_url(&url) {
                         FetchOutcome::Updated(view) => {
@@ -682,6 +684,7 @@ pub fn fetch_context_lines_async(
     std::thread::Builder::new()
         .name("petard-review-ctx".into())
         .spawn(move || {
+            let _held = crate::endpoints::hold();
             let url = format!(
                 "{}?path={}&start={start}&end={end}&rev={rev}",
                 surface(REVIEW_CONTEXT_PATH),
@@ -714,6 +717,7 @@ pub fn fetch_raw_ir_patch_async(href: String, key: String, slot: Arc<Mutex<Revie
     std::thread::Builder::new()
         .name("petard-review-ir-patch".into())
         .spawn(move || {
+            let _held = crate::endpoints::hold();
             let url = if href.starts_with("http://") || href.starts_with("https://") {
                 href
             } else if href.starts_with('/') {
@@ -965,6 +969,7 @@ pub fn post_approve_async(
                 );
                 return;
             };
+            let _held = crate::endpoints::hold();
             let outcome = match crate::human_key::send_json(
                 ureq::post(&surface(REVIEW_APPROVE_PATH)).timeout(Duration::from_millis(2500)),
                 &body,
@@ -1276,6 +1281,7 @@ fn discard_outcome(
         );
     };
     let n = hunk_ids.len();
+    let _held = crate::endpoints::hold();
     let reply =
         match crate::human_key::send_json(
             ureq::post(&surface(REVIEW_DISCARD_PATH)).timeout(Duration::from_secs(15)),
@@ -1314,6 +1320,7 @@ fn discard_outcome(
         sha,
         serde_json::json!({ "note": note }),
     );
+    let _held = crate::endpoints::hold();
     match crate::human_key::send_json(
         ureq::post(&surface(REVIEW_APPROVE_PATH)).timeout(Duration::from_millis(2500)),
         &approve,
@@ -1361,6 +1368,7 @@ pub fn post_force_approve_async(
             } else {
                 format!("Force approved rev {revision}")
             };
+            let _held = crate::endpoints::hold();
             let outcome = match crate::human_key::send_json(
                 ureq::post(&surface(REVIEW_FORCE_APPROVE_PATH))
                     .timeout(Duration::from_millis(2500)),
@@ -1396,6 +1404,7 @@ pub fn post_repin_base_async(
         .spawn(move || {
             let body = serde_json::json!({ "project_id": project_id, "head": head });
             let short: String = head.chars().take(12).collect();
+            let _held = crate::endpoints::hold();
             let outcome = match crate::human_key::send_json(
                 ureq::post(&surface(REVIEW_REPIN_PATH)).timeout(Duration::from_millis(15000)),
                 &body,
@@ -1431,6 +1440,7 @@ pub fn post_delete_last_revision_async(
     std::thread::Builder::new()
         .name("petard-review-delete-last".into())
         .spawn(move || {
+            let _held = crate::endpoints::hold();
             let outcome = match crate::human_key::send_json(
                 ureq::post(&surface(REVIEW_DELETE_LAST_PATH)).timeout(Duration::from_millis(4000)),
                 &serde_json::json!({}),
@@ -1554,6 +1564,7 @@ pub fn post_reject_async(
                 "hunk_ids": hunk_ids,
                 "constraint": constraint_val,
             });
+            let _held = crate::endpoints::hold();
             let outcome = match crate::human_key::send_json(
                 ureq::post(&surface(REVIEW_REJECT_PATH)).timeout(Duration::from_millis(2500)),
                 &body,
@@ -1598,6 +1609,7 @@ pub fn post_add_constraint_async(
                 "kind": kind,
                 "text": text,
             });
+            let _held = crate::endpoints::hold();
             let outcome = match crate::human_key::send_json(
                 ureq::post(&surface(CONSTRAINTS_PATH)).timeout(Duration::from_millis(2000)),
                 &body,
@@ -1623,6 +1635,7 @@ pub fn delete_constraint_async(
     std::thread::Builder::new()
         .name("petard-review-constraint-del".into())
         .spawn(move || {
+            let _held = crate::endpoints::hold();
             let url = format!("{}/{}", surface(CONSTRAINTS_PATH), percent_encode(&id));
             let outcome = match crate::human_key::call(
                 ureq::delete(&url).timeout(Duration::from_millis(2000)),
@@ -1647,6 +1660,7 @@ pub fn post_create_snapshot_async(
         .name("petard-review-snap-add".into())
         .spawn(move || {
             let body = serde_json::json!({ "note": note });
+            let _held = crate::endpoints::hold();
             let outcome = match ureq::post(&surface(SNAPSHOTS_PATH))
                 .timeout(Duration::from_millis(3000))
                 .send_json(body)
@@ -1672,6 +1686,7 @@ pub fn post_restore_snapshot_async(
     std::thread::Builder::new()
         .name("petard-review-snap-restore".into())
         .spawn(move || {
+            let _held = crate::endpoints::hold();
             let url = format!(
                 "{}/{}/restore",
                 surface(SNAPSHOTS_PATH),

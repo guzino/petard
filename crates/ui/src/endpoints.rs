@@ -148,8 +148,9 @@ pub fn configure(next: Endpoints) -> bool {
 static IN_FLIGHT: Mutex<(u64, BTreeMap<u64, usize>)> = Mutex::new((0, BTreeMap::new()));
 static IN_FLIGHT_DONE: Condvar = Condvar::new();
 
-/// Marks one request, from reading the endpoints until it has connected or given up. Take it
-/// before reading [`current`] (or [`surface`]) and keep it while the request runs: after
+/// Marks one request, from reading the endpoints until the request has finished (its
+/// response read, or the request failed). Take it before reading [`current`] (or
+/// [`surface`]) and keep it in scope for the whole request: after
 /// [`configure`], [`wait_for_earlier_requests`] can then wait for every request that may
 /// still use the old endpoints. Long-lived connections (the WS bus) hold it only while they
 /// connect.
@@ -181,6 +182,7 @@ impl Drop for Held {
 /// so none of them can still connect to endpoints replaced before the call. Requests started
 /// after the call are not waited for. Returns `false` on timeout. The e2e harness calls this
 /// before it releases a port the app's pollers used.
+#[doc(hidden)]
 pub fn wait_for_earlier_requests(timeout: Duration) -> bool {
     let mut g = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
     g.0 += 1;
