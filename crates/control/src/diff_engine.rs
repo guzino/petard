@@ -139,8 +139,9 @@ pub struct Discarded {
     pub hunks: Vec<DiffHunk>,
     /// Every hunk of the file was discarded: the file is the old side again.
     pub all: bool,
-    /// Ids named here that more than one hunk of the file has (identical lines and
-    /// context): which one is meant cannot be told, so nothing is discarded for them.
+    /// Ids named here that more than one hunk of the file still has after the `#n`
+    /// disambiguation (a hash collision): which one is meant cannot be told, so nothing
+    /// is discarded for them.
     pub ambiguous: Vec<String>,
 }
 
@@ -1531,20 +1532,34 @@ mod tests {
         let twice_new = format!("{block}b\n{block}{block}b\n{block}");
         let twice = file("d.txt", &twice_old, &twice_new);
         assert_eq!(twice.hunks.len(), 2);
-        assert_eq!(
+        // Identical hunks get distinct ids, the second with `#1` hashed in (#985 m3), and
+        // each is discarded on its own.
+        assert_ne!(
             twice.hunks[0].id, twice.hunks[1].id,
-            "identical hunks share an id"
+            "twins have their own ids"
         );
-        let out = discard_text(
-            "d.txt",
-            twice_old.as_bytes(),
-            twice_new.as_bytes(),
-            &ids(&[&twice.hunks[0].id]),
-        )
-        .unwrap();
-        assert_eq!(out.ambiguous, [twice.hunks[0].id.clone()]);
-        assert!(out.hunks.is_empty());
-        assert_eq!(out.bytes, twice_new.as_bytes());
+        let only = |id: &str| {
+            discard_text(
+                "d.txt",
+                twice_old.as_bytes(),
+                twice_new.as_bytes(),
+                &ids(&[id]),
+            )
+            .unwrap()
+        };
+        let out = only(&twice.hunks[0].id);
+        assert!(out.ambiguous.is_empty() && !out.all);
+        assert_eq!(out.hunks, [twice.hunks[0].clone()]);
+        assert_eq!(
+            out.bytes,
+            format!("{block}a\n{block}{block}b\n{block}").as_bytes()
+        );
+        let out = only(&twice.hunks[1].id);
+        assert_eq!(out.hunks, [twice.hunks[1].clone()]);
+        assert_eq!(
+            out.bytes,
+            format!("{block}b\n{block}{block}a\n{block}").as_bytes()
+        );
     }
 
     /// Binary files have no hunks to discard; the whole-file id covers them.
