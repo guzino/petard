@@ -548,6 +548,20 @@ pub struct TerminalTabState {
     closed_store: Option<std::path::PathBuf>,
     /// The selected sub-tab should scroll into view on the next frame.
     reveal_tab: bool,
+    /// Fetch (#1031) is offered: the project came from a repository URL.
+    fetch_offered: bool,
+    /// The URL petard-host recorded as the project's origin (the one it was cloned from
+    /// here, or one the person typed before); `None` when it has none.
+    fetch_origin: Option<String>,
+    /// The confirmation under the button row is open.
+    fetch_confirm: bool,
+    /// The URL the person types when petard-host has no record. Never filled in for them:
+    /// the project's own record is the agent's to write.
+    fetch_typed: String,
+    fetch_slot: Slot<Result<String, String>>,
+    fetch_inflight: bool,
+    /// The last Fetch's outcome: `(text, failed)`.
+    fetch_message: Option<(String, bool)>,
 }
 
 /// `terminal-closed.json`: each project's closed tabs as `(session id, started_unix_ms)`.
@@ -726,6 +740,181 @@ fn policy_panel(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
         });
 }
 
+/// A Fetch can take minutes: petard-host stops its own after 15.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(16 * 60);
+
+/// Signed `POST /projects/:id/fetch` with the URL the person confirmed; `record` when they
+/// typed it because petard-host had none.
+fn fetch_request(project: &str, url: &str, record: bool) -> Result<String, String> {
+    let endpoints = crate::endpoints::current();
+    let host_path = format!("/projects/{project}/fetch");
+    let target = endpoints
+        .host(&host_path)
+        .unwrap_or_else(|| endpoints.surface(&format!("/api/projects/{project}/fetch")));
+    let sent = crate::human_key::send_json(
+        ureq::post(&target).timeout(FETCH_TIMEOUT),
+        &if record {
+            json!({ "url": url, "record": true })
+        } else {
+            json!({ "url": url })
+        },
+    );
+    let (code, v) = match sent {
+        Ok(resp) => (
+            resp.status(),
+            resp.into_json::<Value>().unwrap_or(Value::Null),
+        ),
+        Err(ureq::Error::Status(code, resp)) => {
+            (code, resp.into_json::<Value>().unwrap_or(Value::Null))
+        }
+        Err(e) => return Err(format!("Fetch failed: could not reach the sandbox ({e})")),
+    };
+    fetch_summary(code, &v)
+}
+
+/// The line under the Fetch button for petard-host's answer.
+fn fetch_summary(code: u16, v: &Value) -> Result<String, String> {
+    if !(200..300).contains(&code) || v.get("ok").and_then(Value::as_bool) != Some(true) {
+        let why = v
+            .get("error")
+            .and_then(Value::as_str)
+            .filter(|e| !e.contains("github_pat_"))
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("HTTP {code}"));
+        return Err(format!("Fetch failed: {why}"));
+    }
+    let count = |k: &str| v.get(k).and_then(Value::as_array).map_or(0, Vec::len);
+    let branches = v.get("branches").and_then(Value::as_u64).unwrap_or(0);
+    let (updated, removed) = (count("updated"), count("removed"));
+    let mut text = format!(
+        "Fetched {branches} branch{}: ",
+        if branches == 1 { "" } else { "es" }
+    );
+    if updated == 0 && removed == 0 {
+        text.push_str("origin/* is up to date");
+    } else {
+        text.push_str(&format!("{updated} updated"));
+        if removed > 0 {
+            text.push_str(&format!(", {removed} removed"));
+        }
+        text.push_str(" in origin/*");
+    }
+    Ok(text)
+}
+
+/// Fetch, beside Policy: opens the confirmation that shows the URL before anything is sent.
+fn fetch_button(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
+    if !state.fetch_offered {
+        return;
+    }
+    let label = if state.fetch_inflight {
+        "Fetching\u{2026}"
+    } else {
+        "Fetch"
+    };
+    if widgets::themed_ghost_button(ui, t, label, !state.fetch_inflight)
+        .on_hover_text("Update origin/* from the project's repository, with your GitHub read token")
+        .clicked()
+    {
+        state.fetch_confirm = !state.fetch_confirm;
+        if state.fetch_confirm {
+            state.policy.open = false;
+            state.fetch_message = None;
+        }
+    }
+}
+
+/// The URL the confirmation sends: the recorded origin, or what the person typed.
+fn typed_url(typed: &str) -> Option<&str> {
+    let url = typed.trim();
+    (url.starts_with("https://")
+        && url.len() > "https://".len()
+        && !url.contains(char::is_whitespace))
+    .then_some(url)
+}
+
+/// Fetch's confirmation (#1031): the full URL, then the person's Fetch or Cancel. With no
+/// recorded origin, the person types the URL; nothing the agent wrote is offered.
+fn fetch_confirm_panel(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
+    if !state.fetch_confirm || !state.fetch_offered {
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    ui.add_space(POLICY_GAP);
+    egui::Frame::NONE
+        .fill(palette::INSET_BG)
+        .corner_radius(palette::R_CTRL)
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            let url = match state.fetch_origin.clone() {
+                Some(origin) => {
+                    ui.label(RichText::new("Fetch from").size(11.5).color(t.muted));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&origin).monospace().size(12.0).color(t.ink),
+                        )
+                        .wrap(),
+                    );
+                    Some(origin)
+                }
+                None => {
+                    ui.label(
+                        RichText::new(
+                            "Petard has no record of where this project came from. Type the \
+                             repository URL to fetch from; it becomes this project's origin \
+                             for Fetch.",
+                        )
+                        .size(11.5)
+                        .color(t.muted),
+                    );
+                    ui.add_space(2.0);
+                    let w = ui.available_width();
+                    widgets::themed_text_input(
+                        ui,
+                        t,
+                        "terminal_fetch_url",
+                        &mut state.fetch_typed,
+                        widgets::TextInputOptions::new("https://github.com/owner/repo", w)
+                            .monospace(true),
+                    );
+                    typed_url(&state.fetch_typed).map(str::to_string)
+                }
+            };
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(
+                    "Uses your GitHub read token for a github.com URL. Updates origin/* only; \
+                     your branches, HEAD and files are not touched.",
+                )
+                .size(11.5)
+                .color(t.muted),
+            );
+            ui.add_space(POLICY_GAP);
+            ui.horizontal(|ui| {
+                let record = state.fetch_origin.is_none();
+                if widgets::themed_primary_button(ui, t, "Fetch", url.is_some()).clicked() {
+                    if let Some(url) = &url {
+                        state.start_fetch(&ctx, url, record);
+                    }
+                }
+                if widgets::themed_secondary_button(ui, t, "Cancel", true).clicked() {
+                    state.fetch_confirm = false;
+                }
+            });
+        });
+}
+
+/// The last Fetch's outcome, under the button row.
+fn fetch_line(ui: &mut Ui, t: &Tokens, state: &TerminalTabState) {
+    if let Some((text, failed)) = &state.fetch_message {
+        let color = if *failed { palette::ROSE_TEXT } else { t.muted };
+        ui.add_space(4.0);
+        ui.label(RichText::new(text).size(11.5).color(color));
+    }
+}
+
 fn post(path_tail: &str, body: Value) -> Result<(), String> {
     let (code, v) = crate::transport::post_host_json(
         &format!("{SURFACE}{path_tail}"),
@@ -748,6 +937,7 @@ impl TerminalTabState {
     /// session's output while the tab shows.
     pub fn poll(&mut self, ctx: &egui::Context, visible: bool) {
         self.poll_policy();
+        self.poll_fetch();
         if let Some(res) = self.list_slot.lock().ok().and_then(|mut g| g.take()) {
             self.list_inflight = false;
             match res {
@@ -1003,6 +1193,51 @@ impl TerminalTabState {
         self.stored = stored;
     }
 
+    /// Fetch for the open project: `origin` is the URL petard-host recorded for it (shown
+    /// in full before the person confirms), and `offered` says the project came from a
+    /// repository URL. A changed origin closes an open confirmation.
+    pub fn set_fetch_source(&mut self, origin: Option<&str>, offered: bool) {
+        let origin = origin
+            .map(str::trim)
+            .filter(|s| s.starts_with("https://"))
+            .map(str::to_string);
+        let offered = offered || origin.is_some();
+        if origin != self.fetch_origin || offered != self.fetch_offered {
+            self.fetch_confirm = false;
+            self.fetch_typed.clear();
+        }
+        self.fetch_offered = offered;
+        self.fetch_origin = origin;
+    }
+
+    /// The person's confirmed Fetch (#1031): petard-host fetches `url` with their read
+    /// token and updates only `origin/*`. Signed, so the agent cannot start it.
+    fn start_fetch(&mut self, ctx: &egui::Context, url: &str, record: bool) {
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        if self.fetch_inflight {
+            return;
+        }
+        self.fetch_inflight = true;
+        self.fetch_confirm = false;
+        self.fetch_message = None;
+        let url = url.to_string();
+        spawn(ctx, &self.fetch_slot, move || {
+            fetch_request(&project, &url, record)
+        });
+    }
+
+    fn poll_fetch(&mut self) {
+        if let Some(res) = self.fetch_slot.lock().ok().and_then(|mut g| g.take()) {
+            self.fetch_inflight = false;
+            self.fetch_message = Some(match res {
+                Ok(text) => (text, false),
+                Err(text) => (text, true),
+            });
+        }
+    }
+
     /// Keeps closed tabs in `path` (per project), so they stay closed after a restart.
     pub fn set_closed_store(&mut self, path: Option<std::path::PathBuf>) {
         self.closed_store = path;
@@ -1041,6 +1276,9 @@ impl TerminalTabState {
     fn toggle_policy(&mut self, ctx: &egui::Context) {
         self.policy.open = !self.policy.open;
         self.policy.message = None;
+        if self.policy.open {
+            self.fetch_confirm = false;
+        }
         if self.policy.open && !self.policy.inflight {
             self.policy.inflight = true;
             spawn(ctx, &self.policy.slot, || {
@@ -1393,12 +1631,17 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
             ui.label(RichText::new(e).size(11.5).color(t.muted));
         }
         ui.add_space(16.0);
-        if widgets::themed_ghost_button(ui, t, "Prompt policy", true)
-            .on_hover_text("Which prompts the agent must leave to you, for this project")
-            .clicked()
-        {
-            state.toggle_policy(&ui.ctx().clone());
-        }
+        ui.horizontal(|ui| {
+            if widgets::themed_ghost_button(ui, t, "Prompt policy", true)
+                .on_hover_text("Which prompts the agent must leave to you, for this project")
+                .clicked()
+            {
+                state.toggle_policy(&ui.ctx().clone());
+            }
+            fetch_button(ui, t, state);
+        });
+        fetch_line(ui, t, state);
+        fetch_confirm_panel(ui, t, state);
         policy_panel(ui, t, state);
         return;
     }
@@ -1413,10 +1656,13 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
         {
             state.toggle_policy(&ui.ctx().clone());
         }
+        fetch_button(ui, t, state);
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             sub_tabs(ui, t, state);
         });
     });
+    fetch_line(ui, t, state);
+    fetch_confirm_panel(ui, t, state);
     policy_panel(ui, t, state);
     ui.add_space(8.0);
 
@@ -1697,6 +1943,109 @@ fn answer_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1031: Fetch is offered for a repository project, its origin is the one petard-host
+    /// recorded, and its answer reads plainly.
+    #[test]
+    fn fetch_is_offered_for_https_and_its_answer_reads_plainly() {
+        let mut tab = TerminalTabState::default();
+        tab.set_project(Some("p"), None);
+        tab.set_fetch_source(Some("https://github.com/o/r"), false);
+        assert!(tab.fetch_offered);
+        assert_eq!(tab.fetch_origin.as_deref(), Some("https://github.com/o/r"));
+        tab.set_fetch_source(None, true);
+        assert!(tab.fetch_offered, "a repository project with no record");
+        assert_eq!(tab.fetch_origin, None);
+        for other in [None, Some("upload.zip"), Some("http://x/r"), Some("")] {
+            tab.set_fetch_source(other, false);
+            assert!(!tab.fetch_offered, "{other:?}");
+            assert_eq!(tab.fetch_origin, None, "{other:?}");
+        }
+        // The confirmation stays open across frames while nothing changes.
+        tab.set_fetch_source(Some("https://github.com/o/r"), true);
+        tab.fetch_confirm = true;
+        tab.set_fetch_source(Some("https://github.com/o/r"), true);
+        assert!(tab.fetch_confirm);
+        tab.set_fetch_source(Some("https://github.com/o/other"), true);
+        assert!(!tab.fetch_confirm, "a changed origin closes it");
+
+        assert_eq!(
+            typed_url("  https://github.com/o/r "),
+            Some("https://github.com/o/r")
+        );
+        for bad in [
+            "",
+            "https://",
+            "http://github.com/o/r",
+            "github.com/o/r",
+            "https://a b",
+        ] {
+            assert_eq!(typed_url(bad), None, "{bad:?}");
+        }
+
+        let ok = json!({
+            "ok": true, "branches": 3,
+            "updated": [{ "ref": "refs/remotes/origin/main" }], "removed": ["old"]
+        });
+        assert_eq!(
+            fetch_summary(200, &ok).unwrap(),
+            "Fetched 3 branches: 1 updated, 1 removed in origin/*"
+        );
+        let same = json!({ "ok": true, "branches": 1, "updated": [], "removed": [] });
+        assert_eq!(
+            fetch_summary(200, &same).unwrap(),
+            "Fetched 1 branch: origin/* is up to date"
+        );
+        let refused = json!({ "ok": false, "error": "the project is not a git repository" });
+        assert_eq!(
+            fetch_summary(409, &refused).unwrap_err(),
+            "Fetch failed: the project is not a git repository"
+        );
+        assert_eq!(
+            fetch_summary(401, &Value::Null).unwrap_err(),
+            "Fetch failed: HTTP 401"
+        );
+    }
+
+    /// #1031: the confirmation shows the recorded URL in full before anything is sent; with
+    /// no record it asks the person to type one and offers nothing to click until they do.
+    #[test]
+    fn the_fetch_confirmation_shows_the_full_url_or_asks_for_one() {
+        use crate::widgets::overlay_test::{context, input, texts};
+        let long = format!("https://github.com/{}/{}", "o".repeat(60), "r".repeat(60));
+        let frame = |tab: &mut TerminalTabState| {
+            let ctx = context();
+            let mut out = None;
+            for _ in 0..2 {
+                out = Some(ctx.run(input(520.0, 400.0), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        fetch_confirm_panel(ui, &Tokens::default(), tab);
+                    });
+                }));
+            }
+            texts(&out.unwrap()).join("\n")
+        };
+        let mut tab = TerminalTabState::default();
+        tab.set_project(Some("p"), None);
+        tab.set_fetch_source(Some(&long), true);
+        assert_eq!(frame(&mut tab), "", "closed until Fetch is clicked");
+        tab.fetch_confirm = true;
+        let shown = frame(&mut tab);
+        assert!(shown.contains("Fetch from"), "{shown}");
+        assert!(
+            shown.replace('\n', "").contains(&long),
+            "the whole URL is on screen: {shown}"
+        );
+        assert!(shown.contains("Cancel"), "{shown}");
+
+        tab.set_fetch_source(None, true);
+        tab.fetch_confirm = true;
+        let shown = frame(&mut tab);
+        assert!(shown.contains("no record"), "{shown}");
+        assert!(!shown.contains("Fetch from"), "{shown}");
+        assert_eq!(tab.fetch_typed, "", "nothing is filled in for the person");
+        assert_eq!(typed_url(&tab.fetch_typed), None);
+    }
 
     #[test]
     fn a_failed_send_goes_to_the_bottom_bar_not_the_tab() {
