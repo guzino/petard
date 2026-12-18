@@ -803,41 +803,48 @@ pub fn tree_files(root: &Path, commit: &str) -> Option<TreeFiles> {
     files
 }
 
-/// Every entry of commit `commit`'s tree but its directories (#1016): path to (mode,
-/// object id), every tree verified. For a submodule's checkout: `root` is its directory,
-/// whose `.git` git reads. `None` when an object cannot be read or verified;
-/// `Some(Err(count))` when the tree has more than `max_entries` entries (`count` of them),
-/// or a walk of it would visit more than [`count_ceiling`] entries, directories
-/// included (`count`: those). Both are sized from the tree objects, each read once,
-/// before any walk (#1029 round 2: a chain of trees naming 2^40 directories).
-pub fn base_entries(
+/// `(files, visited)` of commit `commit`'s tree (#1029 round 4): entries not trees, and
+/// every entry a walk visits, directories included (each as often as a tree lists it).
+/// Sized from the tree objects, each read once, so a tree naming 2^40 directories costs
+/// its 40 objects. For a submodule's checkout `root` is its directory, `git_dir` its
+/// repository. `None` when an object cannot be read or verified.
+pub fn tree_size_in(root: &Path, git_dir: &Path, commit: &str) -> Option<(usize, usize)> {
+    let started = Instant::now();
+    let size = GitBase::open_in(root, git_dir, commit, None).and_then(|mut base| {
+        let tree = base.root_tree.clone();
+        base.tree_size(&tree, 0, &mut HashMap::new())
+    });
+    extend_budget(started.elapsed());
+    size
+}
+
+/// Every entry of commit `commit`'s tree but its directories, path to (mode, object
+/// id), and its ignore rules (#1016), every tree verified, read with one reader. Only
+/// when a walk of the tree visits at most `max_visits` entries, directories included
+/// (sized first, [`tree_size_in`]): `None` otherwise, or when an object cannot be read or
+/// verified. For a submodule's checkout: `root` is its directory, `git_dir` its
+/// repository.
+pub fn tree_entries_in(
     root: &Path,
     git_dir: &Path,
     commit: &str,
-    max_entries: usize,
-) -> Option<Result<TreeFiles, usize>> {
+    max_visits: usize,
+) -> Option<(TreeFiles, BaseRules)> {
     let started = Instant::now();
-    let entries = GitBase::open_in(root, git_dir, commit, None).and_then(|mut base| {
-        let mut out = TreeFiles::new();
+    let read = GitBase::open_in(root, git_dir, commit, None).and_then(|mut base| {
         let tree = base.root_tree.clone();
-        let (files, visited) = base.tree_size(&tree, 0, &mut HashMap::new())?;
-        if files > max_entries {
-            return Some(Err(files));
+        let (_, visited) = base.tree_size(&tree, 0, &mut HashMap::new())?;
+        if visited > max_visits {
+            return None;
         }
-        if visited > count_ceiling(max_entries) {
-            return Some(Err(visited));
-        }
-        base.collect_entries(&tree, "", 0, &mut out)
-            .map(|()| Ok(out))
+        let mut files = TreeFiles::new();
+        base.collect_entries(&tree, "", 0, &mut files)?;
+        let mut rules = BaseRules::default();
+        base.collect_rules(&tree, "", 0, &mut rules)?;
+        Some((files, rules))
     });
     extend_budget(started.elapsed());
-    entries
-}
-
-/// The most entries, directories included, a walk of a tree of at most `max_entries`
-/// entries may visit (50 times it).
-pub fn count_ceiling(max_entries: usize) -> usize {
-    max_entries.saturating_mul(50)
+    read
 }
 
 /// The first line of a commit object's message.
