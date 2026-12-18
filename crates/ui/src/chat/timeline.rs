@@ -34,6 +34,71 @@ const SUMMARY_PAD_X: f32 = 12.0;
 /// Width a link chip adds around its label (inner margin, item spacing).
 const CHIP_CHROME_W: f32 = 16.0;
 
+/// A tool call's full output, fetched once from `GET /chat/tool_output?id=` (#982).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FullOutput {
+    Loading,
+    Text(String),
+    Failed(String),
+}
+
+/// Full outputs the chat has asked for, by output id, kept in the egui context for one
+/// project on one host process (`scope`); `pending` are the ids to fetch next (the chat
+/// page starts the fetches).
+#[derive(Debug, Default)]
+pub struct FullOutputs {
+    pub entries: HashMap<String, FullOutput>,
+    pub pending: Vec<String>,
+    /// The project and host process the entries came from (#1001).
+    pub scope: String,
+}
+
+/// Keeps the full-output store for `project` on the host process `host_epoch`: another
+/// project or a restarted host empties it, so no output is shown for a call it is not.
+pub fn scope_full_outputs(ctx: &egui::Context, project: &str, host_epoch: &str) {
+    let scope = format!("{project}\u{0}{host_epoch}");
+    let store = full_outputs(ctx);
+    let Ok(mut g) = store.lock() else {
+        return;
+    };
+    if g.scope != scope {
+        g.entries.clear();
+        g.pending.clear();
+        g.scope = scope;
+    }
+}
+
+pub type FullOutputStore = std::sync::Arc<std::sync::Mutex<FullOutputs>>;
+
+/// The context's full-output store.
+pub fn full_outputs(ctx: &egui::Context) -> FullOutputStore {
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<FullOutputStore>(egui::Id::new("chat_full_outputs"))
+            .clone()
+    })
+}
+
+/// Asks for output `id` once (again after a failure).
+fn request_full_output(ctx: &egui::Context, id: &str) {
+    let store = full_outputs(ctx);
+    let Ok(mut g) = store.lock() else {
+        return;
+    };
+    if matches!(
+        g.entries.get(id),
+        Some(FullOutput::Loading | FullOutput::Text(_))
+    ) {
+        return;
+    }
+    g.entries.insert(id.to_string(), FullOutput::Loading);
+    g.pending.push(id.to_string());
+}
+
+/// An output id as the host makes them (`out-<boot>-<n>`), so it is safe in a query string.
+pub fn valid_output_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TimelineLink {
     MemoryAddr { raw: String, addr: u64 },
@@ -1775,6 +1840,7 @@ fn render_tool_step(
             .map(str::to_string)
             .unwrap_or_else(|| idx.to_string())
     );
+    let output_ref = step.output_ref.as_deref().filter(|id| valid_output_id(id));
     let has_detail = step
         .args_preview
         .as_deref()
@@ -1782,7 +1848,9 @@ fn render_tool_step(
         || step
             .output_preview
             .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
+            .is_some_and(|s| !s.trim().is_empty())
+        || output_ref.is_some();
+    let mut open_detail = false;
     let open = expanded_steps.contains(&step_key);
 
     let status = step_display_status(msg, step);
@@ -1912,10 +1980,18 @@ fn render_tool_step(
                                 .color(palette::TEXT_MUTED),
                         );
                     }
-                    if is_err {
+                    // A failed call: its op in Console when it has one; a host-local call
+                    // (no op) opens its own output here instead (#982).
+                    let op_id = non_empty(step.op_id.as_deref());
+                    if is_err && (op_id.is_some() || has_detail) {
+                        let (label, tip) = if op_id.is_some() {
+                            ("Console", "Inspect failed tool output in Console")
+                        } else {
+                            ("Output", "Show this call's output")
+                        };
                         if palette::flat_pill_button(
                             ui,
-                            "Console",
+                            label,
                             FontId::proportional(11.0),
                             palette::SURFACE_2,
                             palette::SURFACE_3,
@@ -1924,13 +2000,17 @@ fn render_tool_step(
                             Vec2::new(8.0, 2.0),
                             CornerRadius::same(6),
                         )
-                        .on_hover_text("Inspect failed tool output in Console")
+                        .on_hover_text(tip)
                         .clicked()
                         {
-                            links.push(TimelineLink::ConsoleOp {
-                                op_id: step.op_id.clone().unwrap_or_default(),
-                                tool: tool_name.to_string(),
-                            });
+                            if let Some(op_id) = op_id {
+                                links.push(TimelineLink::ConsoleOp {
+                                    op_id: op_id.to_string(),
+                                    tool: tool_name.to_string(),
+                                });
+                            } else {
+                                open_detail = true;
+                            }
                             chip_clicked = true;
                         }
                     } else if status != "ok" {
@@ -1971,6 +2051,21 @@ fn render_tool_step(
             expanded_steps.insert(step_key.clone());
         }
     }
+    if open_detail {
+        expanded_steps.insert(step_key.clone());
+    }
+    // A failed call's output is what the person opens it for: fetch all of it right away.
+    // Once: a failure stays shown with its Retry.
+    if is_err && expanded_steps.contains(&step_key) {
+        if let Some(id) = output_ref {
+            let asked = full_outputs(ui.ctx())
+                .lock()
+                .is_ok_and(|g| g.entries.contains_key(id));
+            if !asked {
+                request_full_output(ui.ctx(), id);
+            }
+        }
+    }
 
     let mut menu_region = row_rect;
     if open && has_detail {
@@ -2009,14 +2104,25 @@ fn render_tool_step(
                             detail_heading(ui, &step_key, "output", "Copy output", || {
                                 format_preview(out)
                             });
-                            ui.add(
-                                Label::new(
-                                    RichText::new(format_preview(out))
-                                        .font(FontId::monospace(11.0))
-                                        .color(palette::TEXT_SECONDARY),
-                                )
-                                .wrap(),
-                            );
+                            let full = output_ref.and_then(|id| {
+                                full_outputs(ui.ctx())
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.entries.get(id).cloned())
+                            });
+                            if !matches!(full, Some(FullOutput::Text(_))) {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(format_preview(out))
+                                            .font(FontId::monospace(11.0))
+                                            .color(palette::TEXT_SECONDARY),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
+                        if let Some(id) = output_ref {
+                            render_full_output(ui, t, &step_key, id);
                         }
                     });
                 });
@@ -2070,6 +2176,63 @@ fn render_tool_step(
 }
 
 /// A detail section's small label with its copy button beside it.
+/// Below a cut output preview: "Show full output", then the output itself (scrolls past
+/// 320 pt), or why it could not be fetched with "Retry" (#982).
+fn render_full_output(ui: &mut Ui, t: &Tokens, step_key: &str, id: &str) {
+    let state = full_outputs(ui.ctx())
+        .lock()
+        .ok()
+        .and_then(|g| g.entries.get(id).cloned());
+    match state {
+        None => {
+            if crate::shell::themed_secondary_button(ui, t, "Show full output", true)
+                .on_hover_text("The preview above is cut; fetch the whole output")
+                .clicked()
+            {
+                request_full_output(ui.ctx(), id);
+            }
+        }
+        Some(FullOutput::Loading) => {
+            ui.label(
+                RichText::new("Loading full output...")
+                    .size(11.0)
+                    .color(palette::TEXT_MUTED),
+            );
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+        Some(FullOutput::Text(text)) => {
+            let copy = text.clone();
+            detail_heading(ui, step_key, "full output", "Copy full output", move || {
+                copy
+            });
+            egui::ScrollArea::vertical()
+                .id_salt(("tool_full_output", step_key))
+                .max_height(320.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.add(
+                        Label::new(
+                            RichText::new(&text)
+                                .font(FontId::monospace(11.0))
+                                .color(palette::TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                });
+        }
+        Some(FullOutput::Failed(why)) => {
+            ui.label(
+                RichText::new(format!("Full output not loaded: {why}"))
+                    .size(11.0)
+                    .color(palette::ROSE_TEXT),
+            );
+            if crate::shell::themed_secondary_button(ui, t, "Retry", true).clicked() {
+                request_full_output(ui.ctx(), id);
+            }
+        }
+    }
+}
+
 fn detail_heading(
     ui: &mut Ui,
     step_key: &str,
@@ -2235,6 +2398,161 @@ mod tests {
             "output_preview": "{\"bytes\":\"9090\"}"
         }))
         .unwrap()
+    }
+
+    fn rich_frame(
+        ctx: &egui::Context,
+        msg: &ChatMessage,
+        exp_s: &mut HashSet<String>,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let t = Tokens::default();
+        let mut exp_t = HashSet::new();
+        let mut exp_g = HashSet::from(["tools:m1".to_string()]);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(686.0, 700.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show_rich(ui, &t, "m1", msg, None, &mut exp_t, &mut exp_g, exp_s);
+            });
+        })
+    }
+
+    fn text_at(out: &egui::FullOutput, text: &str) -> Option<Pos2> {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(ts) if ts.galley.text() == text => {
+                Some(ts.galley.rect.translate(ts.pos.to_vec2()).center())
+            }
+            _ => None,
+        })
+    }
+
+    fn click_events(pos: Pos2) -> [Vec<egui::Event>; 2] {
+        let ev = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        [
+            vec![egui::Event::PointerMoved(pos), ev(true)],
+            vec![ev(false)],
+        ]
+    }
+
+    /// #982 M4: a cut output preview offers "Show full output", which asks for the output
+    /// once and then shows it in place of the preview.
+    #[test]
+    fn a_cut_output_shows_in_full_on_request() {
+        let ctx = egui::Context::default();
+        let mut msg = ChatMessage::local("assistant", "done");
+        msg.status = Some("final".into());
+        let mut step = host_step("ok");
+        step.output_ref = Some("out-3".into());
+        msg.tool_steps = vec![step];
+        let mut exp_s = HashSet::from(["step:m1:call_1".to_string()]);
+        rich_frame(&ctx, &msg, &mut exp_s, vec![]);
+        let out = rich_frame(&ctx, &msg, &mut exp_s, vec![]);
+        let button = text_at(&out, "Show full output").expect("a Show full output button");
+        for events in click_events(button) {
+            rich_frame(&ctx, &msg, &mut exp_s, events);
+        }
+        let store = full_outputs(&ctx);
+        {
+            let mut g = store.lock().unwrap();
+            assert_eq!(g.pending, ["out-3"]);
+            assert_eq!(g.entries.get("out-3"), Some(&FullOutput::Loading));
+            g.pending.clear();
+            g.entries.insert(
+                "out-3".into(),
+                FullOutput::Text("bytes: 9090\nthe tail of a long output".into()),
+            );
+        }
+        let out = rich_frame(&ctx, &msg, &mut exp_s, vec![]);
+        let shapes = format!("{:?}", out.shapes);
+        assert!(
+            shapes.contains("the tail of a long output"),
+            "the full text shows"
+        );
+        assert!(text_at(&out, "Show full output").is_none());
+        // A second click elsewhere does not fetch again.
+        assert!(store.lock().unwrap().pending.is_empty());
+    }
+
+    /// #1001: a fetched output is kept for one project on one host process. Another
+    /// project or a restarted host (a new run epoch) empties the store, so a step never
+    /// shows text cached for another call.
+    #[test]
+    fn full_outputs_are_kept_per_project_and_host_process() {
+        let ctx = egui::Context::default();
+        scope_full_outputs(&ctx, "p1", "e-1");
+        let old = || {
+            full_outputs(&ctx)
+                .lock()
+                .unwrap()
+                .entries
+                .insert("out-1".into(), FullOutput::Text("OLD CALL OUTPUT".into()));
+        };
+        old();
+        let mut msg = ChatMessage::local("assistant", "done");
+        msg.status = Some("final".into());
+        let mut step = host_step("error");
+        step.output_ref = Some("out-1".into());
+        msg.tool_steps = vec![step];
+        let mut exp_s = HashSet::from(["step:m1:call_1".to_string()]);
+        let shows_old = |exp_s: &mut HashSet<String>| {
+            rich_frame(&ctx, &msg, exp_s, vec![]);
+            let out = rich_frame(&ctx, &msg, exp_s, vec![]);
+            format!("{:?}", out.shapes).contains("OLD CALL OUTPUT")
+        };
+        scope_full_outputs(&ctx, "p1", "e-1");
+        assert!(shows_old(&mut exp_s), "the same scope keeps it");
+        scope_full_outputs(&ctx, "p1", "e-2");
+        assert!(
+            !shows_old(&mut exp_s),
+            "a restarted host's ids are not the old ones"
+        );
+        assert_eq!(
+            full_outputs(&ctx).lock().unwrap().pending,
+            ["out-1"],
+            "fetched anew"
+        );
+        old();
+        scope_full_outputs(&ctx, "p2", "e-2");
+        assert!(!shows_old(&mut exp_s), "another project");
+        assert!(valid_output_id("out-0123456789abcdef-18446744073709551615"));
+    }
+
+    /// #982: a failed host-local call has no op in Console; its pill opens its own output.
+    #[test]
+    fn a_failed_host_local_call_opens_its_output_not_an_empty_console() {
+        let ctx = egui::Context::default();
+        let mut msg = ChatMessage::local("assistant", "done");
+        msg.status = Some("final".into());
+        let mut step = host_step("error");
+        step.op_id = None;
+        step.name = "exec_build".into();
+        step.output_ref = Some("out-4".into());
+        msg.tool_steps = vec![step];
+        let mut exp_s = HashSet::new();
+        rich_frame(&ctx, &msg, &mut exp_s, vec![]);
+        let out = rich_frame(&ctx, &msg, &mut exp_s, vec![]);
+        assert!(
+            text_at(&out, "Console").is_none(),
+            "no Console pill without an op"
+        );
+        let pill = text_at(&out, "Output").expect("an Output pill");
+        for events in click_events(pill) {
+            rich_frame(&ctx, &msg, &mut exp_s, events);
+        }
+        assert!(exp_s.contains("step:m1:call_1"), "the row opens");
+        assert_eq!(full_outputs(&ctx).lock().unwrap().pending, ["out-4"]);
     }
 
     /// Pins the catch-all arm of `summarize_round_tools` that #998 folded into its match guard:

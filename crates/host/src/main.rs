@@ -45,6 +45,7 @@ mod terminal_session;
 #[allow(dead_code)]
 mod text_guard;
 mod todos;
+mod tool_output;
 mod toolchain;
 mod turn;
 mod web_fetch;
@@ -195,6 +196,14 @@ pub(crate) struct ChatToolStep {
     /// Gemini `tool_calls[].extra_content`, echoed on later turns. Not shown in the UI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_content: Option<Value>,
+    /// `workspace_patch` / `workspace_write`: the edit, capped and scrubbed
+    /// (`tool_output::edit_preview`, #982).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit: Option<Value>,
+    /// Id of the full output in `GET /chat/tool_output?id=`, when it says more than
+    /// `output_preview` (#982).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -435,6 +444,8 @@ struct HostState {
     /// Each spawned worker's own transcript, keyed by agent id (`researcher-1`). See
     /// `worker_chat`. Cleared with the primary chat.
     worker_chats: std::collections::BTreeMap<String, Vec<ChatMessage>>,
+    /// Full outputs of recent tool calls, for chat's "Show full output" (#982).
+    tool_outputs: tool_output::Store,
     /// Monotonic id generator for `ChatMessage::id`.
     chat_seq: u64,
     /// Monotonic revision bumped on every mutation to `chat`; drives `GET /chat?since_rev=`.
@@ -644,6 +655,7 @@ impl HostState {
             project: None,
             chat: Vec::new(),
             worker_chats: Default::default(),
+            tool_outputs: Default::default(),
             chat_seq: 0,
             chat_rev: 0,
             project_rev: 0,
@@ -1133,10 +1145,18 @@ impl HostState {
         snap
     }
 
-    pub(crate) fn persist_active_chat(&self) {
-        if let Some(proj) = &self.project {
-            let dir = Path::new(&proj.workspace_path);
-            let _ = project_store::save_project_chat(dir, &self.chat);
+    /// Saves the open project's chat. A failure is logged and, unless an error already
+    /// shows, reported once through `last_error` (#982).
+    pub(crate) fn persist_active_chat(&mut self) {
+        let Some(proj) = &self.project else {
+            return;
+        };
+        let dir = Path::new(&proj.workspace_path);
+        if let Err(e) = project_store::save_project_chat(dir, &self.chat) {
+            tracing::warn!(project = %proj.id, "chat not saved: {e:#}");
+            if self.last_error.is_none() {
+                self.last_error = Some(format!("Chat not saved: {e:#}"));
+            }
         }
     }
 
@@ -2139,6 +2159,9 @@ enum ReviewAction {
     EndTurn,
     /// Keep in chat only (approve while idle, or no model/project to revise with).
     Record,
+    /// Reject while the turn stops: kept in chat with a note that no revision turn
+    /// started (#982).
+    RecordWhileStopping,
 }
 
 impl ReviewAction {
@@ -2148,6 +2171,7 @@ impl ReviewAction {
             ReviewAction::StartRevisionTurn => "start_revision_turn",
             ReviewAction::EndTurn => "end_turn",
             ReviewAction::Record => "record",
+            ReviewAction::RecordWhileStopping => "record_while_stopping",
         }
     }
 }
@@ -2156,9 +2180,8 @@ fn review_action(decision: Decision, status: HostStatus, can_revise: bool) -> Re
     let running = matches!(status, HostStatus::Starting | HostStatus::Running);
     match decision {
         Decision::Reject if running => ReviewAction::InjectNextRound,
-        Decision::Reject if can_revise && status != HostStatus::Stopping => {
-            ReviewAction::StartRevisionTurn
-        }
+        Decision::Reject if status == HostStatus::Stopping => ReviewAction::RecordWhileStopping,
+        Decision::Reject if can_revise => ReviewAction::StartRevisionTurn,
         Decision::Approve if running => ReviewAction::EndTurn,
         _ => ReviewAction::Record,
     }
@@ -2779,6 +2802,16 @@ async fn handle_review_feedback(state: &Arc<Mutex<HostState>>, body: &Value) -> 
             }
         }
         ReviewAction::Record => {}
+        ReviewAction::RecordWhileStopping => {
+            st.push_chat_msg(
+                "system",
+                "The turn was stopping, so this rejection started no revision turn. Send a \
+                 message to have the agent revise."
+                    .into(),
+                Some("review"),
+                None,
+            );
+        }
     }
     st.model
         .script_ctl
@@ -2860,7 +2893,8 @@ pub(crate) async fn review_touch(
         _ => Err(err),
     };
     if let Err(e) = retried {
-        tracing::debug!(%path, "review touch skipped: {e:#}");
+        // The live diff in Review misses this write until the next one lands (#982).
+        tracing::warn!(%path, "review touch failed; the live diff is stale: {e:#}");
     }
 }
 
@@ -3021,6 +3055,25 @@ async fn handle_run_control(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16
         .run
         .remember_reply(&req.request_id, reply.clone());
     reply
+}
+
+/// `GET /chat/tool_output?id=`: the full output of a tool call in the open project's chat
+/// (a step of it, or of one of its agents, names `id`). Anything else is 404 (#982).
+fn tool_output_reply(st: &HostState, id: &str) -> (u16, Value) {
+    let named = |msgs: &[ChatMessage]| {
+        msgs.iter()
+            .flat_map(|m| &m.tool_steps)
+            .any(|s| s.output_ref.as_deref() == Some(id))
+    };
+    let in_chat = !id.is_empty() && (named(&st.chat) || st.worker_chats.values().any(|c| named(c)));
+    let project = st.project.as_ref().map(|p| p.id.as_str());
+    match project
+        .filter(|_| in_chat)
+        .and_then(|p| st.tool_outputs.get(id, p))
+    {
+        Some(text) => (200, json!({ "ok": true, "id": id, "text": text })),
+        None => (404, json!({ "ok": false, "error": "not_found", "id": id })),
+    }
 }
 
 /// `POST /run/mode`: per-project step mode; applies at the next boundary.
@@ -4757,6 +4810,10 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
             run_stop(&state, false, false).await;
             (200, state.lock().await.snapshot())
         }
+        ("GET", "/chat/tool_output") => {
+            let st = state.lock().await;
+            tool_output_reply(&st, query_param(&query, "id").as_deref().unwrap_or(""))
+        }
         ("POST", "/run/control") => handle_run_control(&state, &body_json).await,
         ("POST", "/run/mode") => handle_run_mode(&state, &body_json).await,
         ("POST", "/run/policy") => handle_run_policy(&state, &body_json).await,
@@ -5787,7 +5844,11 @@ y",
             assert_eq!(review_action(rej, idle, false), ReviewAction::Record);
             assert_eq!(review_action(app, idle, true), ReviewAction::Record);
         }
-        assert_eq!(review_action(rej, Stopping, true), ReviewAction::Record);
+        assert_eq!(
+            review_action(rej, Stopping, true),
+            ReviewAction::RecordWhileStopping,
+            "#982: a reject while stopping is not dropped silently"
+        );
         assert_eq!(review_action(app, Stopping, true), ReviewAction::Record);
     }
 
@@ -5834,6 +5895,50 @@ y",
         let last = st.chat.last().unwrap();
         assert_eq!(last.role, "system");
         assert!(last.text.contains("approved rev 4; stop editing."));
+    }
+
+    /// #982: a reject that lands while the turn stops starts no revision turn; the chat
+    /// says so instead of dropping it silently.
+    #[tokio::test]
+    async fn reject_while_stopping_tells_the_person_no_revision_started() {
+        let state = test_state(&closed_surface().await);
+        {
+            let mut st = state.lock().await;
+            st.model = model(true);
+            st.project = Some(project("proj-s", &project_dir("stopping")));
+            st.status = HostStatus::Stopping;
+        }
+        let (code, out) = handle_review_feedback(&state, &reject_body(3)).await;
+        assert_eq!(code, 200, "{out}");
+        assert_eq!(out["action"], "record_while_stopping");
+        let st = state.lock().await;
+        assert!(st.turn.is_none());
+        let last = st.chat.last().unwrap();
+        assert!(
+            last.text.contains("started no revision turn"),
+            "{:?}",
+            last.text
+        );
+    }
+
+    /// #982: a chat that cannot be saved is reported once, not dropped silently.
+    #[tokio::test]
+    async fn an_unsaved_chat_is_reported() {
+        let state = test_state(&closed_surface().await);
+        let dir = project_dir("unsaved");
+        // `.petard/chat.json` is a directory: the save fails.
+        std::fs::create_dir_all(dir.join(".petard").join("chat.json")).unwrap();
+        let mut st = state.lock().await;
+        st.project = Some(project("proj-u", &dir));
+        st.push_chat_msg("user", "hello".into(), None, None);
+        st.persist_active_chat();
+        assert!(
+            st.snapshot()["last_error"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("Chat not saved")),
+            "{}",
+            st.snapshot()["last_error"]
+        );
     }
 
     #[tokio::test]
@@ -6000,6 +6105,8 @@ y",
             args_preview: None,
             output_preview: None,
             extra_content: None,
+            edit: None,
+            output_ref: None,
         }
     }
 

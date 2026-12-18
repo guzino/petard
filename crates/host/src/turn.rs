@@ -115,6 +115,7 @@ async fn record_tool_step_start(
     let args_preview = serde_json::to_string(args)
         .ok()
         .and_then(|s| preview_cap(&s));
+    let edit = crate::tool_output::edit_preview(name, args);
     let mut st = state.lock().await;
     let mut changed = false;
     if let Some(msg) = active_assistant_mut(&mut st, assistant_msg_id) {
@@ -128,12 +129,44 @@ async fn record_tool_step_start(
             args_preview,
             output_preview: None,
             extra_content,
+            edit,
+            output_ref: None,
         });
         changed = true;
     }
     if changed {
         st.bump_chat_rev();
         publish_chat_state(&mut st);
+    }
+}
+
+/// Keeps the full output of `call_id` when it says more than its preview, and names it on
+/// the step (`output_ref`); the next step update publishes it (#982).
+async fn record_full_output(
+    state: &Arc<Mutex<HostState>>,
+    assistant_msg_id: Option<u64>,
+    call_id: &str,
+    result: &Value,
+) {
+    if !crate::tool_output::exceeds_preview(result, PREVIEW_CAP) {
+        return;
+    }
+    let text = crate::tool_output::full_text(result);
+    let mut st = state.lock().await;
+    let Some(project) = st.project.as_ref().map(|p| p.id.clone()) else {
+        return;
+    };
+    let turn = st.run.turn_id.clone().unwrap_or_default();
+    let has_step = active_assistant_mut(&mut st, assistant_msg_id)
+        .is_some_and(|msg| msg.tool_steps.iter().any(|s| s.id == call_id));
+    if !has_step {
+        return;
+    }
+    let id = st.tool_outputs.insert(&project, &turn, text);
+    if let Some(step) = active_assistant_mut(&mut st, assistant_msg_id)
+        .and_then(|msg| msg.tool_steps.iter_mut().rev().find(|s| s.id == call_id))
+    {
+        step.output_ref = Some(id);
     }
 }
 
@@ -320,11 +353,24 @@ fn needs_you_decision(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum GatePass {
     Proceed,
     /// Review approved while paused: do not run this call; the turn ends at its next round.
     Skip,
+    /// The person denied this call (#982): it does not run, and the agent gets the note.
+    Deny(String),
+}
+
+/// The result a denied call gives the agent: the refusal and the person's note.
+pub(crate) fn denied_result(tool: &str, note: &str) -> Value {
+    json!({
+        "ok": false,
+        "denied_by_human": true,
+        "note": note,
+        "tool": tool,
+        "error": "denied_by_human",
+    })
 }
 
 /// Run-control boundary. Holds the turn while paused; a Stop or Reset turns the hold into
@@ -336,16 +382,87 @@ async fn gate(
     tool: Option<&str>,
     args: Option<&Value>,
 ) -> Result<GatePass> {
-    let (notify, pause_id, preview_ctx) = {
+    gate_with(state, cancel, None, boundary, tool, args).await
+}
+
+/// Clears a gate's pause when the gate goes without taking its decision (#1001): its
+/// worker was cancelled, or the task running it was aborted mid-await. Left on screen,
+/// that pause would hold every other gated call behind it.
+struct PauseGuard {
+    state: Arc<Mutex<HostState>>,
+    pause_id: u64,
+    armed: bool,
+}
+
+impl PauseGuard {
+    fn clear(st: &mut HostState, pause_id: u64) {
+        let gate = st.run.abandon_pause(pause_id);
+        if gate.is_some() {
+            tracing::info!(%pause_id, "held call abandoned; its pause is cleared");
+            publish_run(st, gate);
+        }
+        st.run_notify.notify_waiters();
+    }
+}
+
+impl Drop for PauseGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let pause_id = self.pause_id;
+        if let Ok(mut st) = self.state.try_lock() {
+            Self::clear(&mut st, pause_id);
+        } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let state = Arc::clone(&self.state);
+            rt.spawn(async move { Self::clear(&mut *state.lock().await, pause_id) });
+        }
+    }
+}
+
+/// [`gate`], also given up when `also` (a worker's own cancel flag) is set.
+async fn gate_with(
+    state: &Arc<Mutex<HostState>>,
+    cancel: &AtomicBool,
+    also: Option<&AtomicBool>,
+    boundary: Boundary,
+    tool: Option<&str>,
+    args: Option<&Value>,
+) -> Result<GatePass> {
+    // A worker's call (`also` is its cancel flag) spends its Mutation Gate approval here,
+    // under the lock it takes its decision in, so an abort between the two can't leave the
+    // approval for another call to run on. The main turn spends it in `begin_call`.
+    let spend = |st: &mut HostState| {
+        if also.is_some() && boundary == Boundary::Pre {
+            if let Some(tool) = tool {
+                let mode = st.run_mode();
+                st.run.note_execute(mode, tool);
+            }
+        }
+    };
+    let cancelled =
+        || cancel.load(Ordering::SeqCst) || also.is_some_and(|c| c.load(Ordering::SeqCst));
+    let (notify, pause_id, preview_ctx) = loop {
+        let notify = Arc::clone(&state.lock().await.run_notify);
+        let released = notify.notified();
         let mut st = state.lock().await;
-        if cancel.load(Ordering::SeqCst) {
+        if cancelled() {
             return Err(anyhow!("cancelled"));
         }
         if boundary == Boundary::Pre && st.run.ending {
             return Ok(GatePass::Skip);
         }
+        // One held call at a time (#1001): a second gate (another worker's call) waits
+        // until the person has decided the one on screen, and only then shows its own, so
+        // a decision always lands on the call it was made for.
+        if st.run.pause.is_some() {
+            drop(st);
+            let _ = tokio::time::timeout(GATE_POLL, released).await;
+            continue;
+        }
         let mode = st.run_mode();
         let Some(reason) = st.run.decide(mode, boundary, tool) else {
+            spend(&mut st);
             return Ok(GatePass::Proceed);
         };
         st.gate_ack = None;
@@ -372,7 +489,13 @@ async fn gate(
         if preview_ctx.is_none() {
             publish_run(&mut st, None);
         }
-        (Arc::clone(&st.run_notify), pause_id, preview_ctx)
+        break (Arc::clone(&st.run_notify), pause_id, preview_ctx);
+    };
+    // From here until it takes its decision, this gate owns the pause on screen.
+    let mut guard = PauseGuard {
+        state: Arc::clone(state),
+        pause_id,
+        armed: true,
     };
     if let Some((surface_url, pid, write_args)) = preview_ctx {
         // Fault-safe lock-free preview outside HostState lock.
@@ -381,7 +504,7 @@ async fn gate(
         })
         .await?;
         let mut st = state.lock().await;
-        if cancel.load(Ordering::SeqCst) {
+        if cancelled() {
             return Err(anyhow!("cancelled"));
         }
         st.run.set_pause_memory_preview(pause_id, preview);
@@ -391,17 +514,31 @@ async fn gate(
         let released = notify.notified();
         let (pass, ack) = {
             let mut st = state.lock().await;
-            if cancel.load(Ordering::SeqCst) {
+            if cancelled() {
                 return Err(anyhow!("cancelled"));
             }
-            if st.run.pause.is_some() {
+            // This gate's own pause decides it, never another's (#1001).
+            let outcome = st.run.released.remove(&pause_id);
+            if outcome.is_none() && st.run.pause.as_ref().is_some_and(|p| p.id == pause_id) {
                 (None, None)
             } else {
-                let pass = if boundary == Boundary::Pre && st.run.ending {
+                let denied = match outcome {
+                    Some(crate::run_control::Released::Deny(note)) if boundary == Boundary::Pre => {
+                        Some(note)
+                    }
+                    _ => None,
+                };
+                let pass = if let Some(note) = denied {
+                    GatePass::Deny(note)
+                } else if boundary == Boundary::Pre && st.run.ending {
                     GatePass::Skip
                 } else {
                     GatePass::Proceed
                 };
+                guard.armed = false;
+                if pass == GatePass::Proceed {
+                    spend(&mut st);
+                }
                 (Some(pass), st.gate_ack.take())
             }
         };
@@ -1662,7 +1799,7 @@ async fn stub_steps(
         if cancel.load(Ordering::SeqCst) {
             return Err(anyhow!("cancelled"));
         }
-        if gate(state, cancel, Boundary::Pre, Some(name), Some(&args)).await? == GatePass::Skip {
+        if gate(state, cancel, Boundary::Pre, Some(name), Some(&args)).await? != GatePass::Proceed {
             continue;
         }
         tracing::info!(tool = name, "host tool call");
@@ -2565,6 +2702,7 @@ async fn model_turn_inner(
                     orch_op.end(&args, &result, ok, orch_err.as_deref()).await;
                     lane.after_tool(&name, ok);
                     let dur = t0_orch.elapsed().as_millis() as u64;
+                    record_full_output(state, assistant_msg_id, &call_id, &result).await;
                     record_tool_step_update(
                         state,
                         assistant_msg_id,
@@ -3522,7 +3660,7 @@ pub(crate) async fn gate_for_worker(
     tool: &str,
     args: &Value,
     _client: &mut McpClient,
-) -> Result<bool> {
+) -> Result<WorkerGate> {
     if worker_cancel.load(Ordering::SeqCst) || turn_cancel.load(Ordering::SeqCst) {
         return Err(anyhow!("cancelled"));
     }
@@ -3533,7 +3671,15 @@ pub(crate) async fn gate_for_worker(
         }
         publish_run(&mut st, None);
     }
-    let res = gate(state, turn_cancel, Boundary::Pre, Some(tool), Some(args)).await;
+    let res = gate_with(
+        state,
+        turn_cancel,
+        Some(worker_cancel),
+        Boundary::Pre,
+        Some(tool),
+        Some(args),
+    )
+    .await;
     {
         let mut st = state.lock().await;
         if let Ok(mut reg) = st.multiagent.lock() {
@@ -3541,10 +3687,21 @@ pub(crate) async fn gate_for_worker(
         }
         publish_run(&mut st, None);
     }
-    match res? {
-        GatePass::Proceed => Ok(true),
-        GatePass::Skip => Ok(false),
-    }
+    // The approval was spent in `gate_with`, with the decision.
+    Ok(match res? {
+        GatePass::Proceed => WorkerGate::Run,
+        GatePass::Skip => WorkerGate::Skip,
+        GatePass::Deny(note) => WorkerGate::Denied(note),
+    })
+}
+
+/// What a worker's held call does once its gate opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorkerGate {
+    Run,
+    Skip,
+    /// The person denied it, with this note (#982).
+    Denied(String),
 }
 
 pub(crate) async fn gate_post_for_worker(
@@ -3557,7 +3714,15 @@ pub(crate) async fn gate_post_for_worker(
     if worker_cancel.load(Ordering::SeqCst) || turn_cancel.load(Ordering::SeqCst) {
         return Err(anyhow!("cancelled"));
     }
-    let _ = gate(state, turn_cancel, Boundary::Post, Some(tool), None).await?;
+    let _ = gate_with(
+        state,
+        turn_cancel,
+        Some(worker_cancel),
+        Boundary::Post,
+        Some(tool),
+        None,
+    )
+    .await?;
     Ok(())
 }
 
@@ -5184,7 +5349,30 @@ async fn execute_one_tool_inner(
         }
     }
 
-    if gate(state, cancel, Boundary::Pre, Some(&name), Some(&args)).await? == GatePass::Skip {
+    let pass = gate(state, cancel, Boundary::Pre, Some(&name), Some(&args)).await?;
+    if let GatePass::Deny(note) = pass {
+        if assistant_msg_id.is_some() {
+            let shown = if note.is_empty() {
+                "denied by the person".to_string()
+            } else {
+                format!("denied by the person: {note}")
+            };
+            record_tool_step_update(
+                state,
+                assistant_msg_id,
+                &call_id,
+                "skipped",
+                Some(0),
+                None,
+                preview_cap(&shown),
+            )
+            .await;
+        }
+        end_call(state, &name, None).await;
+        let result = denied_result(&name, &note);
+        return Ok((call_id, name, result, true, None, "-".into(), false));
+    }
+    if pass == GatePass::Skip {
         if assistant_msg_id.is_some() {
             record_tool_step_update(
                 state,
@@ -5341,6 +5529,7 @@ async fn execute_one_tool_inner(
         let output_preview = serde_json::to_string(&result)
             .ok()
             .and_then(|s| preview_cap(&s));
+        record_full_output(state, assistant_msg_id, &call_id, &result).await;
         record_tool_step_update(
             state,
             assistant_msg_id,
@@ -6601,6 +6790,246 @@ mod tests {
             "Inspecting stream layout and popover state."
         );
         assert_eq!(msg.round_explanations[0].duration_ms, Some(820));
+    }
+
+    // ---- #1001: two calls held at once (two workers in Mutation Gate) ----
+
+    async fn wait_until<F: Fn(&HostState) -> bool>(state: &Arc<Mutex<HostState>>, f: F) {
+        for _ in 0..1000 {
+            if f(&*state.lock().await) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("condition never held");
+    }
+
+    async fn gated_turn() -> Arc<Mutex<HostState>> {
+        let state = crate::tests::test_state("http://127.0.0.1:1");
+        {
+            let mut st = state.lock().await;
+            st.run
+                .set_mode(None, crate::run_control::Mode::MutationGate);
+            st.run.begin_turn(10, "x");
+        }
+        state
+    }
+
+    fn held_write(
+        state: &Arc<Mutex<HostState>>,
+        cancel: &Arc<AtomicBool>,
+        path: &'static str,
+    ) -> tokio::task::JoinHandle<GatePass> {
+        let (s, c) = (Arc::clone(state), Arc::clone(cancel));
+        tokio::spawn(async move {
+            let args = json!({ "path": path, "content": "x" });
+            gate(&s, &c, Boundary::Pre, Some("workspace_write"), Some(&args))
+                .await
+                .unwrap()
+        })
+    }
+
+    /// The pause on screen and the path it shows.
+    async fn shown(state: &Arc<Mutex<HostState>>) -> (u64, String, Value) {
+        let st = state.lock().await;
+        let p = st.run.pause.as_ref().expect("a held call");
+        (p.id, p.summary.clone(), json!(st.run.turn_id))
+    }
+
+    /// Run `action` on the call the person sees, while a second call is also held. The
+    /// decision lands on the shown call, the other is then shown on its own, and each
+    /// gate gets only its own decision. Before #1001 the newer pause replaced the shown
+    /// one and the older, hidden call took the decision (40 of 40 runs).
+    async fn two_held_calls(action: &str) -> (GatePass, GatePass, String, String) {
+        let state = gated_turn().await;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let a = held_write(&state, &cancel, "A.c");
+        wait_until(&state, |st| st.run.pause.is_some()).await;
+        let b = held_write(&state, &cancel, "B.c");
+        // B is queued, not shown, while A is held.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let (first, first_shown, turn) = shown(&state).await;
+        let body = json!({ "action": action, "request_id": format!("{action}-1"),
+                           "turn_id": turn, "pause_id": first, "note": "not this one" });
+        let (code, out) = crate::handle_run_control(&state, &body).await;
+        assert_eq!(code, 200, "{out}");
+        let ra = tokio::time::timeout(std::time::Duration::from_secs(5), a)
+            .await
+            .expect("A stuck")
+            .unwrap();
+        wait_until(&state, |st| {
+            st.run.pause.as_ref().is_some_and(|p| p.id != first)
+        })
+        .await;
+        let (second, second_shown, turn) = shown(&state).await;
+        let body = json!({ "action": "resume", "request_id": "resume-2",
+                           "turn_id": turn, "pause_id": second });
+        let (code, out) = crate::handle_run_control(&state, &body).await;
+        assert_eq!(code, 200, "{out}");
+        let rb = tokio::time::timeout(std::time::Duration::from_secs(5), b)
+            .await
+            .expect("B stuck")
+            .unwrap();
+        assert!(
+            state.lock().await.run.released.is_empty(),
+            "a decision left behind"
+        );
+        (ra, rb, first_shown, second_shown)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_gates_deny_lands_on_the_shown_call() {
+        for _ in 0..10 {
+            let (a, b, first, second) = two_held_calls("deny").await;
+            assert!(
+                first.contains("A.c") && second.contains("B.c"),
+                "{first} / {second}"
+            );
+            assert_eq!(
+                a,
+                GatePass::Deny("not this one".into()),
+                "the shown call A is denied"
+            );
+            assert_eq!(b, GatePass::Proceed, "B, resumed on its own screen, runs");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_gates_resume_lands_on_the_shown_call() {
+        for _ in 0..10 {
+            let (a, b, first, second) = two_held_calls("resume").await;
+            assert!(
+                first.contains("A.c") && second.contains("B.c"),
+                "{first} / {second}"
+            );
+            assert_eq!((a, b), (GatePass::Proceed, GatePass::Proceed));
+        }
+    }
+
+    /// Each approval is for one call: a call queued behind an approved one is held for
+    /// its own decision, and a worker's call spends its approval when it runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_approval_lets_only_its_own_call_run() {
+        let state = gated_turn().await;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let a = held_write(&state, &cancel, "A.c");
+        wait_until(&state, |st| st.run.pause.is_some()).await;
+        let b = held_write(&state, &cancel, "B.c");
+        let (id, _, turn) = shown(&state).await;
+        let body =
+            json!({ "action": "resume", "request_id": "r1", "turn_id": turn, "pause_id": id });
+        assert_eq!(crate::handle_run_control(&state, &body).await.0, 200);
+        assert_eq!(a.await.unwrap(), GatePass::Proceed);
+        // B is shown and held, not run on A's approval.
+        wait_until(&state, |st| {
+            st.run.pause.as_ref().is_some_and(|p| p.id != id)
+        })
+        .await;
+        assert!(!b.is_finished());
+        let (id2, shown2, turn) = shown(&state).await;
+        assert!(shown2.contains("B.c"), "{shown2}");
+        let body = json!({ "action": "deny", "request_id": "d2", "turn_id": turn, "pause_id": id2, "note": "no" });
+        assert_eq!(crate::handle_run_control(&state, &body).await.0, 200);
+        assert_eq!(b.await.unwrap(), GatePass::Deny("no".into()));
+    }
+
+    /// #1001 (round 3): a worker's approved call spends its approval with the decision,
+    /// in the gate, so a worker aborted right after leaves nothing for another call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_workers_approval_is_spent_with_its_decision() {
+        let state = gated_turn().await;
+        let (cancel, worker_cancel) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let a = {
+            let (s, c, w) = (
+                Arc::clone(&state),
+                Arc::clone(&cancel),
+                Arc::clone(&worker_cancel),
+            );
+            tokio::spawn(async move {
+                let args = json!({ "path": "A.c", "content": "x" });
+                gate_with(
+                    &s,
+                    &c,
+                    Some(&w),
+                    Boundary::Pre,
+                    Some("workspace_write"),
+                    Some(&args),
+                )
+                .await
+            })
+        };
+        wait_until(&state, |st| st.run.pause.is_some()).await;
+        let (id, _, turn) = shown(&state).await;
+        let body =
+            json!({ "action": "resume", "request_id": "r1", "turn_id": turn, "pause_id": id });
+        assert_eq!(crate::handle_run_control(&state, &body).await.0, 200);
+        assert_eq!(a.await.unwrap().unwrap(), GatePass::Proceed);
+        // Spent: the next intrusive call that runs unreleased is counted as ungated.
+        let mut st = state.lock().await;
+        let mode = st.run_mode();
+        st.run.note_execute(mode, "workspace_write");
+        assert_eq!(st.run.ungated_intrusive, 1, "no approval was left behind");
+    }
+
+    /// #1001 (round 2): a worker cancelled, or its task aborted, while its call is the one
+    /// shown takes its pause off the screen, so the next held call shows and can be
+    /// decided. Before, every other gated call queued behind the dead pause for good.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_abandoned_held_call_does_not_block_the_next_one() {
+        for abort in [false, true] {
+            let state = gated_turn().await;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let worker_cancel = Arc::new(AtomicBool::new(false));
+            let a = {
+                let (s, c, w) = (
+                    Arc::clone(&state),
+                    Arc::clone(&cancel),
+                    Arc::clone(&worker_cancel),
+                );
+                tokio::spawn(async move {
+                    let args = json!({ "path": "A.c", "content": "x" });
+                    gate_with(
+                        &s,
+                        &c,
+                        Some(&w),
+                        Boundary::Pre,
+                        Some("workspace_write"),
+                        Some(&args),
+                    )
+                    .await
+                })
+            };
+            wait_until(&state, |st| st.run.pause.is_some()).await;
+            let (first, _, _) = shown(&state).await;
+            let b = held_write(&state, &cancel, "B.c");
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            if abort {
+                a.abort();
+                assert!(a.await.unwrap_err().is_cancelled());
+            } else {
+                worker_cancel.store(true, Ordering::SeqCst);
+                state.lock().await.run_notify.notify_waiters();
+                let out = tokio::time::timeout(std::time::Duration::from_secs(5), a)
+                    .await
+                    .expect("A stuck")
+                    .unwrap();
+                assert!(out.is_err(), "the cancelled worker's gate gives up");
+            }
+            wait_until(&state, |st| {
+                st.run.pause.as_ref().is_some_and(|p| p.id != first)
+            })
+            .await;
+            let (second, shown2, turn) = shown(&state).await;
+            assert!(shown2.contains("B.c"), "abort={abort}: {shown2}");
+            let body = json!({ "action": "resume", "request_id": format!("r-{abort}"),
+                               "turn_id": turn, "pause_id": second });
+            assert_eq!(crate::handle_run_control(&state, &body).await.0, 200);
+            assert_eq!(b.await.unwrap(), GatePass::Proceed);
+            assert!(state.lock().await.run.released.is_empty(), "abort={abort}");
+        }
     }
 }
 

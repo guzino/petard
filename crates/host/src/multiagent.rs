@@ -1746,13 +1746,19 @@ async fn drive_worker(
                         }
                         json!({ "ok": false, "error": format!("gate error: {e:#}") })
                     }
-                    Ok(false) => json!({
+                    Ok(turn::WorkerGate::Skip) => json!({
                         "ok": false,
                         "rejected": true,
                         "error": "rejected_by_human",
                         "tool": name,
                     }),
-                    Ok(true) => {
+                    Ok(turn::WorkerGate::Denied(note)) => {
+                        let mut out = turn::denied_result(&name, &note);
+                        // `step_end` shows it as skipped, like other refusals.
+                        out["rejected"] = json!(true);
+                        out
+                    }
+                    Ok(turn::WorkerGate::Run) => {
                         let out = if provider::is_host_local_tool(&name) {
                             turn::run_host_local_tool_for_worker(state, agent_id, &name, &args)
                                 .await
