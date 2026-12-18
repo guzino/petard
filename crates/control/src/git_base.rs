@@ -11,7 +11,7 @@
 //! shown.
 //!
 //! `.git/config` is agent-writable too. Every git child control runs is built by
-//! [`git_command`]: no system or global config, no lazy fetch from a promisor remote, no
+//! [`git_command_in`]: no system or global config, no lazy fetch from a promisor remote, no
 //! network protocol, no fsmonitor hook, no replace objects, and `safe.directory` only for
 //! the project root, and each is killed after [`GIT_TIMEOUT`]. Control runs only git
 //! commands that hash no working-tree file (`cat-file --batch`, `ls-files`, `rev-parse`),
@@ -41,12 +41,9 @@ const MAX_BASELINE_OBJECT_BYTES: usize = 512 * 1024 * 1024;
 /// the config that changes what the index or the work tree is taken to hold
 /// (`core.ignoreCase`, sparse checkout, a sparse or split index) is set on the command
 /// line, where `.git/config` cannot override it.
-pub fn git_command(root: &Path) -> Command {
-    let root_path = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    git_command_in(root, &root_path.join(".git"))
-}
-
-/// [`git_command`] with the repository at `git_dir` (a submodule's, #1016).
+///
+/// `git_dir` is the repository: `root/.git` for the project, a submodule checkout's own
+/// for a submodule (#1016).
 fn git_command_in(root: &Path, git_dir: &Path) -> Command {
     let root_path = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut cmd = Command::new("git");
@@ -278,7 +275,7 @@ impl Drop for Watchdog {
     }
 }
 
-/// Runs `git <args>` for `root` (built by [`git_command`], no stdin) within the time
+/// Runs `git <args>` for `root` (built by [`git_command_in`], no stdin) within the time
 /// git may take (see [`GIT_TIMEOUT`]). `None` when it may not run, cannot start, is
 /// killed or fails.
 pub fn run(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
