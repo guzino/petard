@@ -1212,6 +1212,26 @@ pub fn discard_refusal(status: u16, body: &serde_json::Value) -> String {
         "unknown_hunk" => "the revision no longer holds one of the checked changes; nothing \
             was discarded. Review the latest revision and check the changes again."
             .to_string(),
+        "not_discardable" => {
+            let paths: Vec<&str> = body["paths"]
+                .as_array()
+                .map(|p| p.iter().filter_map(|p| p.as_str()).collect())
+                .unwrap_or_default();
+            let place = if paths.is_empty() {
+                "one of the checked changes".to_string()
+            } else {
+                paths.join(", ")
+            };
+            // Control says why (a submodule, a link target it will not write, or a
+            // directory and a link swapping places); without it, the general reason.
+            let why = detail
+                .and_then(|e| e.split(';').next())
+                .unwrap_or("it is not one file to put back");
+            format!(
+                "{place} cannot be put back here: {why}. Nothing was discarded. Uncheck it \
+                 and restore it by hand, or Reject the revision with a note instead."
+            )
+        }
         _ => match (reason.is_empty(), detail) {
             (false, Some(e)) => format!("{reason}: {e}"),
             (false, None) => reason.to_string(),
@@ -2417,6 +2437,21 @@ mod tests {
             unknown.contains("no longer holds one of the checked changes")
                 && !unknown.contains("unknown_hunk"),
             "{unknown}"
+        );
+        let swapped = discard_refusal(
+            409,
+            &serde_json::json!({
+                "reason": "not_discardable",
+                "error": "a directory and a link swap places here; nothing was discarded",
+                "paths": ["src/t.h"],
+            }),
+        );
+        assert!(
+            swapped.contains("src/t.h cannot be put back here")
+                && swapped.contains("a directory and a link swap places here")
+                && swapped.contains("Uncheck it")
+                && !swapped.contains("not_discardable"),
+            "{swapped}"
         );
         let twins = discard_refusal(
             400,
