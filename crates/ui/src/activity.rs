@@ -45,7 +45,7 @@ pub struct Activity {
     /// Longer detail for the tooltip (full path, error body).
     pub detail: Option<String>,
     pub file: Option<FileTarget>,
-    /// A web link the entry opens on click (a pull request).
+    /// A web link the entry opens on click.
     pub link: Option<String>,
     /// `ctx.input().time` when posted.
     pub at: f64,
@@ -65,11 +65,6 @@ impl Activity {
 
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
-        self
-    }
-
-    pub fn with_link(mut self, url: impl Into<String>) -> Self {
-        self.link = Some(url.into());
         self
     }
 

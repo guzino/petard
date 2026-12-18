@@ -1,11 +1,13 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Where model API keys typed in Settings are kept between launches (#168).
+//! Where model API keys (#168) and the GitHub read token (#979) typed in Settings are kept
+//! between launches.
 //!
 //! On Windows that is the user's Credential Manager (one generic credential per provider,
-//! `Petard/model-key/<provider>`, local to this machine, never roaming). Elsewhere there is
-//! no store yet and keys stay in the window's memory only. Never `settings.json`, never logs.
+//! `Petard/model-key/<provider>`, and `Petard/github/read-token`, local to this machine, never
+//! roaming). Elsewhere there is no store yet and they stay in the window's memory only. Never
+//! `settings.json`, never logs.
 
 use std::sync::Arc;
 
@@ -23,9 +25,20 @@ pub trait KeyStore: Send + Sync {
 /// The OS store for this platform, or `None` where there is none. Tests never get one,
 /// so no test reads or writes the user's real credentials.
 pub fn os_store() -> Option<Arc<dyn KeyStore>> {
+    os_store_at("Petard/model-key")
+}
+
+/// The OS store for the GitHub read token, apart from the model keys so clearing those
+/// never touches it.
+pub fn os_github_store() -> Option<Arc<dyn KeyStore>> {
+    os_store_at("Petard/github")
+}
+
+#[cfg_attr(not(all(windows, not(test))), allow(unused_variables))]
+fn os_store_at(prefix: &'static str) -> Option<Arc<dyn KeyStore>> {
     #[cfg(all(windows, not(test)))]
     {
-        Some(Arc::new(windows::CredentialManager))
+        Some(Arc::new(windows::CredentialManager { prefix }))
     }
     #[cfg(not(all(windows, not(test))))]
     {
@@ -43,10 +56,13 @@ mod windows {
         CRED_TYPE_GENERIC,
     };
 
-    pub struct CredentialManager;
+    pub struct CredentialManager {
+        /// `Petard/model-key` or `Petard/github`.
+        pub prefix: &'static str,
+    }
 
-    fn target(provider: &str) -> Vec<u16> {
-        format!("Petard/model-key/{provider}")
+    fn target(prefix: &str, provider: &str) -> Vec<u16> {
+        format!("{prefix}/{provider}")
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect()
@@ -54,7 +70,7 @@ mod windows {
 
     impl KeyStore for CredentialManager {
         fn load(&self, provider: &str) -> Option<String> {
-            let name = target(provider);
+            let name = target(self.prefix, provider);
             let mut cred: *mut CREDENTIALW = std::ptr::null_mut();
             // SAFETY: `name` is NUL-terminated; on success `cred` points to a buffer the
             // system owns until CredFree.
@@ -78,7 +94,7 @@ mod windows {
         }
 
         fn save(&self, provider: &str, key: &str) -> Result<(), String> {
-            let mut name = target(provider);
+            let mut name = target(self.prefix, provider);
             let mut blob = key.as_bytes().to_vec();
             let cred = CREDENTIALW {
                 Flags: 0,
@@ -109,7 +125,7 @@ mod windows {
         }
 
         fn delete(&self, provider: &str) -> Result<(), String> {
-            let name = target(provider);
+            let name = target(self.prefix, provider);
             // SAFETY: `name` is NUL-terminated.
             let ok = unsafe { CredDeleteW(name.as_ptr(), CRED_TYPE_GENERIC, 0) };
             if ok == 0 {
@@ -176,7 +192,9 @@ mod tests {
     #[test]
     #[ignore]
     fn credential_manager_round_trips_a_throwaway_key() {
-        let store = super::windows::CredentialManager;
+        let store = super::windows::CredentialManager {
+            prefix: "Petard/model-key",
+        };
         let provider = format!("selftest-{}", std::process::id());
         assert_eq!(store.load(&provider), None);
         store.save(&provider, "sk-selftest").unwrap();

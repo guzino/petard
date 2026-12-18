@@ -437,7 +437,6 @@ fn github_session_host_path(path: &str) -> Option<&'static str> {
     match path {
         "/api/github/session" => Some("/github/session"),
         "/api/github/status" => Some("/github/status"),
-        "/api/github/installation" => Some("/github/installation"),
         _ => None,
     }
 }
@@ -750,7 +749,6 @@ async fn review_api_signed(
         ("GET", "/api/review") => get_view(&params, if_none_match, state).await,
         ("GET", "/api/review/context") => get_context(&params, state).await,
         ("GET", "/api/review/patch") => get_patch(&params, state).await,
-        ("POST", "/api/review/session") => post_session(body, state).await,
         ("POST", "/api/review/touch") => post_touch(body, state).await,
         ("POST", "/api/review/approve") => post_approve(body, state, signed).await,
         ("POST", "/api/review/force-approve") => post_force_approve(body, state, signed).await,
@@ -863,6 +861,20 @@ async fn get_patch(
         content_type: "text/plain; charset=utf-8",
         body: patch.into_bytes(),
     })
+}
+
+/// `POST /api/review/session`, the host's own call (#1015): a host route, so with
+/// `PETARD_HOST_TOKEN` set only petard-host reaches it (`host_routes`). Registering an
+/// open project again never moves its pinned base (`ReviewStore::register_session`).
+pub(crate) async fn register_session_reply(
+    body: &[u8],
+    state: &Arc<Mutex<AppState>>,
+) -> (u16, Value) {
+    let reply = match post_session(body, state).await {
+        Ok(r) | Err(r) => r,
+    };
+    let value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
+    (reply.status, value)
 }
 
 async fn post_session(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
@@ -989,7 +1001,7 @@ async fn post_force_approve(
     })))
 }
 
-/// The person's verified approve request as the review store keeps it: Commit checks this
+/// The person's verified approve request as the review store keeps it: Export checks this
 /// signature against the tree it exports (#782). `None` off HTTP (no signature to keep).
 fn stored_approval(signed: Signed<'_>) -> Option<Value> {
     let (evidence, body) = signed?;
@@ -1782,10 +1794,8 @@ mod tests {
             github_session_host_path("/api/github/status"),
             Some("/github/status")
         );
-        assert_eq!(
-            github_session_host_path("/api/github/installation"),
-            Some("/github/installation")
-        );
+        // The GitHub App installation is gone with the write path (#979).
+        assert_eq!(github_session_host_path("/api/github/installation"), None);
         assert_eq!(github_session_host_path("/api/projects/p/github/pr"), None);
     }
 
@@ -2468,7 +2478,7 @@ mod tests {
         assert_eq!((status, body["reason"].as_str()), (409, Some("no_session")));
 
         let session = json!({ "project_id": "p1", "root": root.display().to_string() });
-        let (status, body) = call(&state, "POST", "/api/review/session", session).await;
+        let (status, body) = register_session_reply(session.to_string().as_bytes(), &state).await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["captured"], true);
 
@@ -2678,11 +2688,11 @@ mod tests {
         std::fs::write(root_b.join("src/b.c"), "int b;\n").unwrap();
         let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
 
-        let (status, _) = call(
+        let (status, _) = register_session_reply(
+            json!({ "project_id": "proj-a", "root": root_a.display().to_string() })
+                .to_string()
+                .as_bytes(),
             &state,
-            "POST",
-            "/api/review/session",
-            json!({ "project_id": "proj-a", "root": root_a.display().to_string() }),
         )
         .await;
         assert_eq!(status, 200);
@@ -2697,11 +2707,11 @@ mod tests {
         assert_eq!(body["constraints"].as_array().unwrap().len(), 1);
         assert_eq!(body["constraints"][0]["key"], "guard");
 
-        let (status, _) = call(
+        let (status, _) = register_session_reply(
+            json!({ "project_id": "proj-b", "root": root_b.display().to_string() })
+                .to_string()
+                .as_bytes(),
             &state,
-            "POST",
-            "/api/review/session",
-            json!({ "project_id": "proj-b", "root": root_b.display().to_string() }),
         )
         .await;
         assert_eq!(status, 200);

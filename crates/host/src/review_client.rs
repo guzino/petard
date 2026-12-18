@@ -294,7 +294,9 @@ pub fn record_exec_test_args(args: &Value, result: &Value) -> Value {
     })
 }
 
-pub async fn register_session(base: &str, payload: &Value) -> Result<Value> {
+/// `POST /api/review/session`, a host route of control's (#1015): it carries the host
+/// token, so with `PETARD_HOST_TOKEN` set an agent command cannot re-register.
+pub async fn register_session(base: &str, payload: &Value, token: Option<&str>) -> Result<Value> {
     expect_ok(
         request_json(
             base,
@@ -302,7 +304,7 @@ pub async fn register_session(base: &str, payload: &Value) -> Result<Value> {
             "/api/review/session",
             Some(payload),
             SESSION_TIMEOUT,
-            None,
+            token,
         )
         .await?,
     )
@@ -337,38 +339,15 @@ pub async fn touch(base: &str, payload: &Value) -> Result<Value> {
     )
 }
 
-/// Approved file snapshot from control. The VM reply has no GitHub token.
-#[cfg(test)]
-pub async fn fetch_export_files(
-    base: &str,
-    project_id: &str,
-    revision: u32,
-    worktree_hash: &str,
-) -> Result<Value> {
-    expect_ok(fetch_export_files_response(base, project_id, revision, worktree_hash).await?)
-}
-
-/// Approved revision view. The request carries no GitHub token.
+/// Approved revision view for Export (#978). The request carries no GitHub token.
 pub async fn fetch_review_view(base: &str, revision: u32) -> Result<(u16, Value)> {
     let path = format!("/api/review?scope=cumulative&rev={revision}");
     request_json(base, "GET", &path, None, SESSION_TIMEOUT, None).await
 }
 
-/// Approved file snapshot, including a non-2xx status. The request carries no GitHub token.
-pub async fn fetch_export_files_response(
-    base: &str,
-    project_id: &str,
-    revision: u32,
-    worktree_hash: &str,
-) -> Result<(u16, Value)> {
-    let path = format!(
-        "/review/revisions/{revision}/export-files?project_id={project_id}&worktree_hash={worktree_hash}"
-    );
-    request_json(base, "GET", &path, None, EXPORT_TIMEOUT, None).await
-}
-
-/// Export's snapshot (#978): `fetch_export_files_response` plus the base commit's side of
-/// each changed path (`base_files`, `base_subject`). The request carries no GitHub token.
+/// Export's snapshot (#978): the approved files plus the base commit's side of each changed
+/// path (`base_files`, `base_subject`), including a non-2xx status. The request carries no
+/// GitHub token.
 pub async fn fetch_export_with_base_response(
     base: &str,
     project_id: &str,
@@ -953,6 +932,48 @@ mod tests {
         assert_eq!(timed_out["detail"], "timed out after 900s");
     }
 
+    /// #1015: registering the review session is a host route of control's; the host's
+    /// call carries its token.
+    #[tokio::test]
+    async fn register_session_sends_the_host_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !String::from_utf8_lossy(&raw).contains("\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let body = r#"{"ok":true}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(reply.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&raw).into_owned()
+        });
+        register_session(
+            &base,
+            &session_payload("p1", "/workspace/projects/p1", "chat", None),
+            Some("tok-1015"),
+        )
+        .await
+        .unwrap();
+        let head = server.await.unwrap();
+        assert!(head.starts_with("POST /api/review/session "), "{head}");
+        assert!(
+            head.lines()
+                .any(|l| l.eq_ignore_ascii_case(&format!("{HOST_TOKEN_HEADER}: tok-1015"))),
+            "{head}"
+        );
+    }
+
     #[tokio::test]
     async fn session_touch_and_constraints_hit_control_routes() {
         let (base, mut seen) = fake_surface(|method, path| match (method, path) {
@@ -968,6 +989,7 @@ mod tests {
         let out = register_session(
             &base,
             &session_payload("p1", "/workspace/projects/p1", "chat", None),
+            None,
         )
         .await
         .unwrap();
@@ -1067,37 +1089,5 @@ mod tests {
         let base = super::test_support::closed_surface().await;
         assert!(fetch_constraints(&base).await.is_err());
         assert!(fetch_constraints("https://surface").await.is_err());
-    }
-
-    #[tokio::test]
-    async fn fetch_export_files_reads_the_vm_snapshot_without_a_token() {
-        let (base, mut seen) = fake_surface(|method, path| {
-            assert_eq!(method, "GET");
-            assert!(path.starts_with("/review/revisions/7/export-files?"));
-            assert!(path.contains("project_id=p1"));
-            assert!(path.contains("worktree_hash=5f0f6552049b"));
-            (
-                200,
-                r#"{"ok":true,"revision":7,"worktree_hash":"5f0f6552049b","files":[],"deleted":[]}"#
-                    .into(),
-            )
-        })
-        .await;
-        let body = fetch_export_files(&base, "p1", 7, "5f0f6552049b")
-            .await
-            .unwrap();
-        assert_eq!(body["revision"], 7);
-        assert!(body.get("token").is_none());
-        let (method, path, raw_body) = seen.recv().await.unwrap();
-        assert_eq!(method, "GET");
-        assert!(path.contains("/review/revisions/7/export-files"));
-        assert!(raw_body.is_empty());
-        let names: Vec<String> = crate::provider::host_local_tool_schemas()
-            .iter()
-            .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_string))
-            .collect();
-        assert!(!names
-            .iter()
-            .any(|name| name == "export-files" || name == "create_pr" || name == "github_commit"));
     }
 }

@@ -126,6 +126,7 @@ impl HostRoutes {
                 "/api/debug/interrupt"
                     | "/api/debug/reset"
                     | "/api/debug/lease"
+                    | "/api/review/session"
                     | "/api/review/session/clear"
                     | "/events/agent_state"
                     | "/events/chat_state"
@@ -157,6 +158,11 @@ impl HostRoutes {
     ) -> HostReply {
         if let Err(reply) = self.authorize(presented_token) {
             return reply;
+        }
+        // Registering scopes Review to a project root and records its base (#1015).
+        if path == "/api/review/session" {
+            let (status, out) = crate::surface::register_session_reply(body, state).await;
+            return HostReply::json(status, out);
         }
         let body: Value = if body.iter().all(u8::is_ascii_whitespace) {
             Value::Null
@@ -514,6 +520,7 @@ mod tests {
         for path in [
             "/api/debug/interrupt",
             "/api/debug/reset",
+            "/api/review/session",
             "/api/review/session/clear",
             "/events/agent_state",
             "/events/chat_state",

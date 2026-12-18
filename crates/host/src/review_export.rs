@@ -8,7 +8,7 @@
 //! `.diff` (`git apply` / `patch -p1`), the changed files, the deletions and links, and the
 //! evidence to sign. Nothing is written here and nothing leaves for any remote.
 //!
-//! It refuses exactly as Commit does (#782): the revision must be approved, the posted hash
+//! It refuses (#782) unless all hold: the revision must be approved, the posted hash
 //! must be its frozen tree and the live tree clean, and the person's stored signed approval
 //! must verify against the bytes exported, hashed here. The old side of every path is the
 //! base commit's, read by petard-control from git and verified, never its baseline copy.
@@ -238,7 +238,7 @@ fn view_summary(view: &Value, revision: u32) -> String {
         .to_string()
 }
 
-/// The same gate as Commit's, with Export's wording.
+/// Export's gate: an approved revision, its frozen tree, a clean working tree.
 pub fn revision_gate(
     view: &Value,
     project_id: &str,
@@ -764,7 +764,7 @@ mod tests {
         }
     }
 
-    /// #978: Export refuses as Commit does: an unapproved revision, a hash that is not the
+    /// #978: Export refuses an unapproved revision, a hash that is not the
     /// frozen tree, a tree that is not the signed one, no signature, another key's.
     #[test]
     fn export_refuses_unapproved_tampered_and_unsigned_revisions() {

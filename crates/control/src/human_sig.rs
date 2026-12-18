@@ -5,7 +5,7 @@
 //!
 //! The desktop app holds an Ed25519 private key on the host; the sandbox only gets the public
 //! key (`PETARD_HUMAN_PUBKEY`, 64 hex chars). Every human-only route (approve, reject,
-//! constraint retirement, snapshot restore, the git actions, model settings, ...) must carry
+//! constraint retirement, snapshot restore, model settings, ...) must carry
 //! three headers:
 //!
 //! - `X-Petard-Human-Ts`: unix seconds when the request was signed,
@@ -426,8 +426,8 @@ fn signed_by(
 // there proves nothing. Instead control keeps the person's signed approve (or
 // force-approve) request verbatim with the revision, and the body the app signs names the
 // project, the revision and the approved tree's fingerprint ([`approval_tree_hash`]).
-// petard-host recomputes the fingerprint from the files it is about to commit and checks
-// the stored signature before Commit / Create PR ([`Verifier::verify_export`]). A stored
+// The fingerprint is recomputed from the files an Export carries and checked against the
+// stored signature ([`Verifier::verify_export`]). A stored
 // approval is checked without the 60 s window and the nonce cache (it is evidence of a past
 // decision, not a live request); it is bound by what it names instead.
 
