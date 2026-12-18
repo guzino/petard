@@ -364,8 +364,11 @@ impl TitlebarModel {
                 .filter(|k| !k.is_empty())
                 .map(str::to_string),
         });
-        let repo = host_project
-            .and_then(|hp| RepoInfo::from_host(hp.source.as_deref(), hp.git_branch.as_deref()));
+        // The repository is the origin petard-host recorded (#1031), not the project's own
+        // `source`, which the agent can write: with no record, no repository is named.
+        let recorded = host.and_then(|h| h.fetch_origin.as_deref());
+        let repo =
+            host_project.and_then(|hp| RepoInfo::from_host(recorded, hp.git_branch.as_deref()));
 
         // Project identity.
         let (has_project, project_name, project_meta, project_tooltip) =
@@ -2482,6 +2485,9 @@ mod tests {
             p.source = Some("https://github.com/guzino/petard.git".into());
             p.git_branch = Some("main".into());
         }
+        if let Some(h) = snap.host.as_mut() {
+            h.fetch_origin = Some("https://github.com/guzino/petard.git".into());
+        }
         TitlebarModel::from_state(
             &snap,
             &ir_with_backend("docker"),
@@ -2546,6 +2552,34 @@ mod tests {
         };
         assert!(!bare.tooltip_text().contains("Project ID:"));
         assert!(bare.tooltip_text().contains("Click to copy project name"));
+    }
+
+    /// #1031 review: the repository named in the title bar is petard-host's recorded
+    /// origin; the project's agent-writable `source` alone names none.
+    #[test]
+    fn the_repo_is_the_recorded_origin_not_the_projects_source() {
+        let mut snap = sample_status(Some("on"), Some("on"), "petard");
+        if let Some(p) = snap.host.as_mut().and_then(|h| h.project.as_mut()) {
+            p.kind = "github".into();
+            p.source = Some("https://github.com/agent/fork.git".into());
+            p.git_branch = Some("main".into());
+        }
+        let model = |snap: &StatusSnapshot| {
+            TitlebarModel::from_state(
+                snap,
+                &ir_with_backend("docker"),
+                &BusState::default(),
+                ReviewMode::Docked,
+                false,
+                false,
+            )
+        };
+        let repo = model(&snap).repo.expect("the branch still shows");
+        assert_eq!(repo.slug, None, "{repo:?}");
+        assert_eq!(repo.source, None, "{repo:?}");
+        snap.host.as_mut().unwrap().fetch_origin = Some("https://github.com/o/r".into());
+        let repo = model(&snap).repo.unwrap();
+        assert_eq!(repo.slug.as_deref(), Some("o/r"));
     }
 
     #[test]

@@ -1055,60 +1055,72 @@ fn packed_origin_refs(packed: Option<&str>) -> std::collections::BTreeMap<String
 
 /// The loose refs under `origin` (links not followed): each name to its value, empty for
 /// a link, FIFO or unreadable file (so a dropped branch's link is still removed). `HEAD`
-/// (a symbolic ref) and `.lock` files are left out: Fetch never writes them.
+/// (a symbolic ref) and `.lock` files are left out: Fetch never writes them. Directories
+/// are walked depth first, so only the current path's are open at once.
 fn loose_origin_refs(
     origin: Option<&Dir>,
 ) -> Result<std::collections::BTreeMap<String, String>, FetchError> {
     let mut refs = std::collections::BTreeMap::new();
-    let Some(origin) = origin else {
-        return Ok(refs);
-    };
-    let mut seen = 0usize;
-    let mut stack: Vec<(Option<Dir>, String)> = vec![(None, String::new())];
-    while let Some((dir, prefix)) = stack.pop() {
-        let dir_ref = dir.as_ref().unwrap_or(origin);
-        let names = dir_ref.names().map_err(|e| not_plain(&dir_ref.shown, &e))?;
-        for name in names {
-            seen += 1;
-            if seen > MAX_ORIGIN_ENTRIES {
-                return Err(FetchError::new(
-                    409,
-                    "too_many_refs",
-                    format!("refs/remotes/origin holds more than {MAX_ORIGIN_ENTRIES} entries"),
-                ));
-            }
-            let full = if prefix.is_empty() {
-                name.clone()
-            } else {
-                format!("{prefix}/{name}")
-            };
-            match dir_ref.kind(&name) {
-                Ok(Kind::Dir) => {
-                    let sub = dir_ref
-                        .sub(&name)
-                        .map_err(|e| not_plain(&format!("{}/{name}", dir_ref.shown), &e))?;
-                    stack.push((Some(sub), full));
-                }
-                Ok(Kind::Missing) => {}
-                Ok(kind) if !name.ends_with(".lock") && full != "HEAD" => {
-                    let value = if kind == Kind::File {
-                        dir_ref
-                            .read_small(&name, MAX_LOOSE_REF_BYTES)
-                            .ok()
-                            .flatten()
-                            .map(|b| String::from_utf8_lossy(&b).trim().to_string())
-                            .unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    refs.insert(full, value);
-                }
-                Ok(_) => {}
-                Err(e) => return Err(not_plain(&format!("{}/{name}", dir_ref.shown), &e)),
-            }
-        }
+    if let Some(origin) = origin {
+        let mut seen = 0usize;
+        walk_loose(origin, "", 0, &mut seen, &mut refs)?;
     }
     Ok(refs)
+}
+
+/// Deepest directory nesting read under `refs/remotes/origin`.
+const MAX_ORIGIN_DEPTH: usize = 64;
+
+fn walk_loose(
+    dir: &Dir,
+    prefix: &str,
+    depth: usize,
+    seen: &mut usize,
+    refs: &mut std::collections::BTreeMap<String, String>,
+) -> Result<(), FetchError> {
+    if depth > MAX_ORIGIN_DEPTH {
+        return Err(conflict(&dir.shown, "is nested too deep"));
+    }
+    let names = dir.names().map_err(|e| not_plain(&dir.shown, &e))?;
+    for name in names {
+        *seen += 1;
+        if *seen > MAX_ORIGIN_ENTRIES {
+            return Err(FetchError::new(
+                409,
+                "too_many_refs",
+                format!("refs/remotes/origin holds more than {MAX_ORIGIN_ENTRIES} entries"),
+            ));
+        }
+        let full = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        match dir.kind(&name) {
+            Ok(Kind::Dir) => {
+                let sub = dir
+                    .sub(&name)
+                    .map_err(|e| not_plain(&format!("{}/{name}", dir.shown), &e))?;
+                walk_loose(&sub, &full, depth + 1, seen, refs)?;
+            }
+            Ok(Kind::Missing) => {}
+            Ok(kind) if !name.ends_with(".lock") && full != "HEAD" => {
+                let value = if kind == Kind::File {
+                    dir.read_small(&name, MAX_LOOSE_REF_BYTES)
+                        .ok()
+                        .flatten()
+                        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                refs.insert(full, value);
+            }
+            Ok(_) => {}
+            Err(e) => return Err(not_plain(&format!("{}/{name}", dir.shown), &e)),
+        }
+    }
+    Ok(())
 }
 
 /// `packed` without its `refs/remotes/origin/*` entries (and their `^` peeled lines);
@@ -1289,8 +1301,10 @@ fn write_remote_refs_with(
 
     after_checks();
 
-    // Step 2: every lock, or none.
-    let mut locks: Vec<(Dir, String)> = Vec::new();
+    // Step 2: every lock, or none. Each directory is opened once, whatever number of
+    // branches it holds, so 10,000 branches need no more descriptors than directories.
+    let mut cache = DirCache::default();
+    let mut locks: Vec<(usize, String)> = Vec::new();
     let mut packed_locked = false;
     let locked = (|| -> Result<(), FetchError> {
         if now.is_empty() && new_packed.is_none() {
@@ -1299,14 +1313,14 @@ fn write_remote_refs_with(
         let remotes = refs_dir.sub_or_make("remotes")?;
         let origin = remotes.sub_or_make("origin")?;
         for (branch, sha) in &now {
-            let (dir, last) = branch_dir(&origin, branch, true)?
-                .ok_or_else(|| FetchError::new(500, "write_failed", "lost a directory"))?;
+            let (idx, last) = cache.branch_dir(&origin, branch)?;
+            let dir = &cache.dirs[idx];
             if dir.kind(&last).map_err(|e| not_plain(&dir.shown, &e))? == Kind::Dir {
                 return Err(conflict(&format!("{}/{last}", dir.shown), "is a directory"));
             }
             let lock = format!("{last}.lock");
             match dir.write_new(&lock, format!("{sha}\n").as_bytes()) {
-                Ok(()) => locks.push((dir, last)),
+                Ok(()) => locks.push((idx, last)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     return Err(lock_busy(&format!("{}/{lock}", dir.shown)))
                 }
@@ -1336,9 +1350,9 @@ fn write_remote_refs_with(
         }
         Ok(())
     })();
-    let release = |locks: &[(Dir, String)], packed_locked: bool| {
-        for (dir, last) in locks {
-            let _ = dir.unlink(&format!("{last}.lock"));
+    let release = |locks: &[(usize, String)], packed_locked: bool| {
+        for (idx, last) in locks {
+            let _ = cache.dirs[*idx].unlink(&format!("{last}.lock"));
         }
         if packed_locked {
             let _ = gd.unlink("packed-refs.lock");
@@ -1350,7 +1364,8 @@ fn write_remote_refs_with(
     }
 
     // Step 3: loose refs in, then `packed-refs`, then the dropped branches out.
-    for (i, (dir, last)) in locks.iter().enumerate() {
+    for (i, (idx, last)) in locks.iter().enumerate() {
+        let dir = &cache.dirs[*idx];
         if let Err(e) = dir.rename(&format!("{last}.lock"), last) {
             release(&locks[i..], packed_locked);
             return Err(FetchError::new(
@@ -1370,6 +1385,7 @@ fn write_remote_refs_with(
             ));
         }
     }
+    drop(cache);
     if let Some(origin) = &origin {
         for branch in &removed_loose {
             remove_loose(origin, branch);
@@ -1395,6 +1411,42 @@ fn write_remote_refs_with(
         removed,
         unchanged,
     })
+}
+
+/// Directories under `origin`, each opened once (link-free) and kept by its path.
+#[derive(Default)]
+struct DirCache {
+    dirs: Vec<Dir>,
+    by_path: std::collections::HashMap<String, usize>,
+}
+
+impl DirCache {
+    /// The directory `parents` names under `origin`, made if missing.
+    fn dir(&mut self, origin: &Dir, parents: &[&str]) -> Result<usize, FetchError> {
+        let key = parents.join("/");
+        if let Some(&idx) = self.by_path.get(&key) {
+            return Ok(idx);
+        }
+        let dir = match parents.split_last() {
+            None => origin
+                .dup()
+                .map_err(|e| FetchError::new(500, "write_failed", e.to_string()))?,
+            Some((last, up)) => {
+                let parent = self.dir(origin, up)?;
+                self.dirs[parent].sub_or_make(last)?
+            }
+        };
+        self.dirs.push(dir);
+        self.by_path.insert(key, self.dirs.len() - 1);
+        Ok(self.dirs.len() - 1)
+    }
+
+    /// A branch's directory (made if missing) and its last name.
+    fn branch_dir(&mut self, origin: &Dir, branch: &str) -> Result<(usize, String), FetchError> {
+        let mut parts: Vec<&str> = branch.split('/').collect();
+        let last = parts.pop().unwrap_or_default().to_string();
+        Ok((self.dir(origin, &parts)?, last))
+    }
 }
 
 /// Step 1 for one branch: `Ok(true)` when it must wait for a dropped branch's file (a
@@ -2269,6 +2321,155 @@ mod fetch_tests {
         assert_eq!((err.status, err.reason), (409, "too_many_refs"), "{err:?}");
         assert_eq!(ref_files(&f.project), before);
         let _ = fs::remove_dir_all(&f.base);
+    }
+
+    /// ab3d #1034 round 3: 9,990 branches are written with the soft open-file limit at
+    /// 1024 (one descriptor per directory, not per ref).
+    #[tokio::test]
+    async fn ten_thousand_branches_are_written_under_a_1024_file_limit() {
+        if !have_git() {
+            return;
+        }
+        let (f, _) = ref_fixture("many");
+        let git_dir = f.project.join(".git");
+        let sha = git(&f.project, &["rev-parse", "origin/main"])
+            .trim()
+            .to_string();
+        let mut branches: Vec<(String, String)> = (0..8_999)
+            .map(|i| (format!("b{i:05}"), sha.clone()))
+            .collect();
+        branches.push(("main".into(), sha.clone()));
+        branches.extend((0..990).map(|i| (format!("d{}/b{i:04}", i % 10), sha.clone())));
+        use nix::libc;
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: valid `rlimit` structs for this process's own limit.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim), 0);
+            let low = libc::rlimit {
+                rlim_cur: lim.rlim_cur.min(1024),
+                rlim_max: lim.rlim_max,
+            };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &low), 0);
+        }
+        let out = write_remote_refs(&git_dir, &branches);
+        // SAFETY: as above.
+        unsafe {
+            libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+        }
+        let out = out.unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(out.updated.len() + out.unchanged, 9_990);
+        for (branch, _) in branches.iter().step_by(997) {
+            assert_eq!(
+                fs::read_to_string(git_dir.join("refs/remotes/origin").join(branch)).unwrap(),
+                format!("{sha}\n"),
+                "{branch}"
+            );
+        }
+        let n = git(
+            &f.project,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/remotes/origin/",
+            ],
+        )
+        .lines()
+        .filter(|l| *l != "refs/remotes/origin/HEAD")
+        .count();
+        assert_eq!(n, 9_990);
+        assert_eq!(locks_under(&git_dir), Vec::<String>::new());
+        let _ = fs::remove_dir_all(&f.base);
+    }
+
+    /// ab3d #1034 round 3: the Fetch writes only into `workspace/projects/<id>`; a
+    /// `meta.json` naming another project or a folder outside the workspace, or a
+    /// project folder swapped for a link, is refused with nothing written.
+    #[tokio::test]
+    async fn the_project_root_is_derived_not_taken_from_meta() {
+        if !have_git() {
+            return;
+        }
+        let a = fixture("roota");
+        let b = fixture("rootb");
+        let state = crate::tests::test_state("http://127.0.0.1:1");
+        let workspace = a.base.join("ws");
+        let dir_a = workspace.join("projects").join("p-a");
+        let dir_b = workspace.join("projects").join("p-b");
+        fs::create_dir_all(dir_a.parent().unwrap()).unwrap();
+        fs::rename(&a.project, &dir_a).unwrap();
+        fs::rename(&b.project, &dir_b).unwrap();
+        let outside = b.base.join("outside");
+        git(
+            &b.base,
+            &[
+                "clone",
+                "-q",
+                &b.remote.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ],
+        );
+        state.lock().await.workspace = workspace.clone();
+        let url = "https://petard-probe.invalid/o/r";
+        state
+            .lock()
+            .await
+            .fetch_origins
+            .insert("p-a".into(), url.into());
+        let meta = |path: &Path| crate::project_store::ProjectMeta {
+            id: "p-a".into(),
+            name: "a".into(),
+            kind: "github".into(),
+            toolchain: "none".into(),
+            source_display: Some(url.into()),
+            git_branch: None,
+            workspace_path: path.display().to_string(),
+            mount_status: "ready".into(),
+            mount_note: String::new(),
+            created_at_ms: 0,
+            last_opened_at_ms: 0,
+            last_closed_at_ms: None,
+        };
+        let body = r#"{"url":"https://petard-probe.invalid/o/r"}"#;
+        let send =
+            || crate::human_routes_tests::send_signed(&state, "POST", "/projects/p-a/fetch", body);
+        let before_b = ref_files(&dir_b);
+        let before_out = ref_files(&outside);
+        for elsewhere in [&dir_b, &outside] {
+            crate::project_store::save_project_meta(&dir_a, &meta(elsewhere)).unwrap();
+            let (code, v) = send().await;
+            assert_eq!(
+                (code, v["reason"].as_str()),
+                (409, Some("workspace_mismatch")),
+                "{v}"
+            );
+        }
+        assert_eq!(ref_files(&dir_b), before_b);
+        assert_eq!(ref_files(&outside), before_out);
+        // The project folder itself swapped for a link to the outside clone.
+        crate::project_store::save_project_meta(&dir_a, &meta(&dir_a)).unwrap();
+        let moved = a.base.join("moved-a");
+        fs::rename(&dir_a, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &dir_a).unwrap();
+        let (code, v) = send().await;
+        assert_eq!(
+            (code, v["reason"].as_str()),
+            (409, Some("not_a_plain_repository")),
+            "{v}"
+        );
+        fs::remove_file(&dir_a).unwrap();
+        fs::rename(&moved, &dir_a).unwrap();
+        // Its own folder: the fetch runs (and fails on the `.invalid` host).
+        let (code, v) = send().await;
+        assert_eq!(
+            (code, v["reason"].as_str()),
+            (502, Some("fetch_failed")),
+            "{v}"
+        );
+        let _ = fs::remove_dir_all(&a.base);
+        let _ = fs::remove_dir_all(&b.base);
     }
 
     /// Processes whose command line names `needle`.

@@ -46,6 +46,24 @@ const ROUTES: &[(&str, &str, &str)] = &[
         "/api/projects/p-778/fetch",
         r#"{"url":"https://petard-probe.invalid/o/r"}"#,
     ),
+    // A clone, which uses the person's GitHub read token (#1031 review): only the person
+    // clones. The URLs fail before any network is reached.
+    (
+        "POST",
+        "/project",
+        r#"{"kind":"clone","name":"p","source":"https://petard-probe.invalid/o/r"}"#,
+    ),
+    (
+        "POST",
+        "/project",
+        r#"{"kind":" GitHub ","name":"p","source":"https://github.com/"}"#,
+    ),
+    (
+        "POST",
+        "/project",
+        r#"{"kind":"github","async":true,"name":"p","source":"https://github.com/"}"#,
+    ),
+    ("POST", "/project", r#"{"kind":"svn"}"#),
     ("POST", "/github/session", "{}"),
     ("DELETE", "/github/session", ""),
     ("POST", "/api/github/session", "{}"),
@@ -660,4 +678,60 @@ async fn the_github_write_routes_are_gone() {
             assert_eq!(signed.0, 404, "signed {method} {target}: {}", signed.1);
         }
     }
+}
+
+/// #1031 review: an unsigned `POST /project` that would clone (with the person's read
+/// token for a GitHub URL) is refused before the handler runs, as an agent's `curl` from
+/// the sandbox would send it; chat, local and upload projects stay unsigned.
+#[tokio::test]
+async fn an_unsigned_clone_is_refused_and_creates_nothing() {
+    let state = state().await;
+    let workspace = state.lock().await.workspace.clone();
+    for body in [
+        r#"{"kind":"github","name":"p","source":"https://github.com/someone/private"}"#,
+        r#"{"kind":"github","async":true,"name":"p","source":"https://github.com/someone/private"}"#,
+        r#"{"kind":"CLONE","name":"p","source":"https://github.com/someone/private"}"#,
+        r#"{"kind":"chat","kind":"github","name":"p","source":"https://github.com/someone/private"}"#,
+        r#"{"name":"p","source":"https://github.com/someone/private"}"#,
+        "not json",
+    ] {
+        for path in ["/project"] {
+            let (code, reply) = send_raw(&state, raw_request("POST", path, body, &[])).await;
+            assert_eq!(
+                (code, reply["error"].as_str()),
+                (401, Some("human_signature_required")),
+                "{body}: {reply}"
+            );
+        }
+    }
+    assert!(state.lock().await.jobs.is_empty(), "no clone job started");
+    assert!(
+        !workspace.join("projects").exists()
+            || std::fs::read_dir(workspace.join("projects"))
+                .unwrap()
+                .count()
+                == 0,
+        "no project folder made"
+    );
+    // Chat projects need no signature.
+    let (code, reply) = send_raw(
+        &state,
+        raw_request(
+            "POST",
+            "/project",
+            r#"{"kind":"chat","name":"c","toolchain":"none"}"#,
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(code, 200, "{reply}");
+    // Signed, the clone reaches the handler (which refuses the URL with no request made).
+    let (code, reply) = send_signed(
+        &state,
+        "POST",
+        "/project",
+        r#"{"kind":"github","name":"p","source":"https://github.com/"}"#,
+    )
+    .await;
+    assert!(code == 400 && !human_error(&reply), "{code} {reply}");
 }

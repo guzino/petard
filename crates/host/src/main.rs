@@ -3304,6 +3304,24 @@ fn human_route(method: &str, path: &str) -> bool {
         || (method == "POST" && path.starts_with("/facts/mcp/servers/"))
 }
 
+/// `POST /project` that clones (`clone`, `github`, or any kind but the three that fetch
+/// nothing): only the person may start it, because petard-host clones a GitHub URL with
+/// their read token, and an agent's unsigned request could otherwise pull any private
+/// repository the token reads into the sandbox (#1031 review). Chat, local and upload
+/// projects stay unsigned; a body that is not JSON counts as a clone.
+fn project_create_is_human(method: &str, path: &str, body: &[u8]) -> bool {
+    if method != "POST" || path != "/project" {
+        return false;
+    }
+    let kind = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("kind").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    !matches!(kind.as_str(), "chat" | "local" | "upload")
+}
+
 /// Checks the signature on a [`human_route`]. The desktop app may reach the route directly
 /// or through petard-control's proxy (`/api/host/*`, `/api/projects/*`, `/api/github/*`,
 /// `/api/facts/*`), which strips the prefix it signed; those prefixed forms name this same
@@ -4655,6 +4673,14 @@ async fn handle_project_close(state: &Arc<Mutex<HostState>>, body_json: &Value) 
     )
 }
 
+/// Whether a project record's `workspace_path` is the project's own folder
+/// (`workspace/projects/<id>`), written as it was at creation or with a trailing slash.
+fn same_project_root(recorded: &str, root: &Path) -> bool {
+    let recorded = recorded.trim();
+    let recorded = recorded.strip_suffix(['/', '\\']).unwrap_or(recorded);
+    Path::new(recorded) == root
+}
+
 /// `POST /projects/:id/fetch {url, record?}` (#1031), signed by the person: fetches the
 /// https URL in the body into the project's `origin/*`, with the read token for a GitHub
 /// URL. One Fetch per project at a time.
@@ -4684,8 +4710,24 @@ async fn handle_project_fetch(
         let st = state.lock().await;
         (st.workspace.clone(), Arc::clone(&st.github_read_token))
     };
-    let root = match project_store::find_project(&workspace, &project_id) {
-        Ok(Some((meta, true))) => PathBuf::from(meta.workspace_path),
+    // The root is derived here, never taken from `meta.json`: the agent can write that,
+    // and its `workspace_path` could name another project or a directory outside the
+    // workspace while the person confirms this project's URL.
+    let root = mount::project_dir(&workspace, &project_id);
+    match project_store::find_project(&workspace, &project_id) {
+        Ok(Some((meta, true))) => {
+            if !same_project_root(&meta.workspace_path, &root) {
+                return (
+                    409,
+                    json!({
+                        "ok": false,
+                        "reason": "workspace_mismatch",
+                        "error": "the project's record names a folder other than its own \
+                                  (workspace/projects/<id>); Fetch writes only there",
+                    }),
+                );
+            }
+        }
         Ok(_) => {
             return (
                 404,
@@ -4693,7 +4735,19 @@ async fn handle_project_fetch(
             )
         }
         Err(err) => return bad(err.to_string()),
-    };
+    }
+    for dir in [workspace.join("projects"), root.clone()] {
+        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return (
+                409,
+                json!({
+                    "ok": false,
+                    "reason": "not_a_plain_repository",
+                    "error": format!("{} is a link or not a directory", dir.display()),
+                }),
+            );
+        }
+    }
     let Some(url) = body.get("url").and_then(Value::as_str) else {
         return bad("url is required: the repository the person fetches".into());
     };
@@ -4933,7 +4987,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         Ok(b) => b,
         Err((status, body)) => return write_json(stream, status, &body).await,
     };
-    if human_route(&method, &path) {
+    if human_route(&method, &path) || project_create_is_human(&method, &path, &body_bytes) {
         let verifier = Arc::clone(&state.lock().await.human);
         if let Err((status, body)) =
             authorize_human(&verifier, &method, &path, &query, &body_bytes, &headers)
@@ -5460,6 +5514,34 @@ async fn serve_http(bind: &str, state: Arc<Mutex<HostState>>) -> Result<()> {
     }
 }
 
+/// Raises the soft open-file limit to the hard one: a Fetch keeps a descriptor per ref
+/// directory while it locks (#1031), and the usual soft limit is 1024.
+fn raise_open_file_limit() {
+    #[cfg(unix)]
+    {
+        use nix::libc;
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `lim` is a valid `rlimit` for the kernel to fill and read.
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 && lim.rlim_cur < lim.rlim_max {
+                let wanted = libc::rlimit {
+                    rlim_cur: lim.rlim_max,
+                    rlim_max: lim.rlim_max,
+                };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &wanted) != 0 {
+                    tracing::warn!(
+                        "could not raise the open-file limit: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Take the secrets (host token, model keys, GitHub tokens) out of the environment
@@ -5478,6 +5560,7 @@ async fn main() -> Result<()> {
     if let Err(e) = dumpable {
         tracing::warn!("could not make petard-host non-dumpable: {e}");
     }
+    raise_open_file_limit();
     tracing::info!(
         secrets_removed = sealed,
         "secrets kept out of child environments"
