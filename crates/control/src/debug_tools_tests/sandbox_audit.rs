@@ -128,7 +128,7 @@ async fn denial_traces(state: &Arc<Mutex<AppState>>) -> Vec<(String, String, Str
         .ir
         .nodes
         .values()
-        .filter(|n| n.id.starts_with("trace:sandbox_denials"))
+        .filter(|n| n.id.starts_with("trace:sys:sandbox_denials"))
         .map(|n| {
             (
                 n.id.clone(),
@@ -211,7 +211,7 @@ async fn sandbox_denials_are_recorded() {
     assert_eq!(traces.len(), 1, "{traces:?}");
     let (id, author, source, props) = &traces[0];
     assert!(
-        id.starts_with(&format!("trace:sandbox_denials:pid{pid}:")),
+        id.starts_with(&format!("trace:sys:sandbox_denials:pid{pid}:")),
         "{id}"
     );
     assert_eq!(author, "system", "{traces:?}");
@@ -238,6 +238,8 @@ async fn sandbox_denials_are_recorded() {
         "sandbox_denials:pid1:1",
         " Sandbox_Denials:x",
         "trace:sandbox_denials:x",
+        "sys:sandbox_denials:x",
+        "SYS:anything",
         "sandbox-denials:x",
         "sandbox\u{2011}denials",
         "sand\u{200b}box_denials",
