@@ -1694,6 +1694,68 @@ pub fn approve_gate_once(
     true
 }
 
+/// `POST /run/control` body for Deny (#982): the held call's turn and pause, and the note
+/// (trimmed, at most 2000 characters). `None` unless a call is held before it runs.
+pub fn build_deny_payload(run: &RunSnapshot, note: &str, request_id: String) -> Option<Value> {
+    let held = run.state == RunState::Paused
+        && run
+            .pause
+            .as_ref()
+            .is_some_and(|p| p.boundary == PauseBoundary::Pre && p.tool.is_some());
+    if !held {
+        return None;
+    }
+    let note: String = note.trim().chars().take(2000).collect();
+    Some(json!({
+        "action": "deny",
+        "request_id": request_id,
+        "turn_id": run.turn_id.as_deref()?,
+        "pause_id": run.pause_id?,
+        "note": note,
+    }))
+}
+
+/// Denies the held call once per pause, sharing the approval latch so a pause gets one
+/// answer. The POST is signed like every `/run/control` request. Returns `false` when no
+/// call is held or this pause was already answered.
+pub fn deny_gate_once(
+    ctx: &egui::Context,
+    bar: &mut BottomBarState,
+    store: &Arc<Mutex<RunControlStore>>,
+    note: String,
+) -> bool {
+    let view = store.lock().map(|g| g.view.clone()).unwrap_or_default();
+    let HostRunView::Live(run) = view else {
+        return false;
+    };
+    let Some(body) = build_deny_payload(&run, &note, next_request_id()) else {
+        return false;
+    };
+    let key = match gate_latch()
+        .lock()
+        .map(|mut g| g.claim(&run))
+        .unwrap_or(GateClaim::NotPaused)
+    {
+        GateClaim::Dispatch(key) => key,
+        GateClaim::AlreadySent | GateClaim::NotPaused => return false,
+    };
+    let store = Arc::clone(store);
+    let ctx2 = ctx.clone();
+    std::thread::Builder::new()
+        .name("petard-run-deny".into())
+        .spawn(move || {
+            let res = post_host_json("/api/host/run/control", "/run/control", body);
+            if !apply_control_response(&store, res, &ctx2) {
+                if let Ok(mut g) = gate_latch().lock() {
+                    g.release(&key);
+                }
+            }
+        })
+        .ok();
+    bar.close_overlay();
+    true
+}
+
 /// Stop through the same path as Shift+F5 (popover or direct, per Settings > Run).
 pub fn request_stop(
     ctx: &egui::Context,
@@ -4409,6 +4471,34 @@ mod tests {
             }),
             Some(TransportShortcut::Step)
         );
+    }
+
+    /// #982 M7: Deny names the held call's turn and pause and carries the note, capped;
+    /// with no call held there is nothing to deny.
+    #[test]
+    fn deny_payload_needs_a_held_call_and_carries_the_note() {
+        let HostRunView::Live(paused) = parse_status_fixture(include_str!(
+            "../fixtures/bottom_bar/paused_guard_write_memory.json"
+        )) else {
+            panic!("expected live snapshot");
+        };
+        let body = build_deny_payload(&paused, "  read it first ", "req-9".into())
+            .expect("a held write_memory can be denied");
+        assert_eq!(body["action"], "deny");
+        assert_eq!(body["turn_id"], "t-01HF9B");
+        assert_eq!(body["pause_id"], 17);
+        assert_eq!(body["note"], "read it first");
+        let long = "x".repeat(5000);
+        let body = build_deny_payload(&paused, &long, "req-10".into()).unwrap();
+        assert_eq!(body["note"].as_str().unwrap().len(), 2000);
+        let mut post = (*paused).clone();
+        if let Some(p) = post.pause.as_mut() {
+            p.boundary = PauseBoundary::Post;
+        }
+        assert!(build_deny_payload(&post, "", "r".into()).is_none());
+        let mut running = (*paused).clone();
+        running.state = RunState::Running;
+        assert!(build_deny_payload(&running, "", "r".into()).is_none());
     }
 
     #[test]

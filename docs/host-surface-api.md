@@ -41,7 +41,7 @@ Covered routes:
 | Host `:7420` | POST | `/projects/:id/export` (Export of an approved revision, #978) | `/api/projects/:id/export` (what the app sends), `/api/host/projects/:id/export` |
 | Host `:7420` | any but GET | `/github/session`, `/github/installation` | `/api/github/*` |
 | Host `:7420` | POST | `/facts/mcp/servers/{name}` (start or stop an external MCP server) | `/api/facts/mcp/servers/{name}` |
-| Host `:7420` | POST | `/run/control`, `/run/mode`, `/run/policy` (pause, stop and step the agent; step mode; turn policy) | `/api/host/run/*` |
+| Host `:7420` | POST | `/run/control`, `/run/mode`, `/run/policy` (pause, stop and step the agent; deny a held call; step mode; turn policy) | `/api/host/run/*` |
 | Host `:7420` | POST | `/start`, `/stop` (attach a stub turn; cancel the turn, as `/run/control` stop does) | `/api/host/start`, `/api/host/stop` |
 | Host `:7420` | POST | `/chat/clear` | `/api/chat/clear` |
 | Host `:7420` | POST | `/chat/answer` (the person's answer to the agent's `ask_user` question) | `/api/chat/answer` |
@@ -758,6 +758,10 @@ Body: `{ "decision": "approve|reject", "revision": 3, "note": "optional", "hunk_
 
 The bottom bar drives the agent turn through host `/run/control` (proxied as `/api/host/run/control`). The host uses the routes below to stop the debuggee and to publish its run state. None of them are MCP tools, and the MCP `tools/list` is pinned by a snapshot test (`crates/control/tests/fixtures/mcp-tools-list.json`).
 
+**Deny (#982).** `{"action": "deny", "request_id", "turn_id", "pause_id", "note"}` refuses the call held at a pre-call gate (`run.allowed` lists `deny` only then; otherwise `409 invalid_state`). The call does not run and the turn goes on: the agent gets `{"ok": false, "denied_by_human": true, "note", "tool", "error": "denied_by_human"}` as that call's result, the chat step shows as skipped with the note, and the `run_gate` audit entry says `decision: "denied"`, `actor: "human"` and the `note` (at most 2000 characters). It is signed like every `/run/control` request; unsigned, `401`. One call is held at a time: when two calls reach a gate together (two workers in Mutation Gate), the second waits, unshown, until the person has decided the first, and then shows as its own pause with its own `pause_id`. Deny, Resume and Step reach only the gate of the `pause_id` they name (#1001), and a Mutation Gate approval lets only that one call run.
+
+**Full tool output (#982).** `GET /chat/tool_output?id=<output_ref>` (as `/api/host/chat/tool_output`) returns `{"ok": true, "id", "text"}`: the full result of a call whose 512-character `output_preview` was cut, rendered as indented `key: value` text. It is chat data like `GET /chat`, so not signed. It answers only for an `output_ref` a step of the open project's chat (or one of its agents' chats) names; any other id is `404 not_found`. Each output is capped at 64 KiB (head and tail kept), each turn at 4 MiB and the host at 16 MiB, the oldest dropped first, and kept in memory only. Ids are `out-<boot>-<n>`, where `<boot>` is random per host process, so an `output_ref` saved in an earlier process's chat is a 404, never another call's output; the app keeps fetched outputs per project and host process (`run.epoch`). Text is scrubbed with the op-event redaction (`text_guard`) line by line, also within a one-line string's escaped `\n` lines; a value whose key names a secret is `[redacted]`, as is the line after a key that ends its line (`password:`, pretty-printed JSON) and a token-shaped key. A long output is scrubbed before it is cut, so the cut leaves no part of a secret. `workspace_patch` and `workspace_write` steps also carry `edit: {path, old, new, write, replace_all, truncated}`, capped at 200 lines and 16 KiB a side and scrubbed the same way. The 512-character previews are not scrubbed.
+
 **Host-only guard.** When `PETARD_HOST_TOKEN` is set, every route in this section requires the header `X-Petard-Host-Token` with the same value (constant-time compare). Otherwise the route returns `401 {"error": "host_token"}`. When it is unset, the routes are open and `GET /health` reports `"host_guard": "off"`. Both compose files pass `PETARD_HOST_TOKEN` through. Invalid bodies return `400 {"ok": false, "error": "bad_request", "detail": "..."}`.
 
 ### `POST /api/debug/interrupt`
@@ -788,7 +792,7 @@ Body: `{"run": {...}, "gate": {...}}`, where `gate` is optional. Reply: `204`.
 |--------------|---------|
 | `agent_state` | `{ "type": "agent_state", "ts_ms": 1764256000000, "run": { ...host status.run... } }` |
 | `target_interrupted` | `{ "type": "target_interrupted", "ts_ms": 1764256000000, "pid": 4242, "reason": "pause|stop|reset", "was_running": true }` |
-| `run_gate` | `{ "type": "run_gate", "ts_ms": 1764256000000, "turn_id": "t-...", "pause_id": 17, "decision": "approved|stepped|resumed|fast_forwarded|stopped|discarded", "tool": "write_memory", "summary": "...", "actor": "human" }` |
+| `run_gate` | `{ "type": "run_gate", "ts_ms": 1764256000000, "turn_id": "t-...", "pause_id": 17, "decision": "approved|stepped|resumed|fast_forwarded|stopped|discarded|denied", "tool": "write_memory", "summary": "...", "note": "...", "actor": "human" }` |
 
 `run_gate` copies `turn_id`, `pause_id`, `decision`, `tool` and `summary` from the posted `gate` (missing keys become `null`), and always sets `actor` to `"human"`.
 

@@ -3168,6 +3168,15 @@ impl PetardApp {
                         );
                     }
                 }
+                chat::ChatAction::DenyGate(note) => {
+                    if !transport::deny_gate_once(ctx, &mut ws.transport_ui, &self.run_store, note)
+                    {
+                        activity::warn(
+                            ctx,
+                            "Nothing to deny: no call is held at a gate, or it was already answered",
+                        );
+                    }
+                }
                 chat::ChatAction::RejectGate => {
                     if !transport::request_stop(
                         ctx,
