@@ -103,7 +103,7 @@ The surfaces and actions below come from the code: the app menu (`menu.rs`), `En
 | Diff | Scope Cumul / Delta, Source / IR | | gap |
 | Diff | Expand folded context | | gap |
 | Diff | Line selection, partial accept or discard of a hunk | | gap |
-| Change story | Units, J/K/N/P navigation, reviewed checkmarks (X) | | gap |
+| Change story | Units, J/K/N/P navigation, change checks (X, Space, F), Discard selected, Accept selected | s07_review_discard_selected | partial |
 | Revision | Revision picker, delete last revision | | gap |
 | Steer bar | Reject (with note, hunk, constraint) | | gap |
 | Steer bar | Add constraint, retire constraint (human only) | | gap |

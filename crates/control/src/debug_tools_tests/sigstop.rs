@@ -517,9 +517,10 @@ async fn a_queued_startup_sigstop_of_a_thread_taken_over_is_not_reported() {
 }
 
 /// `argv[1]` threads (3 by default) each spin for 10 ms and call `hit()`, all at about
-/// the same time. A SIGCONT handler counts into `conts`. With `pass`, main instead runs
-/// `tick()` six times with handlers for SIGUSR1, then exits with 0 if exactly one
-/// SIGUSR1 came, with `si_value` 0x77.
+/// the same time, once every thread is started: a barrier, so no thread hits while main
+/// is still in `pthread_create` (a clone stop, no trap: #1012). A SIGCONT handler counts
+/// into `conts`. With `pass`, main instead runs `tick()` six times with handlers for
+/// SIGUSR1, then exits with 0 if exactly one SIGUSR1 came, with `si_value` 0x77.
 const TICK_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <pthread.h>
 #include <signal.h>
@@ -540,7 +541,9 @@ static long now_us(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1000000L + ts.tv_nsec / 1000;
 }
+static pthread_barrier_t all_started;
 static void *spin(void *a) {
+    pthread_barrier_wait(&all_started);
     for (;;) { long t = now_us(); while (now_us() - t < 10000) {} hit(); }
     return a;
 }
@@ -563,6 +566,8 @@ int main(int argc, char **argv) {
         sa.sa_flags = SA_SIGINFO | SA_RESTART;
         sigaction(SIGUSR1, &sa, 0);
     }
+    if (threads < 1) threads = 1;
+    pthread_barrier_init(&all_started, 0, (unsigned)threads);
     for (int i = 1; i < threads; i++) { pthread_t t; pthread_create(&t, 0, spin, 0); }
     spin(0);
 }
@@ -749,8 +754,11 @@ async fn a_lost_interrupts_sigstop_is_taken_without_a_sigcont() {
 
 /// `argv[1]`: a file the SIGCONT handler appends `C` to. `argv[2]` threads (1 by
 /// default) each spin for 10 ms and call `hit()`. With `argv[3]` `busy`, one more
-/// thread spins without ever calling `hit()`: it is always running. With `argv[3]`
-/// `blockusr1`, every thread blocks SIGUSR1 and one is left pending for the process.
+/// thread spins without ever calling `hit()`: it is always running. It sets `busy_ran` at
+/// each loop, and the others call `hit()` only with it set: a test that clears it while
+/// the target is stopped knows that a later hit came after the busy thread ran (#1012).
+/// With `argv[3]` `blockusr1`, every thread blocks SIGUSR1 and one is left pending for
+/// the process.
 const CONT_FILE_FIXTURE: &str = r#"#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -758,8 +766,9 @@ const CONT_FILE_FIXTURE: &str = r#"#include <fcntl.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
-volatile unsigned long hits, busy_loops;
-static void *busy(void *a) { for (;;) busy_loops++; return a; }
+volatile unsigned long hits, busy_loops, busy_ran;
+static int busy_mode;
+static void *busy(void *a) { for (;;) { busy_loops++; busy_ran = 1; } return a; }
 static int fd = -1;
 __attribute__((noinline)) void hit(void) { hits++; __asm__ volatile(""); }
 static void on_cont(int sig) { (void)sig; if (fd >= 0) write(fd, "C", 1); }
@@ -769,13 +778,19 @@ static long now_us(void) {
     return ts.tv_sec * 1000000L + ts.tv_nsec / 1000;
 }
 static void *spin(void *a) {
-    for (;;) { long t = now_us(); while (now_us() - t < 10000) {} hit(); }
+    for (;;) {
+        long t = now_us();
+        while (now_us() - t < 10000) {}
+        if (busy_mode) while (!busy_ran) {}
+        hit();
+    }
     return a;
 }
 int main(int argc, char **argv) {
     fd = open(argv[1], O_WRONLY | O_CREAT | O_APPEND, 0644);
     signal(SIGCONT, on_cont);
     int threads = argc > 2 ? atoi(argv[2]) : 1;
+    busy_mode = argc > 3 && strcmp(argv[3], "busy") == 0;
     if (argc > 3 && strcmp(argv[3], "blockusr1") == 0) {
         sigset_t s;
         sigemptyset(&s);
@@ -784,7 +799,7 @@ int main(int argc, char **argv) {
         kill(getpid(), SIGUSR1);
     }
     for (int i = 1; i < threads; i++) { pthread_t t; pthread_create(&t, 0, spin, 0); }
-    if (argc > 3 && strcmp(argv[3], "busy") == 0) { pthread_t t; pthread_create(&t, 0, busy, 0); }
+    if (busy_mode) { pthread_t t; pthread_create(&t, 0, busy, 0); }
     spin(0);
 }
 "#;
@@ -1067,10 +1082,21 @@ async fn an_interrupt_lost_with_a_thread_running_is_taken_without_a_sigcont() {
         );
         // Hits the other spinning threads made meanwhile are held and reported first,
         // without a resume: at most one per spinning thread, then every thread runs.
+        // `busy_ran` cleared, a hit that comes from a resume waits for the busy thread
+        // to run (#1012: a hit right after the resume, before the scheduler ran the busy
+        // thread under load, looked like a busy thread left stopped). Not resumed, it
+        // never runs: the spinning threads wait, and the `continue` times out.
         let loops = read_u64_at(&state, "busy_loops").await;
+        let cleared = tool(
+            &state,
+            "write_memory",
+            json!({ "addr": "busy_ran", "data": "0000000000000000" }),
+        )
+        .await;
+        assert_eq!(cleared["ok"], true, "{cleared}");
         let mut resumed = false;
         for _ in 0..threads {
-            let stop = bounded(&state, "continue", json!({}), pid).await;
+            let stop = bounded(&state, "continue", json!({ "timeout_ms": 5000 }), pid).await;
             assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
             if read_u64_at(&state, "busy_loops").await > loops {
                 resumed = true;

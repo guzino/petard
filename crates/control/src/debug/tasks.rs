@@ -194,6 +194,7 @@ impl DebugSession {
             ),
             None => (None, None),
         };
+        self.end_petard_restart_unless_into(tid, regs.as_ref(), deliver);
         let Some(task) = self
             .active_slot_mut()
             .ok()
