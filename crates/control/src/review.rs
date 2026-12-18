@@ -1911,7 +1911,10 @@ impl ReviewStore {
         // that is gone or replaced, the diff would be against nothing (#825).
         let base_unverified = matches!(base, TreeRef::Baseline)
             && if session.state.git_head.is_some() {
-                git_old.is_err()
+                // The paths shown are read one by one; the whole tree (its links, its
+                // submodules, its ignore rules) is read too, so a base nothing can be
+                // proposed against is never shown as verified (#1015 round 7).
+                git_old.is_err() || session.rules().is_none()
             } else {
                 !baseline_copy_present(session)
             };
