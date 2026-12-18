@@ -257,6 +257,116 @@ pub(crate) fn exceeds_preview(result: &Value, preview_cap: usize) -> bool {
     serde_json::to_string(result).is_ok_and(|s| s.trim().chars().count() > preview_cap)
 }
 
+/// Of a string longer than a preview can show, the characters past what it shows that are
+/// scrubbed with it, so a secret across the preview's cut is seen whole (#1032).
+const PREVIEW_WINDOW: usize = 4096;
+/// What must be left past what a preview shows once the window is scrubbed: a secret the
+/// window's edge cuts starts after it, so none of it is shown even where redaction
+/// shortened the text before it.
+const PREVIEW_MARGIN: usize = 1024;
+
+/// The first `shown` characters of `s` and the window past them, scrubbed ([`scrub`]).
+fn scrub_prefix(s: &str, shown: usize) -> String {
+    let mut n = shown.saturating_add(PREVIEW_WINDOW);
+    loop {
+        let end = s.char_indices().nth(n).map_or(s.len(), |(i, _)| i);
+        let out = scrub(&s[..end]);
+        if end == s.len() || out.chars().count() >= shown.saturating_add(PREVIEW_MARGIN) {
+            return out;
+        }
+        n = n.saturating_mul(2);
+    }
+}
+
+/// `v` with every string scrubbed, every key shown as [`render`] shows it, and the value
+/// of a key that names a secret `[redacted]`. `room` is how many characters the preview
+/// still shows: strings are scrubbed only that far and a window beyond, and what follows
+/// once it is spent is left out (a preview cuts it anyway: the characters counted are
+/// never more than the ones serialized).
+fn scrub_value(v: &Value, room: &mut usize) -> Value {
+    match v {
+        Value::String(s) => {
+            let out = scrub_prefix(s, *room);
+            *room = room.saturating_sub(out.chars().count());
+            Value::String(out)
+        }
+        Value::Array(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                if *room == 0 {
+                    break;
+                }
+                out.push(scrub_value(item, room));
+            }
+            Value::Array(out)
+        }
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, val) in map {
+                if *room == 0 {
+                    break;
+                }
+                let shown = key(k);
+                *room = room.saturating_sub(shown.chars().count());
+                let val = if text_guard::names_secret(k) || text_guard::names_secret(&shown) {
+                    *room = room.saturating_sub(REDACTED.len());
+                    Value::String(REDACTED.into())
+                } else {
+                    scrub_value(val, room)
+                };
+                out.insert(shown, val);
+            }
+            Value::Object(out)
+        }
+        other => {
+            *room = room.saturating_sub(other.to_string().len());
+            other.clone()
+        }
+    }
+}
+
+/// A tool call's arguments or result as a chat step's preview: compact JSON, scrubbed as
+/// the full output and the edit are, cut at `cap` characters with `...` (#1032). The
+/// preview is what chat shows, what `chat.json` keeps and what a later turn replays to
+/// the model, so no secret in the call reaches any of them.
+pub(crate) fn preview(v: &Value, cap: usize) -> Option<String> {
+    let mut room = cap;
+    let shown = serde_json::to_string(&scrub_value(v, &mut room)).ok()?;
+    let longer = serde_json::to_string(v).is_ok_and(|s| s.chars().count() > cap)
+        || shown.chars().count() > cap;
+    let mut out: String = shown.chars().take(cap).collect();
+    if longer {
+        out.push_str("...");
+    }
+    Some(out)
+}
+
+/// Free text (a person's note) as a step's preview: scrubbed, then cut at `cap`.
+pub(crate) fn preview_text(s: &str, cap: usize) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let scrubbed = scrub_prefix(trimmed, cap);
+    let mut out: String = scrubbed.chars().take(cap).collect();
+    if trimmed.chars().count() > cap || scrubbed.chars().count() > cap {
+        out.push_str("...");
+    }
+    Some(out)
+}
+
+/// A tool's name as a step shows it: a known tool's name is a plain word and is kept;
+/// a name the model made up that holds a secret is redacted (#1032).
+pub(crate) fn shown_name(name: &str) -> String {
+    let one_line = name.replace(['\n', '\r'], " ");
+    let scrubbed = key(&one_line);
+    if scrubbed.contains(REDACTED) {
+        REDACTED.to_string()
+    } else {
+        scrubbed
+    }
+}
+
 /// One side of an edit within [`EDIT_MAX_LINES`] and [`EDIT_MAX_BYTES`], scrubbed; and
 /// whether anything was left out.
 fn edit_side(s: &str) -> (String, bool) {
@@ -634,5 +744,134 @@ mod tests {
         assert_eq!(ids.len(), 3);
         let other = Store::default().insert("p", "t", "x".into());
         assert!(!ids.contains(&other), "each store numbers its own ids");
+    }
+
+    /// Secrets of the shapes #1032 names, built at run time so no line of this file looks
+    /// like a real credential: a GitHub PAT, an AWS key id and secret, a bearer token and
+    /// a PEM key's body.
+    fn secrets() -> Vec<String> {
+        let mixed = |n: usize| -> String {
+            "aB3dE5fG7hJ9kL2mN4pQ6rS8tU0vW1xY"
+                .chars()
+                .cycle()
+                .take(n)
+                .collect()
+        };
+        vec![
+            format!("{}{}", "gh", format_args!("p_{}", mixed(36))),
+            format!("{}{}", "AK", format_args!("IA{}", mixed(16).to_uppercase())),
+            mixed(40).replace('9', "/"),
+            mixed(48),
+            mixed(64),
+        ]
+    }
+
+    fn pem(body: &str) -> String {
+        format!(
+            "-----BEGIN {k}-----\n{body}\n{body}\n-----END {k}-----",
+            k = ["PRIVATE", "KEY"].join(" ")
+        )
+    }
+
+    fn base64(bytes: &[u8]) -> String {
+        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for c in bytes.chunks(3) {
+            let n = (u32::from(c[0]) << 16)
+                | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+                | u32::from(*c.get(2).unwrap_or(&0));
+            for i in 0..4 {
+                if i <= c.len() {
+                    out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    /// The first secret that shows in `text` in a run of 8 or more characters.
+    fn any_leak(text: &str, secrets: &[String]) -> Option<String> {
+        secrets.iter().find_map(|s| leaked(text, s, 8))
+    }
+
+    #[test]
+    fn previews_hide_token_shaped_secrets_in_args_and_output() {
+        let s = secrets();
+        let args = json!({
+            "command": format!("git push https://x:{}@github.com/a/b", s[0]),
+            "env": { "AWS_ACCESS_KEY_ID": s[1], "AWS_SECRET_ACCESS_KEY": s[2] },
+            "header": format!("Authorization: Bearer {}", s[3]),
+        });
+        let output = json!({
+            "ok": true,
+            "stdout": format!("key id {}\nsecret {}\n{}\n", s[1], s[2], pem(&s[4])),
+            "note": format!("curl -H 'Authorization: Bearer {}' https://api", s[3]),
+        });
+        for v in [&args, &output] {
+            let p = preview(v, 512).unwrap();
+            assert_eq!(any_leak(&p, &s), None, "{p}");
+            assert!(p.contains(REDACTED), "{p}");
+        }
+    }
+
+    #[test]
+    fn previews_of_normal_calls_are_unchanged() {
+        let normal = [
+            json!({ "path": "src/main.c", "line": 42, "condition": "i == 3" }),
+            json!({
+                "ok": true, "pid": 36, "addr": "0x401136",
+                "regs": { "rip": "0x401136", "rsp": "0x7ffd5f1c2e40" },
+                "stdout": "Compiling demo v0.1.0\nerror[E0308]: mismatched types\n --> src/main.rs:3:5",
+            }),
+            json!({ "stdout": "line\n".repeat(300), "exit_code": 2 }),
+            json!(["a", 1, null, true]),
+        ];
+        for v in normal {
+            let raw = serde_json::to_string(&v).unwrap();
+            let mut old: String = raw.chars().take(512).collect();
+            if raw.chars().count() > 512 {
+                old.push_str("...");
+            }
+            assert_eq!(preview(&v, 512).unwrap(), old);
+        }
+        assert_eq!(
+            preview_text("denied by the person: not now", 512).unwrap(),
+            "denied by the person: not now"
+        );
+        assert_eq!(shown_name("workspace_patch"), "workspace_patch");
+        assert_eq!(shown_name("read_memory"), "read_memory");
+    }
+
+    /// Self-attack (#1032): a secret across the 512-character cut, a secret JSON-escaped
+    /// or base64-wrapped, and one in an argument's key or in the tool's name.
+    #[test]
+    fn previews_hide_secrets_at_the_cut_escaped_wrapped_and_in_names() {
+        let s = secrets();
+        let at_cut = |pad: usize| json!({ "stdout": format!("{}{}", "x ".repeat(pad), s[0]) });
+        for pad in 240..262 {
+            let p = preview(&at_cut(pad), 512).unwrap();
+            assert_eq!(leaked(&p, &s[0], 6), None, "pad {pad}: {p}");
+        }
+        // A secret the 4 KiB scrub window's edge cuts, after redactions that shorten the
+        // text before it.
+        let many: String = (0..300).map(|_| format!("{} ", s[3])).collect();
+        let p = preview(&json!({ "a": many, "b": s[0] }), 512).unwrap();
+        assert_eq!(any_leak(&p, &s), None, "{p}");
+
+        let escaped = json!({ "stdout": format!("say \"{}\" now", s[0]) });
+        let p = preview(&escaped, 512).unwrap();
+        assert!(p.contains("say \\\"[redacted]\\\" now"), "{p}");
+
+        let wrapped = base64(format!("token={}", s[0]).as_bytes());
+        let p = preview(&json!({ "blob": wrapped }), 512).unwrap();
+        assert_eq!(leaked(&p, &wrapped, 8), None, "{p}");
+
+        let p = preview(&json!({ s[0].clone(): 1, "password": "hunter2pw" }), 512).unwrap();
+        assert_eq!(any_leak(&p, &s), None, "{p}");
+        assert!(!p.contains("hunter2pw"), "{p}");
+        assert_eq!(shown_name(&s[0]), REDACTED);
+        assert_eq!(shown_name(&format!("run {}", s[3])), REDACTED);
     }
 }
