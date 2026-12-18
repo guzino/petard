@@ -167,7 +167,7 @@ Every `tools/call` hits the same control process the app watches, so ops show up
 cargo test -p petard-host -p petard-ui    # native, on any OS
 ```
 
-`cargo test -p petard-control` needs Linux and ptrace. Run it inside the sandbox image with the compose file's isolation, as CI does; see [docs/ci.md](docs/ci.md#what-runs).
+`cargo test -p petard-control` needs Linux and ptrace. Run it inside the sandbox image with the compose file's isolation, as CI does; see [docs/ci.md](docs/ci.md#sandbox-jobs-control-host).
 
 GitHub Actions runs fmt, clippy and both test suites inside the sandbox image on every PR and push to `main`; see [docs/ci.md](docs/ci.md).
 

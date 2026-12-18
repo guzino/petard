@@ -87,7 +87,7 @@ Read from `crates/control/src` on 2026-12-05. Symbol work lives in `symbols.rs` 
 
 **Sandbox image**
 
-- Debian bookworm with gcc/g++, Rust 1.91.1, Python 3, Node (`Dockerfile:65-93`). No gdb, no JDK, no `-dbgsym` packages, no debuginfod client. The root filesystem is read-only (`docker-compose.yml:68`). Since then the image has gained Go 1.27.4 ([ci.md](../ci.md#what-runs)). The strong overlay keeps the base network and only turns Go module downloads off ([isolation.md](../isolation.md)).
+- Debian bookworm with gcc/g++, Rust 1.91.1, Python 3, Node (`Dockerfile:65-93`). No gdb, no JDK, no `-dbgsym` packages, no debuginfod client. The root filesystem is read-only (`docker-compose.yml:68`). Since then the image has gained Go 1.27.4 ([ci.md](../ci.md#sandbox-jobs-control-host)). The strong overlay keeps the base network and only turns Go module downloads off ([isolation.md](../isolation.md)).
 
 ## Entries
 
