@@ -1,19 +1,21 @@
 # Quickstart
 
-This guide takes you from a fresh clone to a first debugging session. You build the sandbox image from this repository (or pull a published release), start it, and drive a live process through the MCP debugger. Then you open the desktop app to review what the session proposed.
+This guide takes you from a fresh clone to a first debugging session. You pull the published sandbox image (or build it from this repository), start it, and drive a live process through the MCP debugger. Then you open the desktop app to review what the session proposed.
 
-> **Published image.** Releases are published as `ghcr.io/guzino/petard-control` for **linux/amd64** only: `:latest` is the newest release and `:X.Y.Z` a fixed one. Pulling works only once a release has been published (a `vX.Y.Z` tag, with the package set to public). Until then, build from source. A pull that fails with `denied` means the image is not published, or not public, yet. Step 2 builds from source first and shows the pull as the alternative.
+> **Published releases.** The sandbox image is published as `ghcr.io/guzino/petard-control` for **linux/amd64** only: `:latest` is the newest release and `:X.Y.Z` a fixed one, such as `:0.1.0`. It is public, so pulling needs no sign-in. Each release on the [Releases page](https://github.com/guzino/petard/releases) also has a prebuilt desktop app for Windows, Linux and macOS, so you do not need Rust to try Petard.
+
+**Shell.** The commands are written for bash (Linux, macOS, WSL, or Git Bash on Windows). In Windows PowerShell 5.1, `curl` is an alias of `Invoke-WebRequest` and `curl -s URL` fails, so type `curl.exe`. There is no `head`, so pipe to `Select-Object -First 40` instead. Lines ending in `\` continue only in bash.
 
 ## Prerequisites
 
 | What | Needed for | Notes |
 |------|------------|-------|
 | x86_64 machine | everything | The sandbox and its debugger are x86_64 only. Apple Silicon Macs are not supported (the debugger would run under amd64 emulation). |
-| Docker Engine or Docker Desktop (tested with Engine 29.1) | the sandbox | Compose v2 (`docker compose version`) is used in step 2. Without the Compose plugin, use the plain `docker` commands under step 2. |
-| About 10 GB free disk | the sandbox | The image is 2.4 GB; the build needs more while it runs. See [Measured](#measured). |
+| Docker Engine or Docker Desktop (tested with Engine 29.1 and Docker Desktop with Engine 29.5) | the sandbox | Compose v2 (`docker compose version`) is used in step 2. Without the Compose plugin, use the plain `docker` commands under step 2. |
+| About 3 GB free disk to pull, 10 GB to build | the sandbox | The pull downloads about 550 MB, and the image takes 2.4 GB on disk. A build from source needs more while it runs. See [Measured](#measured). |
 | git | the clone | |
-| Python 3.8+ | step 3 | Standard library only, nothing to install. |
-| Rust (rustup, stable) | the desktop app only | The sandbox image installs its own Rust 1.91.1 (`PETARD_RUST_VERSION`). For the app, use 1.91.1 or newer. On Windows you also need the Visual Studio 2022 Build Tools; see [Windows toolchain](#windows-toolchain). |
+| Python 3.8+ | step 3 | Standard library only, nothing to install. On Windows the command is `python`. |
+| Rust (rustup, stable) | building the desktop app from source only | Not needed with the prebuilt app from the [Releases page](https://github.com/guzino/petard/releases). The sandbox image installs its own Rust 1.91.1 (`PETARD_RUST_VERSION`). For the app, use 1.91.1 or newer. On Windows you also need the Visual Studio 2022 Build Tools; see [Windows toolchain](#windows-toolchain). |
 
 ### Kernel, ptrace and seccomp
 
@@ -32,7 +34,7 @@ You do not need `--privileged`, and you do not need to change any host setting, 
 **Windows (WSL2).**
 
 - Use Docker Desktop with the WSL2 backend, or Docker Engine installed inside a WSL2 distribution.
-- Clone into the WSL file system (for example `~/src`), not under `/mnt/c`. Builds there are much faster, and file ownership on the bind mounts behaves as on Linux.
+- To build from source, clone into the WSL file system (for example `~/src`), not under `/mnt/c`. Builds there are much faster, and file ownership on the bind mounts behaves as on Linux. With the published image, a clone on the Windows drive, used from PowerShell or Git Bash with Docker Desktop, also works.
 - The WSL2 kernel (6.6) has ptrace and seccomp. It has no `PAGEMAP_SCAN`, so `dirty_pages` uses the pagemap method.
 - Run the desktop app on Windows itself, not inside WSL. It reaches the sandbox on `127.0.0.1`.
 
@@ -59,19 +61,13 @@ cd petard
 cp .env.example .env
 ```
 
-`.env` is gitignored. The defaults are fine for this guide: the model provider is `stub`, an offline scripted model.
+`.env` is gitignored. The defaults are fine for this guide: the model provider is `stub`, an offline scripted model. In PowerShell, `cp` works as written.
+
+To match a published image exactly, clone its tag instead: `git clone --branch v0.1.0 https://github.com/guzino/petard.git`.
 
 ## 2. Start the sandbox
 
-Build the image from this checkout and start it:
-
-```bash
-docker compose up --build -d
-```
-
-The first build compiles Petard and installs the sandbox toolchains (gcc, g++, Rust, Go, Node, Python). It takes a while; see [Measured](#measured). Later builds reuse Docker's layer cache. The build is tagged with the published name, `ghcr.io/guzino/petard-control:latest`, so later `docker compose up` runs use it until the next `docker compose pull`.
-
-**Or pull a published release.** Pulling works only once a release has been published (a `vX.Y.Z` tag, with the package set to public). Until then, build from source. A pull that fails with `denied` means the image is not published, or not public, yet. Once a release exists:
+Pull the published image and start it:
 
 ```bash
 docker compose pull
@@ -79,6 +75,14 @@ docker compose up -d
 ```
 
 The image is built for linux/amd64. To stay on one release, set `PETARD_IMAGE_TAG` in `.env` (for example `PETARD_IMAGE_TAG=0.1.0`) before pulling.
+
+**Or build from source.** To run the code of your checkout, for example to try a change, build the image instead:
+
+```bash
+docker compose up --build -d
+```
+
+The first build compiles Petard and installs the sandbox toolchains (gcc, g++, Rust, Go, Node, Python). It takes a while; see [Measured](#measured). Later builds reuse Docker's layer cache. The build is tagged with the published name, `ghcr.io/guzino/petard-control:latest`, so later `docker compose up` runs use it until the next `docker compose pull`.
 
 Check that the sandbox is up:
 
@@ -88,10 +92,10 @@ curl -s http://127.0.0.1:7410/health
 
 The answer is a JSON object with `"ok": true`. The MCP endpoint listens on `127.0.0.1:7400`, and the API for the desktop app on `127.0.0.1:7410`. Both are published on the loopback interface only.
 
-**Without the Compose plugin.** These commands do the same with plain Docker. Once a release is published, `docker pull ghcr.io/guzino/petard-control:latest` can replace the `docker build` line; until then it fails with `denied`.
+**Without the Compose plugin.** These commands do the same with plain Docker. To build from source, replace the `docker pull` line with `docker build -t ghcr.io/guzino/petard-control:latest .`.
 
 ```bash
-docker build -t ghcr.io/guzino/petard-control:latest .
+docker pull ghcr.io/guzino/petard-control:latest
 docker run -d --name petard-control --env-file .env \
   -p 127.0.0.1:7400:7400 -p 127.0.0.1:7410:7410 \
   -v "$PWD/workspace:/workspace" -v "$PWD/review:/review" \
@@ -136,9 +140,31 @@ Every call also shows up in the app's Console and IR Graph. The review state, st
 curl -s http://127.0.0.1:7410/api/review | python3 -m json.tool | head -40
 ```
 
+In PowerShell:
+
+```powershell
+curl.exe -s http://127.0.0.1:7410/api/review | python -m json.tool | Select-Object -First 40
+```
+
 ## 4. Review in the desktop app
 
-Run the app on the same machine as Docker:
+Run the app on the same machine as Docker. Either download the prebuilt app or build it.
+
+**Prebuilt.** From the release on the [Releases page](https://github.com/guzino/petard/releases), download the archive for your OS and the `.sha256` file next to it:
+
+- `petard-ui-<tag>-windows-x86_64.zip`;
+- `petard-ui-<tag>-linux-x86_64.tar.gz`;
+- `petard-ui-<tag>-macos-arm64.tar.gz`.
+
+Check that the hash matches the one in the `.sha256` file:
+
+- Windows: `Get-FileHash <archive> -Algorithm SHA256`;
+- Linux: `sha256sum <archive>`;
+- macOS: `shasum -a 256 <archive>`.
+
+Then unpack it into a new folder and run `petard-ui` (`petard-ui.exe` on Windows). The archives are not signed: Windows SmartScreen warns about an unknown publisher, and macOS needs the steps in [ci.md](ci.md#release-archives). The macOS archive is built for Apple Silicon, but the sandbox itself needs an x86_64 machine (see [Prerequisites](#prerequisites)).
+
+**From source:**
 
 ```bash
 cargo run -p petard-ui --release
@@ -146,18 +172,20 @@ cargo run -p petard-ui --release
 
 The first build of the app takes several minutes. The app is developed on Windows; the `desktop.yml` workflow also builds and tests it on Linux and macOS ([ci.md](ci.md#desktop-app-and-host-on-three-oses)).
 
+The app opens on the project picker. Its status line at the bottom shows the app version and `surface http://127.0.0.1:7410` once it reaches the sandbox.
+
 1. **Trust the app's signing key.**
    - Open **Settings > Connection > Human signing key** and copy the `PETARD_HUMAN_PUBKEY=...` line into `.env`.
    - Restart the stack with `docker compose up -d`.
    - Human-only actions (approve, reject, restore, export, model settings) are refused until the stack trusts this key. See [isolation.md](isolation.md#human-only-routes-are-signed-by-the-desktop-app-778).
-2. **Add a model.** Add a model key under **Settings > Run** (see [Real model provider](../README.md#real-model-provider)). Without one, the offline `stub` model runs a fixed scripted turn, which shows the flow but fixes nothing.
-3. **Attach and debug.**
-   - Open **Agents**, click **Attach**, then **New chat project**.
+2. **Add a model.** Add a model key under **Settings > Run** (see [Real model provider](../README.md#real-model-provider)). Without one, the offline `stub` model runs a fixed scripted turn, which shows the flow but fixes nothing. In v0.1.0, on a new project that turn ends with `Turn failed: MCP error: ... "reason":"empty_diff"`, because its scripted `project` call has no change to propose. The ops before it still reach the Console and IR Graph.
+3. **Create a project and debug.**
+   - Click **New Project**, pick a toolchain (**C (GNU)** for the sample), then **Create**. The app opens **Agents** with the project's target attached.
    - Ask the agent to debug the sample with a known bug, `targets/bugsum/bugsum.c`. It is also at `/opt/petard/bugsum.c` in the sandbox, and has an off-by-one in its loop.
    - The agent builds it, breaks in the loop, inspects `i` and `sum` live, edits the source and calls `project`.
-4. **Review.** The fix appears in **Human Review** as a Proposed revision, with the debugger ops behind it. Approve it, or reject it with a note. Once approved, **Export** writes it into a new folder you pick: `git am <name>.patch` in a checkout of the base commit (shown under the action row) applies it as a commit, `git apply <name>.diff` as a plain change, `files/` holds the changed files and `evidence.json.sig` is your signature over the evidence. See [host-surface-api.md](host-surface-api.md#export-of-an-approved-revision-978).
+4. **Review.** Human Review is the **Review** tab of the right-hand dock; the title bar has a button for it. The fix appears there as a Proposed revision, with the debugger ops behind it. Approve it, or reject it with a note. Once approved, **Export** writes it into a new folder you pick: `git am <name>.patch` in a checkout of the base commit (shown under the action row) applies it as a commit, `git apply <name>.diff` as a plain change, `files/` holds the changed files and `evidence.json.sig` is your signature over the evidence. See [host-surface-api.md](host-surface-api.md#export-of-an-approved-revision-978).
 
-Step 4 was not run for this guide's measurements, which were taken on a machine without a display; see [Measured](#measured).
+For this guide's measurements, the app connected, a new project opened in **Agents** and Human Review loaded. Steps 1, 2 and 4 of this list, which need the signing key and a real model, were not run; see [Measured](#measured).
 
 An approved revision leaves the sandbox only through your Export. Petard holds no GitHub write credential and cannot push.
 
@@ -176,19 +204,32 @@ The app keeps the token in the OS keystore and sends it to the sandbox, which ho
 
 ```bash
 docker compose down                      # or: docker rm -f petard-control
-docker image rm ghcr.io/guzino/petard-control:latest    # the image
-docker builder prune                     # Docker's build cache
+docker image rm ghcr.io/guzino/petard-control:latest    # the image (and any :X.Y.Z tag you pulled)
+docker builder prune                     # Docker's build cache, after a build from source
 ```
 
 `./workspace` and `./review` keep the session's files until you delete them.
 
 ## Measured
 
-Measured with the steps above on a fresh checkout. The setup:
+**Published image and prebuilt app.** Steps 1 to 4 with the `v0.1.0` release, on a clone of the `v0.1.0` tag:
+
+- Windows 11 on x86_64, Docker Desktop (Engine 29.5, Compose v5.1), commands run in Git Bash and PowerShell 5.1;
+- a home network link;
+- no model key, so the `stub` model was used, and the signing key was not added to `.env`.
+
+| Step | Time | Disk |
+|------|------|------|
+| Step 2, `docker compose pull` | 3 min 23 s | about 550 MB downloaded, image 2.36 GB |
+| Step 2, `docker compose up -d` until `/health` answers | about 1 s | |
+| Step 3, `agent_loop.py` | 5 s | |
+| Step 4, download of the Windows app | 7 s | 10.4 MB zip, 28 MB unpacked |
+
+**Build from source.** Measured on a fresh checkout. The setup:
 
 - an x86_64 Linux VM with 16 vCPUs and 64 GB RAM, kernel 7.0;
 - a datacenter network link;
-- Docker Engine 29.1 without the Compose and buildx plugins, so the plain `docker` commands of step 2 were used, with Docker's legacy builder (no BuildKit);
+- Docker Engine 29.1 without the Compose and buildx plugins, so the plain `docker` commands of step 2 were used, with `docker build` in place of `docker pull` and Docker's legacy builder (no BuildKit);
 - the first build ran with `--no-cache` to stand for a newcomer's empty cache.
 
 | Step | Time | Disk |
