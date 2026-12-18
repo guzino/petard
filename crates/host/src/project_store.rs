@@ -310,7 +310,12 @@ pub fn load_project_chat(project_dir: &Path) -> Vec<ChatMessage> {
     let Ok(raw) = read_store_file(&path) else {
         return Vec::new();
     };
-    serde_json::from_str::<Vec<ChatMessage>>(&raw).unwrap_or_default()
+    // A chat saved before #1032 has raw previews, which replay gives back to the model.
+    serde_json::from_str::<Vec<ChatMessage>>(&raw)
+        .unwrap_or_default()
+        .iter()
+        .map(crate::tool_output::chat_message_for_disk)
+        .collect()
 }
 
 fn count_chat_messages(project_dir: &Path) -> usize {

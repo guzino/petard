@@ -3395,6 +3395,67 @@ async fn gate_summaries_hide_secrets_in_chat_and_on_disk() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A chat with one step whose previews and gate summary hold `pat`, as an older host
+/// (before #1032) saved it.
+fn chat_with_raw_secret(pat: &str) -> Vec<ChatMessage> {
+    serde_json::from_value(json!([{
+        "role": "assistant",
+        "text": "done",
+        "tool_steps": [{
+            "id": "c1", "round": 1, "name": "exec", "status": "ok",
+            "args_preview": json!({ "cmd": format!("git push https://x:{pat}@github.com/a/b") }).to_string(),
+            "output_preview": json!({ "stdout": format!("token {pat}") }).to_string(),
+        }],
+        "gate_resolutions": [{
+            "pause_id": 1, "tool": "exec", "decision": "approved",
+            "summary": json!({ "cmd": format!("curl -H 'Authorization: Bearer {pat}'") }).to_string(),
+        }],
+    }]))
+    .unwrap()
+}
+
+/// #1032: a `chat.json` an older host saved with raw previews and gate summaries is
+/// scrubbed when it is loaded, so neither the chat nor replay to the model shows them.
+#[test]
+fn a_chat_saved_with_raw_previews_is_scrubbed_on_load() {
+    let pat = format!("gh{}{}", "p_", "Zq7Lm2Rx9Tb4Kd8Wf3Hs6Jn1Pv5Yc0Ga2Ue7");
+    let dir = std::env::temp_dir().join(format!(
+        "petard-1032b-load-{}-{}",
+        std::process::id(),
+        rid()
+    ));
+    let path = crate::project_store::chat_path(&dir);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        serde_json::to_string(&chat_with_raw_secret(&pat)).unwrap(),
+    )
+    .unwrap();
+    let loaded = crate::project_store::load_project_chat(&dir);
+    assert_eq!(loaded.len(), 1);
+    let text = serde_json::to_string(&loaded).unwrap();
+    assert!(!text.contains(&pat), "loaded chat: {text}");
+    assert!(loaded[0].tool_steps[0].args_preview.is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #1032: a chat archive (`.petard/chat-archive/chat-<ms>.json`) is written scrubbed.
+#[test]
+fn chat_archives_are_written_scrubbed() {
+    let pat = format!("gh{}{}", "p_", "Zq7Lm2Rx9Tb4Kd8Wf3Hs6Jn1Pv5Yc0Ga2Ue7");
+    let dir = std::env::temp_dir().join(format!(
+        "petard-1032b-arch-{}-{}",
+        std::process::id(),
+        rid()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let rel = crate::compact::archive(&dir, &chat_with_raw_secret(&pat), 1).unwrap();
+    let saved = std::fs::read_to_string(dir.join(rel)).unwrap();
+    assert!(saved.contains("tool_steps"), "{saved}");
+    assert!(!saved.contains(&pat), "archive: {saved}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn empty_reply(reasoning_tokens: u32) -> Value {
     json!({
         "choices": [{
