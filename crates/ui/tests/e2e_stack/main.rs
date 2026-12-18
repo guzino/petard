@@ -5,7 +5,7 @@
 //! in a sandbox container the test starts (`stack::Stack`), with the scripted provider
 //! standing in for the model. Each scenario starts its own stack and kills it at the end.
 //!
-//! Ignored by default: they need docker and a stack image. On the test VM:
+//! Ignored by default: they need docker and a stack image. On a Linux host with Docker:
 //!
 //! ```text
 //! PETARD_E2E_STACK_IMAGE=petard-control:<tag> PETARD_E2E_STACK_BIN=<target>/debug \
