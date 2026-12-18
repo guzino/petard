@@ -877,13 +877,15 @@ impl ShownTree {
         hunk_ids: &[String],
         note: Option<&str>,
     ) -> Option<serde_json::Value> {
-        self.tree_sha256_for(revision)?;
+        let sha = self.tree_sha256_for(revision)?;
         if revision == 0 || hunk_ids.is_empty() {
             return None;
         }
+        // The fingerprint of the revision on screen: control discards only from that tree.
         Some(serde_json::json!({
             "project_id": self.project_id,
             "revision": revision,
+            "tree_sha256": sha,
             "hunk_ids": hunk_ids,
             "note": note,
         }))
@@ -1174,6 +1176,12 @@ pub fn discard_refusal(status: u16, body: &serde_json::Value) -> String {
             discarded. Stop the agent or wait for its turn to end, then discard again."
             .to_string(),
         "empty_diff" => "that would discard every change; Reject the revision instead.".to_string(),
+        "tree_changed" => "the revision is not the one on screen any more; nothing was \
+            discarded. Review it again."
+            .to_string(),
+        "base_unverified" => "there is no verified base commit to put the changes back to; \
+            nothing was discarded. Reject the revision with a note instead."
+            .to_string(),
         _ => match (reason.is_empty(), detail) {
             (false, Some(e)) => format!("{reason}: {e}"),
             (false, None) => reason.to_string(),
@@ -2294,7 +2302,7 @@ mod tests {
         let ids = vec!["a1b2c3d4e5f6".to_string(), "f-0123456789ab".to_string()];
         assert_eq!(
             shown.discard_body(3, &ids, Some("not this")).unwrap(),
-            serde_json::json!({ "project_id": "p1", "revision": 3,
+            serde_json::json!({ "project_id": "p1", "revision": 3, "tree_sha256": "e".repeat(64),
                                 "hunk_ids": ids, "note": "not this" })
         );
         assert!(
@@ -2327,6 +2335,8 @@ mod tests {
         assert!(r("drifted").contains("restored every file"));
         assert!(r("agent_turn_running").contains("Stop the agent"));
         assert!(r("empty_diff").contains("Reject"));
+        assert!(r("tree_changed").contains("Review it again"));
+        assert!(r("base_unverified").contains("no verified base commit"));
         assert_eq!(
             discard_refusal(
                 400,

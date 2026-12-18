@@ -191,7 +191,7 @@ fn discard_selected(size: WindowSize) {
         posted[1].json(),
         json!({
             "project_id": fixtures::PROJECT_ID, "revision": 2,
-            "hunk_ids": ids(&[2, 4]), "note": null,
+            "tree_sha256": "2".repeat(64), "hunk_ids": ids(&[2, 4]), "note": null,
         })
     );
     assert!(h.state().review_discard_error().is_none());
@@ -244,6 +244,7 @@ fn discard_selected(size: WindowSize) {
     unchecked.retain(|i| !first.contains(i));
     assert_eq!(posted[2].json()["hunk_ids"], json!(unchecked));
     assert_eq!(posted[2].json()["revision"], json!(3));
+    assert_eq!(posted[2].json()["tree_sha256"], json!("3".repeat(64)));
     let approve = posted[3].json();
     assert_eq!(approve["revision"], json!(4));
     assert_eq!(approve["tree_sha256"], json!("4".repeat(64)));
