@@ -44,8 +44,9 @@ def anchors(path: Path, cache: dict) -> set:
 
 def main() -> int:
     files = subprocess.run(
-        ["git", "ls-files", "*.md"], capture_output=True, text=True, check=True
-    ).stdout.split()
+        ["git", "ls-files", "-z", "*.md"], capture_output=True, text=True, check=True
+    ).stdout.split("\0")
+    files = [f for f in files if f]
     cache: dict = {}
     bad = []
     for name in files:

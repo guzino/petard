@@ -66,6 +66,11 @@ jobs:
           if [ "$EVENT" != pull_request ]; then
             control=true host=true ui=true
           else
+            # A PR run checks out the PR's merge commit; anything else would diff the wrong
+            # parents. The diff is its own statement so a failure stops the step (errexit
+            # does not see a failure inside a here-string) instead of skipping every suite.
+            git rev-parse -q --verify HEAD^2 >/dev/null || { echo "::error::not a merge commit"; exit 1; }
+            files=$(git diff --name-only HEAD^1 HEAD)
             while IFS= read -r path; do
               [ -n "$path" ] || continue
               echo "$path"
@@ -89,7 +94,7 @@ jobs:
                 # examples, .github and anything else: every suite.
                 *) control=true host=true ui=true ;;
               esac
-            done <<< "$(git diff --name-only HEAD^1 HEAD)"
+            done <<< "$files"
           fi
           {
             echo "control=$control"
