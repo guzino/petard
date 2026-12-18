@@ -172,7 +172,10 @@ pub fn discard_text(
         return None;
     }
     let groups = group_diff_ops(ops.clone(), CONTEXT_LINES);
-    let hunks = build_hunks(path, &old_lines, &new_lines, ops.clone());
+    let mut hunks = build_hunks(path, &old_lines, &new_lines, ops.clone());
+    // The ids the view shows (#985 m3): a repeated hunk's id hashes in its `#n`. Two ids
+    // can then only meet by a hash collision, which is still refused as ambiguous.
+    disambiguate_hunk_ids(path, &mut hunks);
     let mut seen = std::collections::BTreeMap::<&str, usize>::new();
     for h in &hunks {
         *seen.entry(h.id.as_str()).or_default() += 1;

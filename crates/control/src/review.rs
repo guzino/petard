@@ -9566,12 +9566,14 @@ mod tests {
         assert_eq!(store.latest_rev(), 1);
     }
 
-    /// Two identical hunks in one file share an id: which one is meant cannot be told.
+    /// #985 m3 with #986: the same edit at two places of a file gives two ids (the second
+    /// hashes in `#1`), each discards only its own hunk, and the file id still covers both.
     #[test]
-    fn discard_refuses_an_id_two_hunks_share() {
-        let env = Env::new("review-discard-ambiguous");
+    fn identical_hunks_discard_one_at_a_time() {
+        let env = Env::new("review-discard-twins");
         let block = "1\n2\n3\n4\n5\n6\n7\n";
-        env.write("src/d.c", &format!("{block}a\n{block}{block}a\n{block}"));
+        let before = format!("{block}a\n{block}{block}a\n{block}");
+        env.write("src/d.c", &before);
         env.write("src/e.c", "e\n");
         let ir = IrGraph::new();
         let mut store = env.store();
@@ -9582,29 +9584,48 @@ mod tests {
         env.write("src/e.c", "e2\n");
         store.propose(&ir, &[], &args("twice")).unwrap();
         let ids = rev_ids(&mut store, &ir);
-        let d = &ids["src/d.c"].1;
-        assert_eq!(d[0], d[1]);
-        let e = store
+        let d = ids["src/d.c"].1.clone();
+        assert_eq!(d.len(), 2);
+        assert_ne!(d[0], d[1], "twins get distinct ids");
+        // The second twin alone: only the second `b` goes back, and the first keeps its id.
+        store
             .discard_hunks(
                 &ir,
                 "p1",
                 1,
                 &frozen_sha(&store, 1),
-                &[d[0].clone()],
+                &[d[1].clone()],
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(env.root.join("src/d.c")).unwrap(),
+            format!("{block}b\n{block}{block}a\n{block}")
+        );
+        let after = rev_ids(&mut store, &ir);
+        assert_eq!(after["src/d.c"].1, vec![d[0].clone()]);
+        // A plain id from revision 1 is no longer a hunk of revision 2.
+        let e = store
+            .discard_hunks(
+                &ir,
+                "p1",
+                2,
+                &frozen_sha(&store, 2),
+                &[d[1].clone()],
                 None,
                 None,
             )
             .unwrap_err();
-        assert_eq!((e.status, reason(&e)), (400, "ambiguous_hunk"));
-        assert_eq!(e.body["paths"], json!(["src/d.c"]));
-        // The whole file can still be discarded.
-        let fid = ids["src/d.c"].0.clone();
+        assert_eq!((e.status, reason(&e)), (400, "unknown_hunk"));
+        // The file id still discards the whole file.
+        let fid = after["src/d.c"].0.clone();
         store
-            .discard_hunks(&ir, "p1", 1, &frozen_sha(&store, 1), &[fid], None, None)
+            .discard_hunks(&ir, "p1", 2, &frozen_sha(&store, 2), &[fid], None, None)
             .unwrap();
         assert_eq!(
             fs::read_to_string(env.root.join("src/d.c")).unwrap(),
-            format!("{block}a\n{block}{block}a\n{block}")
+            before
         );
     }
 
