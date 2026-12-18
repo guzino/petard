@@ -168,8 +168,8 @@ async fn run_tool_with_env(
     }
 
     let started = Instant::now();
-    // The OS reason goes in the message itself: callers show only the top line, and
-    // "spawn terminal command" alone hid an `Operation not permitted` from the sandbox.
+    // The OS reason (such as the sandbox's `Operation not permitted`) goes in the message
+    // itself: callers show only the top line.
     let mut child = cmd
         .spawn()
         .map_err(|e| anyhow::anyhow!("spawn terminal command in {}: {e}", cwd.display()))?;
@@ -1128,7 +1128,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #408 review: a command holds only its own terminal (no other session's, so it
+    /// #408: a command holds only its own terminal (no other session's, so it
     /// cannot type into a prompt left to a person), a background job outlives the shell,
     /// and a program that leaves line mode is not taken for a secret prompt.
     #[cfg(unix)]

@@ -1,8 +1,8 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! I2 / B1 / B2: mount mapped local folders, upload zips, and credential-safe HTTPS git clones
-//! into the sandbox workspace.
+//! Mounts mapped local folders, extracts uploaded zips, and runs credential-safe HTTPS git
+//! clones into the sandbox workspace.
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::fmt;
@@ -95,7 +95,7 @@ pub struct SanitizedUrl {
     pub inline_auth: Option<CloneAuth>,
 }
 
-/// Decode a small set of URL-safe/standard base64 (no external crate).
+/// Decodes URL-safe or standard base64 without a base64 crate dependency.
 pub fn decode_base64(input: &str) -> Result<Vec<u8>> {
     fn val(c: u8) -> Option<u8> {
         match c {
@@ -634,7 +634,7 @@ fn clean_git_env(
         .collect()
 }
 
-/// A git run the person starts on the host with their credential (the clone, #1000 F3),
+/// A git run the person starts on the host with their credential (the clone, #1000),
 /// and the person's Fetch (#1031), in an environment no agent file or variable steers: a
 /// fresh private, empty directory is its `HOME`, XDG config home and working directory;
 /// the hooks path is the null device (#1031: the home sits under `TMPDIR`, which the
@@ -1017,7 +1017,7 @@ where
         None => None,
     };
 
-    // Nothing the agent can write reaches this git (#1000 F3): see [`CleanGit`].
+    // Nothing the agent can write reaches this git (#1000): see [`CleanGit`].
     let clean = CleanGit::new().map_err(|e| CloneError::Failed(format!("{e:#}")))?;
     let mut cmd = clean.command();
     cmd.stdin(std::process::Stdio::null())
@@ -1550,7 +1550,7 @@ mod tests {
             );
         }
 
-        // Genuine zip symlink entry must also be rejected as UnsafePath.
+        // A real zip symlink entry is also UnsafePath.
         let sym_zip = root.join("symlink.zip");
         let sym_dest = root.join("dest-symlink");
         {
@@ -1582,7 +1582,7 @@ mod tests {
     fn extract_zip_safe_enforces_uncompressed_size_and_entry_limits() {
         let root = scratch_dir("zip-limits");
 
-        // Uncompressed bomb (highly compressible zeros).
+        // A zip bomb of compressible zeros.
         let big = vec![0u8; 64 * 1024];
         let bomb_zip = root.join("bomb.zip");
         fs::write(&bomb_zip, build_zip(&[("zeros.bin", &big, None)])).unwrap();
@@ -1598,7 +1598,6 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, ZipError::TooLarge(_)), "got {err:?}");
 
-        // Entry count limit.
         let many_zip = root.join("many.zip");
         fs::write(
             &many_zip,
@@ -1692,7 +1691,7 @@ mod tests {
             assert!(st.success(), "git {args:?} failed");
         }
 
-        // 1. Successful clone with progress callback.
+        // A clone reports progress.
         let dest = root.join("projects").join("p-ok");
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mut seen = Vec::new();
@@ -1713,7 +1712,7 @@ mod tests {
             "expected at least one git progress update"
         );
 
-        // 2. Cancelled clone returns Cancelled and leaves no partial dir.
+        // A cancelled clone returns Cancelled and leaves no partial dir.
         let dest_cancel = root.join("projects").join("p-cancel");
         let (tx_c, rx_c) = tokio::sync::watch::channel(true);
         let _ = tx_c;
@@ -1731,7 +1730,7 @@ mod tests {
         assert!(matches!(err, CloneError::Cancelled), "got {err:?}");
         assert!(!dest_cancel.exists());
 
-        // 3. Failed clone scrubs auth token from error text.
+        // A failed clone's error text holds no token.
         let dest_fail = root.join("projects").join("p-fail");
         let (_tx_f, rx_f) = tokio::sync::watch::channel(false);
         let auth = CloneAuth {
@@ -1836,9 +1835,9 @@ mod tests {
         assert!(!home.exists(), "the clean home was left behind");
     }
 
-    /// a551's F3: a `.gitconfig` the agent plants in `/tmp` (the clone's old `HOME`), and
-    /// files under any home or XDG dir, change nothing in the person's clone: no `ext::`
-    /// rewrite runs, so no script gets the credential.
+    /// A `.gitconfig` the agent plants in `/tmp`, and files under any home or XDG dir,
+    /// change nothing in the person's clone: no `ext::` rewrite runs, so no script gets
+    /// the credential.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_planted_gitconfig_never_reaches_the_persons_clone() {
@@ -1917,9 +1916,9 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    /// a551's #1000 round 3: the clean home sits under `TMPDIR`, which the agent's uid can
-    /// write, and it used to be the hooks path, so a watcher's `post-checkout` there ran in
-    /// the person's clone. With the null device as the hooks path no hook in it runs.
+    /// The clean home sits under `TMPDIR`, which the agent's uid can write. With the null
+    /// device as the hooks path, a `post-checkout` planted there never runs in the person's
+    /// clone.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_hook_planted_in_the_clean_home_never_runs() {

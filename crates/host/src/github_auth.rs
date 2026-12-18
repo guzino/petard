@@ -235,7 +235,7 @@ pub(crate) fn check_read_token(token: &str) -> std::result::Result<(), &'static 
     let Some(rest) = token.strip_prefix(FINE_GRAINED_PREFIX) else {
         return Err("this is not a fine-grained GitHub personal access token");
     };
-    // A fine-grained token is `github_pat_` and then letters, digits and `_` (#1000 review).
+    // A fine-grained token is `github_pat_` and then letters, digits and `_`.
     if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return Err("this is not a well-formed fine-grained GitHub personal access token");
     }
@@ -243,7 +243,7 @@ pub(crate) fn check_read_token(token: &str) -> std::result::Result<(), &'static 
 }
 
 /// A classic, OAuth, user-to-server, installation or refresh token: one that can write.
-/// Refused for every host, not only GitHub's (#1000 review): a percent-encoded or raw-IP
+/// Refused for every host, not only GitHub's: a percent-encoded or raw-IP
 /// spelling can still reach GitHub.
 pub(crate) fn is_write_capable_token(token: &str) -> bool {
     let token = token.trim();
@@ -447,7 +447,7 @@ std::thread_local! {
 mod tests {
     use super::*;
 
-    /// #1000 review: `github_pat_` alone, or with a character a GitHub token cannot have,
+    /// `github_pat_` alone, or with a character a GitHub token cannot have,
     /// is not a read token.
     #[test]
     fn a_malformed_fine_grained_token_is_refused() {

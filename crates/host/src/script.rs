@@ -645,7 +645,7 @@ mod tests {
         assert_eq!(s.text.as_deref(), Some("never"));
     }
 
-    /// #983 follow-up: a turn stopped while its round waits at a barrier uses up nothing:
+    /// #983: a turn stopped while its round waits at a barrier uses up nothing:
     /// the step is still first, and the event it waits for is still unused.
     #[tokio::test]
     async fn a_cancelled_barrier_wait_keeps_its_step() {
@@ -677,7 +677,7 @@ mod tests {
         );
     }
 
-    /// #983 follow-up: events left over from an earlier scenario never release a barrier
+    /// #983: events left over from an earlier scenario never release a barrier
     /// of the next one: every load drops events no barrier has used.
     #[tokio::test]
     async fn a_load_drops_unused_events() {
@@ -797,7 +797,7 @@ mod tests {
         assert_eq!(agent_name("../x"), None);
     }
 
-    /// #983 follow-up: the recorded inputs are capped in bytes, not only in rounds: a round
+    /// #983: the recorded inputs are capped in bytes, not only in rounds: a round
     /// above the per-round cap keeps only its size, and the oldest rounds go first so the
     /// whole record (and so `/inputs`) stays under the total cap.
     #[test]
@@ -819,8 +819,8 @@ mod tests {
         assert_eq!(kept.last().unwrap().index, 40);
     }
 
-    /// #999 review: `clear_inputs` reset the rounds but not their byte count, so phantom
-    /// bytes piled up across clears until every new round was evicted on arrival.
+    /// `clear_inputs` resets the byte count with the rounds; otherwise phantom bytes pile up
+    /// across clears until every new round is evicted on arrival.
     #[test]
     fn clearing_inputs_starts_a_fresh_byte_count() {
         let ctl = ScriptControl::default();
@@ -1003,8 +1003,8 @@ mod http_tests {
         assert!(get_status(&st.lock().await.model)["agent_steps"]
             .get("explorer-1")
             .is_none());
-        // Strict checks the queues left after this load's reset (#999 review): an unknown
-        // queue a full reset clears does not refuse the load.
+        // Strict checks the queues left after this load's reset: an unknown queue a full
+        // reset clears does not refuse the load.
         {
             let g = st.lock().await;
             g.model
@@ -1147,7 +1147,7 @@ mod http_tests {
         assert!(args.starts_with("{\"path"), "{args}");
     }
 
-    /// #983 follow-up: the opt-in comes from the environment only. A signed `POST /model`
+    /// #983: the opt-in comes from the environment only. A signed `POST /model`
     /// cannot switch the scripted provider on, and switching away does not switch it off.
     #[test]
     fn the_opt_in_is_env_only() {

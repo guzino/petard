@@ -2104,10 +2104,9 @@ mod tests {
         listed_names(include_str!("../../control/src/mcp.rs"), "is_debugger_tool")
     }
 
-    /// #837: the host's lists drifted from the control's (the pin tools and
-    /// `thread_census` were missing). The multi-agent list mirrors the control list
-    /// exactly; the provider's only names debugger tools; every debugger tool the host
-    /// runs in parallel is one the control side gates too.
+    /// #837: the multi-agent list mirrors the control list exactly; the provider's only
+    /// names debugger tools; every debugger tool the host runs in parallel is one the
+    /// control side gates too.
     #[test]
     fn host_debugger_tool_lists_match_the_control_list() {
         let control = control_debugger_tools();
@@ -2159,8 +2158,7 @@ mod tests {
             AgentRole::Editor,
             AgentRole::Verifier,
         ] {
-            // Even if someone erroneously passes holds_debugger_lease=true, non-debugger roles
-            // cannot hold debugger tools.
+            // Non-debugger roles get no debugger tools, even with holds_debugger_lease=true.
             let filtered =
                 filter_tools_for_role(&tools, role, true, role == AgentRole::Editor, true);
             let names = tool_names(&filtered);
@@ -2346,7 +2344,7 @@ mod tests {
         assert_eq!(l2.holder_agent_id, "debugger-1");
         assert_eq!(l2.lease_epoch, 2);
 
-        // Attempting a second concurrent debugger handoff from primary fails fast!
+        // A second concurrent debugger handoff from primary fails.
         let err = reg
             .handoff_debugger_lease(Some(DEFAULT_AGENT_ID), "debugger-2")
             .unwrap_err();
@@ -2361,7 +2359,7 @@ mod tests {
         reg.release_workspace_write("editor-1");
         reg.acquire_workspace_write("editor-2").unwrap();
 
-        // Release debugger lease returns it to coordinator cleanly.
+        // Releasing the debugger lease returns it to the coordinator.
         let back = reg
             .release_debugger_to("debugger-1", Some(DEFAULT_AGENT_ID))
             .unwrap();

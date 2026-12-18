@@ -40,7 +40,7 @@ pub struct Spec {
     pub kind: FactKind,
     pub origin: Origin,
     pub tier: Tier,
-    /// Linked without a click (D1): `AGENTS.md`, `CLAUDE.md`, `.petard/*`.
+    /// Linked without a click: `AGENTS.md`, `CLAUDE.md`, `.petard/*`.
     pub auto_link: bool,
     /// Fallback when frontmatter does not decide.
     pub apply: ApplyMode,
