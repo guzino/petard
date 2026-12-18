@@ -204,8 +204,11 @@ async fn blocked_on_then_released(
     assert_eq!(reason["blocked_on"]["syscall"], syscall, "{stop}");
     let note = reason["note"].as_str().unwrap_or_default();
     assert!(note.contains(&format!("select_target {child}")), "{note}");
-    // Not "never": a signal may still end the wait (#821).
-    assert!(note.contains("unless a signal"), "{note}");
+    // Not "never": a signal or a timer may still end the wait (#821).
+    assert!(
+        note.contains("blocked on a held child; only a signal or a timer can end this wait"),
+        "{note}"
+    );
     assert!(elapsed < 3000, "found in {elapsed} ms: {stop}");
 
     tool(&state, "select_target", json!({ "pid": child })).await;

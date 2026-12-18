@@ -705,3 +705,29 @@ async fn watchpoint_fires_in_any_thread_and_reset_never_hangs() {
     let exit = cont_to_exit(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
 }
+
+// #997: a session dropped with a live target (a test that failed mid-run) kills and
+// reaps it, at a breakpoint with its worker threads alive and parked at its exit stop
+// alike. Left traced by nobody, it stayed in its stop for good, and the next tests
+// counting their own zombie children found it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_session_kills_and_reaps_its_targets() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for stop_at in ["breakpoint", "exiting"] {
+        let (state, _root) = threads_state(&format!("debug-997-drop-{stop_at}")).await;
+        let pid = tool(&state, "launch", json!({ "binary": "threads" })).await["pid"]
+            .as_i64()
+            .unwrap();
+        if stop_at == "breakpoint" {
+            tool(&state, "set_breakpoint", json!({ "addr": "bump" })).await;
+        }
+        let stop = cont(&state).await;
+        assert_eq!(stop["stop_reason"]["kind"], stop_at, "{stop}");
+        assert!(Path::new(&format!("/proc/{pid}")).exists());
+        drop(state);
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "{stop_at}: target {pid} outlived its session"
+        );
+    }
+}

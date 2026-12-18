@@ -272,11 +272,15 @@ pub enum Action {
     FastForward,
     Stop,
     Reset,
+    /// Refuse the call held at a pre-call gate and let the turn go on: the agent gets the
+    /// refusal, with the person's note, as that call's result (#982).
+    Deny,
 }
 
 impl Action {
     fn parse(s: &str) -> Option<Self> {
         match s {
+            "deny" => Some(Action::Deny),
             "pause" => Some(Action::Pause),
             "resume" => Some(Action::Resume),
             "step" => Some(Action::Step),
@@ -296,7 +300,12 @@ pub struct Request {
     pub pause_id: Option<u64>,
     /// Stop with `options.target: "kill"`; Reset always kills.
     pub kill: bool,
+    /// Deny: the person's note to the agent (may be empty).
+    pub note: String,
 }
+
+/// Longest note a Deny carries to the agent.
+pub const DENY_NOTE_MAX: usize = 2000;
 
 impl Request {
     pub fn parse(body: &Value) -> Result<Self, String> {
@@ -323,14 +332,19 @@ impl Request {
         };
         if matches!(
             action,
-            Action::Pause | Action::Resume | Action::Step | Action::FastForward
+            Action::Pause | Action::Resume | Action::Step | Action::FastForward | Action::Deny
         ) && turn_id.is_none()
         {
             return Err("turn_id required".into());
         }
-        if action == Action::Resume && pause_id.is_none() {
+        if matches!(action, Action::Resume | Action::Deny) && pause_id.is_none() {
             return Err("pause_id required".into());
         }
+        let note = match body.get("note") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.trim().chars().take(DENY_NOTE_MAX).collect(),
+            Some(_) => return Err("note must be a string".into()),
+        };
         let kill = match body.pointer("/options/target").and_then(Value::as_str) {
             None | Some("keep") => action == Action::Reset,
             Some("kill") => true,
@@ -346,6 +360,7 @@ impl Request {
             turn_id,
             pause_id,
             kill,
+            note,
         })
     }
 }
@@ -379,6 +394,17 @@ pub struct Applied {
     pub interrupt: bool,
 }
 
+/// How a released pause ended, for the gate that held it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Released {
+    Proceed,
+    /// Resumed or stepped from a Mutation Gate: proceed, carrying one approval that the
+    /// call spends when it runs.
+    Approved,
+    /// The person denied the held call, with this note.
+    Deny(String),
+}
+
 #[derive(Debug)]
 pub struct RunControl {
     /// Unique per host process, so control never orders a restarted host behind the old one.
@@ -409,10 +435,16 @@ pub struct RunControl {
     pub proposed_revision: Option<u64>,
     /// Review approved while paused: held and later calls are skipped until the turn ends.
     pub ending: bool,
-    /// Mutation Gate approval for the next intrusive call.
-    approved_intrusive: bool,
+    /// Mutation Gate approvals not yet spent: each Resume or Step of a held intrusive call
+    /// adds one, and that call spends it when it runs. `decide` never reads it, so a call
+    /// queued behind another can't run on that call's approval.
+    approved_intrusive: u32,
     /// Intrusive calls that ran in Mutation Gate without a human release. Must stay 0.
     pub ungated_intrusive: u32,
+    /// How each released pause ended, by pause id, until the gate that held it takes it:
+    /// a Deny's note there means the call does not run and the note goes to the agent as
+    /// its result. Keyed so a decision reaches only the call the person saw (#1001).
+    pub released: HashMap<u64, Released>,
     replies: VecDeque<(String, (u16, Value))>,
 }
 
@@ -463,8 +495,9 @@ impl RunControl {
             proposed: false,
             proposed_revision: None,
             ending: false,
-            approved_intrusive: false,
+            approved_intrusive: 0,
             ungated_intrusive: 0,
+            released: HashMap::new(),
             replies: VecDeque::new(),
         }
     }
@@ -505,7 +538,8 @@ impl RunControl {
         self.proposed = false;
         self.proposed_revision = None;
         self.ending = false;
-        self.approved_intrusive = false;
+        self.approved_intrusive = 0;
+        self.released.clear();
         true
     }
 
@@ -528,7 +562,8 @@ impl RunControl {
         self.last_instruction_preview = Some(preview).filter(|s| !s.is_empty());
         self.proposed = false;
         self.ending = false;
-        self.approved_intrusive = false;
+        self.approved_intrusive = 0;
+        self.released.clear();
     }
 
     pub fn end_turn(&mut self, state: RunState) {
@@ -543,7 +578,8 @@ impl RunControl {
         self.current_tool = None;
         self.rounds.final_ = true;
         self.ending = false;
-        self.approved_intrusive = false;
+        self.approved_intrusive = 0;
+        self.released.clear();
     }
 
     pub fn active(&self) -> bool {
@@ -588,7 +624,7 @@ impl RunControl {
                         }
                     }
                 }
-                if mode == Mode::MutationGate && class.intrusive && !self.approved_intrusive {
+                if mode == Mode::MutationGate && class.intrusive {
                     return Some(PauseReason::MutationGate);
                 }
                 None
@@ -610,8 +646,8 @@ impl RunControl {
     /// The turn is about to run `tool` in `mode`; consumes a Mutation Gate approval.
     pub fn note_execute(&mut self, mode: Mode, tool: &str) {
         if mode == Mode::MutationGate && classify(tool).intrusive {
-            if self.approved_intrusive {
-                self.approved_intrusive = false;
+            if self.approved_intrusive > 0 {
+                self.approved_intrusive -= 1;
             } else {
                 self.ungated_intrusive = self.ungated_intrusive.saturating_add(1);
                 tracing::warn!(%tool, "intrusive call ran in mutation gate without a human release");
@@ -666,10 +702,22 @@ impl RunControl {
             Action::FastForward => "fast_forwarded",
             Action::Pause => "resumed",
             Action::Stop | Action::Reset => "stopped",
+            Action::Deny => "denied",
         };
-        if p.reason == PauseReason::MutationGate && matches!(how, Action::Resume | Action::Step) {
-            self.approved_intrusive = true;
+        let approved =
+            p.reason == PauseReason::MutationGate && matches!(how, Action::Resume | Action::Step);
+        if approved {
+            self.approved_intrusive = self.approved_intrusive.saturating_add(1);
         }
+        // A Deny overwrites this with its note in `apply`.
+        self.released.insert(
+            p.id,
+            if approved {
+                Released::Approved
+            } else {
+                Released::Proceed
+            },
+        );
         self.state = RunState::Running;
         match how {
             Action::Step => {
@@ -709,6 +757,27 @@ impl RunControl {
         self.release(how)
     }
 
+    /// The gate that held pause `id` is gone without taking its decision: its worker was
+    /// cancelled or its task aborted (#1001). Takes the pause off the screen if it is still
+    /// there, so the calls queued behind it can show, and forgets its decision, giving back
+    /// an approval its call never spent. Returns the `run_gate` payload when it was shown.
+    pub fn abandon_pause(&mut self, id: u64) -> Option<Value> {
+        if self.released.remove(&id) == Some(Released::Approved) {
+            self.approved_intrusive = self.approved_intrusive.saturating_sub(1);
+        }
+        if self.pause.as_ref().map(|p| p.id) != Some(id) {
+            return None;
+        }
+        let p = self.pause.take()?;
+        if self.state == RunState::Paused {
+            self.state = RunState::Running;
+        }
+        self.substate = self.resting_substate();
+        let mut gate = self.gate_event(&p, "cancelled");
+        gate["actor"] = json!("system");
+        Some(gate)
+    }
+
     /// Review approve while paused: let the turn go so it ends at its next round,
     /// without running the held call.
     pub fn release_for_review_approval(&mut self) -> Option<Value> {
@@ -731,6 +800,7 @@ impl RunControl {
     /// Stop/Reset: discard any held pause. Returns its `run_gate stopped` payload.
     pub fn begin_stop(&mut self) -> Option<Value> {
         let gate = self.pause.take().map(|p| self.gate_event(&p, "stopped"));
+        self.released.clear();
         self.state = RunState::Stopping;
         self.substate = Some(Substate::Interrupting);
         self.pause_requested = false;
@@ -747,6 +817,15 @@ impl RunControl {
         };
     }
 
+    /// The held pause is before a call, so Deny can refuse that call.
+    pub fn deniable(&self) -> bool {
+        self.state == RunState::Paused
+            && self
+                .pause
+                .as_ref()
+                .is_some_and(|p| p.boundary == Boundary::Pre && p.tool.is_some())
+    }
+
     pub fn allowed(&self, mode: Mode) -> Vec<&'static str> {
         let ff = mode != Mode::MutationGate;
         let mut out: Vec<&'static str> = match self.state {
@@ -755,6 +834,9 @@ impl RunControl {
             RunState::Paused => vec!["pause", "resume", "step"],
             _ => vec![],
         };
+        if self.deniable() {
+            out.push("deny");
+        }
         if ff
             && matches!(
                 self.state,
@@ -771,7 +853,7 @@ impl RunControl {
     pub fn check(&self, req: &Request) -> Result<(), Rejection> {
         let needs_turn = matches!(
             req.action,
-            Action::Pause | Action::Resume | Action::Step | Action::FastForward
+            Action::Pause | Action::Resume | Action::Step | Action::FastForward | Action::Deny
         );
         match (&self.turn_id, &req.turn_id) {
             (None, _) if needs_turn => return Err(Rejection::InvalidState),
@@ -780,7 +862,7 @@ impl RunControl {
         }
         if matches!(
             req.action,
-            Action::Resume | Action::Step | Action::FastForward
+            Action::Resume | Action::Step | Action::FastForward | Action::Deny
         ) {
             let held = self.pause.as_ref().map(|p| p.id);
             match (held, req.pause_id) {
@@ -790,7 +872,7 @@ impl RunControl {
                         "pause_id required while paused".into(),
                     ))
                 }
-                (None, None) if req.action != Action::Resume => {}
+                (None, None) if !matches!(req.action, Action::Resume | Action::Deny) => {}
                 _ => return Err(Rejection::StalePause),
             }
         }
@@ -815,6 +897,14 @@ impl RunControl {
             }
             (Action::FastForward, _) if mode == Mode::MutationGate => {
                 return Err(Rejection::InvalidState)
+            }
+            (Action::Deny, RunState::Paused) if self.deniable() => {
+                let mut gate = self.release(Action::Deny);
+                gate["note"] = json!(req.note);
+                if let Some(id) = req.pause_id {
+                    self.released.insert(id, Released::Deny(req.note.clone()));
+                }
+                out.gate = Some(gate);
             }
             (Action::Resume | Action::Step | Action::FastForward, RunState::Paused) => {
                 out.gate = Some(self.release(req.action));
@@ -1180,9 +1270,18 @@ mod tests {
                 .unwrap()
                 .noop
         );
+        // #982: a call held before it runs can also be denied.
         assert_eq!(
             rc.allowed(Mode::SemanticStep),
-            vec!["pause", "resume", "step", "fast_forward", "stop", "reset"]
+            vec![
+                "pause",
+                "resume",
+                "step",
+                "deny",
+                "fast_forward",
+                "stop",
+                "reset"
+            ]
         );
 
         assert_eq!(
@@ -1345,6 +1444,42 @@ mod tests {
         rc.note_execute(mode, "write_memory");
         rc.note_execute(mode, "set_regs");
         assert_eq!(rc.ungated_intrusive, 1);
+    }
+
+    /// #1001: a held call approved and then abandoned (its worker cancelled before it took
+    /// the decision) gives its approval back, so no later call runs on it.
+    #[test]
+    fn an_abandoned_approval_is_given_back() {
+        let mut rc = RunControl::new("e".into());
+        rc.begin_turn(10, "x");
+        let t = rc.turn_id.clone().unwrap();
+        let mode = Mode::MutationGate;
+        let id = rc.enter_pause(
+            PauseReason::MutationGate,
+            Boundary::Pre,
+            Some("write_memory"),
+            None,
+        );
+        rc.apply(mode, &req("resume", Some(&t), Some(id))).unwrap();
+        assert_eq!(rc.released.get(&id), Some(&Released::Approved));
+        assert_eq!(rc.abandon_pause(id), None, "no longer shown");
+        assert!(rc.released.is_empty());
+        rc.note_execute(mode, "write_memory");
+        assert_eq!(rc.ungated_intrusive, 1, "the approval was given back");
+        // Still shown when abandoned: taken off the screen, the turn runs on.
+        let id = rc.enter_pause(
+            PauseReason::MutationGate,
+            Boundary::Pre,
+            Some("write_memory"),
+            None,
+        );
+        let gate = rc.abandon_pause(id).expect("was shown");
+        assert_eq!(
+            (gate["decision"].as_str(), gate["actor"].as_str()),
+            (Some("cancelled"), Some("system"))
+        );
+        assert!(rc.pause.is_none());
+        assert_eq!(rc.state, RunState::Running);
     }
 
     #[test]

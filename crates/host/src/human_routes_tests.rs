@@ -592,6 +592,36 @@ async fn chat_answer_needs_a_signature() {
     assert!(!human_error(&reply), "{reply}");
 }
 
+/// #982: Deny is a human action like the other run controls: unsigned, the agent could
+/// refuse its own gated call and claim the person did.
+#[tokio::test]
+async fn deny_needs_a_signature() {
+    let state = state().await;
+    let body = r#"{"action":"deny","request_id":"d1","turn_id":"t","pause_id":1,"note":"no"}"#;
+    let r = send_raw(&state, raw_request("POST", "/run/control", body, &[])).await;
+    refused(
+        "unsigned deny",
+        "/run/control",
+        &r,
+        "human_signature_required",
+    );
+    let (_, reply) = send_signed(&state, "POST", "/run/control", body).await;
+    assert!(!human_error(&reply), "{reply}");
+}
+
+/// #982: reading a tool's full output is chat data, like `GET /chat`: unsigned, and 404
+/// for an id the open chat does not name.
+#[tokio::test]
+async fn tool_output_is_unsigned_and_unknown_ids_are_404() {
+    let state = state().await;
+    let (code, reply) = send_raw(
+        &state,
+        raw_request("GET", "/chat/tool_output?id=out-1", "", &[]),
+    )
+    .await;
+    assert_eq!((code, reply["error"].as_str()), (404, Some("not_found")));
+}
+
 #[tokio::test]
 async fn routes_the_agent_uses_stay_unsigned() {
     let state = state().await;

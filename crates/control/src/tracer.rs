@@ -23,12 +23,13 @@ static TRACER: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
 const LEFTOVER_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 /// The tracer thread's stack (#741): room for the deepest layout Petard walks.
 const TRACER_STACK: usize = 64 << 20;
+const TRACER_NAME: &str = "petard-tracer";
 
 fn sender() -> &'static mpsc::Sender<Job> {
     TRACER.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Job>();
         std::thread::Builder::new()
-            .name("petard-tracer".into())
+            .name(TRACER_NAME.into())
             // Layouts nest up to `MAX_LAYOUT_NESTING` levels of member walks (#741), a few
             // KiB each in a debug build; only the pages touched are ever committed.
             .stack_size(TRACER_STACK)
@@ -74,6 +75,25 @@ where
         Ok(Err(panic)) => Err(anyhow!("tracer job panicked: {}", panic_text(&panic))),
         Err(_) => Err(anyhow!("tracer thread dropped the job")),
     }
+}
+
+/// Runs `f` on the tracer thread from synchronous code (a `Drop`) and waits for it; on
+/// the tracer thread itself `f` runs in place. A panic in `f` is caught there as in
+/// [`run`]; `None` when `f` panicked or the thread is gone.
+pub fn run_blocking<R, F>(f: F) -> Option<R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    if std::thread::current().name() == Some(TRACER_NAME) {
+        return catch_unwind(AssertUnwindSafe(f)).ok();
+    }
+    let (tx, rx) = mpsc::channel();
+    let job: Job = Box::new(move || {
+        let _ = tx.send(catch_unwind(AssertUnwindSafe(f)));
+    });
+    sender().send(job).ok()?;
+    rx.recv().ok()?.ok()
 }
 
 /// Tests that park a `continue` on the shared tracer thread take this so another test's

@@ -9,6 +9,26 @@ use serde_json::{json, Value};
 pub const PROJECT_ID: &str = "proj-e2e";
 pub const PROJECT_NAME: &str = "e2e-scheduler";
 
+/// `GET /api/chat`: an empty thread in the open project, as the host reports it alongside
+/// [`host_status`]. A real host always answers the chat poll, and the app reports a refused
+/// poll (#982), so every scenario routes it.
+pub fn empty_chat() -> Value {
+    json!({
+        "ok": true,
+        "chat": [],
+        "rev": 1,
+        "provider": "scripted",
+        "provider_ready": true,
+        "project": {
+            "id": PROJECT_ID,
+            "name": PROJECT_NAME,
+            "kind": "local",
+            "toolchain": "c",
+            "mount_status": "mounted",
+        },
+    })
+}
+
 /// `GET /api/host/status` with an open project, idle, and `agents` spawned agents in the run.
 pub fn host_status(agents: usize) -> Value {
     let agents: Vec<Value> = (1..=agents)
