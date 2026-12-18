@@ -87,6 +87,8 @@ impl HostRoutes {
                         | "/api/review/reject"
                         // Writes the project's files back to the base (#986).
                         | "/api/review/hunks/discard"
+                        // Starts a new review at HEAD when the base is gone (#1015).
+                        | "/api/review/base/repin"
                         | "/api/review/revisions/last"
                         // Records the constraint as human-authored.
                         | "/api/constraints"

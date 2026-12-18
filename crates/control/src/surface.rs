@@ -621,6 +621,14 @@ struct ForceApproveReq {
     note: Option<String>,
 }
 
+/// `POST /api/review/base/repin` (#1015).
+#[derive(Deserialize)]
+struct RepinReq {
+    project_id: String,
+    /// The project's `HEAD` the person saw and confirmed.
+    head: String,
+}
+
 /// `POST /api/review/hunks/discard` (#986).
 #[derive(Deserialize)]
 struct DiscardReq {
@@ -769,6 +777,7 @@ async fn review_api_signed(
         ("POST", "/api/review/revisions/last") => post_delete_last_revision(state).await,
         ("POST", "/api/review/reject") => post_reject(body, state, signed).await,
         ("POST", "/api/review/hunks/discard") => post_discard(body, state, signed).await,
+        ("POST", "/api/review/base/repin") => post_repin(body, state).await,
         ("GET", "/api/constraints") => {
             let project_override = params.get("project_id").cloned();
             with_app(state, move |app| {
@@ -1033,6 +1042,23 @@ fn stored_approval(signed: Signed<'_>) -> Option<Value> {
         &String::from_utf8_lossy(body),
         header,
     ))
+}
+
+/// Human-only and signed (checked before routing, `HostRoutes::is_human_route`); never an
+/// MCP tool (#1015).
+async fn post_repin(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
+    let req: RepinReq = parse_body(body)?;
+    let out = with_app(state, move |app| {
+        let ir = app.session.ir.clone();
+        let out = app
+            .review
+            .repin_base(&req.project_id, &req.head, &ir)
+            .map_err(Reply::error)?;
+        app.emit_projection();
+        Ok::<_, Reply>(out)
+    })
+    .await??;
+    Ok(Reply::ok(out))
 }
 
 async fn post_delete_last_revision(state: &Arc<Mutex<AppState>>) -> Routed {

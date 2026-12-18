@@ -21,6 +21,7 @@ const REVIEW_PATCH_PATH: &str = "/api/review/patch";
 const REVIEW_APPROVE_PATH: &str = "/api/review/approve";
 const REVIEW_FORCE_APPROVE_PATH: &str = "/api/review/force-approve";
 const REVIEW_DELETE_LAST_PATH: &str = "/api/review/revisions/last";
+const REVIEW_REPIN_PATH: &str = "/api/review/base/repin";
 const REVIEW_REJECT_PATH: &str = "/api/review/reject";
 const CONSTRAINTS_PATH: &str = "/api/constraints";
 const SNAPSHOTS_PATH: &str = "/api/snapshots";
@@ -347,6 +348,10 @@ pub struct BaseCommitDto {
     /// First line of its message; empty when control could not verify the commit.
     #[serde(default)]
     pub subject: String,
+    /// The project's HEAD control offers for a re-pin while this base cannot be read and
+    /// verified (#1015 round 7).
+    #[serde(default)]
+    pub repin_head: Option<String>,
 }
 
 /// What control's live scan left out under build-output names (`target/`, `build/`,
@@ -1168,6 +1173,44 @@ pub fn post_force_approve_async(
                 Err(_) => {
                     ReviewMutationOutcome::ToastErr("Force approve failed (surface offline)".into())
                 }
+            };
+            push_outcome(&inbox, Some(&dirty), outcome);
+        })
+        .ok();
+}
+
+/// The person's signed re-pin of an unreadable base to the HEAD they confirmed (#1015
+/// round 7): control archives the review's revisions and starts a new review there.
+pub fn post_repin_base_async(
+    project_id: String,
+    head: String,
+    dirty: Arc<AtomicBool>,
+    inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
+) {
+    std::thread::Builder::new()
+        .name("petard-review-repin".into())
+        .spawn(move || {
+            let body = serde_json::json!({ "project_id": project_id, "head": head });
+            let short: String = head.chars().take(12).collect();
+            let outcome = match crate::human_key::send_json(
+                ureq::post(&surface(REVIEW_REPIN_PATH)).timeout(Duration::from_millis(15000)),
+                &body,
+            ) {
+                Ok(resp) => {
+                    let body = resp.into_json::<serde_json::Value>().unwrap_or_default();
+                    let archived = body["repinned"]["archived_revisions"].as_u64().unwrap_or(0);
+                    ReviewMutationOutcome::ToastOk(format!(
+                        "Base re-pinned to {short}; {archived} earlier revision(s) archived"
+                    ))
+                }
+                Err(ureq::Error::Status(409, resp)) => conflict_outcome(
+                    "Re-pin",
+                    resp.into_json::<serde_json::Value>().unwrap_or_default(),
+                ),
+                Err(ureq::Error::Status(code, _)) => {
+                    ReviewMutationOutcome::ToastErr(format!("Re-pin failed (HTTP {code})"))
+                }
+                Err(_) => ReviewMutationOutcome::ToastErr("Re-pin failed (surface offline)".into()),
             };
             push_outcome(&inbox, Some(&dirty), outcome);
         })
