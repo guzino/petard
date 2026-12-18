@@ -2419,6 +2419,50 @@ impl ReviewStore {
                 "path": path,
             })));
         }
+        // A target that is not UTF-8 is not exported: its bytes would not survive as text.
+        if let Some(path) = links
+            .iter()
+            .chain(changes.iter())
+            .find(|l| {
+                l.target
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with(NON_UTF8_TARGET))
+            })
+            .map(|l| l.rel.clone())
+        {
+            return Err(ReviewError::conflict(json!({
+                "reason": "symlink_not_utf8",
+                "error": "a link whose target is not UTF-8 is not exported",
+                "path": path,
+            })));
+        }
+        // The frozen changes are `rev.json`'s, which the agent can write: each passes the
+        // live links' policy, read from its text, and the set must be exactly the live
+        // tree's link changes, by SHA-256 (#1035). A link forged into `rev.json` (with its
+        // fingerprint recomputed) is in no live tree, so it is refused here whatever
+        // approved it.
+        if let Some(path) = changes
+            .iter()
+            .find(|l| {
+                l.target
+                    .as_deref()
+                    .is_some_and(|t| target_leaves(&l.rel, t))
+            })
+            .map(|l| l.rel.clone())
+        {
+            return Err(ReviewError::conflict(json!({
+                "reason": "symlink_escape",
+                "path": path,
+            })));
+        }
+        if link_set_digest(&changes) != link_set_digest(&live_link_changes(session)) {
+            return Err(ReviewError::conflict(json!({
+                "reason": "link_mismatch",
+                "error": "the revision's link changes are not the working tree's; nothing is \
+                          exported",
+                "revision": revision,
+            })));
+        }
         let base_sha = session.state.git_head.clone().unwrap_or_default();
         let baseline = session.baseline.clone();
         let manifest = rec.manifest.clone();
@@ -3455,7 +3499,7 @@ fn baseline_link_map(root: &Path, head: Option<&str>) -> BTreeMap<String, String
             return rules
                 .links
                 .into_iter()
-                .map(|(rel, target)| (rel, String::from_utf8_lossy(&target).into_owned()))
+                .map(|(rel, target)| (rel, link_target_text(&target)))
                 .collect();
         }
     }
@@ -4730,7 +4774,7 @@ impl Session {
                     links: read
                         .links
                         .into_iter()
-                        .map(|(rel, target)| (rel, String::from_utf8_lossy(&target).into_owned()))
+                        .map(|(rel, target)| (rel, link_target_text(&target)))
                         .collect(),
                 }
             }
@@ -4935,7 +4979,7 @@ fn path_kind(root: &Path, rel: &str) -> PathKind {
             }
         } else if meta.file_type().is_symlink() {
             return match fs::read_link(&path) {
-                Ok(target) => PathKind::Link(target.to_string_lossy().replace('\\', "/")),
+                Ok(target) => PathKind::Link(os_link_target(&target)),
                 Err(_) => PathKind::Other,
             };
         } else if meta.is_dir() {
@@ -5211,7 +5255,7 @@ fn safe_symlinks(root: &Path) -> Vec<ExportLink> {
                     if !link_escapes(root, &entry.path()) {
                         out.push(ExportLink {
                             rel,
-                            target: Some(target.to_string_lossy().replace('\\', "/")),
+                            target: Some(os_link_target(&target)),
                         });
                     }
                 }
@@ -5227,11 +5271,36 @@ fn safe_symlinks(root: &Path) -> Vec<ExportLink> {
     out
 }
 
-/// Whether `name` is git's directory name as some checkout would read it: `.git` in any
-/// case, with the trailing dots or spaces Windows drops, or its 8.3 short name (#1035).
+/// Whether `name` is git's directory name as some checkout would read it (#1035): `.git`
+/// in any case; with the code points HFS+ ignores (`.g\u{200c}it`); on NTFS with the
+/// trailing dots or spaces Windows drops, an alternate stream (`.git::$INDEX_ALLOCATION`)
+/// or its 8.3 short name. One helper, so git's own `is_hfs_dotgit`/`is_ntfs_dotgit`
+/// check can replace it whole once `git_base` has one (#1015).
 fn names_git_dir(name: &str) -> bool {
-    let n = name.trim_end_matches(['.', ' ']);
+    // HFS+ ignores these when it compares names (git's `is_hfs_dotgit`).
+    let hfs: String = name
+        .chars()
+        .filter(|c| {
+            !matches!(
+                *c,
+                '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
+            )
+        })
+        .collect();
+    // NTFS: a stream (`:...`) names the file before it; trailing dots and spaces go.
+    let ntfs = hfs.split(':').next().unwrap_or_default();
+    let n = ntfs.trim_end_matches(['.', ' ']);
     n.eq_ignore_ascii_case(".git") || n.eq_ignore_ascii_case("git~1")
+}
+
+/// Whether directory `dir` holds a git directory under any name [`names_git_dir`] reads as
+/// one (a nested repository's `.GIT` on a case-insensitive checkout too) (#1035).
+fn holds_git_dir(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| names_git_dir(&e.file_name().to_string_lossy()))
+    })
 }
 
 /// Whether the link at `rel` with `target` reaches git's own data (#1035): `.git`, a
@@ -5243,7 +5312,8 @@ fn link_reaches_git(root: &Path, rel: &str, target: &str) -> bool {
         let mut parts: Vec<&str> = rel.split('/').collect();
         parts.pop();
         let mut above = false;
-        for part in target.split('/') {
+        // A backslash separates on a Windows checkout of the export.
+        for part in target.split(['/', '\\']) {
             match part {
                 "" | "." => {}
                 ".." => {
@@ -5278,7 +5348,72 @@ fn link_reaches_git(root: &Path, rel: &str, target: &str) -> bool {
     }) {
         return true;
     }
-    resolved.is_dir() && resolved.join(".git").symlink_metadata().is_ok()
+    resolved.is_dir() && holds_git_dir(&resolved)
+}
+
+/// The text a link target is compared, fingerprinted and exported as (#1035): its exact
+/// bytes when they are UTF-8, never normalized (a `\\` stays one). Otherwise a form no real
+/// target has, [`NON_UTF8_TARGET`] then the bytes in hex, so a retarget between two
+/// non-UTF-8 targets is still a change, and Export refuses it (`symlink_not_utf8`).
+fn link_target_text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => {
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            format!("{NON_UTF8_TARGET}{hex}")
+        }
+    }
+}
+
+/// A link target read from the file system, as [`link_target_text`].
+fn os_link_target(target: &Path) -> String {
+    link_target_text(target.as_os_str().as_encoded_bytes())
+}
+
+/// What [`link_target_text`] starts a non-UTF-8 target with: a NUL, which no link target
+/// has.
+const NON_UTF8_TARGET: &str = "\0non-utf8:";
+
+/// Whether a link at `rel` with relative `target` leaves the project, read from the text
+/// alone (#1035): a frozen link change in `rev.json` has no link on disk to resolve. A
+/// `..` above the root leaves, as does an empty target, a Windows drive or root, and a
+/// backslash counts as a separator.
+fn target_leaves(rel: &str, target: &str) -> bool {
+    if target.is_empty() || target.starts_with(['/', '\\']) {
+        return true;
+    }
+    if target
+        .split(['/', '\\'])
+        .next()
+        .is_some_and(|c| c.contains(':'))
+    {
+        return true;
+    }
+    let mut depth = rel.split('/').count().saturating_sub(1);
+    for part in target.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            _ => depth += 1,
+        }
+    }
+    false
+}
+
+/// The SHA-256 of a set of link changes, in path order, as the live tree's are compared
+/// with a revision's frozen ones (#1035).
+fn link_set_digest(links: &[ExportLink]) -> String {
+    let mut lines: Vec<String> = links
+        .iter()
+        .map(|l| format!("{}\0{}", l.rel, l.target.as_deref().unwrap_or("\0deleted")))
+        .collect();
+    lines.sort();
+    sha256_hex(lines.join("\n").as_bytes())
 }
 
 fn link_escapes(root: &Path, link: &Path) -> bool {
@@ -11255,6 +11390,151 @@ mod tests {
     /// exported, added or unchanged, alone or at the end of a chain: written through in
     /// a checkout, it edits `.git/config` or a hook. A normal link is still exported.
     #[cfg(unix)]
+    /// Writes `links` into revision `rev`'s `rev.json` and makes its recorded fingerprint
+    /// (`rev.json` and `state.json`) the one those links give, as an agent shell can (#1035).
+    fn forge_rev_links(env: &Env, rev: u32, links: Value) -> String {
+        let path = env.rev_file(rev, "rev.json");
+        let mut rec: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        rec["links"] = links;
+        rec["tree_sha256"] = Value::Null;
+        fs::write(&path, rec.to_string()).unwrap();
+        let store = env.reload();
+        let forged = frozen_fingerprint(store.session.as_ref().unwrap(), rev).unwrap();
+        rec["tree_sha256"] = json!(forged);
+        fs::write(&path, rec.to_string()).unwrap();
+        let state = env.review.join("projects/p1/state.json");
+        let mut st: Value = serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
+        for h in st["history"].as_array_mut().unwrap() {
+            if h["rev"] == rev {
+                h["tree_sha256"] = json!(forged);
+            }
+        }
+        fs::write(&state, st.to_string()).unwrap();
+        forged
+    }
+
+    /// aebb's blocker (#1035): a link forged into `rev.json` before approval, with the
+    /// fingerprint recomputed, is shown and can be force-approved, but Export refuses it:
+    /// an escaping target by its text, and any link that is not the working tree's.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_forged_into_rev_json_is_never_exported() {
+        for (rel, target, refused) in [
+            ("tools/evil", "../../../../../etc/cron.d", "symlink_escape"),
+            ("tools/evil", "..\\..\\..\\etc\\cron.d", "symlink_escape"),
+            ("tools/ok", "probe", "link_mismatch"),
+        ] {
+            let (env, mut store) = tool_links("review-1035-forged-link", true);
+            env.write("src/a.c", &c_source("<"));
+            store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+            drop(store);
+            let forged = forge_rev_links(&env, 1, json!([{ "rel": rel, "target": target }]));
+            let mut store = env.reload();
+            let view = store
+                .view(
+                    &IrGraph::new(),
+                    Vec::new(),
+                    ViewQuery {
+                        rev: Some(1),
+                        ..ViewQuery::default()
+                    },
+                )
+                .unwrap();
+            assert!(
+                shown_paths(&view).contains(&format!("{rel}:Added")),
+                "{:?}",
+                shown_paths(&view)
+            );
+            let force = signed(&test_keys::human(), FORCE_APPROVE_TARGET, "p1", 1, &forged);
+            if store
+                .force_approve(&IrGraph::new(), Some(1), None, Some(&force))
+                .is_err()
+            {
+                // Refused at approval (the live SHA-256 check, #1015): nothing to export.
+                continue;
+            }
+            let worktree = store.test_stamp().1.unwrap();
+            let err = store.export_files("p1", 1, &worktree).unwrap_err();
+            assert_eq!(reason(&err), refused, "{rel} -> {target}: {}", err.body);
+        }
+    }
+
+    /// aebb (#1035): link targets are compared as their exact bytes. A retarget between
+    /// two non-UTF-8 targets, or from `/` to `\` separators, is a change the review shows;
+    /// a non-UTF-8 target is never exported.
+    #[cfg(unix)]
+    #[test]
+    fn link_targets_are_compared_byte_for_byte() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        let env = Env::new("review-1035-target-bytes");
+        env.write("src/a.c", &c_source("<="));
+        env.write("lib/x.h", "int x;\n");
+        symlink(OsStr::from_bytes(b"p\xffx"), env.root.join("src/w")).unwrap();
+        symlink("../lib/x.h", env.root.join("src/b.h")).unwrap();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &IrGraph::new())
+            .unwrap();
+        assert!(shown_paths(&live_view(&mut store)).is_empty());
+        retarget(&env, "src/b.h", "..\\lib\\x.h");
+        assert_eq!(
+            shown_paths(&live_view(&mut store)),
+            vec!["src/b.h:Modified"],
+            "a backslash retarget is a change"
+        );
+        retarget(&env, "src/b.h", "../lib/x.h");
+        fs::remove_file(env.root.join("src/w")).unwrap();
+        symlink(OsStr::from_bytes(b"p\xfex"), env.root.join("src/w")).unwrap();
+        assert_eq!(
+            shown_paths(&live_view(&mut store)),
+            vec!["src/w:Modified"],
+            "a non-UTF-8 retarget is a change"
+        );
+        store
+            .propose(&IrGraph::new(), &[], &args("retarget"))
+            .unwrap();
+        approve_latest(&mut store);
+        let worktree = store.test_stamp().1.unwrap();
+        let err = store.export_files("p1", 1, &worktree).unwrap_err();
+        assert_eq!(reason(&err), "symlink_not_utf8", "{}", err.body);
+        assert_eq!(err.body["path"], "src/w");
+    }
+
+    /// aebb (#1035): names a checkout reads as `.git` that the text check missed. A
+    /// nested repository whose git directory is `.GIT`, an HFS+ ignorable code point in
+    /// `.git`, and an NTFS stream of `.git`.
+    #[cfg(unix)]
+    #[test]
+    fn more_names_that_reach_git_are_never_exported() {
+        use std::os::unix::fs::symlink;
+        for (rel, target, nested) in [
+            ("tools/n", "../sub", true),
+            ("tools/h", "../.g\u{200c}it/config", false),
+            ("tools/s", "../.git::$INDEX_ALLOCATION/config", false),
+            ("tools/d", "..\\.git\\config", false),
+        ] {
+            let (env, mut store) = tool_links("review-1035-git-names", true);
+            if nested {
+                fs::create_dir_all(env.root.join("sub/.GIT")).unwrap();
+                env.write("sub/x.c", "int x;\n");
+            }
+            symlink(target, env.root.join(rel)).unwrap();
+            store.propose(&IrGraph::new(), &[], &args(rel)).unwrap();
+            approve_latest(&mut store);
+            let worktree = store.test_stamp().1.unwrap();
+            let err = store.export_files("p1", 1, &worktree).unwrap_err();
+            assert_eq!(
+                reason(&err),
+                "symlink_git",
+                "{rel} -> {target}: {}",
+                err.body
+            );
+            assert_eq!(err.body["path"], rel);
+        }
+    }
+
     #[test]
     fn a_link_that_reaches_git_is_never_exported() {
         use std::os::unix::fs::symlink;
