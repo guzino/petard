@@ -494,7 +494,16 @@ mod tests {
         let dead = dead_url();
         let addr: SocketAddr = dead.url().trim_start_matches("http://").parse().unwrap();
         assert_port_not_shared(addr, "the dead host");
-        let mut c = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).unwrap();
+        // The sink resets each connection as soon as it accepts it. On Linux that reset can
+        // land before `connect_timeout` reads the socket's error after its poll, so connect
+        // itself fails with `ConnectionReset`. That still proves the port is held: the
+        // handshake completed and the connection was then reset unanswered. A port with no
+        // listener refuses the SYN instead (`ConnectionRefused`), which stays a failure.
+        let mut c = match TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => return,
+            Err(e) => panic!("connect to the dead host failed: {e}"),
+        };
         c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let _ = c.write_all(b"GET /health HTTP/1.1\r\n\r\n");
         let mut buf = [0u8; 16];
