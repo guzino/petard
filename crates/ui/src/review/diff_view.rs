@@ -1124,7 +1124,7 @@ fn paint_hunk_header(
     );
 }
 
-/// Right-click menu on a hunk header (#278): Mark reviewed, Copy hunk, Ask Agent, Reveal IR.
+/// Right-click menu on a hunk header (#278): Select change, Copy hunk, Ask Agent, Reveal IR.
 fn hunk_header_menu(
     t: &Tokens,
     resp: &egui::Response,
@@ -1136,9 +1136,9 @@ fn hunk_header_menu(
     use crate::shell::{themed_menu_item as item, MenuItem};
     crate::shell::themed_context_menu(resp, |ui| {
         let mark = if is_reviewed {
-            "Mark unreviewed"
+            "Deselect change"
         } else {
-            "Mark reviewed"
+            "Select change"
         };
         if item(ui, t, MenuItem::new(mark).shortcut("X")) {
             out.toggle_reviewed = Some(hunk.id.clone());
@@ -2105,7 +2105,7 @@ mod tests {
         }
     }
 
-    /// Right-click on a hunk header in both layouts: Mark reviewed, Copy hunk, Ask Agent and
+    /// Right-click on a hunk header in both layouts: Select change, Copy hunk, Ask Agent and
     /// Reveal IR node each do their part (#278).
     #[test]
     fn hunk_header_menu_marks_copies_asks_and_reveals() {
@@ -2211,10 +2211,10 @@ mod tests {
                 (got, copied)
             };
 
-            let (got, _) = pick("Mark reviewed", &reviewed);
+            let (got, _) = pick("Select change", &reviewed);
             assert_eq!(got.toggle_reviewed.as_deref(), Some("a1b2c3d4e5f6"));
             reviewed.insert("a1b2c3d4e5f6".to_string());
-            let (got, _) = pick("Mark unreviewed", &reviewed);
+            let (got, _) = pick("Deselect change", &reviewed);
             assert_eq!(got.toggle_reviewed.as_deref(), Some("a1b2c3d4e5f6"));
 
             let (_, copied) = pick("Copy hunk", &reviewed);

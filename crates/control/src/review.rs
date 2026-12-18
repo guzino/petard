@@ -9399,7 +9399,10 @@ mod tests {
         store
             .discard_hunks(&ir, "p1", 2, &[fid], None, None)
             .unwrap();
-        assert_eq!(fs::read_to_string(env.root.join("src/d.c")).unwrap(), before);
+        assert_eq!(
+            fs::read_to_string(env.root.join("src/d.c")).unwrap(),
+            before
+        );
     }
 
     /// With a base commit, the version restored is the commit's, read from git, never the

@@ -24,6 +24,8 @@ use std::collections::HashSet;
 pub struct NavResponse {
     pub jump_to_unit: Option<String>,
     pub toggle_reviewed: Option<String>,
+    /// All (`true`) or None in the header: check or uncheck every change (#986).
+    pub select_all: Option<bool>,
     /// Row menu picks the app handles (open, reveal, attach).
     pub actions: Vec<crate::review::ReviewAction>,
 }
@@ -46,8 +48,8 @@ fn row_menu_rows(
     reviewed: bool,
 ) -> Vec<Option<(&'static str, RowMenuAction, bool)>> {
     let on_disk = unit.change_kind != FileChangeKind::Deleted;
-    // A whole-file unit (binary, too large, no hunks) has no reviewed check (#985 m8).
-    let checkable = unit.hunk_idx.is_some();
+    // A whole-file unit is checked by its file id; without one it has no check (#986).
+    let checkable = crate::review::selection::selectable(unit);
     vec![
         Some(("Open file", RowMenuAction::OpenFile, on_disk)),
         Some(("Show in Explorer", RowMenuAction::ShowInExplorer, on_disk)),
@@ -57,9 +59,9 @@ fn row_menu_rows(
         None,
         Some((
             if reviewed {
-                "Mark unreviewed"
+                "Deselect change"
             } else {
-                "Mark reviewed"
+                "Select change"
             },
             RowMenuAction::ToggleReviewed,
             checkable,
@@ -103,11 +105,12 @@ pub fn draw_change_story(
     docked_open: &mut bool,
 ) -> NavResponse {
     let mut resp = NavResponse::default();
-    // n/N counts hunks only: a whole-file unit has nothing to check (#985 m8).
-    let checkable = units.iter().filter(|u| u.hunk_idx.is_some()).count();
+    // n/N: checked among the changes that have a check (#986).
+    let selectable = crate::review::selection::selectable;
+    let checkable = units.iter().filter(|u| selectable(u)).count();
     let reviewed_count = units
         .iter()
-        .filter(|u| u.hunk_idx.is_some() && reviewed_hunks.contains(&u.id))
+        .filter(|u| selectable(u) && reviewed_hunks.contains(&u.id))
         .count();
 
     if compact {
@@ -127,6 +130,9 @@ pub fn draw_change_story(
             {
                 *docked_open = !*docked_open;
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                select_all_buttons(ui, t, reviewed_count, checkable, &mut resp);
+            });
         });
         if !*docked_open {
             return resp;
@@ -140,12 +146,14 @@ pub fn draw_change_story(
                     .color(t.muted),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                select_all_buttons(ui, t, reviewed_count, checkable, &mut resp);
                 ui.label(
                     RichText::new(format!("{reviewed_count}/{checkable}"))
                         .monospace()
                         .size(10.5)
                         .color(t.muted),
-                );
+                )
+                .on_hover_text("Checked changes: Discard selected and Accept selected act on them");
             });
         });
         ui.add_space(4.0);
@@ -190,6 +198,28 @@ pub fn draw_change_story(
         });
 
     resp
+}
+
+/// `None` and `All` (right to left): uncheck or check every change (#986).
+fn select_all_buttons(
+    ui: &mut Ui,
+    t: &Tokens,
+    checked: usize,
+    total: usize,
+    out: &mut NavResponse,
+) {
+    if crate::shell::themed_ghost_button(ui, t, "None", checked > 0)
+        .on_hover_text("Uncheck every change")
+        .clicked()
+    {
+        out.select_all = Some(false);
+    }
+    if crate::shell::themed_ghost_button(ui, t, "All", checked < total)
+        .on_hover_text("Check every change")
+        .clicked()
+    {
+        out.select_all = Some(true);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -546,7 +576,7 @@ mod tests {
                 "Show in Explorer",
                 "Copy path",
                 "Copy symbol",
-                "Mark reviewed",
+                "Select change",
                 "Attach to Chat"
             ]
         );
@@ -554,7 +584,7 @@ mod tests {
         let gone = labels(&unit("b", "src/b.c", FileChangeKind::Deleted), true);
         assert_eq!(gone[0], ("Open file".to_string(), false));
         assert_eq!(gone[1], ("Show in Explorer".to_string(), false));
-        assert_eq!(gone[4], ("Mark unreviewed".to_string(), true));
+        assert_eq!(gone[4], ("Deselect change".to_string(), true));
     }
 
     #[test]

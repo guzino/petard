@@ -11,7 +11,8 @@ use crate::review::feed::{
     ConstraintAuthor, ConstraintKind, DiffScope, ProjectionStatus, ProjectionViewDto,
     ReviewFeedState, StaleApproveErrorDto,
 };
-use crate::review::layout::ChangeUnit;
+use crate::review::layout::{build_change_units, ChangeUnit};
+use crate::review::selection::{files_line, selectable, SelectionPlan};
 use crate::review::{
     DiffLayoutPref, NewConstraintRequest, ReviewAction, ReviewMode, ReviewViewState,
 };
@@ -37,8 +38,12 @@ pub enum ReviewShortcut {
     CycleLayout,
     ToggleExpanded,
     StepDownMode,
-    /// `X`: toggle the reviewed check of the active hunk (#278). Not Approve.
+    /// `X` or `Space`: check or uncheck the active change (#278, #986). Not Approve.
     ToggleReviewed,
+    /// `F`: check every change of the active change's file (#986).
+    SelectFile,
+    /// `Shift+F`: uncheck every change of the active change's file (#986).
+    ClearFile,
 }
 
 /// Pure input snapshot for `decide_review_shortcut` (unit-tested for isolation & safety).
@@ -53,6 +58,9 @@ pub struct ShortcutInput {
     pub key_p: bool,
     pub key_u: bool,
     pub key_x: bool,
+    pub key_space: bool,
+    pub key_f: bool,
+    pub key_shift_f: bool,
     pub key_shift_r: bool,
     pub key_esc: bool,
     /// Deliberately included to assert in tests that `A` / `Enter` never trigger Approve.
@@ -93,8 +101,14 @@ pub fn decide_review_shortcut(inp: ShortcutInput) -> Option<ReviewShortcut> {
     if inp.key_u {
         return Some(ReviewShortcut::CycleLayout);
     }
-    if inp.key_x {
+    if inp.key_x || inp.key_space {
         return Some(ReviewShortcut::ToggleReviewed);
+    }
+    if inp.key_shift_f {
+        return Some(ReviewShortcut::ClearFile);
+    }
+    if inp.key_f {
+        return Some(ReviewShortcut::SelectFile);
     }
     // `key_a` and `key_enter` intentionally produce `None` (no single-key Approve).
     let _ = (inp.key_a, inp.key_enter);
@@ -133,11 +147,14 @@ pub fn handle_review_shortcuts(
                 snap.key_p = i.key_pressed(Key::P);
                 snap.key_u = i.key_pressed(Key::U);
                 snap.key_x = i.key_pressed(Key::X);
+                snap.key_space = i.key_pressed(Key::Space);
+                snap.key_f = i.key_pressed(Key::F);
                 snap.key_a = i.key_pressed(Key::A);
                 snap.key_enter = i.key_pressed(Key::Enter);
             }
             if no_ctrl && i.modifiers.shift {
                 snap.key_shift_r = i.key_pressed(Key::R);
+                snap.key_shift_f = i.key_pressed(Key::F);
             }
         });
     }
@@ -174,6 +191,8 @@ pub fn apply_shortcut_command(
         }
         ReviewShortcut::ToggleExpanded => state.toggle_docked_expanded(),
         ReviewShortcut::ToggleReviewed => toggle_active_reviewed(state, units),
+        ReviewShortcut::SelectFile => set_active_file(state, units, true),
+        ReviewShortcut::ClearFile => set_active_file(state, units, false),
         ReviewShortcut::StepDownMode => {
             if state.has_inline_form() {
                 state.close_inline_forms();
@@ -191,20 +210,31 @@ pub fn apply_shortcut_command(
     }
 }
 
-/// Toggles the reviewed check of the active hunk. A whole-file unit (no hunks) has no check;
-/// with no active hunk it does nothing, so `X` never marks something the reviewer has not
-/// stepped to.
+/// Checks or unchecks the active change. A whole-file unit has a check when control gave
+/// its file id (#986); with no active change it does nothing, so `X` and `Space` never
+/// check something the reviewer has not stepped to.
 fn toggle_active_reviewed(state: &mut ReviewViewState, units: &[ChangeUnit]) {
     let Some(id) = state.active_unit_id.as_deref() else {
         return;
     };
-    if !units.iter().any(|u| u.id == id && u.hunk_idx.is_some()) {
+    if !units.iter().any(|u| u.id == id && selectable(u)) {
         return;
     }
     let id = id.to_string();
-    if !state.reviewed_hunks.remove(&id) {
-        state.reviewed_hunks.insert(id);
-    }
+    state.selection.toggle(&id);
+}
+
+/// Checks (`on`) or unchecks every change of the active change's file (#986).
+fn set_active_file(state: &mut ReviewViewState, units: &[ChangeUnit], on: bool) {
+    let Some(path) = state
+        .active_unit_id
+        .as_deref()
+        .and_then(|id| units.iter().find(|u| u.id == id))
+        .map(|u| u.file_path.clone())
+    else {
+        return;
+    };
+    state.selection.set_file(units, &path, on);
 }
 
 fn step_unit(state: &mut ReviewViewState, units: &[ChangeUnit], forward: bool, hunks_only: bool) {
@@ -257,6 +287,8 @@ pub fn draw_steer_upper_chrome(
     let has_upper = !active_constraints.is_empty()
         || view.working_tree_dirty
         || state.stale_approve_error.is_some()
+        || state.discard_error.is_some()
+        || state.pending_discard.is_some()
         || has_inline_steer_form
         || approvable;
 
@@ -290,8 +322,17 @@ pub fn draw_steer_upper_chrome(
         ui.add_space(4.0);
     }
 
+    // A refused discard (#986): control's reason, until dismissed or another revision.
+    if state.discard_error.is_some() {
+        draw_discard_refusal(ui, t, state);
+        ui.add_space(4.0);
+    }
+
     // 3. Inline forms (mutually exclusive).
-    if let Some(snap_id) = state.pending_restore_snap.clone() {
+    if state.pending_discard.is_some() {
+        draw_discard_confirm(ui, t, view, state, actions);
+        ui.add_space(4.0);
+    } else if let Some(snap_id) = state.pending_restore_snap.clone() {
         draw_restore_confirm_form(ui, t, &snap_id, state, actions);
         ui.add_space(4.0);
     } else if let Some((id, text)) = state.pending_retire.clone() {
@@ -392,7 +433,13 @@ pub fn steer_row_widths(
     state: &ReviewViewState,
 ) -> SteerRowWidths {
     let w = |label: &str, icon: bool| shell::themed_button_width(ui, label, icon);
-    let lead = vec![w(&reject_label(), false), w(CONSTRAINT_LABEL, true)];
+    let mut lead = vec![w(&reject_label(), false)];
+    let plan = selection_plan(view, state);
+    if shows_selection_actions(view, &plan) {
+        lead.push(w(&discard_label(&plan), false));
+        lead.push(w(&accept_label(&plan), false));
+    }
+    lead.push(w(CONSTRAINT_LABEL, true));
     let decision = if shows_export(view) {
         vec![w(EXPORT_LABEL, false)]
     } else {
@@ -513,6 +560,7 @@ pub fn draw_steer_action_row(
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = STEER_ROW_GAP;
             draw_reject_button(ui, t, view, state, busy);
+            draw_selection_buttons(ui, t, view, state, actions);
             draw_constraint_button(ui, t, state, busy);
             let rest = ui.available_width().max(0.0);
             ui.allocate_ui_with_layout(
@@ -532,6 +580,7 @@ pub fn draw_steer_action_row(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(STEER_ROW_GAP, STEER_ROW_GAP);
                 draw_reject_button(ui, t, view, state, busy);
+                draw_selection_buttons(ui, t, view, state, actions);
                 draw_constraint_button(ui, t, state, busy);
             });
             ui.horizontal_wrapped(|ui| {
@@ -540,6 +589,258 @@ pub fn draw_steer_action_row(
             });
         });
     }
+}
+
+/// Discard selected and Accept selected show on a proposed revision once a change is
+/// checked (#986), so the action row keeps its size, and the diff its room, until then.
+pub fn shows_selection_actions(view: &ProjectionViewDto, plan: &SelectionPlan) -> bool {
+    view.revision > 0
+        && view.status == ProjectionStatus::Proposed
+        && !shows_export(view)
+        && !plan.selected.is_empty()
+}
+
+/// The checked and unchecked changes of the revision on screen.
+pub fn selection_plan(view: &ProjectionViewDto, state: &ReviewViewState) -> SelectionPlan {
+    state.selection.plan(&build_change_units(&view.files))
+}
+
+fn discard_label(plan: &SelectionPlan) -> String {
+    format!("Discard selected ({})", plan.selected.len())
+}
+
+fn accept_label(plan: &SelectionPlan) -> String {
+    format!("Accept selected ({})", plan.selected.len())
+}
+
+pub const SELECT_HINT: &str =
+    "Check the changes first: X or Space checks the active change, F a whole file, Shift+F clears it";
+
+/// Why Discard selected (`accept == false`) or Accept selected cannot run now; `Ok` when
+/// it can. Both act on the latest proposed revision only, as an approval does.
+pub fn selection_gate(
+    view: &ProjectionViewDto,
+    state: &ReviewViewState,
+    plan: &SelectionPlan,
+    accept: bool,
+) -> Result<(), &'static str> {
+    if state.action_in_flight {
+        return Err("Action in flight");
+    }
+    if no_signing(view) {
+        return Err(no_signing_tip(view));
+    }
+    if view.working_tree_dirty || state.stale_approve_error.is_some() {
+        return Err("Working tree changed since proposed revision - review delta first");
+    }
+    let latest = view
+        .history
+        .iter()
+        .map(|h| h.rev)
+        .max()
+        .unwrap_or(view.revision);
+    if view.revision != latest {
+        return Err("Only the latest revision can be changed");
+    }
+    if plan.selected.is_empty() {
+        return Err(SELECT_HINT);
+    }
+    if plan.unselected.is_empty() {
+        return Err(if accept {
+            "Every change is checked: Approve the revision instead"
+        } else {
+            "Every change is checked: Reject the revision instead"
+        });
+    }
+    Ok(())
+}
+
+fn draw_selection_buttons(
+    ui: &mut Ui,
+    t: &Tokens,
+    view: &ProjectionViewDto,
+    state: &mut ReviewViewState,
+    actions: &mut Vec<ReviewAction>,
+) {
+    let plan = selection_plan(view, state);
+    if !shows_selection_actions(view, &plan) {
+        return;
+    }
+    for accept in [false, true] {
+        let label = if accept {
+            accept_label(&plan)
+        } else {
+            discard_label(&plan)
+        };
+        let gate = selection_gate(view, state, &plan, accept);
+        let resp = shell::themed_secondary_button(ui, t, &label, gate.is_ok());
+        // The ids name hunks of the whole frozen change set: show it first, as Approve does.
+        if let (Ok(()), Some(query)) = (gate, signing_screen(view)) {
+            if resp.clicked() {
+                actions.push(ReviewAction::ShowFullChangeSet(query));
+            }
+            resp.on_hover_text(SHOW_BEFORE_DISCARD_TIP);
+            continue;
+        }
+        if resp.clicked() {
+            state.open_discard_confirm(view, &plan, accept);
+        }
+        match gate {
+            Err(why) => resp.on_hover_text(why),
+            Ok(()) if accept => resp.on_hover_text(
+                "Discard the unchecked changes, then approve the revision that holds the checked ones",
+            ),
+            Ok(()) => resp.on_hover_text(
+                "Put the checked changes back to the base; the rest becomes the next revision",
+            ),
+        };
+    }
+}
+
+pub const SHOW_BEFORE_DISCARD_TIP: &str = "Discarding names changes of the whole frozen \
+change set, so it is shown first: check the changes there, then discard or accept.";
+
+/// Confirms a discard (#986), naming the counts and the files, with an optional note to
+/// the agent. Sends nothing unless the revision on screen is still the one it was opened
+/// for; the confirmation closes as it sends, so a second click cannot send it again.
+fn draw_discard_confirm(
+    ui: &mut Ui,
+    t: &Tokens,
+    view: &ProjectionViewDto,
+    state: &mut ReviewViewState,
+    actions: &mut Vec<ReviewAction>,
+) {
+    let Some(confirm) = state.pending_discard.clone() else {
+        return;
+    };
+    let rev = confirm.shown.revision;
+    let n = confirm.discard.len();
+    let total = n + confirm.keep;
+    let (title, body, go) = if confirm.accept {
+        (
+            format!("Accept {} of {total} changes from rev {rev}?", confirm.keep),
+            format!(
+                "The {n} unchecked change(s) in {} go back to the base in the working tree. \
+                 The {} checked change(s) are frozen as rev {}, which is then approved with \
+                 your signature; rev {rev} becomes superseded.",
+                files_line(&confirm.discard_files, 3),
+                confirm.keep,
+                rev + 1
+            ),
+            format!("Discard {n} and approve rev {}", rev + 1),
+        )
+    } else {
+        (
+            format!("Discard {n} of {total} changes from rev {rev}?"),
+            format!(
+                "The {n} checked change(s) in {} go back to the base in the working tree. \
+                 The other {} are frozen as rev {}, proposed; rev {rev} becomes superseded. \
+                 The agent is told what was discarded.",
+                files_line(&confirm.discard_files, 3),
+                confirm.keep,
+                rev + 1
+            ),
+            format!("Discard {n} change(s)"),
+        )
+    };
+    let mut note = confirm.note.clone();
+    let mut close = false;
+    let mut send = false;
+    egui::Frame::NONE
+        .fill(t.danger.gamma_multiply(0.14))
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(ISLAND_RADIUS))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.label(RichText::new(title).strong().size(11.5).color(t.ink));
+            ui.add_space(2.0);
+            ui.label(RichText::new(body).size(11.0).color(t.muted));
+            ui.add_space(4.0);
+            let width = ui.available_width();
+            shell::themed_text_input(
+                ui,
+                t,
+                "review_discard_note",
+                &mut note,
+                TextInputOptions::new("Note to the agent (optional)...", width),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = FORM_BUTTON_GAP;
+                let busy = state.action_in_flight;
+                let resp = if confirm.accept {
+                    shell::themed_primary_button(ui, t, &go, !busy)
+                } else {
+                    shell::themed_danger_button(ui, t, &go, !busy)
+                };
+                send = resp.clicked();
+                close = shell::themed_secondary_button(ui, t, "Cancel", true).clicked();
+            });
+        });
+    if let Some(c) = state.pending_discard.as_mut() {
+        c.note = note;
+    }
+    if close {
+        state.pending_discard = None;
+    } else if send {
+        submit_discard(view, state, actions);
+    }
+}
+
+/// Sends the confirmed discard, once. A confirmation opened for another revision or tree
+/// than the one on screen now sends nothing: the person checks the changes again.
+pub fn submit_discard(
+    view: &ProjectionViewDto,
+    state: &mut ReviewViewState,
+    actions: &mut Vec<ReviewAction>,
+) {
+    let Some(confirm) = state.pending_discard.take() else {
+        return;
+    };
+    if state.action_in_flight {
+        return;
+    }
+    if crate::review::feed::ShownTree::of(view) != confirm.shown {
+        state.discard_error = Some(
+            "Not sent: the revision on screen changed before you confirmed. Check the \
+             changes again."
+                .into(),
+        );
+        return;
+    }
+    let note = confirm.note.trim();
+    actions.push(ReviewAction::DiscardHunks {
+        revision: confirm.shown.revision,
+        shown: confirm.shown.clone(),
+        hunk_ids: confirm.discard,
+        note: (!note.is_empty()).then(|| note.to_string()),
+        approve_after: confirm.accept,
+    });
+    // Set here too, not only when the action is dispatched: nothing else may start first.
+    state.action_in_flight = true;
+}
+
+fn draw_discard_refusal(ui: &mut Ui, t: &Tokens, state: &mut ReviewViewState) {
+    let Some(why) = state.discard_error.clone() else {
+        return;
+    };
+    egui::Frame::NONE
+        .fill(t.amber.gamma_multiply(0.16))
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(ISLAND_RADIUS))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 28.0).max(40.0);
+                ui.add_sized(
+                    Vec2::new(w, 0.0),
+                    egui::Label::new(RichText::new(why).size(11.0).color(t.ink)).wrap(),
+                );
+                if close_icon_button(ui, t, "Dismiss").clicked() {
+                    state.discard_error = None;
+                }
+            });
+        });
 }
 
 fn reject_label() -> String {
@@ -565,7 +866,7 @@ fn draw_reject_button(
     let can_reject = reject_button_enabled(view, busy);
     let resp = shell::themed_danger_button(ui, t, &reject_label(), can_reject);
     if resp.clicked() {
-        state.open_reject_form();
+        state.open_reject_form(view.revision);
     }
     if !can_reject {
         resp.on_hover_text(if busy {
@@ -1038,6 +1339,57 @@ fn draw_stale_banner(
         });
 }
 
+/// Points a kept Reject draft at `revision`: the note stays, the attached hunks do not,
+/// since they were another revision's.
+pub fn move_reject_draft(state: &mut ReviewViewState, revision: u32) {
+    state.reject_for = revision;
+    state.reject_attach_hunk = false;
+}
+
+/// The Reject to send for the draft, or `None`: an empty note, a send already in flight,
+/// or a draft written for another revision than the one on screen. Attached hunks are the
+/// checked changes when there are some, else the active hunk, all of the revision shown.
+pub fn reject_submission(
+    view: &ProjectionViewDto,
+    state: &ReviewViewState,
+) -> Option<ReviewAction> {
+    let reason = state.reject_note.trim().to_string();
+    if reason.is_empty() || state.reject_sending || state.reject_for != view.revision {
+        return None;
+    }
+    let units = build_change_units(&view.files);
+    let hunk_ids = if !state.reject_attach_hunk {
+        Vec::new()
+    } else {
+        let checked = state.selection.plan(&units).selected;
+        if checked.is_empty() {
+            state
+                .active_unit_id
+                .iter()
+                .filter(|id| units.iter().any(|u| &u.id == *id && u.hunk_idx.is_some()))
+                .cloned()
+                .collect()
+        } else {
+            checked
+        }
+    };
+    let constraint = if state.reject_add_constraint {
+        let ctext = state.reject_constraint_text.trim().to_string();
+        (!ctext.is_empty()).then_some(NewConstraintRequest {
+            kind: state.reject_constraint_kind,
+            text: ctext,
+        })
+    } else {
+        None
+    };
+    Some(ReviewAction::Reject {
+        revision: view.revision,
+        reason,
+        hunk_ids,
+        constraint,
+    })
+}
+
 fn draw_reject_form(
     ui: &mut Ui,
     t: &Tokens,
@@ -1051,8 +1403,9 @@ fn draw_reject_form(
         .corner_radius(CornerRadius::same(ISLAND_RADIUS))
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
+            let elsewhere = (state.reject_for != view.revision).then_some(state.reject_for);
             ui.label(
-                RichText::new(format!("Reject rev {} (note required)", view.revision))
+                RichText::new(format!("Reject rev {} (note required)", state.reject_for))
                     .strong()
                     .size(11.5)
                     .color(t.danger),
@@ -1073,9 +1426,50 @@ fn draw_reject_form(
                     (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::Enter)
                 });
 
+            if let Some(written_for) = elsewhere {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Draft written for rev {written_for}. Switch back, or move it to rev {}.",
+                        view.revision
+                    ))
+                    .size(11.0)
+                    .color(t.amber),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = FORM_BUTTON_GAP;
+                    if shell::themed_secondary_button(
+                        ui,
+                        t,
+                        &format!("Show rev {written_for}"),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.push(ReviewAction::ShowFullChangeSet(Some(written_for)));
+                    }
+                    if shell::themed_secondary_button(
+                        ui,
+                        t,
+                        &format!("Move draft to rev {}", view.revision),
+                        view.status == ProjectionStatus::Proposed,
+                    )
+                    .clicked()
+                    {
+                        move_reject_draft(state, view.revision);
+                    }
+                });
+            }
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                if let Some(hunk_id) = state.active_unit_id.as_deref() {
+                let units = build_change_units(&view.files);
+                let checked = state.selection.plan(&units).selected.len();
+                if elsewhere.is_some() {
+                    // The hunks on screen are another revision's: nothing to attach here.
+                } else if checked > 0 {
+                    let label = format!("Attach the {checked} checked change(s)");
+                    shell::themed_checkbox(ui, t, &mut state.reject_attach_hunk, &label);
+                } else if let Some(hunk_id) = state.active_unit_id.as_deref() {
                     if !hunk_id.starts_with("file:") {
                         let label = format!("Attach current hunk ({hunk_id})");
                         shell::themed_checkbox(ui, t, &mut state.reject_attach_hunk, &label);
@@ -1117,7 +1511,7 @@ fn draw_reject_form(
             // The draft stays until control takes the rejection (#985 m2): a refused or lost
             // request leaves it here to send again.
             let sending = state.reject_sending;
-            let can_submit = !trimmed.is_empty() && !sending;
+            let can_submit = !trimmed.is_empty() && !sending && elsewhere.is_none();
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = FORM_BUTTON_GAP;
@@ -1128,33 +1522,11 @@ fn draw_reject_form(
                 };
                 let submit_clicked =
                     shell::themed_danger_button(ui, t, submit_label, can_submit).clicked();
-                if (submit_clicked || ctrl_enter) && can_submit {
-                    let hunk_ids = if state.reject_attach_hunk {
-                        state
-                            .active_unit_id
-                            .clone()
-                            .filter(|id| !id.starts_with("file:"))
-                            .into_iter()
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    let constraint = if state.reject_add_constraint {
-                        let ctext = state.reject_constraint_text.trim().to_string();
-                        (!ctext.is_empty()).then_some(NewConstraintRequest {
-                            kind: state.reject_constraint_kind,
-                            text: ctext,
-                        })
-                    } else {
-                        None
-                    };
-                    actions.push(ReviewAction::Reject {
-                        revision: view.revision,
-                        reason: trimmed,
-                        hunk_ids,
-                        constraint,
-                    });
-                    state.reject_sending = true;
+                if submit_clicked || ctrl_enter {
+                    if let Some(action) = reject_submission(view, state) {
+                        actions.push(action);
+                        state.reject_sending = true;
+                    }
                 }
                 if shell::themed_secondary_button(ui, t, "Cancel", true).clicked() {
                     state.close_inline_forms();
@@ -1592,16 +1964,16 @@ mod tests {
         let units = [unit("h1", Some(0)), unit("file:src/b.rs", None)];
         let mut state = ReviewViewState::default();
         apply_shortcut_command(&mut state, &units, ReviewShortcut::ToggleReviewed);
-        assert!(state.reviewed_hunks.is_empty(), "no active hunk: nothing");
+        assert!(state.selection.ids.is_empty(), "no active hunk: nothing");
         state.active_unit_id = Some("h1".into());
         apply_shortcut_command(&mut state, &units, ReviewShortcut::ToggleReviewed);
-        assert!(state.reviewed_hunks.contains("h1"));
+        assert!(state.selection.ids.contains("h1"));
         apply_shortcut_command(&mut state, &units, ReviewShortcut::ToggleReviewed);
-        assert!(!state.reviewed_hunks.contains("h1"), "X again unmarks");
+        assert!(!state.selection.ids.contains("h1"), "X again unmarks");
         state.active_unit_id = Some("file:src/b.rs".into());
         apply_shortcut_command(&mut state, &units, ReviewShortcut::ToggleReviewed);
         assert!(
-            state.reviewed_hunks.is_empty(),
+            state.selection.ids.is_empty(),
             "a whole-file unit has no check"
         );
 
@@ -1627,13 +1999,13 @@ mod tests {
         state.active_unit_id = Some("h1".into());
         state.dock.pane_hovered = true;
         press(&mut state, Modifiers::NONE);
-        assert!(state.reviewed_hunks.contains("h1"), "X over the pane marks");
+        assert!(state.selection.ids.contains("h1"), "X over the pane marks");
         press(&mut state, Modifiers::SHIFT);
-        assert!(state.reviewed_hunks.contains("h1"), "Shift+X is not X");
+        assert!(state.selection.ids.contains("h1"), "Shift+X is not X");
         state.dock.pane_hovered = false;
         press(&mut state, Modifiers::NONE);
         assert!(
-            state.reviewed_hunks.contains("h1"),
+            state.selection.ids.contains("h1"),
             "outside the pane: nothing"
         );
     }
@@ -2258,7 +2630,7 @@ mod tests {
         }
 
         let mut state = ReviewViewState::default();
-        state.open_reject_form();
+        state.open_reject_form(2);
         state.reject_note = "add a guard".into();
         state.reject_sending = true;
         // Refused: the draft stays to send again.
@@ -2364,5 +2736,257 @@ mod tests {
             !rects.iter().any(|rs| rs.fill == t.purple_deep),
             "no Steer control should keep the old purple_deep fill"
         );
+    }
+
+    /// A proposed revision `rev` with five hunks over two files and a binary file, as the
+    /// whole frozen change set on screen (#986).
+    fn five_hunk_view(rev: u32) -> ProjectionViewDto {
+        use crate::review::feed::{DiffFileDto, DiffHunkDto};
+        let mut view = signable_view();
+        view.revision = rev;
+        view.history = vec![brief(rev, ProjectionStatus::Proposed)];
+        let hunk = |id: &str| DiffHunkDto {
+            id: id.into(),
+            header: "@@ -1 +1 @@".into(),
+            ..Default::default()
+        };
+        view.files = vec![
+            DiffFileDto {
+                path: "src/a.c".into(),
+                hunks: ["a1", "a2", "a3"].iter().map(|h| hunk(h)).collect(),
+                file_id: "f-aaaaaaaaaaaa".into(),
+                ..Default::default()
+            },
+            DiffFileDto {
+                path: "src/b.c".into(),
+                hunks: ["b1", "b2"].iter().map(|h| hunk(h)).collect(),
+                file_id: "f-bbbbbbbbbbbb".into(),
+                ..Default::default()
+            },
+        ];
+        view
+    }
+
+    /// #1018 follow-up, failing first: a Reject draft kept after a failed send does not
+    /// follow the selector to a newer revision. It is not sent for rev 3 while rev 3 is on
+    /// screen and the draft was written for rev 2; moved, it goes to rev 3 without the old
+    /// revision's hunk.
+    #[test]
+    fn a_reject_draft_stays_with_the_revision_it_was_written_for() {
+        let mut state = ReviewViewState::default();
+        let rev2 = five_hunk_view(2);
+        state.open_reject_form(2);
+        state.reject_note = "the guard is off by one".into();
+        state.reject_attach_hunk = true;
+        state.active_unit_id = Some("a2".into());
+        let Some(ReviewAction::Reject {
+            revision, hunk_ids, ..
+        }) = reject_submission(&rev2, &state)
+        else {
+            panic!("the draft goes to the revision it was written for");
+        };
+        assert_eq!((revision, hunk_ids), (2, vec!["a2".to_string()]));
+
+        // A new proposal moves Latest to rev 3: the draft is kept and not sent.
+        let mut rev3 = five_hunk_view(3);
+        rev3.files[0].hunks[1].id = "a2-rev3".into();
+        assert!(
+            reject_submission(&rev3, &state).is_none(),
+            "a draft for rev 2 is never sent as a rejection of rev 3"
+        );
+        assert_eq!(state.reject_note, "the guard is off by one");
+        // Moved explicitly: rev 3, the note, and none of rev 2's hunks.
+        move_reject_draft(&mut state, 3);
+        let Some(ReviewAction::Reject {
+            revision,
+            reason,
+            hunk_ids,
+            ..
+        }) = reject_submission(&rev3, &state)
+        else {
+            panic!("a moved draft is sent");
+        };
+        assert_eq!((revision, reason.as_str()), (3, "the guard is off by one"));
+        assert!(hunk_ids.is_empty(), "{hunk_ids:?}");
+    }
+
+    /// #986: Reject attaches every checked change of the revision on screen.
+    #[test]
+    fn reject_attaches_the_checked_changes() {
+        let view = five_hunk_view(2);
+        let mut state = ReviewViewState::default();
+        state.follow_revision("p1", 2);
+        state.open_reject_form(2);
+        state.reject_note = "no".into();
+        state.reject_attach_hunk = true;
+        state.selection.toggle("b2");
+        state.selection.toggle("a1");
+        let Some(ReviewAction::Reject { hunk_ids, .. }) = reject_submission(&view, &state) else {
+            panic!("sent");
+        };
+        assert_eq!(hunk_ids, ["a1", "b2"]);
+    }
+
+    /// #986: Discard selected and Accept selected need a split selection on the latest
+    /// proposed revision, with nothing in flight.
+    #[test]
+    fn the_selection_buttons_wait_for_a_split_selection_on_the_latest_revision() {
+        let view = five_hunk_view(2);
+        let mut state = ReviewViewState::default();
+        state.follow_revision("p1", 2);
+        let gate = |state: &ReviewViewState, view: &ProjectionViewDto, accept| {
+            selection_gate(view, state, &selection_plan(view, state), accept)
+        };
+        assert_eq!(gate(&state, &view, false), Err(SELECT_HINT));
+        state.selection.toggle("a2");
+        state.selection.toggle("b1");
+        assert_eq!(gate(&state, &view, false), Ok(()));
+        assert_eq!(gate(&state, &view, true), Ok(()));
+        let units = build_change_units(&view.files);
+        state.selection.set_all(&units, true);
+        assert!(gate(&state, &view, false).unwrap_err().contains("Reject"));
+        assert!(gate(&state, &view, true).unwrap_err().contains("Approve"));
+        state.selection.set_file(&units, "src/b.c", false);
+        state.action_in_flight = true;
+        assert_eq!(gate(&state, &view, false), Err("Action in flight"));
+        state.action_in_flight = false;
+        let mut older = view.clone();
+        older.history.push(brief(3, ProjectionStatus::Proposed));
+        assert_eq!(
+            gate(&state, &older, false),
+            Err("Only the latest revision can be changed")
+        );
+        let mut dirty = view.clone();
+        dirty.working_tree_dirty = true;
+        assert!(gate(&state, &dirty, true).is_err());
+    }
+
+    /// #986: the confirmation fixes what it sends; one click sends it once, Accept sends the
+    /// unchecked changes, and a confirmation opened for another revision or tree sends
+    /// nothing. Another revision on screen clears the selection and the confirmation.
+    #[test]
+    fn a_confirmed_discard_is_sent_once_and_never_for_another_revision() {
+        let view = five_hunk_view(2);
+        let mut state = ReviewViewState::default();
+        state.follow_revision("p1", 2);
+        state.selection.toggle("a2");
+        state.selection.toggle("b1");
+        let plan = selection_plan(&view, &state);
+        state.open_discard_confirm(&view, &plan, false);
+        let mut actions = Vec::new();
+        submit_discard(&view, &mut state, &mut actions);
+        submit_discard(&view, &mut state, &mut actions);
+        let [ReviewAction::DiscardHunks {
+            revision,
+            hunk_ids,
+            approve_after,
+            ..
+        }] = actions.as_slice()
+        else {
+            panic!("exactly one request: {actions:?}");
+        };
+        assert_eq!((*revision, *approve_after), (2, false));
+        assert_eq!(hunk_ids, &["a2", "b1"]);
+        assert!(state.action_in_flight);
+
+        // Accept selected discards the unchecked ones.
+        state.action_in_flight = false;
+        state.open_discard_confirm(&view, &plan, true);
+        let mut actions = Vec::new();
+        submit_discard(&view, &mut state, &mut actions);
+        let [ReviewAction::DiscardHunks {
+            hunk_ids,
+            approve_after: true,
+            ..
+        }] = actions.as_slice()
+        else {
+            panic!("{actions:?}");
+        };
+        assert_eq!(hunk_ids, &["a1", "a3", "b2"]);
+
+        // The tree moved after the confirmation opened: nothing is sent, the reason shows.
+        state.action_in_flight = false;
+        state.open_discard_confirm(&view, &plan, false);
+        let mut moved = view.clone();
+        moved.tree_sha256 = "d".repeat(64);
+        let mut actions = Vec::new();
+        submit_discard(&moved, &mut state, &mut actions);
+        assert!(actions.is_empty());
+        assert!(state
+            .discard_error
+            .as_deref()
+            .unwrap()
+            .starts_with("Not sent"));
+        assert!(state.selection.ids.contains("a2"), "the selection stays");
+
+        // A new revision on screen: the selection, a confirmation and the refusal go.
+        state.open_discard_confirm(&view, &plan, false);
+        state.follow_revision("p1", 3);
+        assert!(state.pending_discard.is_none());
+        assert!(state.selection.ids.is_empty());
+        assert!(state.discard_error.is_none());
+    }
+
+    /// #986: a refused discard keeps the selection and shows the reason until another
+    /// revision or a successful action.
+    #[test]
+    fn a_refused_discard_keeps_the_selection() {
+        let mut state = ReviewViewState::default();
+        state.follow_revision("p1", 2);
+        state.selection.toggle("a2");
+        state.action_in_flight = true;
+        let why = crate::review::feed::discard_refusal(
+            409,
+            &serde_json::json!({ "reason": "agent_turn_running", "run_state": "running" }),
+        );
+        let entry = state.apply_mutation_outcome(
+            crate::review::feed::ReviewMutationOutcome::DiscardRefused(why.clone()),
+            None,
+        );
+        assert!(!state.action_in_flight);
+        assert!(state.selection.ids.contains("a2"));
+        assert_eq!(state.discard_error.as_deref(), Some(why.as_str()));
+        assert!(
+            entry.text.contains("agent turn is running"),
+            "{}",
+            entry.text
+        );
+        state.follow_revision("p1", 2);
+        assert!(state.discard_error.is_some(), "a refresh keeps it");
+    }
+
+    /// Space toggles like X; F and Shift+F check or clear the active change's file. A and
+    /// Enter still do nothing.
+    #[test]
+    fn space_and_f_select_changes_and_never_approve() {
+        let pane = ShortcutInput {
+            pane_active: true,
+            ..Default::default()
+        };
+        let pick = |f: fn(&mut ShortcutInput)| {
+            let mut i = pane;
+            f(&mut i);
+            decide_review_shortcut(i)
+        };
+        assert_eq!(
+            pick(|i| i.key_space = true),
+            Some(ReviewShortcut::ToggleReviewed)
+        );
+        assert_eq!(pick(|i| i.key_f = true), Some(ReviewShortcut::SelectFile));
+        assert_eq!(
+            pick(|i| i.key_shift_f = true),
+            Some(ReviewShortcut::ClearFile)
+        );
+        assert_eq!(pick(|i| i.key_a = true), None);
+        let view = five_hunk_view(2);
+        let units = build_change_units(&view.files);
+        let mut state = ReviewViewState::default();
+        state.active_unit_id = Some("a2".into());
+        apply_shortcut_command(&mut state, &units, ReviewShortcut::SelectFile);
+        assert_eq!(selection_plan(&view, &state).selected, ["a1", "a2", "a3"]);
+        apply_shortcut_command(&mut state, &units, ReviewShortcut::ToggleReviewed);
+        assert_eq!(selection_plan(&view, &state).selected, ["a1", "a3"]);
+        apply_shortcut_command(&mut state, &units, ReviewShortcut::ClearFile);
+        assert!(selection_plan(&view, &state).selected.is_empty());
     }
 }
