@@ -55,22 +55,22 @@ Approve, reject, export, constraint retirement, and workspace snapshot restore a
 
 ## Quick start
 
-New to Petard? Follow **[docs/quickstart.md](docs/quickstart.md)**: prerequisites, building the sandbox image locally, a first debugging session, and review in the desktop app, with measured build times and disk use.
+New to Petard? Follow **[docs/quickstart.md](docs/quickstart.md)**: prerequisites, the published sandbox image (or a local build), a first debugging session, and review in the desktop app, with measured times and disk use.
 
 In short:
 
 ```bash
-docker compose up --build          # control + host in the sandbox
-cargo run -p petard-ui --release   # desktop app (on the host machine)
+cp .env.example .env
+docker compose pull && docker compose up -d   # control + host in the sandbox
 ```
 
-The sandbox image is also published as `ghcr.io/guzino/petard-control` (linux/amd64) once a release exists; until then `docker compose pull` fails with `denied`, so build it as above.
+The sandbox image is published as `ghcr.io/guzino/petard-control` (linux/amd64; `:latest` or a fixed `:X.Y.Z`). `docker compose up --build -d` builds it from your checkout instead.
 
-To build the app on Windows, see [Windows toolchain](docs/quickstart.md#windows-toolchain).
+For the desktop app, download the archive for your OS from the [Releases page](https://github.com/guzino/petard/releases), check it against its `.sha256` file and run `petard-ui`. To build it from source, run `cargo run -p petard-ui --release` on the host machine. To build the app on Windows, see [Windows toolchain](docs/quickstart.md#windows-toolchain).
 
 Human-only actions (approve, reject, constraint retirement, snapshot restore, export, model settings, the GitHub read token) must be signed by the desktop app. On first run the app creates its signing key on this machine; copy the `PETARD_HUMAN_PUBKEY=...` line from **Settings > Connection > Human signing key** into `.env` and restart the stack. Until then the stack refuses those actions. Details: [docs/isolation.md](docs/isolation.md#human-only-routes-are-signed-by-the-desktop-app-778).
 
-In the app, click **New Project**, then **Create**, and send a message in **Agents**. The turn's ops stream into the Console, the IR Graph updates live, and the proposed revision appears in Human Review.
+In the app, click **New Project**, then **Create**, and send a message in **Agents**. The turn's ops stream into the Console, the IR Graph updates live, and the proposed revision appears in Human Review (the **Review** tab of the right-hand dock). That takes a real model ([Real model provider](#real-model-provider)): the offline `stub` model proposes nothing.
 
 Chat and upload projects can also be created through the API. An upload takes `zip_base64`, or a workspace-relative zip path in `source`, such as `uploads/repo.zip`:
 
