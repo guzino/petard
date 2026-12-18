@@ -189,6 +189,11 @@ impl DebugSession {
                 if let Some(slave) = pty_slave {
                     crate::target_input::attach_pty_in_child(slave)?;
                 }
+                // Every signal at its default action, as for a trigger: an ignored one
+                // stays ignored across exec, and petard-control run as a background
+                // job ignores SIGINT and SIGQUIT. A user's `kill -INT` was reported,
+                // delivered, and ignored by the target (#1012).
+                crate::trigger::default_signal_actions()?;
                 ptrace::traceme().map_err(std::io::Error::other)?;
                 launch_env::apply_in_child(aslr, report_fd);
                 Ok(())

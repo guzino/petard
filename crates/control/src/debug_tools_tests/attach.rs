@@ -888,10 +888,14 @@ async fn detach_right_after_attach_delivers_the_held_signal() {
 /// `delay_us` and execs `path`: the old image's teardown in `execve` holds
 /// `cred_guard_mutex` long enough that an attach sent on that byte, arriving while it
 /// is held, waits on the mutex and lands once the new image is mapped, before the exec
-/// is reported. The delay lets the test move the exec onto its attach (#906).
+/// is reported. The delay lets the test move the exec onto its attach (#906). The new
+/// image gets up to 150000 empty arguments, so the exec reports itself milliseconds
+/// after it releases the mutex, not microseconds: under load the attach it woke there
+/// was often run only after that report (#1012).
 const EXEC_ATTACH_FIXTURE: &str = r#"#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <unistd.h>
 __attribute__((noinline)) int after_exec(void) { return 5; }
 int main(int argc, char **argv) {
@@ -907,9 +911,24 @@ int main(int argc, char **argv) {
     if (p == MAP_FAILED) return 1;
     madvise(p, len, MADV_NOHUGEPAGE);
     memset(p, 1, len);
+    /* Many empty arguments: the new image's stack gets a pointer to each after the exec
+       let go of cred_guard_mutex and before it reports itself (create_elf_tables), so
+       an attach that waited on that mutex, or comes in then, lands before the exec's
+       SIGTRAP, as the scheduler takes its time to run it (#1012). Within the kernel's
+       limit, a quarter of the stack limit for the strings and their pointers. */
+    struct rlimit rl;
+    size_t args = 150000;
+    if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        size_t fit = rl.rlim_cur / 4 > 65536 ? (rl.rlim_cur / 4 - 65536) / 9 : 0;
+        if (fit < args) args = fit;
+    }
+    char **av = calloc(args + 2, sizeof *av);
+    if (!av) return 1;
+    av[0] = argv[3];
+    for (size_t i = 1; i <= args; i++) av[i] = "";
     if (write(1, "r", 1) != 1) return 1;
     usleep((useconds_t)atoi(argv[2]));
-    execv(argv[3], argv + 3);
+    execv(argv[3], av);
     return 1;
 #endif
 }
@@ -942,17 +961,18 @@ async fn attach_mid_exec_absorbs_the_exec_sigtrap_and_its_own_sigstop() {
     assert!(status.success(), "xn fixture build failed");
     let new_image = root.join("xn");
     let (mut mid_exec, mut after_exec, mut before_exec) = (0, 0, 0);
-    // The exec's delay after the byte, in microseconds: the last one too short (`lo`)
-    // and the last one too long (`hi`, None before the first).
-    let (mut delay, mut lo, mut hi): (u64, u64, Option<u64>) = (0, 0, None);
-    let next = |lo: &mut u64, hi: &mut Option<u64>| -> u64 {
+    // The exec's delay after the byte, in microseconds (below 0: the attach's, #1012):
+    // the last one too short (`lo`) and the last one too long (`hi`, None before the
+    // first).
+    let (mut delay, mut lo, mut hi): (i64, i64, Option<i64>) = (0, 0, None);
+    let next = |lo: &mut i64, hi: &mut Option<i64>| -> i64 {
         match *hi {
             // Capped: a fixture that sleeps longer only stretches the test.
             None => (*lo * 2).clamp(50, 200_000),
             Some(h) => {
                 if h <= *lo + 4 {
                     // Met: the edge moves with load, so look around it again.
-                    *lo = lo.saturating_sub(50);
+                    *lo -= 50;
                     *hi = Some(h + 50);
                 }
                 (*lo + hi.unwrap()) / 2
@@ -964,7 +984,7 @@ async fn attach_mid_exec_absorbs_the_exec_sigtrap_and_its_own_sigstop() {
         tried.push(delay);
         let mut child = std::process::Command::new(root.join("xl"))
             .arg("384")
-            .arg(delay.to_string())
+            .arg(delay.max(0).to_string())
             .arg(&new_image)
             .current_dir(&root)
             .stdout(std::process::Stdio::piped())
@@ -972,6 +992,10 @@ async fn attach_mid_exec_absorbs_the_exec_sigtrap_and_its_own_sigstop() {
             .expect("spawn xl");
         let mut ready = [0u8; 1];
         child.stdout.take().unwrap().read_exact(&mut ready).unwrap();
+        if delay < 0 {
+            // The exec starts with no delay, and the attach waits instead.
+            std::thread::sleep(std::time::Duration::from_micros(delay.unsigned_abs()));
+        }
         let attached = tool(&state, "attach", json!({ "pid": child.id() as i64 })).await;
         // Read at the attach stop: the image it stopped in.
         if !Path::new(text(&attached["binary"])).ends_with("xn") {

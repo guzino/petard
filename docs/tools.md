@@ -78,6 +78,10 @@ The next stop lists both in `stop_reason.breakpoints_reresolved` (`[{id, kind, s
 { "timeout_ms": 10000, "trigger": { "command": "printf 'GET / HTTP/1.0\\r\\n\\r\\n' | nc -q 5 127.0.0.1 8080", "timeout_secs": 30 } }
 ```
 
+### Signal dispositions (#1012)
+
+A launched target starts with every signal at its default action, whatever petard-control itself ignores: the child resets all of them before `execve`, except SIGKILL and SIGSTOP, which cannot be changed. The real-time signals 32 and 33, which glibc reserves, are reset too. An ignored disposition would otherwise survive `execve`: petard-control started as a background job (`cmd &`) ignores SIGINT and SIGQUIT, and a target launched from it ignored a user's `kill -INT`. To keep a signal ignored in the target, launch it through `nohup` or a wrapper that sets `trap '' <SIG>` before it execs the program.
+
 ### ASLR
 
 `launch` runs the target with address randomization off by default, like gdb and lldb: the child sets `ADDR_NO_RANDOMIZE` in its persona (`personality(2)`) before `execve`. The binary, heap, libc and stack bases then repeat from one launch to the next, so an address from an earlier run, a hit log or a review revision still applies (a numeric breakpoint address from run 1 hits in run 2). Pass `aslr: true` to keep randomization on (it clears an inherited `ADDR_NO_RANDOMIZE`).
