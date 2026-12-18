@@ -315,14 +315,24 @@ pub fn draw_rail(
     action
 }
 
-/// Header above an open dock: the open tool (icon + title, raised), then the expand / collapse
-/// controls on the right. The other tools are switched from the title bar, so they are not
-/// repeated here.
+/// Where [`draw_tab_strip`] lets the open tool add its own header controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockHeaderSlot {
+    /// After the title, in the room the other controls leave (the Terminal's session tabs).
+    Middle,
+    /// Right to left, just before Expand (the Terminal's settings gear).
+    Trailing,
+}
+
+/// Header above an open dock: the open tool (icon + title, raised), the tool's own controls
+/// (`extras`, see [`DockHeaderSlot`]), then the expand / collapse controls on the right. The
+/// other tools are switched from the title bar, so they are not repeated here.
 pub fn draw_tab_strip(
     ui: &mut Ui,
     t: &Tokens,
     layout: &DockLayout,
     dot: &dyn Fn(DockTab) -> Option<Color32>,
+    extras: &mut dyn FnMut(&mut Ui, DockHeaderSlot),
 ) -> Option<DockAction> {
     let mut action = None;
     let width = ui.available_width();
@@ -403,6 +413,11 @@ pub fn draw_tab_strip(
                 if expand.clicked() {
                     action = Some(DockAction::ToggleExpanded);
                 }
+                extras(ui, DockHeaderSlot::Trailing);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    extras(ui, DockHeaderSlot::Middle);
+                });
             });
         },
     );
@@ -579,7 +594,7 @@ mod tests {
                         .frame(egui::Frame::NONE)
                         .show(ctx, |ui| {
                             let top = ui.cursor().top();
-                            let _ = draw_tab_strip(ui, &t, &layout, &|_| None);
+                            let _ = draw_tab_strip(ui, &t, &layout, &|_| None, &mut |_, _| {});
                             strip = Rect::from_min_max(
                                 Pos2::new(0.0, top),
                                 Pos2::new(400.0, ui.cursor().top() - ui.spacing().item_spacing.y),
@@ -628,7 +643,13 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let _ = draw_tab_strip(ui, &t, &layout, &|_| Some(Color32::GREEN));
+                        let _ = draw_tab_strip(
+                            ui,
+                            &t,
+                            &layout,
+                            &|_| Some(Color32::GREEN),
+                            &mut |_, _| {},
+                        );
                     });
                 },
             ));

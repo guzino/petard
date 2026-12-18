@@ -417,14 +417,26 @@ fn draw_dock_tab_strip(
         .terminal
         .attention()
         .map(crate::terminal_tab::Status::color);
+    let terminal_open = state.dock.active == crate::dock::DockTab::Terminal;
+    let terminal = &mut state.terminal;
     let action = Frame::NONE
         .inner_margin(crate::shell::island_header_margin())
         .show(ui, |ui| {
-            crate::dock::draw_tab_strip(ui, t, &state.dock, &|tab| match tab {
-                crate::dock::DockTab::Review => Some(review_dot),
-                crate::dock::DockTab::Context => context_dot,
-                crate::dock::DockTab::Terminal => terminal_dot,
-            })
+            crate::dock::draw_tab_strip(
+                ui,
+                t,
+                &state.dock,
+                &|tab| match tab {
+                    crate::dock::DockTab::Review => Some(review_dot),
+                    crate::dock::DockTab::Context => context_dot,
+                    crate::dock::DockTab::Terminal => terminal_dot,
+                },
+                &mut |ui, slot| {
+                    if terminal_open {
+                        crate::terminal_tab::header_controls(ui, t, terminal, slot);
+                    }
+                },
+            )
         })
         .inner;
     if let Some(a) = action {

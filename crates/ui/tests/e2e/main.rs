@@ -16,3 +16,5 @@ mod s06_review_long_report;
 mod s07_review_discard_selected;
 mod s08_review_repin;
 mod s09_context_menu_width;
+mod s10_terminal_fixture;
+mod s10_terminal_tabs;

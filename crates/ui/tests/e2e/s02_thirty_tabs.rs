@@ -3,8 +3,9 @@
 
 //! S02: 30 agent tabs (the Coordinator plus 29 spawned agents the host reports) in the Agents
 //! page's tab strip. The selected tab is on screen; every tab can be reached, with
-//! Ctrl+PageDown and from the overflow menu the tabs that do not fit fold into (#982), and
-//! each one selected is on screen; the strip's tabs never overlap, and it has no `+`.
+//! Ctrl+PageDown and with the mouse wheel over the one-row strip (tabs that do not fit
+//! scroll sideways; there is no overflow menu or scroll bar), and each one selected is on
+//! screen; the strip's tabs never overlap, and it has no `+`.
 
 use crate::support::{self, fake_host::FakeHost, fixtures, WindowSize};
 use egui_kittest::Harness;
@@ -78,51 +79,42 @@ fn click_at(h: &mut Harness<'_, E2eApp>, at: egui::Pos2) {
     support::settle(h, 6);
 }
 
-/// Every folded tab is picked from the overflow menu with the pointer, scrolling the menu
-/// when the row is below its edge, and the picked tab is then on screen.
-fn every_tab_is_reachable_from_the_overflow_menu(size: WindowSize) {
+/// The tabs that do not fit scroll sideways: the wheel over the strip brings each one on
+/// screen, all on the Coordinator tab's row, where a click selects it. There is no overflow
+/// menu.
+fn every_tab_is_reachable_with_the_wheel(size: WindowSize) {
     let _serial = support::serial();
     let (_host, mut h) = with_tabs(size);
-    let mut folded = 0;
+    assert!(
+        support::button_bounds(&h, "More agent tabs").is_none(),
+        "no overflow menu"
+    );
+    let first = support::button_bounds(&h, fixtures::PROJECT_NAME).expect("Coordinator tab");
+    let over = first.center();
+    let mut scrolled = 0;
     for i in 1..=SPAWNED {
         let want = worker(i);
-        if on_screen(&h, size, &want) {
-            continue;
-        }
-        folded += 1;
-        let more = support::button_bounds(&h, "More agent tabs")
-            .unwrap_or_else(|| panic!("{want} is folded but there is no overflow control"));
-        click_at(&mut h, more.center());
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size.points());
-        let mut row = None;
-        for _ in 0..40 {
-            let Some(r) = support::button_bounds(&h, &want) else {
-                break;
-            };
-            if r.top() > more.bottom() && r.center().y < screen.bottom() - 50.0 {
-                row = Some(r);
+        for _ in 0..60 {
+            // Whole, not cut at the strip's edge.
+            if support::painted_whole_in(&h, &want, screen) {
                 break;
             }
-            let anchor = egui::pos2(r.center().x, more.bottom() + 60.0);
-            let down = r.top() > more.bottom();
-            support::wheel(
-                &mut h,
-                anchor,
-                egui::vec2(0.0, if down { -40.0 } else { 40.0 }),
-                false,
-            );
+            support::wheel(&mut h, over, egui::vec2(0.0, -40.0), false);
+            scrolled += 1;
         }
-        let row = row.unwrap_or_else(|| {
-            panic!(
-                "{want} is not in the overflow menu on screen; tree: {:?}",
-                support::labels(&h)
-            )
-        });
-        click_at(&mut h, row.center());
+        let r = support::button_bounds(&h, &want)
+            .filter(|r| r.width() > 4.0)
+            .unwrap_or_else(|| panic!("the wheel never brings {want} on screen"));
+        assert!(
+            (r.center().y - first.center().y).abs() < 1.0,
+            "{want} is on the strip's one row: {r:?} vs {first:?}"
+        );
+        click_at(&mut h, r.center());
         assert_eq!(
             h.state().active_agent_tab().as_deref(),
             Some(want.as_str()),
-            "picking {want} in the overflow menu selects it"
+            "clicking {want} selects it"
         );
         assert!(
             on_screen(&h, size, &want),
@@ -130,8 +122,8 @@ fn every_tab_is_reachable_from_the_overflow_menu(size: WindowSize) {
         );
     }
     assert!(
-        folded > 0 || size.points().x > 2000.0,
-        "30 tabs fold at {}",
+        scrolled > 0 || size.points().x > 2000.0,
+        "30 tabs scroll at {}",
         size.tag()
     );
 }
@@ -191,16 +183,16 @@ fn s02_every_tab_reachable_at_2560x1440_2x() {
 }
 
 #[test]
-fn s02_every_tab_reachable_from_the_menu_at_1024x640() {
-    every_tab_is_reachable_from_the_overflow_menu(support::SMALL);
+fn s02_every_tab_reachable_with_the_wheel_at_1024x640() {
+    every_tab_is_reachable_with_the_wheel(support::SMALL);
 }
 
 #[test]
-fn s02_every_tab_reachable_from_the_menu_at_1440x900() {
-    every_tab_is_reachable_from_the_overflow_menu(support::MEDIUM);
+fn s02_every_tab_reachable_with_the_wheel_at_1440x900() {
+    every_tab_is_reachable_with_the_wheel(support::MEDIUM);
 }
 
 #[test]
-fn s02_every_tab_reachable_from_the_menu_at_2560x1440_2x() {
-    every_tab_is_reachable_from_the_overflow_menu(support::LARGE_HIDPI);
+fn s02_every_tab_reachable_with_the_wheel_at_2560x1440_2x() {
+    every_tab_is_reachable_with_the_wheel(support::LARGE_HIDPI);
 }
