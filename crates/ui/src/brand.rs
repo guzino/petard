@@ -19,7 +19,7 @@ pub const TITLEBAR_LOGO_HEIGHT_PT: f32 = 18.0;
 pub const RUNTIME_WINDOW_ICON_PX: u32 = 48;
 
 /// Standard Windows icon sizes bundled in `assets/petard.ico`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub const ICO_SIZES: &[u32] = &[16, 20, 24, 32, 40, 48, 64, 128, 256];
 
 fn tree() -> Tree {
@@ -176,35 +176,6 @@ impl BrandLogo {
     }
 }
 
-/// Brand mark at any logical height, rasterized at exact physical pixels and re-rendered only when
-/// the height or monitor scale changes.
-#[allow(dead_code)]
-#[derive(Default)]
-pub struct SizedLogo {
-    cached: Option<(u32, TextureHandle)>,
-}
-
-#[allow(dead_code)]
-impl SizedLogo {
-    pub fn texture(&mut self, ctx: &egui::Context, height_pt: f32) -> &TextureHandle {
-        let target_h = (height_pt * ctx.pixels_per_point())
-            .round()
-            .clamp(16.0, 256.0) as u32;
-        if self.cached.as_ref().map(|(h, _)| *h) != Some(target_h) {
-            let (premul, width, height) = render_height_premul(target_h);
-            let image =
-                ColorImage::from_rgba_premultiplied([width as usize, height as usize], &premul);
-            let tex = ctx.load_texture(
-                format!("petard-logo-entry-{target_h}px"),
-                image,
-                TextureOptions::LINEAR,
-            );
-            self.cached = Some((target_h, tex));
-        }
-        &self.cached.as_ref().expect("cached above").1
-    }
-}
-
 fn quantize_ppp(ppp: f32) -> u32 {
     (ppp.clamp(0.5, 4.0) * 100.0).round() as u32
 }
@@ -223,7 +194,7 @@ fn load_logo_for_ppp(ctx: &egui::Context, ppp_q: u32) -> TextureHandle {
 
 /// Encodes a multi-size Windows `.ico` file containing 32-bit BGRA DIB entries for every size in
 /// `sizes` (using the standard `BITMAPINFOHEADER` + bottom-up BGRA XOR mask + 1-bit AND mask).
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn encode_multi_size_ico(sizes: &[u32]) -> Vec<u8> {
     let mut images: Vec<(u32, Vec<u8>)> = Vec::with_capacity(sizes.len());
     for &sz in sizes {
@@ -259,7 +230,7 @@ pub fn encode_multi_size_ico(sizes: &[u32]) -> Vec<u8> {
     out
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn encode_dib_ico_entry(rgba: &[u8], size: u32) -> Vec<u8> {
     let and_stride = size.div_ceil(32) * 4;
     let xor_len = size * size * 4;

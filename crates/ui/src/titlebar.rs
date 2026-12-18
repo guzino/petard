@@ -94,7 +94,7 @@ impl SourceBadge {
     }
 
     /// Badge text kept for tests. The titlebar paints a GitHub mark instead.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Local => "LOCAL",

@@ -175,15 +175,10 @@ pub enum FactsAction {
 /// Geometry report emitted by `draw_facts_panel` for deterministic headless layout tests.
 #[derive(Debug, Clone)]
 pub struct FactsLayoutReport {
-    #[allow(dead_code)]
     pub tier: Option<FactsTier>,
-    #[allow(dead_code)]
     pub header_rect: Rect,
-    #[allow(dead_code)]
     pub left_rect: Option<Rect>,
-    #[allow(dead_code)]
     pub center_rect: Option<Rect>,
-    #[allow(dead_code)]
     pub inspector_rect: Option<Rect>,
 }
 

@@ -833,19 +833,16 @@ mod tests {
         let mut r = Recents::default();
         let id = r.upsert(local(
             "petard-entry-import",
-            r"\\?\C:\Users\Public\AppData\Local\Temp\petard-entry-import",
+            r"\\?\C:\tmp\petard-entry-import",
         ));
         let stored = r.get(&id).unwrap();
         assert_eq!(
             stored.locator,
             Locator::Local {
-                path: r"C:\Users\Public\AppData\Local\Temp\petard-entry-import".into()
+                path: r"C:\tmp\petard-entry-import".into()
             }
         );
-        assert_eq!(
-            subtitle(stored, None),
-            r"C:\Users\Public\AppData\Local\Temp\petard-entry-import"
-        );
+        assert_eq!(subtitle(stored, None), r"C:\tmp\petard-entry-import");
         assert_eq!(
             display_path(r"\\?\C:\Users\me\code\p", Some(r"C:\Users\me")),
             r"~\code\p"
@@ -1021,12 +1018,12 @@ mod tests {
         );
         assert!(!serde_json::to_string(&from).unwrap().contains("secret"));
         assert_eq!(
-            display_path("C:\\Users\\sam\\src\\demo", Some("C:\\Users\\sam")),
+            display_path("C:\\Users\\alice\\src\\demo", Some("C:\\Users\\alice")),
             "~\\src\\demo"
         );
         assert_eq!(
-            display_path("C:\\Users\\samuel\\x", Some("C:\\Users\\sam")),
-            "C:\\Users\\samuel\\x"
+            display_path("C:\\Users\\alicebob\\x", Some("C:\\Users\\alice")),
+            "C:\\Users\\alicebob\\x"
         );
     }
 

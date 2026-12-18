@@ -80,7 +80,7 @@ impl ViewTransform {
         )
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn to_world(self, pos: Pos2) -> Pos2 {
         Pos2::new(
             (pos.x - self.pan.x) / self.zoom,
@@ -1219,7 +1219,7 @@ fn handle_canvas_input(
 
     // Panning:
     // - Middle or right drag pans from anywhere (including over cards).
-    // - Left drag on empty canvas ALWAYS pans, even when a node is selected.
+    // - Left drag on empty canvas pans, even when a node is selected.
     if resp.drag_started_by(PointerButton::Primary) {
         let start_pos = resp.interact_pointer_pos().or(ptr_pos);
         view.primary_drag_started_on_card = start_pos

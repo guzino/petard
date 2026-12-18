@@ -49,7 +49,7 @@ pub fn island_header_margin() -> Margin {
 /// Outer top/bottom gutter around workspace and review islands so the silk shell frames them.
 pub const SHELL_OUTER_Y: f32 = 6.0;
 /// Standard height for a split top sub-header island.
-#[allow(dead_code)]
+#[cfg(test)]
 pub const SUBHEADER_ISLAND_H: f32 = 38.0;
 
 /// Base obsidian-silk shell fill (`#131419`), lifted above `#09090C` recessed matte islands.
@@ -142,7 +142,6 @@ pub fn paint_row_focus(ui: &egui::Ui, resp: &egui::Response) {
         );
 }
 
-#[allow(unused_imports)]
 pub use crate::widgets::{
     claim_middle_press, keyed_popup_offset, middle_autoscroll, middle_autoscroll_step,
     modal_chrome, modal_header, modal_shell_frame, movable_modal_area, paint_kit_icon,
@@ -152,9 +151,8 @@ pub use crate::widgets::{
     themed_icon_button, themed_menu_item, themed_menu_separator, themed_modal,
     themed_primary_button, themed_region_menu, themed_secondary_button, themed_segmented_control,
     themed_selectable, themed_slider_i32, themed_stepper_i32, themed_text_area, themed_text_input,
-    themed_toggle, ButtonVariant, DropdownOption, DropdownResponse, KitIcon, MenuItem, ModalHeader,
-    ModalResponse, SegmentOption, SegmentedResponse, TextInputOptions, TextInputResponse,
-    MODAL_BACKDROP, MODAL_HEADER_H,
+    themed_toggle, ButtonVariant, DropdownOption, KitIcon, MenuItem, SegmentOption,
+    TextInputOptions, MODAL_BACKDROP, MODAL_HEADER_H,
 };
 
 /// Subdivided grid columns for the cached obsidian-silk backdrop mesh.
@@ -342,7 +340,7 @@ pub fn island_frame(t: &Tokens, inner_margin: Margin) -> Frame {
 /// Renders a two-island vertical stack inside `ui`: a `header_h` top toolbar island, an unpainted
 /// `SHELL_GUTTER_Y` (6 pt) transparent gradient gutter, and a main canvas island filling the
 /// remaining height.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn show_split_islands<R1, R2>(
     ui: &mut Ui,
     t: &Tokens,
@@ -392,8 +390,6 @@ pub struct SearchInputResponse {
     pub text_response: Response,
     #[allow(dead_code)]
     pub clear_rect: Option<Rect>,
-    #[allow(dead_code)]
-    pub cleared: bool,
 }
 
 /// Reusable islands-themed single-line search field shared by Opening, Memory, and Facts.
@@ -490,7 +486,6 @@ pub fn themed_search_input(
     {
         if !query.is_empty() {
             query.clear();
-            cleared = true;
         }
         ui.memory_mut(|m| m.surrender_focus(edit_id));
     }
@@ -527,7 +522,6 @@ pub fn themed_search_input(
         rect,
         text_response,
         clear_rect,
-        cleared,
     }
 }
 

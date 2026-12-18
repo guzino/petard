@@ -91,8 +91,8 @@ pub struct RegionDto {
     pub rwx: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
 #[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct MapsDto {
     pub schema: u32,
     pub target_id: String,
@@ -200,8 +200,8 @@ pub struct EvalResultDto {
 #[derive(Debug, Clone, Deserialize)]
 pub struct EvalDto {
     pub target_id: String,
-    #[allow(dead_code)]
     #[serde(default)]
+    #[allow(dead_code)]
     pub epoch: u64,
     pub result: EvalResultDto,
 }

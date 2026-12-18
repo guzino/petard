@@ -5,8 +5,6 @@
 //! regions inside the single page island, and the stick-to-bottom test. No egui state, so
 //! every rule is unit-tested directly.
 
-use eframe::egui::{Pos2, Rect, Vec2};
-
 /// Readable column cap in Wide and Medium tiers (840pt matches flat obsidian-neon spec).
 pub const COL_MAX: f32 = 840.0;
 pub const WIDE_MIN: f32 = 960.0;
@@ -134,41 +132,6 @@ pub fn composer_metrics(rows: usize, row_h: f32, page_h: f32) -> ComposerMetrics
     }
 }
 
-/// Regions of the Agents page inside its one island, stacked edge to edge with no gutters.
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ChatRegions {
-    /// Thread header (session / target pills, New, Export).
-    pub header: Rect,
-    /// Alert strip plus the message stream or welcome view.
-    pub stream: Rect,
-    /// `DOCK_GAP`, then gate band, queued follow-ups, context chips, composer and notice.
-    pub dock: Rect,
-}
-
-/// Splits the island `content` rect into header, stream and dock. `dock_content_h` is the
-/// dock's content height; the stream takes what is left, never less than `STREAM_MIN_H`.
-#[allow(dead_code)]
-pub fn regions(content: Rect, dock_content_h: f32) -> ChatRegions {
-    let w = content.width().max(0.0);
-    let dock_h = dock_content_h.max(0.0) + DOCK_GAP;
-    let stream_h = (content.height() - HEADER_H - dock_h).max(STREAM_MIN_H);
-    let header = Rect::from_min_size(content.min, Vec2::new(w, HEADER_H));
-    let stream = Rect::from_min_size(
-        Pos2::new(content.left(), header.bottom()),
-        Vec2::new(w, stream_h),
-    );
-    let dock = Rect::from_min_size(
-        Pos2::new(content.left(), stream.bottom()),
-        Vec2::new(w, dock_h),
-    );
-    ChatRegions {
-        header,
-        stream,
-        dock,
-    }
-}
-
 /// True when a scroll view at `offset_y` showing `viewport_h` of `content_h` is at the end.
 pub fn is_at_bottom(offset_y: f32, viewport_h: f32, content_h: f32) -> bool {
     content_h <= viewport_h || offset_y + viewport_h >= content_h - STICKY_SLACK
@@ -263,34 +226,6 @@ mod tests {
         }
         // Even a tiny page keeps one visible row.
         assert_eq!(composer_metrics(4, row_h, 50.0).visible_rows, 1);
-    }
-
-    #[test]
-    fn regions_tile_the_island_edge_to_edge_without_gutters() {
-        let content = Rect::from_min_size(Pos2::new(200.0, 58.0), Vec2::new(900.0, 700.0));
-        let r = regions(content, 120.0);
-        assert_eq!(r.header.min, content.min);
-        assert_eq!(r.header.height(), HEADER_H);
-        assert_eq!(
-            r.stream.top(),
-            r.header.bottom(),
-            "no gutter under the header"
-        );
-        assert_eq!(r.dock.top(), r.stream.bottom(), "no gutter above the dock");
-        assert_eq!(r.dock.height(), 120.0 + DOCK_GAP);
-        assert_eq!(r.dock.bottom(), content.bottom());
-        for x in [r.header, r.stream, r.dock] {
-            assert_eq!((x.left(), x.width()), (content.left(), content.width()));
-        }
-        assert_eq!(r.stream.height(), 700.0 - HEADER_H - 120.0 - DOCK_GAP);
-    }
-
-    #[test]
-    fn stream_region_keeps_a_minimum_height() {
-        let content = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0));
-        let r = regions(content, 300.0);
-        assert_eq!(r.stream.height(), STREAM_MIN_H);
-        assert_eq!(r.dock.top(), r.stream.bottom());
     }
 
     #[test]

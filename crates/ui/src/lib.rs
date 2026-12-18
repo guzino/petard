@@ -23,8 +23,8 @@ mod github;
 mod github_session;
 mod human_key;
 // Shared with petard-control and petard-host so all three build the same signed string (#778).
-#[path = "../../control/src/human_sig.rs"]
 #[allow(dead_code)]
+#[path = "../../control/src/human_sig.rs"]
 mod human_sig;
 mod icons;
 mod ir_graph;
@@ -288,7 +288,6 @@ const CONTEXT_COMPACT_KEEP_TURNS: usize = 2;
 
 const NAV_WIDTH_EXPANDED: f32 = 180.0;
 const NAV_WIDTH_COLLAPSED: f32 = 64.0;
-const NAV_AUTO_COLLAPSE_WIDTH: f32 = 1020.0;
 
 // Left-to-right gradient stops sampled from `media/menu-design.png` (selected IR Graph pill):
 // brighter purple-violet on the left fading smoothly to dimmer dark slate-indigo on the right.
@@ -301,11 +300,6 @@ const NAV_ITEM_SELECTED_TEXT: Color32 = Color32::from_rgb(0xF2, 0xF5, 0xFA);
 pub(crate) const NAV_ITEM_HOVER_FILL: Color32 = Color32::from_rgba_premultiplied(10, 10, 10, 10);
 const NAV_ITEM_HOVER_BORDER: Color32 = Color32::from_rgb(0x23, 0x2A, 0x38);
 const NAV_ITEM_IDLE_INK: Color32 = Color32::from_rgb(0x9A, 0xA4, 0xB8);
-
-#[allow(dead_code)]
-fn is_nav_collapsed(pref: Option<bool>, window_width: f32) -> bool {
-    pref.unwrap_or(window_width < NAV_AUTO_COLLAPSE_WIDTH)
-}
 
 /// How long the settings-reset notice stays up unless clicked away.
 const TOAST_SECS: u64 = 12;
@@ -326,8 +320,7 @@ struct PetardApp {
     settings: SettingsStore,
     toast: Option<(String, Instant)>,
     logo: BrandLogo,
-    /// `None` means responsive auto-collapse below `NAV_AUTO_COLLAPSE_WIDTH` (or 1400 px when
-    /// Review is Expanded).
+    /// `None` means responsive auto-collapse (`review::should_collapse_nav`).
     nav_collapsed: Option<bool>,
     status: Arc<Mutex<StatusSnapshot>>,
     bus: Arc<Mutex<BusState>>,
@@ -3187,12 +3180,6 @@ impl PetardApp {
                 chat::ChatAction::OpenTerminal => {
                     self.review_view.dock.open_tab(dock::DockTab::Terminal);
                 }
-                chat::ChatAction::Toast(msg) => {
-                    activity::post(
-                        ctx,
-                        activity::Activity::new(activity::ActivityKind::Info, msg),
-                    );
-                }
             }
         }
         for act in memory_actions {
@@ -5261,19 +5248,6 @@ mod tests {
             toast_offer(removed, Some(removed), false, None),
             ToastOffer::None
         );
-    }
-
-    #[test]
-    fn nav_auto_collapses_below_threshold() {
-        assert!(!is_nav_collapsed(None, 1280.0));
-        assert!(!is_nav_collapsed(None, NAV_AUTO_COLLAPSE_WIDTH));
-        assert!(is_nav_collapsed(None, NAV_AUTO_COLLAPSE_WIDTH - 1.0));
-    }
-
-    #[test]
-    fn nav_manual_preference_overrides_auto() {
-        assert!(is_nav_collapsed(Some(true), 1600.0));
-        assert!(!is_nav_collapsed(Some(false), 960.0));
     }
 
     #[test]

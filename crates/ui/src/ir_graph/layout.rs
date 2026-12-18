@@ -33,9 +33,7 @@ pub enum CardKind {
     Node,
     MemoryGroup {
         key: String,
-        #[allow(dead_code)]
         member_ids: Vec<String>,
-        #[allow(dead_code)]
         expanded: bool,
     },
 }
@@ -48,9 +46,7 @@ pub struct LaidCard {
     pub display: DisplayInfo,
     pub rect: Rect,
     pub expand_rect: Option<Rect>,
-    #[allow(dead_code)]
     pub dimmed: bool,
-    #[allow(dead_code)]
     pub raw_node_id: Option<String>,
     pub props: BTreeMap<String, Value>,
 }
@@ -89,7 +85,6 @@ pub struct LaidGraph {
     pub truncated: bool,
     /// Number of past processes that can be toggled by the header chip when a live process exists.
     /// Remains non-zero even when `show_past_processes` is true so the header renders `Hide N past`.
-    #[allow(dead_code)]
     pub hidden_past_processes: usize,
     pub focus_card_id: Option<String>,
     pub cards: Vec<LaidCard>,

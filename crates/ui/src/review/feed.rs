@@ -6,8 +6,6 @@
 //! PR 0 locks down the JSON contract and fixture parse invariants; Wave 1 (`PR B1`) wires live
 //! polling and WebSocket invalidation into `ReviewFeedState`.
 
-#![allow(dead_code)]
-
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,7 +15,6 @@ use crate::endpoints::surface;
 
 const REVIEW_PATH: &str = "/api/review";
 const REVIEW_CONTEXT_PATH: &str = "/api/review/context";
-const REVIEW_PATCH_PATH: &str = "/api/review/patch";
 const REVIEW_APPROVE_PATH: &str = "/api/review/approve";
 const REVIEW_FORCE_APPROVE_PATH: &str = "/api/review/force-approve";
 const REVIEW_DELETE_LAST_PATH: &str = "/api/review/revisions/last";
@@ -855,6 +852,7 @@ impl ShownTree {
     }
 
     /// Body of `POST /api/review/approve`.
+    #[cfg(test)]
     pub fn approve_body(&self, revision: u32, note: Option<&str>) -> Option<serde_json::Value> {
         self.approve_body_with(revision, note, false)
     }
@@ -1701,12 +1699,14 @@ pub fn post_restore_snapshot_async(
 /// Deterministic 12-char lowercase hex content hash over `path` + every hunk line's kind and
 /// text (both sides, so pure-deletion hunks stay distinct). Matches the FNV-1a 64-bit contract in
 /// `docs/host-surface-api.md`.
+#[cfg(test)]
 pub fn hunk_content_id(path: &str, lines: &[DiffLineDto]) -> String {
     hunk_content_id_nth(path, lines, 0)
 }
 
 /// [`hunk_content_id`] of the `nth` repeat of the same lines in one file (#985 m3):
 /// `"\0#" + nth` is hashed after the lines for `nth > 0`.
+#[cfg(test)]
 pub fn hunk_content_id_nth(path: &str, lines: &[DiffLineDto], nth: u32) -> String {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0100_0000_01b3;

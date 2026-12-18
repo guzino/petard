@@ -2520,8 +2520,8 @@ fn render_inlines_styled(
         )
     });
 
-    // Single-LayoutJob fast path ONLY for pure plain/bold/italic text with zero inline chips:
-    // wraps natively with editorial line height and zero jagged sub-columns.
+    // One LayoutJob for plain, bold and italic text with no inline chips: it wraps natively,
+    // with editorial line height and no jagged sub-columns.
     if !has_chips_or_links {
         let mut job = LayoutJob::default();
         let body_font = FontId::proportional(style.text_size);

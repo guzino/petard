@@ -102,9 +102,6 @@ pub enum ChatAction {
     OpenSettings,
     /// Show the dock's Terminal tab (a run waits on a terminal prompt).
     OpenTerminal,
-    /// Show a global toast notification.
-    #[allow(dead_code)]
-    Toast(String),
 }
 
 #[derive(Debug, Default)]
@@ -159,9 +156,7 @@ impl ChatViewState {
 pub struct ChatPage<'a> {
     pub chat: &'a ChatState,
     pub run: Option<&'a RunSnapshot>,
-    #[allow(dead_code)]
     pub mode_enabled: bool,
-    #[allow(dead_code)]
     pub mode_tooltip: String,
     pub stop_enabled: bool,
     pub model_label: String,
@@ -738,7 +733,7 @@ pub fn draw_agents_page(
             }
         }
     }
-    // Intercept FilePath deep links to open our native borderless FileViewer popup (with Selection attach!).
+    // A file link opens in the file viewer popup.
     {
         let mut passthrough = Vec::new();
         for link in view.stream.take_pending_links() {
@@ -766,7 +761,7 @@ pub fn draw_agents_page(
                 other => passthrough.push(other),
             }
         }
-        // Re-queue remaining deep links (`MemoryAddr`, `ConsoleOp`, `ReviewRev`) for `main.rs`.
+        // The rest become page actions; a memory address goes back on the stream for the app.
         for link in passthrough {
             match link {
                 stream::StreamDeepLink::ConsoleOp { op_id, .. } => {
@@ -781,7 +776,7 @@ pub fn draw_agents_page(
                     });
                 }
                 stream::StreamDeepLink::MemoryAddr { .. } => {
-                    // Push back so main.rs routes MemoryAddr to exact address!
+                    // The app routes it to the exact address.
                     view.stream.push_deep_link(link);
                 }
                 stream::StreamDeepLink::FilePath { .. } => {}
@@ -1018,7 +1013,7 @@ pub fn draw_agents_page(
     actions
 }
 
-/// Draws `add` in `rect` (a region from `layout::regions`) below a `top_gap` inset. Regions
+/// Draws `add` in `rect` (one region of the page island) below a `top_gap` inset. Regions
 /// paint no frame of their own; they share the one page island.
 fn region<R>(ui: &mut Ui, rect: egui::Rect, top_gap: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
     let inner = egui::Rect::from_min_max(

@@ -15,6 +15,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, RichText, Sense, Ui, Vec2,
 };
 use serde::Serialize;
+#[cfg(test)]
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
@@ -22,7 +23,7 @@ use std::sync::Arc;
 /// Multi-line pastes exceeding this many lines are converted into a compact snippet chip.
 pub const PASTE_SNIPPET_LINE_THRESHOLD: usize = 12;
 const CHIP_LABEL_MAX_CHARS: usize = 28;
-#[allow(dead_code)]
+#[cfg(test)]
 const SHELF_RESERVED_H: f32 = 30.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -373,6 +374,7 @@ impl ContextChip {
         None
     }
 
+    #[cfg(test)]
     pub fn to_attachment_json(&self) -> Value {
         json!({
             "kind": self.kind.tag(),
@@ -481,7 +483,7 @@ impl ChipShelf {
         self.chips.is_empty()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn reserved_height(&self) -> f32 {
         if self.chips.is_empty() {
             0.0
@@ -491,7 +493,7 @@ impl ChipShelf {
     }
 
     /// Serializes attached chips as structured JSON objects (`kind`, `label`, `payload`).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn to_attachments_json(&self) -> Vec<Value> {
         self.chips
             .iter()
@@ -539,7 +541,7 @@ impl ChipShelf {
     }
 
     /// Renders the horizontal-wrapped removable chip shelf above the composer.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn show(&mut self, ui: &mut Ui, t: &Tokens) {
         if self.chips.is_empty() {
             return;
