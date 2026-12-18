@@ -1681,14 +1681,21 @@ impl ReviewStore {
         if rec.tree_hash != live.tree_hash {
             return Err(stale(changed_paths(&rec.manifest, &live.manifest)));
         }
-        // And by SHA-256 (#986): the FNV manifest alone can be matched by a twin.
-        if let Some(frozen) = rec.tree_sha256.as_deref() {
-            if change_set_hash(session, TreeRef::Live, &live.manifest).as_deref() != Some(frozen) {
-                return Err(stale(Vec::new()));
-            }
-        }
         if let Some(approval) = approval {
             check_signed_tree(session, approval, TreeRef::Rev(latest), &live.manifest)?;
+        }
+        // And by SHA-256 (#986): the FNV manifest alone can be matched by a twin. After the
+        // signed check, so a frozen tree that changed is `tree_changed`, not `stale`.
+        if let Some(frozen) = session
+            .revs
+            .get(&latest)
+            .and_then(|r| r.tree_sha256.clone())
+        {
+            if change_set_hash(session, TreeRef::Live, &live.manifest).as_deref()
+                != Some(frozen.as_str())
+            {
+                return Err(stale(Vec::new()));
+            }
         }
         self.finish_approve(revision, note, false, &[], approval)
     }
