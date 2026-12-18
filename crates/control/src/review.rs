@@ -6271,7 +6271,7 @@ mod tests {
     }
 
     #[test]
-    fn export_files_allows_nested_review_dir_and_rebaselines_on_git_head_move() {
+    fn export_files_allows_nested_review_dir_and_keeps_the_base_pinned_on_git_head_move() {
         let env = Env::new("review-nested-rebaseline");
         env.write("crates/ui/src/review/feed.rs", "pub fn a() -> i32 { 1 }\n");
         git(&env.root, None, &["init"]).unwrap();
@@ -6285,7 +6285,9 @@ mod tests {
             .register_session("p1", &env.root, Some(&head1), &ir)
             .unwrap();
 
-        // Simulate `git pull` moving HEAD forward while no revision exists.
+        // `git pull` moving HEAD forward while no revision exists: the base stays pinned
+        // (#1011; only opening the project again moves it), so the pulled file is part of
+        // the change.
         env.write("src/upstream.rs", "pub fn upstream() {}\n");
         git(&env.root, None, &["add", "src/upstream.rs"]).unwrap();
         git(&env.root, None, &["commit", "-m", "pull main"]).unwrap();
@@ -6302,14 +6304,17 @@ mod tests {
 
         let exported = store.export_files("p1", 1, &hash).unwrap();
         assert_eq!(exported["ok"], true);
-        assert_eq!(exported["base_sha"], head2);
+        assert_eq!(exported["base_sha"], head1);
         let paths: Vec<&str> = exported["files"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|f| f["path"].as_str())
             .collect();
-        assert_eq!(paths, vec!["crates/ui/src/review/feed.rs"]);
+        assert_eq!(
+            paths,
+            vec!["crates/ui/src/review/feed.rs", "src/upstream.rs"]
+        );
     }
 
     #[test]
@@ -7100,12 +7105,11 @@ mod tests {
     }
 
     /// Tester probe 786d: before the first proposal the agent commits a change (C') and
-    /// then makes a decoy edit. Control follows HEAD until a revision exists, so C' is the
-    /// base: the pane shows it with its subject next to Approve, and it is the `base_sha`
-    /// signed into the fingerprint, which petard-host refuses unless C' is on the target
-    /// branch (`base_not_on_target_branch`, #782).
+    /// then makes a decoy edit. Control used to follow HEAD until a revision existed, so
+    /// C' became the base. The base is pinned now (#1011): C' is in the diff, and the
+    /// base shown and signed is the commit the review started from.
     #[test]
-    fn an_agent_commit_before_proposing_is_shown_as_the_base() {
+    fn an_agent_commit_before_proposing_stays_in_the_diff() {
         let env = Env::new("review-782-agent-base");
         env.write("src/a.c", &c_source("<"));
         env.write("src/b.c", "int b;\n");
@@ -7132,19 +7136,17 @@ mod tests {
         assert_eq!(
             v.base_commit,
             Some(BaseCommit {
-                sha: cprime.clone(),
-                subject: "Tidy the loop bound".into(),
+                sha: head.clone(),
+                subject: "base".into(),
             })
         );
         let paths: Vec<&str> = v.files.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(paths, ["src/b.c"], "a.c is in the base, not in the diff");
-        let json = serde_json::to_value(&v).unwrap();
-        assert_eq!(json["base_commit"]["sha"], cprime);
+        assert_eq!(paths, ["src/a.c", "src/b.c"], "C' is in the diff");
         store
             .approve(1, None, Some(&approval_of("p1", 1, &v.tree_sha256)))
             .unwrap();
         let export = commit_check(&mut store, 1).unwrap();
-        assert_eq!(export["base_sha"], cprime, "the host checks this base");
+        assert_eq!(export["base_sha"], head, "the host checks this base");
     }
 
     /// Tester probe 786d (git config): `.git/config` is agent-writable. No git that
@@ -9774,7 +9776,12 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(shown_paths(&v2), vec!["src/next.c:Added"]);
+        // The unchanged link `src/t.h` is listed, as every link is (#1011).
+        let paths: Vec<String> = shown_paths(&v2)
+            .into_iter()
+            .filter(|p| p != "src/t.h:Modified")
+            .collect();
+        assert_eq!(paths, vec!["src/next.c:Added"]);
     }
 
     /// Tester probe p03 (#1011): `.git` replaced by a `gitdir:` file pointing at a
