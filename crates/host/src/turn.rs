@@ -27,16 +27,9 @@ use crate::{
 
 const PREVIEW_CAP: usize = 512;
 
-fn preview_cap(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut out: String = trimmed.chars().take(PREVIEW_CAP).collect();
-    if trimmed.chars().count() > PREVIEW_CAP {
-        out.push_str("...");
-    }
-    Some(out)
+/// A tool call's arguments or result as its step's preview, secret-scrubbed (#1032).
+fn preview_cap(v: &Value) -> Option<String> {
+    crate::tool_output::preview(v, PREVIEW_CAP)
 }
 
 fn active_assistant_mut(st: &mut HostState, msg_id: Option<u64>) -> Option<&mut ChatMessage> {
@@ -112,9 +105,7 @@ async fn record_tool_step_start(
     args: &Value,
     extra_content: Option<Value>,
 ) {
-    let args_preview = serde_json::to_string(args)
-        .ok()
-        .and_then(|s| preview_cap(&s));
+    let args_preview = preview_cap(args);
     let edit = crate::tool_output::edit_preview(name, args);
     let mut st = state.lock().await;
     let mut changed = false;
@@ -123,7 +114,7 @@ async fn record_tool_step_start(
             id: call_id.to_string(),
             op_id: None,
             round,
-            name: name.to_string(),
+            name: crate::tool_output::shown_name(name),
             status: "running".into(),
             duration_ms: None,
             args_preview,
@@ -2710,9 +2701,7 @@ async fn model_turn_inner(
                         if ok { "done" } else { "error" },
                         Some(dur),
                         None,
-                        serde_json::to_string(&result)
-                            .ok()
-                            .and_then(|s| preview_cap(&s)),
+                        preview_cap(&result),
                     )
                     .await;
                     stats.ops = stats.ops.saturating_add(1);
@@ -5364,7 +5353,7 @@ async fn execute_one_tool_inner(
                 "skipped",
                 Some(0),
                 None,
-                preview_cap(&shown),
+                crate::tool_output::preview_text(&shown, PREVIEW_CAP),
             )
             .await;
         }
@@ -5526,9 +5515,7 @@ async fn execute_one_tool_inner(
             .get("op_id")
             .and_then(|v| v.as_str())
             .map(str::to_string);
-        let output_preview = serde_json::to_string(&result)
-            .ok()
-            .and_then(|s| preview_cap(&s));
+        let output_preview = preview_cap(&result);
         record_full_output(state, assistant_msg_id, &call_id, &result).await;
         record_tool_step_update(
             state,

@@ -162,7 +162,12 @@ async fn fake_mcp_into(seen: Arc<StdMutex<Vec<String>>>) -> String {
                             if name != "record_test" {
                                 seen.lock().unwrap().push(name.clone());
                             }
-                            json!({ "ok": true, "tool": name })
+                            let mut out = json!({ "ok": true, "tool": name });
+                            // A tool that prints what it was given (#1032).
+                            if let Some(echo) = req["params"]["arguments"].get("echo") {
+                                out["echo"] = echo.clone();
+                            }
+                            out
                         }
                         _ => json!({}),
                     };
@@ -1055,6 +1060,63 @@ async fn long_outputs_are_kept_for_the_open_project_only() {
     // Another project's chat cannot read it.
     st.project.as_mut().unwrap().id = "proj-other".into();
     assert_eq!(tool_output_reply(&st, &id).0, 404);
+}
+
+/// #1032: a call whose arguments and result hold secrets shows them redacted in its
+/// step's previews, live and in the saved `chat.json`; a plain call's previews are as
+/// before.
+#[tokio::test]
+async fn step_previews_hide_secrets_live_and_in_the_saved_chat() {
+    // Built at run time, so no line of this file looks like a real credential.
+    let pat = format!("gh{}{}", "p_", "Zq7Lm2Rx9Tb4Kd8Wf3Hs6Jn1Pv5Yc0Ga2Ue7");
+    let aws = format!("AK{}{}", "IA", "Q7XM2RV9TB4KD8WF");
+    let bearer = "eY7mQ2xR9tB4kD8wF3hS6jN1pV5yC0gA".to_string();
+    let pem_line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7".to_string();
+    let secret = json!({
+        "cmd": format!("git clone https://x:{pat}@github.com/a/b"),
+        "env": { "AWS_ACCESS_KEY_ID": aws },
+        "header": format!("Authorization: Bearer {bearer}"),
+        "key": format!("-----BEGIN {k}-----\n{pem_line}\n-----END {k}-----", k = "PRIVATE KEY"),
+    });
+    let r = rig(
+        script(vec![tool_reply(&[
+            ("runtime_info", json!({ "echo": secret.clone() })),
+            ("maps", json!({ "pid": 36, "filter": "libc" })),
+        ])]),
+        false,
+        false,
+    )
+    .await;
+    r.start("inspect").await;
+    r.finished().await;
+    let mut st = r.state.lock().await;
+    let steps: Vec<ChatToolStep> = st.chat.iter().flat_map(|m| m.tool_steps.clone()).collect();
+    let leak = |text: &str| -> Option<String> {
+        [&pat, &aws, &bearer, &pem_line]
+            .into_iter()
+            .find(|s| text.contains(s.as_str()))
+            .cloned()
+    };
+    let echo = steps.iter().find(|s| s.name == "runtime_info").unwrap();
+    for p in [&echo.args_preview, &echo.output_preview] {
+        let p = p.as_deref().unwrap();
+        assert_eq!(leak(p), None, "{p}");
+        assert!(p.contains("[redacted]"), "{p}");
+    }
+    let plain = steps.iter().find(|s| s.name == "maps").unwrap();
+    assert_eq!(
+        plain.args_preview.as_deref(),
+        Some(r#"{"filter":"libc","pid":36}"#)
+    );
+    assert_eq!(
+        plain.output_preview.as_deref(),
+        Some(r#"{"ok":true,"tool":"maps"}"#)
+    );
+    st.persist_active_chat();
+    let dir = std::path::PathBuf::from(&st.project.as_ref().unwrap().workspace_path);
+    let saved = std::fs::read_to_string(dir.join(".petard").join("chat.json")).unwrap();
+    assert!(saved.contains("runtime_info"), "the chat was saved");
+    assert_eq!(leak(&saved), None, "chat.json");
 }
 
 /// #1001: a chat saved by an earlier host process names that process's output ids. This
