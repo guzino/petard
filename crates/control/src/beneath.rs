@@ -452,6 +452,7 @@ pub enum Swap {
 /// `O_CREAT | O_EXCL | O_NOFOLLOW`, synced, then renamed over the name, so a reader
 /// sees the old or the new bytes, never a mix; a removal is an `unlinkat`. The mode is
 /// the replaced file's with its execute bits set to `exec` (`0644`/`0755` for a new one).
+#[cfg(test)]
 pub fn replace(base: Base, rel: &str, expect: Option<&[u8]>, put: Put) -> io::Result<Swap> {
     swap(base, rel, expect.map_or(Is::Absent, Is::File), put)
 }

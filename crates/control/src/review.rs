@@ -11689,7 +11689,15 @@ mod tests {
         let everything: Vec<String> = ids.values().map(|(file, _)| file.clone()).collect();
         assert_eq!(everything.len(), 3, "{ids:?}");
         let refused = store
-            .discard_hunks(&ir, "p1", 1, &frozen_sha(&store, 1), &everything, None, None)
+            .discard_hunks(
+                &ir,
+                "p1",
+                1,
+                &frozen_sha(&store, 1),
+                &everything,
+                None,
+                None,
+            )
             .unwrap_err();
         assert_eq!((refused.status, reason(&refused)), (409, "empty_diff"));
         assert_eq!(
@@ -11698,7 +11706,15 @@ mod tests {
         );
         let file_hunks = ids["src/a.c"].1.clone();
         let fb = store
-            .discard_hunks(&ir, "p1", 1, &frozen_sha(&store, 1), &file_hunks, None, None)
+            .discard_hunks(
+                &ir,
+                "p1",
+                1,
+                &frozen_sha(&store, 1),
+                &file_hunks,
+                None,
+                None,
+            )
             .unwrap_or_else(|e| panic!("{}", e.body));
         assert_eq!(fb["revision"].as_u64(), Some(2));
         assert_eq!(
@@ -11732,7 +11748,9 @@ mod tests {
         let head = env.commit_all();
         let ir = IrGraph::new();
         let mut store = env.signed_store();
-        store.register_session("p1", &env.root, Some(&head), &ir).unwrap();
+        store
+            .register_session("p1", &env.root, Some(&head), &ir)
+            .unwrap();
         env.write("src/b.c", "int b;\n");
         agent_commit(&env, "agent");
         let agents = env.head();
