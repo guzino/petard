@@ -391,8 +391,9 @@ pub struct SegmentedResponse {
 ///
 /// Renders a `CONTROL_BG` track with the shared control border and a `CONTROL_SELECTED_BG`
 /// selected segment pill. Automatically switches to `short_label` when full labels
-/// exceed available width (attaching the full label as a tooltip) and wraps cleanly onto a second
-/// row inside the container when narrow viewports cannot fit all segments on one line.
+/// exceed available width (attaching the full label as a tooltip). Always one row: when the
+/// segments still do not fit, they scroll sideways inside the track with the mouse wheel (no
+/// scroll bar), and the selected one scrolls into view when it changes.
 pub fn themed_segmented_control<T: Copy + PartialEq>(
     ui: &mut Ui,
     t: &Tokens,
@@ -442,39 +443,12 @@ pub fn themed_segmented_control<T: Copy + PartialEq>(
         .collect();
     let seg_widths: Vec<f32> = chosen_labels.iter().map(|lbl| measure(lbl)).collect();
 
-    // Pack segments into 1 or more rows so labels never clip or collide.
-    let mut rows: Vec<Vec<usize>> = Vec::new();
-    let mut cur_row: Vec<usize> = Vec::new();
-    let mut cur_w = 0.0_f32;
-    for (idx, &w) in seg_widths.iter().enumerate() {
-        let next_w = if cur_row.is_empty() {
-            w
-        } else {
-            cur_w + SEG_GAP + w
-        };
-        if !cur_row.is_empty() && next_w > inner_avail {
-            rows.push(cur_row);
-            cur_row = vec![idx];
-            cur_w = w;
-        } else {
-            cur_row.push(idx);
-            cur_w = next_w;
-        }
-    }
-    if !cur_row.is_empty() {
-        rows.push(cur_row);
-    }
-
-    let max_row_w = rows
-        .iter()
-        .map(|r| {
-            r.iter().map(|&i| seg_widths[i]).sum::<f32>()
-                + SEG_GAP * (r.len().saturating_sub(1) as f32)
-        })
-        .fold(0.0_f32, f32::max);
-    let container_w = (max_row_w + PAD * 2.0).min(avail_w).max(60.0);
-    let container_h =
-        PAD * 2.0 + rows.len() as f32 * SEG_H + SEG_GAP * (rows.len().saturating_sub(1) as f32);
+    // One row that never wraps: segments that do not fit scroll sideways inside the track
+    // (the kit's tab-strip scroll: mouse wheel, no scroll bar, the selection kept in view).
+    let row_w: f32 =
+        seg_widths.iter().sum::<f32>() + SEG_GAP * (options.len().saturating_sub(1) as f32);
+    let container_w = (row_w + PAD * 2.0).min(avail_w).max(60.0);
+    let container_h = CONTROL_HEIGHT;
 
     let (rect, _) = ui.allocate_exact_size(Vec2::new(container_w, container_h), Sense::hover());
     let base_id = ui.make_persistent_id(id_salt);
@@ -484,32 +458,32 @@ pub fn themed_segmented_control<T: Copy + PartialEq>(
         paint_control_border(ui, rect, false, false);
     }
 
+    let viewport = Rect::from_min_max(
+        Pos2::new(rect.left() + PAD, rect.top() + PAD),
+        Pos2::new(rect.right() - PAD, rect.bottom() - PAD),
+    );
+    let scroll = TabStripScroll::load(ui.ctx(), base_id.with("strip"));
+    let offset = scroll.offset();
+    let clip = viewport.intersect(ui.clip_rect());
     let mut changed = false;
     let mut segment_rects = vec![Rect::NOTHING; options.len()];
-    let inner_w = (rect.width() - PAD * 2.0).max(1.0);
-    let single_row_total = rows.len() == 1;
-
-    for (row_idx, row) in rows.iter().enumerate() {
-        let y = rect.top() + PAD + row_idx as f32 * (SEG_H + SEG_GAP);
-        let row_nat_w: f32 = row.iter().map(|&i| seg_widths[i]).sum::<f32>()
-            + SEG_GAP * (row.len().saturating_sub(1) as f32);
-        let scale = if row_nat_w > inner_w && row_nat_w > 0.0 {
-            inner_w / row_nat_w
-        } else {
-            1.0
-        };
-        let extra = if !single_row_total && row_nat_w < inner_w && !row.is_empty() {
-            (inner_w - row_nat_w) / row.len() as f32
-        } else {
-            0.0
-        };
-
-        let mut x = rect.left() + PAD;
-        for &idx in row {
-            let seg_w = (seg_widths[idx] * scale + extra).max(20.0);
-            let seg_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(seg_w, SEG_H));
+    let mut active = None;
+    {
+        let ui = &mut ui.new_child(UiBuilder::new().max_rect(rect));
+        ui.set_clip_rect(clip);
+        let mut x = viewport.left() - offset;
+        for (idx, &seg_w) in seg_widths.iter().enumerate() {
+            let seg_rect =
+                Rect::from_min_size(Pos2::new(x, viewport.top()), Vec2::new(seg_w, SEG_H));
             x = seg_rect.right() + SEG_GAP;
             segment_rects[idx] = seg_rect;
+            if *current == options[idx].value {
+                active = Some(TabStripActive {
+                    key: base_id.with(("selected", idx)),
+                    left: seg_rect.left() + offset - viewport.left(),
+                    right: seg_rect.right() + offset - viewport.left(),
+                });
+            }
 
             let opt = &options[idx];
             let selected = *current == opt.value;
@@ -578,6 +552,7 @@ pub fn themed_segmented_control<T: Copy + PartialEq>(
             }
         }
     }
+    scroll.finish(ui, viewport, row_w, active, None);
 
     SegmentedResponse {
         rect,
@@ -2311,6 +2286,187 @@ fn paint_autoscroll_anchor(ctx: &egui::Context, key: Id, at: Pos2, sideways: boo
     }
 }
 
+// ---- One-row tab strips --------------------------------------------------------------------
+
+/// Width of the fade over a tab strip's clipped edge.
+pub const TAB_STRIP_FADE_W: f32 = 18.0;
+/// Room kept beside a tab brought into view, so the strip shows it goes on.
+const TAB_STRIP_REVEAL_PAD: f32 = 12.0;
+/// Width the tabs of a [`themed_tab_strip`] may lay out in before they are clipped.
+const TAB_STRIP_CONTENT_MAX_W: f32 = 100_000.0;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TabStripMemory {
+    offset: f32,
+    /// The tab kept in view last frame: a new one scrolls into view.
+    active: Option<Id>,
+    /// The tabs' width last frame.
+    content_w: f32,
+    /// The strip's width last frame.
+    view_w: f32,
+}
+
+/// The tab a strip keeps in view: an id that changes when another tab becomes active, and
+/// its span in content coordinates (0 at the left edge of the first tab).
+#[derive(Clone, Copy, Debug)]
+pub struct TabStripActive {
+    pub key: Id,
+    pub left: f32,
+    pub right: f32,
+}
+
+/// Horizontal scroll of a one-row tab strip, for strips that place their tabs themselves
+/// (the agent tabs). Tabs never wrap to a second row and no scroll bar is drawn: while the
+/// pointer is over the strip the mouse wheel scrolls it sideways (vertical wheel, Shift+wheel
+/// and trackpad swipes alike), and a newly active tab scrolls into view. Draw the tabs at
+/// `offset()` to the left, clipped to the strip, then call [`TabStripScroll::finish`].
+/// [`themed_tab_strip`] does all of this for tabs laid out with a `Ui`.
+pub struct TabStripScroll {
+    id: Id,
+    mem: TabStripMemory,
+}
+
+impl TabStripScroll {
+    pub fn load(ctx: &egui::Context, id: Id) -> Self {
+        let mem = ctx
+            .data(|d| d.get_temp::<TabStripMemory>(id))
+            .unwrap_or_default();
+        Self { id, mem }
+    }
+
+    /// How far the tabs are scrolled, in points.
+    pub fn offset(&self) -> f32 {
+        self.mem.offset
+    }
+
+    /// The tabs' width last frame (0 before the first).
+    pub fn last_content_width(&self) -> f32 {
+        self.mem.content_w
+    }
+
+    /// Takes the wheel while the pointer is over `viewport` (when the tabs do not fit),
+    /// brings a newly `active` tab into view (also after the strip or its tabs change size), and paints the edge fades in `fade` (the color
+    /// behind the strip) where tabs are cut off. Returns the offset for the next frame.
+    pub fn finish(
+        mut self,
+        ui: &Ui,
+        viewport: Rect,
+        content_w: f32,
+        active: Option<TabStripActive>,
+        fade: Option<Color32>,
+    ) -> f32 {
+        let before = self.mem;
+        let max = (content_w - viewport.width()).max(0.0);
+        let mut off = self.mem.offset;
+        if max > 0.0 && ui.rect_contains_pointer(viewport) {
+            let d = ui.input(|i| i.smooth_scroll_delta);
+            let step = if d.x.abs() >= d.y.abs() { d.x } else { d.y };
+            if step != 0.0 {
+                off -= step;
+                // The strip took the wheel: a scroll area around it must not move too.
+                ui.ctx().input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+            }
+        }
+        // A new active tab, or a strip or tab row that changed size (a resize, a zoom, a tab
+        // added or closed), brings the active tab into view.
+        let resized = (self.mem.view_w - viewport.width()).abs() > 0.5
+            || (self.mem.content_w - content_w).abs() > 0.5;
+        if let Some(a) = active {
+            if self.mem.active != Some(a.key) || resized {
+                self.mem.active = Some(a.key);
+                let vw = viewport.width();
+                if a.left - TAB_STRIP_REVEAL_PAD < off {
+                    off = a.left - TAB_STRIP_REVEAL_PAD;
+                } else if a.right + TAB_STRIP_REVEAL_PAD > off + vw {
+                    off = a.right + TAB_STRIP_REVEAL_PAD - vw;
+                }
+            }
+        }
+        off = off.clamp(0.0, max);
+        self.mem.offset = off;
+        self.mem.content_w = content_w;
+        self.mem.view_w = viewport.width();
+        if let Some(bg) = fade {
+            let p = ui
+                .painter()
+                .with_clip_rect(viewport.intersect(ui.clip_rect()));
+            if off > 0.5 {
+                paint_strip_fade(&p, viewport, bg, true);
+            }
+            if off < max - 0.5 {
+                paint_strip_fade(&p, viewport, bg, false);
+            }
+        }
+        if (before.offset - off).abs() > 0.01 || (before.content_w - content_w).abs() > 0.5 {
+            ui.ctx().request_repaint();
+        }
+        let id = self.id;
+        let mem = self.mem;
+        ui.ctx().data_mut(|d| d.insert_temp(id, mem));
+        off
+    }
+}
+
+/// A fade from `bg` to transparent over one end of a strip.
+fn paint_strip_fade(p: &egui::Painter, viewport: Rect, bg: Color32, left: bool) {
+    let w = TAB_STRIP_FADE_W.min(viewport.width() * 0.5);
+    let (x0, x1) = if left {
+        (viewport.left(), viewport.left() + w)
+    } else {
+        (viewport.right(), viewport.right() - w)
+    };
+    let mut mesh = egui::epaint::Mesh::default();
+    let clear = Color32::TRANSPARENT;
+    mesh.colored_vertex(Pos2::new(x0, viewport.top()), bg);
+    mesh.colored_vertex(Pos2::new(x0, viewport.bottom()), bg);
+    mesh.colored_vertex(Pos2::new(x1, viewport.top()), clear);
+    mesh.colored_vertex(Pos2::new(x1, viewport.bottom()), clear);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 2, 3);
+    p.add(Shape::mesh(mesh));
+}
+
+/// A one-row tab strip: `add_tabs` lays the tabs out left to right in a `Ui` as tall as
+/// `height`, and returns the active tab's id and rect, if any. Returns where the strip shows
+/// its tabs. The strip is as wide as its
+/// tabs up to the room left, never wraps, shows no scroll bar, scrolls sideways with the
+/// wheel while hovered, and keeps a newly active tab in view (see [`TabStripScroll`]).
+/// `fade` is the color behind the strip, for the fades over cut-off tabs.
+pub fn themed_tab_strip(
+    ui: &mut Ui,
+    id_salt: impl Hash,
+    height: f32,
+    fade: Option<Color32>,
+    add_tabs: impl FnOnce(&mut Ui) -> Option<(Id, Rect)>,
+) -> Rect {
+    let id = ui.make_persistent_id(id_salt);
+    let scroll = TabStripScroll::load(ui.ctx(), id);
+    let avail = ui.available_width().max(0.0);
+    // As wide as last frame's tabs, so what follows the strip sits right after them.
+    let last = scroll.last_content_width();
+    let w = if last > 0.0 { last.min(avail) } else { avail };
+    let (viewport, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
+    let content = Rect::from_min_size(
+        Pos2::new(viewport.left() - scroll.offset(), viewport.top()),
+        Vec2::new(TAB_STRIP_CONTENT_MAX_W, height),
+    );
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(content)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    child.set_clip_rect(viewport.intersect(ui.clip_rect()));
+    let active = add_tabs(&mut child);
+    let content_w = child.min_rect().width();
+    let active = active.map(|(key, r)| TabStripActive {
+        key,
+        left: r.left() - content.left(),
+        right: r.right() - content.left(),
+    });
+    scroll.finish(ui, viewport, content_w, active, fade);
+    viewport
+}
+
 /// Checks shared by the per-width overlay render tests (Open Project, Close/Exit guard, Stop
 /// popover, Settings).
 #[cfg(test)]
@@ -3050,7 +3206,7 @@ mod tests {
     }
 
     #[test]
-    fn themed_segmented_control_switches_selection_and_wraps_cleanly_when_narrow() {
+    fn themed_segmented_control_switches_selection_and_scrolls_one_row_when_narrow() {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum Choice {
             A,
@@ -3116,40 +3272,51 @@ mod tests {
         assert!(changed);
         assert_eq!(current, Choice::C);
 
-        // Narrow width: container and all segments stay inside available width without overlapping.
+        // Narrow width: one row inside the available width; the segments that do not fit
+        // scroll into the track with the wheel, and never overlap.
         let narrow_ctx = egui::Context::default();
         let narrow_screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(150.0, 140.0));
-        let mut narrow_resp = None;
-        let _ = narrow_ctx.run(
-            RawInput {
-                screen_rect: Some(narrow_screen),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default()
-                    .frame(Frame::NONE.fill(t.bg_island))
-                    .show(ctx, |ui| {
-                        narrow_resp = Some(themed_segmented_control(
-                            ui,
-                            &t,
-                            "seg_narrow",
-                            &mut current,
-                            &opts,
-                        ));
-                    });
-            },
-        );
-        let nr = narrow_resp.unwrap();
+        let mut current = Choice::A;
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut resp = None;
+            let _ = narrow_ctx.run(
+                RawInput {
+                    screen_rect: Some(narrow_screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE.fill(t.bg_island))
+                        .show(ctx, |ui| {
+                            resp = Some(themed_segmented_control(
+                                ui,
+                                &t,
+                                "seg_narrow",
+                                &mut current,
+                                &opts,
+                            ));
+                        });
+                },
+            );
+            resp.unwrap()
+        };
+        frame(Vec::new());
+        let nr = frame(Vec::new());
         assert!(
             nr.rect.right() <= narrow_screen.right() + 0.5,
             "narrow segmented control overflowed: {:?}",
             nr.rect
         );
+        assert!(
+            (nr.rect.height() - CONTROL_HEIGHT).abs() < 0.5,
+            "one row, never a second: {:?}",
+            nr.rect
+        );
         for (i, a) in nr.segment_rects.iter().enumerate() {
             assert!(
-                nr.rect.expand(0.5).contains_rect(*a),
-                "segment {i} escaped container: {a:?} vs {:?}",
-                nr.rect
+                (a.top() - nr.segment_rects[0].top()).abs() < 0.5,
+                "segment {i} wrapped"
             );
             for b in &nr.segment_rects[i + 1..] {
                 assert!(
@@ -3158,6 +3325,141 @@ mod tests {
                 );
             }
         }
+        let last = *nr.segment_rects.last().unwrap();
+        assert!(
+            last.right() > nr.rect.right(),
+            "150 pt cannot fit them: {last:?}"
+        );
+        let mut scrolled = nr;
+        for _ in 0..30 {
+            scrolled = frame(vec![
+                egui::Event::PointerMoved(scrolled.rect.center()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, -40.0),
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        let last = *scrolled.segment_rects.last().unwrap();
+        assert!(
+            last.right() <= scrolled.rect.right() + 0.5 && last.left() >= scrolled.rect.left(),
+            "the wheel brings the last segment in: {last:?} in {:?}",
+            scrolled.rect
+        );
+    }
+
+    /// The kit's tab strip: one row that never wraps, no scroll bar or anything painted
+    /// outside it, the wheel (vertical, Shift and horizontal alike) scrolls it while hovered,
+    /// and a newly active tab scrolls into view.
+    #[test]
+    fn tab_strip_is_one_row_scrolled_by_the_wheel_with_the_active_tab_in_view() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 200.0));
+        let mut active = 0usize;
+        let frame = |active: usize, events: Vec<egui::Event>| {
+            let mut tabs: Vec<Rect> = Vec::new();
+            let mut strip = Rect::NOTHING;
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE.fill(t.bg_island))
+                        .show(ctx, |ui| {
+                            strip = themed_tab_strip(
+                                ui,
+                                "strip_test",
+                                CONTROL_HEIGHT,
+                                Some(t.bg_island),
+                                |ui| {
+                                    let mut at = None;
+                                    for i in 0..30 {
+                                        let r = themed_selectable(
+                                            ui,
+                                            &t,
+                                            i == active,
+                                            &format!("session {i}"),
+                                            false,
+                                        )
+                                        .rect;
+                                        tabs.push(r);
+                                        if i == active {
+                                            at = Some((Id::new(("tab", i)), r));
+                                        }
+                                    }
+                                    at
+                                },
+                            );
+                        });
+                },
+            );
+            (out, strip, tabs)
+        };
+        frame(active, Vec::new());
+        let (out, strip, tabs) = frame(active, Vec::new());
+        assert!(strip.right() <= screen.right() + 0.5, "{strip:?}");
+        assert!((strip.height() - CONTROL_HEIGHT).abs() < 0.5, "{strip:?}");
+        for r in &tabs {
+            assert!((r.top() - tabs[0].top()).abs() < 0.5, "one row: {r:?}");
+        }
+        assert!(tabs[29].left() > strip.right(), "30 tabs do not fit 320 pt");
+        for cs in &out.shapes {
+            let painted = cs.shape.visual_bounding_rect().intersect(cs.clip_rect);
+            if painted.is_positive() && painted.top() > strip.bottom() + 0.5 {
+                panic!("painted below the strip (a scroll bar?): {:?}", cs.shape);
+            }
+        }
+
+        let wheel = |delta: Vec2, modifiers: Modifiers| {
+            vec![
+                egui::Event::PointerMoved(strip.center()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta,
+                    modifiers,
+                },
+            ]
+        };
+        let x0 = tabs[0].left();
+        for (delta, mods) in [
+            (Vec2::new(0.0, -60.0), Modifiers::NONE),
+            (Vec2::new(0.0, -60.0), Modifiers::SHIFT),
+            (Vec2::new(-60.0, 0.0), Modifiers::NONE),
+        ] {
+            let before = frame(active, Vec::new()).2[0].left();
+            for _ in 0..10 {
+                frame(active, wheel(delta, mods));
+            }
+            let after = frame(active, Vec::new()).2[0].left();
+            assert!(
+                after < before - 20.0,
+                "{delta:?} {mods:?}: {before} -> {after}"
+            );
+        }
+        assert!(frame(active, Vec::new()).2[0].left() < x0);
+
+        // Back to the start, then the last tab becomes active: it scrolls into view.
+        for _ in 0..80 {
+            frame(active, wheel(Vec2::new(0.0, 200.0), Modifiers::NONE));
+        }
+        let (_, _, tabs) = frame(active, Vec::new());
+        assert!(
+            (tabs[0].left() - x0).abs() < 0.5,
+            "scrolled back to the start"
+        );
+        active = 29;
+        frame(active, Vec::new());
+        let (_, strip, tabs) = frame(active, Vec::new());
+        assert!(
+            tabs[29].left() >= strip.left() && tabs[29].right() <= strip.right() + 0.5,
+            "the active tab is in view: {:?} in {strip:?}",
+            tabs[29]
+        );
     }
 
     #[test]

@@ -546,8 +546,6 @@ pub struct TerminalTabState {
     detail_error: Option<String>,
     /// Where closed tabs are kept across restarts (`terminal-closed.json`), if anywhere.
     closed_store: Option<std::path::PathBuf>,
-    /// The selected sub-tab should scroll into view on the next frame.
-    reveal_tab: bool,
     /// Fetch (#1031) is offered: the project came from a repository URL.
     fetch_offered: bool,
     /// The URL petard-host recorded as the project's origin (the one it was cloned from
@@ -662,82 +660,76 @@ const ANSWER_BUTTONS_W: f32 = 120.0;
 /// Space kept under the answer area, so its last row never meets the panel's edge.
 const ANSWER_BOTTOM_PAD: f32 = 10.0;
 
-/// Space between the policy panel's groups and around it.
+/// Space between the policy window's groups, and around the Fetch confirmation.
 const POLICY_GAP: f32 = 12.0;
+/// The prompt-policy window's id salt and title.
+const POLICY_MODAL: &str = "terminal_policy";
+pub const POLICY_TITLE: &str = "Terminal prompt policy";
+/// The Terminal header's settings gear, which opens the prompt-policy window.
+pub const SETTINGS_LABEL: &str = "Terminal settings";
 
-/// The prompt-policy panel (#293): which prompts the agent must leave to a person.
-fn policy_panel(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
+/// Width of the prompt-policy window.
+const POLICY_W: f32 = 440.0;
+
+/// The prompt-policy window (#293): which prompts the agent must leave to a person. Opened
+/// from the Terminal header's settings gear; it moves by its header, keeps where it was
+/// moved for the session, and closes with its X or Esc.
+fn policy_window(ctx: &egui::Context, t: &Tokens, state: &mut TerminalTabState) {
     if !state.policy.open {
         return;
     }
-    let ctx = ui.ctx().clone();
-    ui.add_space(POLICY_GAP);
-    // The `Prompt policy` button above names the panel, so it opens straight on its content.
-    egui::Frame::NONE
-        .fill(palette::INSET_BG)
-        .corner_radius(palette::R_CTRL)
-        .inner_margin(egui::Margin::symmetric(14, 12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ui.label(
-                RichText::new(
-                    "Passwords, host keys and destructive confirmations always need you. \
-                     Add more for this project.",
-                )
-                .size(11.5)
-                .color(t.muted),
-            );
-            ui.add_space(POLICY_GAP);
-            let loaded = state.policy.saved.is_some();
-            ui.add_enabled_ui(loaded, |ui| {
-                widgets::themed_checkbox(
-                    ui,
-                    t,
-                    &mut state.policy.draft_all,
-                    "Every prompt needs you",
-                )
+    let modal = widgets::themed_modal(ctx, t, POLICY_MODAL, POLICY_TITLE, POLICY_W, |ui| {
+        ui.label(
+            RichText::new(
+                "Passwords, host keys and destructive confirmations always need you. \
+                 Add more for this project.",
+            )
+            .size(11.5)
+            .color(t.muted),
+        );
+        ui.add_space(POLICY_GAP);
+        let loaded = state.policy.saved.is_some();
+        ui.add_enabled_ui(loaded, |ui| {
+            widgets::themed_checkbox(ui, t, &mut state.policy.draft_all, "Every prompt needs you")
                 .on_hover_text("The agent answers no prompt in this project");
-                ui.add_space(POLICY_GAP);
-                ui.label(
-                    RichText::new("Also when a prompt mentions (comma-separated)")
-                        .size(11.5)
-                        .color(t.muted),
-                );
-                ui.add_space(2.0);
-                let w = ui.available_width();
-                widgets::themed_text_input(
-                    ui,
-                    t,
-                    "terminal_policy_phrases",
-                    &mut state.policy.draft_phrases,
-                    widgets::TextInputOptions::new("publish, migrate, deploy", w),
-                );
-            });
             ui.add_space(POLICY_GAP);
-            ui.horizontal(|ui| {
-                let changed = state.policy.saved.as_ref().is_some_and(|s| {
-                    s.all_prompts != state.policy.draft_all
-                        || s.phrases != parse_phrases(&state.policy.draft_phrases)
-                });
-                if widgets::themed_secondary_button(
-                    ui,
-                    t,
-                    "Save",
-                    changed && !state.policy.inflight,
-                )
-                .clicked()
-                {
-                    state.save_policy(&ctx);
-                }
-                if state.policy.inflight {
-                    ui.label(RichText::new("Working\u{2026}").size(11.5).color(t.muted));
-                } else if let Some((msg, err)) = &state.policy.message {
-                    let color = if *err { palette::ROSE_TEXT } else { t.muted };
-                    ui.label(RichText::new(msg).size(11.5).color(color));
-                }
-            });
+            ui.label(
+                RichText::new("Also when a prompt mentions (comma-separated)")
+                    .size(11.5)
+                    .color(t.muted),
+            );
+            ui.add_space(2.0);
+            let w = ui.available_width();
+            widgets::themed_text_input(
+                ui,
+                t,
+                "terminal_policy_phrases",
+                &mut state.policy.draft_phrases,
+                widgets::TextInputOptions::new("publish, migrate, deploy", w),
+            );
         });
+        ui.add_space(POLICY_GAP);
+        ui.horizontal(|ui| {
+            let changed = state.policy.saved.as_ref().is_some_and(|s| {
+                s.all_prompts != state.policy.draft_all
+                    || s.phrases != parse_phrases(&state.policy.draft_phrases)
+            });
+            if widgets::themed_secondary_button(ui, t, "Save", changed && !state.policy.inflight)
+                .clicked()
+            {
+                state.save_policy(ctx);
+            }
+            if state.policy.inflight {
+                ui.label(RichText::new("Working\u{2026}").size(11.5).color(t.muted));
+            } else if let Some((msg, err)) = &state.policy.message {
+                let color = if *err { palette::ROSE_TEXT } else { t.muted };
+                ui.label(RichText::new(msg).size(11.5).color(color));
+            }
+        });
+    });
+    if modal.close {
+        state.policy.open = false;
+    }
 }
 
 /// A Fetch can take minutes: petard-host stops its own after 15.
@@ -1127,7 +1119,6 @@ impl TerminalTabState {
             self.selected = Some(id.to_string());
             self.input.clear();
             self.detailed_at = None;
-            self.reveal_tab = true;
         }
     }
 
@@ -1511,98 +1502,118 @@ fn dot(ui: &mut Ui, color: Color32) {
     ui.painter().circle_filled(rect.center(), 3.2, color);
 }
 
-/// A session's sub-tab label: the command, shortened.
-fn tab_label(s: &SessionSummary) -> String {
-    let cmd = s.command.split_whitespace().collect::<Vec<_>>().join(" ");
-    let short: String = cmd.chars().take(22).collect();
-    if cmd.chars().count() > 22 {
-        format!("{short}\u{2026}")
-    } else {
-        short
+/// Widest a session tab's title is drawn; the tooltip has the whole command.
+const TAB_TITLE_MAX_W: f32 = 168.0;
+
+/// A session's tab title: its command from the program on (leading `VAR=value` settings
+/// and `env` dropped, the program without its directory), on one line.
+fn tab_title(command: &str) -> String {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let is_setting = |w: &str| {
+        w.split_once('=').is_some_and(|(k, _)| {
+            !k.is_empty() && k.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+        })
+    };
+    let base = |w: &str| w.rsplit('/').next().unwrap_or(w).to_string();
+    let start = words
+        .iter()
+        .position(|w| !is_setting(w) && base(w) != "env")
+        .unwrap_or(0);
+    let mut out: Vec<String> = Vec::with_capacity(words.len());
+    for (i, w) in words.iter().enumerate().skip(start) {
+        out.push(if i == start {
+            base(w)
+        } else {
+            (*w).to_string()
+        });
     }
+    out.join(" ")
 }
 
 /// Width of the close icon slot after a finished session's sub-tab.
 const TAB_CLOSE_W: f32 = 18.0;
 
-/// The session sub-tabs in a horizontal scroll: status dot, label, and for a finished
-/// session a close icon on hover (as the agent tabs have). Middle-click also closes.
-fn sub_tabs(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
+/// The session tabs in the Terminal header, newest first, in the kit's one-row tab strip:
+/// status dot, title, and for a finished session a close icon on hover (as the agent tabs
+/// have). Middle-click also closes. The selected tab scrolls into view when it changes.
+fn session_tabs(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
+    if state.sessions.is_empty() {
+        return;
+    }
     let mut pick = None;
     let mut close = None;
-    let reveal = std::mem::take(&mut state.reveal_tab);
-    egui::ScrollArea::horizontal()
-        .id_salt("terminal_sub_tabs")
-        .max_width(ui.available_width())
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for s in state.sessions.iter().rev() {
-                    let selected = state.selected.as_deref() == Some(s.id.as_str());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        dot(ui, s.status().color());
-                        let hint = if s.running {
-                            "Stop it to close its tab"
-                        } else {
-                            "Middle-click or the close icon closes it"
-                        };
-                        let resp =
-                            widgets::themed_selectable(ui, t, selected, &tab_label(s), false)
-                                .on_hover_text(format!(
-                                    "{}\n{}. {hint}",
-                                    s.command,
-                                    s.status().label()
-                                ));
-                        if selected && reveal {
-                            resp.scroll_to_me(None);
-                        }
-                        if resp.middle_clicked() {
-                            close = Some(s.id.clone());
-                        } else if resp.clicked() {
-                            pick = Some(s.id.clone());
-                        }
-                        if !s.running {
-                            // A local close icon like the agent tabs' (chat header): shown while
-                            // the tab is hovered or selected, kit tokens and a vector glyph.
-                            let (rect, cresp) = ui.allocate_exact_size(
-                                Vec2::new(TAB_CLOSE_W, shell::CONTROL_HEIGHT - 1.0),
-                                Sense::click(),
+    let height = shell::CONTROL_HEIGHT;
+    let font = FontId::proportional(12.5);
+    shell::themed_tab_strip(
+        ui,
+        "terminal_session_tabs",
+        height,
+        Some(t.bg_island),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let mut active = None;
+            for s in state.sessions.iter().rev() {
+                let selected = state.selected.as_deref() == Some(s.id.as_str());
+                let title =
+                    widgets::fit_single_line(ui, &tab_title(&s.command), &font, TAB_TITLE_MAX_W);
+                let row = ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    dot(ui, s.status().color());
+                    let hint = if s.running {
+                        "Stop it to close its tab"
+                    } else {
+                        "Middle-click or the close icon closes it"
+                    };
+                    let resp = widgets::themed_selectable(ui, t, selected, &title, false)
+                        .on_hover_text(format!("{}\n{}. {hint}", s.command, s.status().label()));
+                    if resp.middle_clicked() {
+                        close = Some(s.id.clone());
+                    } else if resp.clicked() {
+                        pick = Some(s.id.clone());
+                    }
+                    if !s.running {
+                        // A local close icon like the agent tabs' (chat header): shown while
+                        // the tab is hovered or selected, kit tokens and a vector glyph.
+                        let (rect, cresp) = ui.allocate_exact_size(
+                            Vec2::new(TAB_CLOSE_W, shell::CONTROL_HEIGHT - 1.0),
+                            Sense::click(),
+                        );
+                        cresp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close tab")
+                        });
+                        let show = selected || ui.rect_contains_pointer(resp.rect.union(rect));
+                        if show && ui.is_rect_visible(rect) {
+                            let p = ui.painter();
+                            if cresp.hovered() {
+                                p.circle_filled(rect.center(), 7.0, palette::SURFACE_3);
+                            }
+                            let ink = if cresp.hovered() {
+                                palette::TEXT_HEADING
+                            } else {
+                                palette::TEXT_MUTED
+                            };
+                            palette::paint_glyph_icon(
+                                p,
+                                rect.center(),
+                                palette::GlyphIcon::Close,
+                                ink,
                             );
-                            cresp.widget_info(|| {
-                                egui::WidgetInfo::labeled(
-                                    egui::WidgetType::Button,
-                                    true,
-                                    "Close tab",
-                                )
-                            });
-                            let show = selected || ui.rect_contains_pointer(resp.rect.union(rect));
-                            if show && ui.is_rect_visible(rect) {
-                                let p = ui.painter();
-                                if cresp.hovered() {
-                                    p.circle_filled(rect.center(), 7.0, palette::SURFACE_3);
-                                }
-                                let ink = if cresp.hovered() {
-                                    palette::TEXT_HEADING
-                                } else {
-                                    palette::TEXT_MUTED
-                                };
-                                palette::paint_glyph_icon(
-                                    p,
-                                    rect.center(),
-                                    palette::GlyphIcon::Close,
-                                    ink,
-                                );
-                            }
-                            if cresp.on_hover_text("Close tab").clicked() {
-                                close = Some(s.id.clone());
-                            }
                         }
-                    });
+                        if cresp.on_hover_text("Close tab").clicked() {
+                            close = Some(s.id.clone());
+                        }
+                    }
+                });
+                if selected {
+                    active = Some((
+                        egui::Id::new(("terminal_tab", &s.id, s.started_unix_ms)),
+                        row.response.rect,
+                    ));
                 }
-            });
-        });
+            }
+            active
+        },
+    );
     if let Some(id) = close {
         state.close(&id);
     } else if let Some(id) = pick {
@@ -1610,7 +1621,30 @@ fn sub_tabs(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
     }
 }
 
+/// The Terminal's own controls in the dock header: the session tabs after the title, and
+/// the settings gear (the prompt policy) before Expand.
+pub fn header_controls(
+    ui: &mut Ui,
+    t: &Tokens,
+    state: &mut TerminalTabState,
+    slot: crate::dock::DockHeaderSlot,
+) {
+    match slot {
+        crate::dock::DockHeaderSlot::Middle => session_tabs(ui, t, state),
+        crate::dock::DockHeaderSlot::Trailing => {
+            let open = state.policy.open;
+            let gear = shell::themed_icon_button(ui, t, SETTINGS_LABEL, true, |p, c, ink| {
+                crate::icons::paint_settings_gear(p, c, if open { shell::ACCENT } else { ink });
+            });
+            if gear.clicked() {
+                state.toggle_policy(&ui.ctx().clone());
+            }
+        }
+    }
+}
+
 pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
+    policy_window(&ui.ctx().clone(), t, state);
     if state.sessions.is_empty() {
         ui.add_space(8.0);
         ui.label(
@@ -1631,40 +1665,11 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
             ui.label(RichText::new(e).size(11.5).color(t.muted));
         }
         ui.add_space(16.0);
-        ui.horizontal(|ui| {
-            if widgets::themed_ghost_button(ui, t, "Prompt policy", true)
-                .on_hover_text("Which prompts the agent must leave to you, for this project")
-                .clicked()
-            {
-                state.toggle_policy(&ui.ctx().clone());
-            }
-            fetch_button(ui, t, state);
-        });
+        ui.horizontal(|ui| fetch_button(ui, t, state));
         fetch_line(ui, t, state);
         fetch_confirm_panel(ui, t, state);
-        policy_panel(ui, t, state);
         return;
     }
-
-    // Sub-tabs, newest first, on one row that scrolls sideways (the host keeps up to 20
-    // finished sessions); Policy stays at the right end.
-    let row = Vec2::new(ui.available_width(), shell::CONTROL_HEIGHT);
-    ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
-        if widgets::themed_ghost_button(ui, t, "Policy", true)
-            .on_hover_text("Which prompts the agent must leave to you, for this project")
-            .clicked()
-        {
-            state.toggle_policy(&ui.ctx().clone());
-        }
-        fetch_button(ui, t, state);
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            sub_tabs(ui, t, state);
-        });
-    });
-    fetch_line(ui, t, state);
-    fetch_confirm_panel(ui, t, state);
-    policy_panel(ui, t, state);
-    ui.add_space(8.0);
 
     let Some(session) = state.selected_session().cloned() else {
         return;
@@ -1672,8 +1677,11 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
     let status = session.status();
     let ctx = ui.ctx().clone();
 
-    // Header: status, command, and the session's actions.
-    ui.horizontal(|ui| {
+    // The status line: exit status and command on the left; the session's actions (and
+    // the project's Fetch) on the right.
+    let row = Vec2::new(ui.available_width(), shell::CONTROL_HEIGHT);
+    ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
         dot(ui, status.color());
         ui.label(
             RichText::new(status.label())
@@ -1681,13 +1689,6 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
                 .color(status.color()),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if session.running
-                && widgets::themed_button(ui, t, "Stop", ButtonVariant::Danger, true)
-                    .on_hover_text("Stop the command and everything it started")
-                    .clicked()
-            {
-                state.stop(&ctx);
-            }
             if widgets::themed_ghost_button(ui, t, "Clear", true)
                 .on_hover_text("Clear this view (the session keeps its output)")
                 .clicked()
@@ -1713,15 +1714,30 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
             {
                 state.find_open = !state.find_open;
             }
+            fetch_button(ui, t, state);
+            if session.running
+                && widgets::themed_button(ui, t, "Stop", ButtonVariant::Danger, true)
+                    .on_hover_text("Stop the command and everything it started")
+                    .clicked()
+            {
+                state.stop(&ctx);
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("$ {}", session.command))
+                            .font(FontId::monospace(11.5))
+                            .color(t.muted),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(format!("$ {}\n{}", session.command, session.cwd));
+            });
         });
     });
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new(format!("$ {}", session.command))
-            .font(FontId::monospace(11.5))
-            .color(t.muted),
-    )
-    .on_hover_text(&session.cwd);
+    fetch_line(ui, t, state);
+    fetch_confirm_panel(ui, t, state);
 
     let hovered = ui.ui_contains_pointer();
     if hovered && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
@@ -2283,6 +2299,16 @@ mod tests {
         assert!(quick_choices("Name:").is_empty());
     }
 
+    /// The Terminal as the dock draws it: the header's session tabs and gear, then the body.
+    fn panel(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
+        ui.horizontal(|ui| {
+            ui.set_height(shell::CONTROL_HEIGHT);
+            header_controls(ui, t, state, crate::dock::DockHeaderSlot::Middle);
+            header_controls(ui, t, state, crate::dock::DockHeaderSlot::Trailing);
+        });
+        show(ui, t, state);
+    }
+
     fn texts_at(width: f32, state: &mut TerminalTabState) -> Vec<(String, egui::Rect)> {
         let ctx = egui::Context::default();
         let t = Tokens::default();
@@ -2298,7 +2324,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        show(ui, &t, state);
+                        panel(ui, &t, state);
                     });
                 },
             ));
@@ -2393,8 +2419,8 @@ mod tests {
         assert!(state.wants_restore(false), "a save lifts the refusal");
     }
 
-    /// The policy panel, open with or without sessions, fits the dock and says what always
-    /// needs a person.
+    /// The policy window, open with or without sessions, fits the dock's widths, is titled
+    /// once, and says what always needs a person.
     #[test]
     fn the_policy_panel_fits_every_dock_width() {
         for width in [320.0_f32, 390.0, 620.0] {
@@ -2414,14 +2440,8 @@ mod tests {
                 state.policy.saved = Some(saved);
                 let texts = texts_at(width, &mut state);
                 let has = |want: &str| texts.iter().any(|(s, _)| s.contains(want));
-                // The button names the panel: `Prompt policy` alone, `Policy` beside sessions.
-                let button = if with_session {
-                    "Policy"
-                } else {
-                    "Prompt policy"
-                };
                 for want in [
-                    button,
+                    POLICY_TITLE,
                     "always need you",
                     "Every prompt needs you",
                     "Also when a prompt mentions",
@@ -2430,10 +2450,12 @@ mod tests {
                 ] {
                     assert!(has(want), "{width} {with_session}: {want}: {texts:?}");
                 }
-                assert_eq!(
-                    texts.iter().filter(|(s, _)| s.ends_with("olicy")).count(),
-                    1,
-                    "the button names the panel; no second heading"
+                assert!(
+                    texts
+                        .iter()
+                        .filter(|(s, _)| s.ends_with("olicy"))
+                        .all(|(s, _)| s == POLICY_TITLE),
+                    "the window's title names it; no second heading"
                 );
                 let top = |want: &str| texts.iter().find(|(s, _)| s.contains(want)).unwrap().1;
                 assert!(
@@ -2582,7 +2604,7 @@ mod tests {
                 }
             }
             let out = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| show(ui, &t, &mut state));
+                egui::CentralPanel::default().show(ctx, |ui| panel(ui, &t, &mut state));
             });
             if pass == 0 {
                 at = out.shapes.iter().find_map(|c| match &c.shape {
