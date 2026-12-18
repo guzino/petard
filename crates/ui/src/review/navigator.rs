@@ -8,6 +8,7 @@ use crate::review::feed::FileChangeKind;
 use crate::review::layout::{
     ChangeUnit, RibbonMark, CHANGE_RIBBON_WIDTH, CHANGE_STORY_DOCKED_MAX_ROWS,
 };
+use crate::review::selection::Checks;
 use crate::shell::{
     ACCENT, ACCENT_HOVER, CONTROL_BG, CONTROL_BORDER, CONTROL_BORDER_HOVER, CONTROL_SELECTED_BG,
     INPUT_BG,
@@ -17,7 +18,6 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontId, Layout, Painter, Pos2, Rect, RichText,
     Sense, Stroke, StrokeKind, Ui, Vec2,
 };
-use std::collections::HashSet;
 
 /// Output signals from the Change Story navigator or Change Ribbon.
 #[derive(Debug, Default)]
@@ -46,6 +46,7 @@ enum RowMenuAction {
 fn row_menu_rows(
     unit: &ChangeUnit,
     reviewed: bool,
+    checks_enabled: bool,
 ) -> Vec<Option<(&'static str, RowMenuAction, bool)>> {
     let on_disk = unit.change_kind != FileChangeKind::Deleted;
     // A whole-file unit is checked by its file id; without one it has no check (#986).
@@ -64,7 +65,7 @@ fn row_menu_rows(
                 "Select change"
             },
             RowMenuAction::ToggleReviewed,
-            checkable,
+            checkable && checks_enabled,
         )),
         Some(("Attach to Chat", RowMenuAction::AttachToChat, true)),
     ]
@@ -100,7 +101,7 @@ pub fn draw_change_story(
     t: &Tokens,
     units: &[ChangeUnit],
     active_unit_id: Option<&str>,
-    reviewed_hunks: &HashSet<String>,
+    reviewed_hunks: Checks<'_>,
     compact: bool,
     docked_open: &mut bool,
 ) -> NavResponse {
@@ -108,7 +109,7 @@ pub fn draw_change_story(
     // n/N: checked among the changes that have a check (#986), each id once, as the
     // confirmation counts them.
     let (reviewed_count, checkable) =
-        crate::review::selection::checked_counts(units, reviewed_hunks);
+        crate::review::selection::checked_counts(units, reviewed_hunks.ids);
 
     if compact {
         ui.horizontal(|ui| {
@@ -128,7 +129,14 @@ pub fn draw_change_story(
                 *docked_open = !*docked_open;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                select_all_buttons(ui, t, reviewed_count, checkable, &mut resp);
+                select_all_buttons(
+                    ui,
+                    t,
+                    reviewed_count,
+                    checkable,
+                    reviewed_hunks.enabled,
+                    &mut resp,
+                );
             });
         });
         if !*docked_open {
@@ -143,7 +151,14 @@ pub fn draw_change_story(
                     .color(t.muted),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                select_all_buttons(ui, t, reviewed_count, checkable, &mut resp);
+                select_all_buttons(
+                    ui,
+                    t,
+                    reviewed_count,
+                    checkable,
+                    reviewed_hunks.enabled,
+                    &mut resp,
+                );
                 ui.label(
                     RichText::new(format!("{reviewed_count}/{checkable}"))
                         .monospace()
@@ -187,6 +202,7 @@ pub fn draw_change_story(
                     unit,
                     is_active,
                     is_reviewed,
+                    reviewed_hunks.enabled,
                     compact,
                     row_h,
                     &mut resp,
@@ -203,15 +219,16 @@ fn select_all_buttons(
     t: &Tokens,
     checked: usize,
     total: usize,
+    enabled: bool,
     out: &mut NavResponse,
 ) {
-    if crate::shell::themed_ghost_button(ui, t, "None", checked > 0)
+    if crate::shell::themed_ghost_button(ui, t, "None", enabled && checked > 0)
         .on_hover_text("Uncheck every change")
         .clicked()
     {
         out.select_all = Some(false);
     }
-    if crate::shell::themed_ghost_button(ui, t, "All", checked < total)
+    if crate::shell::themed_ghost_button(ui, t, "All", enabled && checked < total)
         .on_hover_text("Check every change")
         .clicked()
     {
@@ -226,6 +243,7 @@ fn draw_change_unit_row(
     unit: &ChangeUnit,
     is_active: bool,
     is_reviewed: bool,
+    checks_enabled: bool,
     compact: bool,
     row_h: f32,
     out: &mut NavResponse,
@@ -245,12 +263,22 @@ fn draw_change_unit_row(
     let check_resp = ui.interact(
         check_rect,
         ui.id().with(("review_chk", &unit.id)),
-        if checkable {
+        if checkable && checks_enabled {
             Sense::click()
         } else {
             Sense::hover()
         },
     );
+    if checkable {
+        check_resp.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::Checkbox,
+                checks_enabled,
+                is_reviewed,
+                format!("Check {}", unit.symbol),
+            )
+        });
+    }
 
     let painter = ui.painter();
     if is_active {
@@ -279,7 +307,13 @@ fn draw_change_unit_row(
     }
 
     if checkable {
-        paint_reviewed_check(painter, check_rect, is_reviewed, check_resp.hovered());
+        paint_reviewed_check(
+            painter,
+            check_rect,
+            is_reviewed,
+            checks_enabled && check_resp.hovered(),
+            checks_enabled,
+        );
     }
 
     // Stats `+A -D` or binary/large badge just left of checkmark.
@@ -367,7 +401,7 @@ fn draw_change_unit_row(
         clipped.galley(Pos2::new(label_left, top_y + 13.5), file_g, t.muted);
     }
 
-    if check_resp.clicked() {
+    if checks_enabled && check_resp.clicked() {
         out.toggle_reviewed = Some(unit.id.clone());
     } else if row_resp.clicked() {
         out.jump_to_unit = Some(unit.id.clone());
@@ -379,7 +413,7 @@ fn draw_change_unit_row(
         egui::Id::new(("review_row_menu", &unit.id)),
         rect,
         |ui| {
-            for row in row_menu_rows(unit, is_reviewed) {
+            for row in row_menu_rows(unit, is_reviewed, checks_enabled) {
                 match row {
                     Some((label, action, enabled)) => {
                         let item = crate::shell::MenuItem::new(label).enabled(enabled);
@@ -396,7 +430,7 @@ fn draw_change_unit_row(
     if let Some(action) = picked {
         apply_row_menu(ui, unit, action, out);
     }
-    if row_resp.hovered() || (checkable && check_resp.hovered()) {
+    if row_resp.hovered() || (checkable && checks_enabled && check_resp.hovered()) {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     row_resp.on_hover_text(format!(
@@ -407,14 +441,37 @@ fn draw_change_unit_row(
 
 /// Kit checkbox look for the per-hunk "reviewed" mark: a 14 pt `INPUT_BG` box with the control
 /// border at rest, violet fill and white check when reviewed. Centered in `hit_rect`.
+/// Disabled (`enabled == false`, a confirmation is open), it takes the kit's disabled
+/// button colours: a dimmed violet with a muted check, or `CONTROL_DISABLED_BG` with a
+/// faint border.
 pub(crate) fn paint_reviewed_check(
     painter: &Painter,
     hit_rect: Rect,
     reviewed: bool,
     hovered: bool,
+    enabled: bool,
 ) {
     let box_rect = Rect::from_center_size(hit_rect.center(), Vec2::splat(14.0));
     let radius = CornerRadius::same(4);
+    if !enabled {
+        if reviewed {
+            painter.rect_filled(box_rect, radius, ACCENT.gamma_multiply(0.22));
+            icons::paint_check_icon(
+                painter,
+                box_rect.center(),
+                Color32::WHITE.gamma_multiply(0.45),
+            );
+        } else {
+            painter.rect_filled(box_rect, radius, crate::shell::CONTROL_DISABLED_BG);
+            painter.rect_stroke(
+                box_rect,
+                radius,
+                Stroke::new(1.0_f32, CONTROL_BORDER.gamma_multiply(0.5)),
+                StrokeKind::Inside,
+            );
+        }
+        return;
+    }
     if reviewed {
         let fill = if hovered { ACCENT_HOVER } else { ACCENT };
         painter.rect_filled(box_rect, radius, fill);
@@ -520,13 +577,14 @@ pub fn draw_change_ribbon(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn painted_rects(reviewed: bool) -> Vec<egui::epaint::RectShape> {
         let ctx = egui::Context::default();
         let out = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let hit = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::splat(18.0));
-                paint_reviewed_check(ui.painter(), hit, reviewed, false);
+                paint_reviewed_check(ui.painter(), hit, reviewed, false, true);
             });
         });
         out.shapes
@@ -559,7 +617,7 @@ mod tests {
     #[test]
     fn row_menu_disables_disk_actions_for_deleted_files() {
         let labels = |u: &ChangeUnit, reviewed| -> Vec<(String, bool)> {
-            row_menu_rows(u, reviewed)
+            row_menu_rows(u, reviewed, true)
                 .into_iter()
                 .flatten()
                 .map(|(l, _, on)| (l.to_string(), on))
@@ -584,6 +642,95 @@ mod tests {
         assert_eq!(gone[4], ("Deselect change".to_string(), true));
     }
 
+    /// #986 polish: while a confirmation freezes the checks, the change story draws them,
+    /// All and None disabled (the kit's disabled state), and a click on a check changes
+    /// nothing. Enabled again, they are live.
+    #[test]
+    fn frozen_checks_are_drawn_disabled() {
+        use egui::accesskit::Role;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let t = Tokens::default();
+        let units = vec![
+            unit("a", "src/a.c", FileChangeKind::Modified),
+            unit("b", "src/b.c", FileChangeKind::Modified),
+        ];
+        let reviewed: HashSet<String> = ["a".to_string()].into();
+        let mut open = true;
+        let mut run = |enabled: bool, events: Vec<egui::Event>| {
+            let mut nav = NavResponse::default();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        nav = draw_change_story(
+                            ui,
+                            &t,
+                            &units,
+                            None,
+                            Checks::new(&reviewed, enabled),
+                            false,
+                            &mut open,
+                        );
+                    });
+                },
+            );
+            (out, nav)
+        };
+        for enabled in [false, true] {
+            let (out, _) = run(enabled, Vec::new());
+            let update = out.platform_output.accesskit_update.expect("accesskit");
+            let nodes: Vec<_> = update.nodes.iter().map(|(_, n)| n).collect();
+            let checks: Vec<_> = nodes
+                .iter()
+                .filter(|n| n.role() == Role::CheckBox)
+                .collect();
+            assert_eq!(checks.len(), 2, "enabled={enabled}");
+            assert!(
+                checks.iter().all(|n| n.is_disabled() != enabled),
+                "enabled={enabled}: the checks say so"
+            );
+            for name in ["All", "None"] {
+                let b = nodes
+                    .iter()
+                    .find(|n| n.label() == Some(name))
+                    .unwrap_or_else(|| panic!("{name}"));
+                assert_eq!(b.is_disabled(), !enabled, "{name} enabled={enabled}");
+            }
+        }
+        // A click on a frozen check is not a toggle.
+        let (out, _) = run(false, Vec::new());
+        let check_b = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Rect(rs) if rs.rect.width() == 14.0 => Some(rs.rect.center()),
+                _ => None,
+            })
+            .nth(1)
+            .expect("the second check is painted");
+        let click = |pressed| egui::Event::PointerButton {
+            pos: check_b,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(false, vec![egui::Event::PointerMoved(check_b)]);
+        let (_, nav) = run(false, vec![click(true), click(false)]);
+        assert!(nav.toggle_reviewed.is_none(), "a frozen check toggled");
+        run(true, vec![egui::Event::PointerMoved(check_b)]);
+        let (_, nav) = run(true, vec![click(true), click(false)]);
+        assert_eq!(
+            nav.toggle_reviewed.as_deref(),
+            Some("b"),
+            "a live check toggles"
+        );
+    }
+
     #[test]
     fn right_click_on_a_change_row_opens_its_menu_without_jumping() {
         let ctx = egui::Context::default();
@@ -605,7 +752,15 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        nav = draw_change_story(ui, &t, &units, None, &reviewed, false, &mut open);
+                        nav = draw_change_story(
+                            ui,
+                            &t,
+                            &units,
+                            None,
+                            Checks::new(&reviewed, true),
+                            false,
+                            &mut open,
+                        );
                     });
                 },
             );

@@ -613,6 +613,8 @@ fn accept_label(plan: &SelectionPlan) -> String {
     format!("Accept selected ({})", plan.selected.len())
 }
 
+const CONFIRM_OPEN_TIP: &str = "Confirm or cancel the open confirmation first";
+
 const TURN_RUNNING_TIP: &str =
     "An agent turn is running: stop the agent or wait for its turn to end";
 
@@ -629,6 +631,9 @@ pub fn selection_gate(
 ) -> Result<(), &'static str> {
     if state.action_in_flight {
         return Err("Action in flight");
+    }
+    if state.selection_frozen() {
+        return Err(CONFIRM_OPEN_TIP);
     }
     if state.turn_running {
         return Err(TURN_RUNNING_TIP);
@@ -3031,6 +3036,14 @@ mod tests {
             let plan = selection_plan(&view, &state);
             state.open_discard_confirm(&view, &plan, accept);
             let before = state.selection.clone();
+            // Discard selected and Accept selected are drawn disabled while it is open.
+            let plan_now = selection_plan(&view, &state);
+            for which in [false, true] {
+                assert_eq!(
+                    selection_gate(&view, &state, &plan_now, which),
+                    Err(CONFIRM_OPEN_TIP)
+                );
+            }
             state.active_unit_id = Some("a2".into());
             for cmd in [
                 ReviewShortcut::ToggleReviewed,

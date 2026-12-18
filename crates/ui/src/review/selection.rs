@@ -22,6 +22,25 @@ pub struct HunkSelection {
     key: Option<(String, u32)>,
 }
 
+/// The checks as the diff and the change story draw them (#986): the checked ids, and
+/// whether they can change now. A Discard or Accept confirmation freezes them, so they
+/// are drawn disabled.
+#[derive(Debug, Clone, Copy)]
+pub struct Checks<'a> {
+    pub ids: &'a HashSet<String>,
+    pub enabled: bool,
+}
+
+impl<'a> Checks<'a> {
+    pub fn new(ids: &'a HashSet<String>, enabled: bool) -> Self {
+        Self { ids, enabled }
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.ids.contains(id)
+    }
+}
+
 /// A unit control can discard on its own: a hunk, or a whole file named by its file id.
 pub fn selectable(unit: &ChangeUnit) -> bool {
     unit.hunk_idx.is_some() || unit.id.starts_with("f-")
