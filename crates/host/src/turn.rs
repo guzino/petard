@@ -1742,6 +1742,48 @@ async fn stub_turn_inner(
     }
 
     let mut ops = 0u64;
+    let mut launched = false;
+    let result = stub_steps(&mut client, cancel, state, &mut ops, &mut launched).await;
+    // #817: the debugger is always reset once `launch` was sent, finally-style: when
+    // the review gate refuses `project` (or anything else fails or is cancelled), the
+    // turn's last `reset` was skipped and `hello` would stay attached for the next
+    // step. The reset runs outside the step gate; the turn still reports the error.
+    if let Err(err) = &result {
+        if launched {
+            tracing::info!(error = %err, "stub turn failed; resetting the debugger");
+            begin_call(state, "reset").await;
+            let meta = mcp_call_meta(state, &format!("stub-{ops}-cleanup")).await;
+            let reset = tokio::time::timeout(
+                STUB_CLEANUP_TIMEOUT,
+                client.tool_with_meta("reset", json!({}), Some(meta)),
+            )
+            .await;
+            match &reset {
+                Ok(Ok(out)) => end_call(state, "reset", Some((out, true))).await,
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, "stub turn cleanup reset failed");
+                    end_call(state, "reset", None).await;
+                }
+                Err(_) => {
+                    tracing::warn!("stub turn cleanup reset timed out");
+                    end_call(state, "reset", None).await;
+                }
+            }
+        }
+    }
+    result.map(|()| ops)
+}
+
+/// How long the stub turn's cleanup `reset` (#817) may take.
+const STUB_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn stub_steps(
+    client: &mut McpClient,
+    cancel: &AtomicBool,
+    state: &Arc<Mutex<HostState>>,
+    ops: &mut u64,
+    launched: &mut bool,
+) -> Result<()> {
     let steps: Vec<(&str, Value)> = vec![
         ("reset", json!({})),
         (
@@ -1752,8 +1794,8 @@ async fn stub_turn_inner(
         ("project", json!({})),
         ("reset", json!({})),
     ];
-
-    for (name, args) in steps {
+    let last = steps.len() - 1;
+    for (i, (name, args)) in steps.into_iter().enumerate() {
         if cancel.load(Ordering::SeqCst) {
             return Err(anyhow!("cancelled"));
         }
@@ -1762,17 +1804,24 @@ async fn stub_turn_inner(
         }
         tracing::info!(tool = name, "host tool call");
         begin_call(state, name).await;
+        if name == "launch" {
+            *launched = true;
+        }
         let meta = mcp_call_meta(state, &format!("stub-{ops}")).await;
         let out = client.tool_with_meta(name, args, Some(meta)).await?;
         end_call(state, name, Some((&out, true))).await;
+        if i == last {
+            // The final reset ran: nothing is left attached.
+            *launched = false;
+        }
         gate(state, cancel, Boundary::Post, Some(name), None).await?;
-        ops += 1;
+        *ops += 1;
         {
             let mut st = state.lock().await;
             st.ops_started = st.ops_started.saturating_add(1);
         }
     }
-    Ok(ops)
+    Ok(())
 }
 
 pub async fn run_model_turn(
@@ -7110,6 +7159,144 @@ mod resolution_tests {
             }
         });
         addr
+    }
+
+    /// An MCP server like control's whose review gate refuses `project` (a JSON-RPC
+    /// error, as control answers a refusal); it records every tool called.
+    async fn refusing_project_mcp() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        stub_control_mcp(None, None).await
+    }
+
+    /// The same server; it also sets `cancel` when `cancel_at` is called, and drops every
+    /// connection when `drop_at` is called (without answering).
+    async fn stub_control_mcp(
+        cancel_at: Option<(&'static str, Arc<AtomicBool>)>,
+        drop_at: Option<&'static str>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let seen = Arc::clone(&calls);
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let seen = Arc::clone(&seen);
+                let cancel_at = cancel_at.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = sock.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                            continue;
+                        };
+                        let Some(id) = req.get("id").cloned() else {
+                            continue;
+                        };
+                        let resp = match req["method"].as_str() {
+                            Some("tools/call") => {
+                                let name = req["params"]["name"].as_str().unwrap_or("").to_string();
+                                seen.lock().unwrap().push(name.clone());
+                                if drop_at == Some(name.as_str()) {
+                                    return;
+                                }
+                                if let Some((at, flag)) = &cancel_at {
+                                    if *at == name {
+                                        flag.store(true, Ordering::SeqCst);
+                                    }
+                                }
+                                if name == "project" {
+                                    json!({ "jsonrpc": "2.0", "id": id, "error": {
+                                        "code": -32000,
+                                        "message": "review gate refused: empty_diff"
+                                    }})
+                                } else {
+                                    let body = json!({ "ok": true });
+                                    json!({ "jsonrpc": "2.0", "id": id, "result": {
+                                        "content": [{ "type": "text", "text": body.to_string() }],
+                                        "isError": false,
+                                        "structuredContent": body,
+                                    }})
+                                }
+                            }
+                            Some("tools/list") => {
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": [] } })
+                            }
+                            _ => json!({ "jsonrpc": "2.0", "id": id, "result": {
+                                "protocolVersion": "2024-11-05"
+                            }}),
+                        };
+                        if w.write_all(format!("{resp}\n").as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, calls)
+    }
+
+    /// #817: when the review gate refuses the stub turn's `project`, the debugger is
+    /// still reset (finally-style), and the turn still reports the refusal.
+    #[tokio::test]
+    async fn the_stub_turn_resets_the_debugger_when_project_is_refused() {
+        let (control, calls) = refusing_project_mcp().await;
+        let state = live_state();
+        let cancel = Arc::new(AtomicBool::new(false));
+        run_stub_turn(control, cancel, Arc::clone(&state), None).await;
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["reset", "launch", "get_regs", "project", "reset"]
+        );
+        let st = state.lock().await;
+        let err = st.last_error.clone().unwrap_or_default();
+        assert!(
+            err.contains("empty_diff"),
+            "the refusal is reported: {err:?}"
+        );
+    }
+
+    /// #817 self-attack: a Stop (cancel) that lands after `launch` still resets.
+    #[tokio::test]
+    async fn a_cancelled_stub_turn_resets_the_debugger() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (control, calls) =
+            stub_control_mcp(Some(("get_regs", Arc::clone(&cancel))), None).await;
+        let state = live_state();
+        run_stub_turn(control, cancel, Arc::clone(&state), None).await;
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["reset", "launch", "get_regs", "reset"]
+        );
+    }
+
+    /// #817 self-attack: when control goes away mid-turn, the cleanup reset fails at
+    /// once (it does not hang the turn) and the original error is the one reported.
+    #[tokio::test]
+    async fn a_lost_control_connection_reports_its_own_error_not_the_cleanups() {
+        let (control, calls) = stub_control_mcp(None, Some("get_regs")).await;
+        let state = live_state();
+        let started = std::time::Instant::now();
+        run_stub_turn(
+            control,
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&state),
+            None,
+        )
+        .await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(*calls.lock().unwrap(), vec!["reset", "launch", "get_regs"]);
+        let err = state.lock().await.last_error.clone().unwrap_or_default();
+        assert!(err.contains("closed MCP connection"), "{err:?}");
+    }
+
+    /// #817 self-attack: a turn that fails before `launch` sends no extra reset.
+    #[tokio::test]
+    async fn a_stub_turn_that_never_launched_sends_no_cleanup_reset() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (control, calls) = stub_control_mcp(Some(("reset", Arc::clone(&cancel))), None).await;
+        let state = live_state();
+        run_stub_turn(control, cancel, Arc::clone(&state), None).await;
+        assert_eq!(*calls.lock().unwrap(), vec!["reset"]);
     }
 
     #[tokio::test]
