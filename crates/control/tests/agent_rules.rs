@@ -80,7 +80,11 @@ fn the_product_is_never_called_petard_ide() {
     let root = repo_root();
     let allowed = [root.join("AGENTS.md"), root.join("crates/ui/src/lib.rs")];
     let files = repo_text_files(".");
-    assert!(files.len() > 100, "found only {} files under {root:?}", files.len());
+    assert!(
+        files.len() > 100,
+        "found only {} files under {root:?}",
+        files.len()
+    );
     let old_name = ["Petard", "IDE"].join(" ");
     let offenders: Vec<_> = files
         .iter()
@@ -105,5 +109,8 @@ fn control_never_serves_html() {
             fs::read_to_string(f).is_ok_and(|text| text.to_ascii_lowercase().contains("text/html"))
         })
         .collect();
-    assert!(offenders.is_empty(), "control serves JSON only: {offenders:?}");
+    assert!(
+        offenders.is_empty(),
+        "control serves JSON only: {offenders:?}"
+    );
 }
