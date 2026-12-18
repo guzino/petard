@@ -3359,6 +3359,379 @@ async fn cc5_cc9_mutation_gate_reject_records_rejected_resolution_and_stops_tool
     assert_eq!(steps_json[0]["status"], "stopped");
 }
 
+/// #1032: a Mutation Gate call whose arguments hold secrets shows them redacted in the
+/// gate's summary, in the chat's `gate_resolutions` and in the saved `chat.json`; the
+/// address the card shows is kept.
+#[tokio::test]
+async fn gate_summaries_hide_secrets_in_chat_and_on_disk() {
+    // Built at run time, so no line of this file looks like a real credential.
+    let pat = format!("gh{}{}", "p_", "Zq7Lm2Rx9Tb4Kd8Wf3Hs6Jn1Pv5Yc0Ga2Ue7");
+    let pw = "hunter2-Opal-Tide".to_string();
+    let (control, _mcp_calls) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (409, json!({ "reason": "running" }))).await;
+    let steps = vec![
+        provider::ScriptStep {
+            text: None,
+            tool_calls: vec![provider::ScriptToolCall {
+                id: Some("call-write-secret".into()),
+                name: "write_memory".into(),
+                arguments: json!({
+                    "addr": "0x401000",
+                    "data": "9090",
+                    "note": format!("push with {pat}"),
+                    "password": pw,
+                }),
+            }],
+            ..Default::default()
+        },
+        provider::ScriptStep {
+            text: Some("unreachable".into()),
+            tool_calls: vec![],
+            ..Default::default()
+        },
+    ];
+    let mut st = HostState::new(control, std::env::temp_dir(), ModelConfig::scripted(steps));
+    st.surface_url = surface_url;
+    st.debugger.attached = true;
+    st.debugger.pid = Some(6164);
+    st.run.default_mode = Mode::MutationGate;
+    let state = Arc::new(Mutex::new(st));
+    let turn_id = {
+        let mut st = state.lock().await;
+        st.push_chat_msg("user", "patch it".into(), None, None);
+        let aid = push_turn_placeholder(&mut st, true);
+        assert!(spawn_chat_turn_locked(
+            &mut st,
+            &state,
+            "patch it".into(),
+            Some(aid)
+        ));
+        st.run.turn_id.clone().unwrap()
+    };
+    let leak = |text: &str| text.contains(&pat) || text.contains(&pw);
+
+    let pause_id = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let run = state.lock().await.run_json();
+            if run["state"] == "paused" && run["pause"]["memory_preview"].is_object() {
+                let summary = run["pause"]["summary"].as_str().unwrap().to_string();
+                assert!(!leak(&summary), "pause summary: {summary}");
+                assert!(summary.contains("[redacted]"), "{summary}");
+                break run["pause_id"].as_u64().unwrap();
+            }
+            assert!(Instant::now() < deadline, "did not pause at gate: {run}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let (code, out) = handle_run_control(
+        &state,
+        &json!({
+            "action": "stop",
+            "request_id": rid(),
+            "turn_id": turn_id,
+            "pause_id": pause_id,
+        }),
+    )
+    .await;
+    assert_eq!(code, 200, "{out}");
+
+    let st = state.lock().await;
+    let grs: Vec<GateResolution> = st
+        .chat
+        .iter()
+        .flat_map(|m| m.gate_resolutions.clone())
+        .collect();
+    assert_eq!(grs.len(), 1, "{grs:?}");
+    let summary = grs[0].summary.clone().unwrap_or_default();
+    assert!(!leak(&summary), "gate_resolutions summary: {summary}");
+    assert!(summary.contains("0x401000"), "{summary}");
+    assert_eq!(grs[0].addr, Some(json!("0x401000")));
+
+    let dir = std::env::temp_dir().join(format!("petard-1032b-{}-{}", std::process::id(), rid()));
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::project_store::save_project_chat(&dir, &st.chat).unwrap();
+    let saved = std::fs::read_to_string(dir.join(".petard").join("chat.json")).unwrap();
+    assert!(saved.contains("gate_resolutions"), "{saved}");
+    assert!(!leak(&saved), "chat.json: {saved}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A chat with one step whose previews and gate summary hold `pat`, as an older host
+/// (before #1032) saved it.
+fn chat_with_raw_secret(pat: &str) -> Vec<ChatMessage> {
+    serde_json::from_value(json!([{
+        "role": "assistant",
+        "text": "done",
+        "tool_steps": [{
+            "id": "c1", "round": 1, "name": "exec", "status": "ok",
+            "args_preview": json!({ "cmd": format!("git push https://x:{pat}@github.com/a/b") }).to_string(),
+            "output_preview": json!({ "stdout": format!("token {pat}") }).to_string(),
+        }],
+        "gate_resolutions": [{
+            "pause_id": 1, "tool": "exec", "decision": "approved",
+            "summary": json!({ "cmd": format!("curl -H 'Authorization: Bearer {pat}'") }).to_string(),
+        }],
+    }]))
+    .unwrap()
+}
+
+/// #1032: a `chat.json` an older host saved with raw previews and gate summaries is
+/// scrubbed when it is loaded, so neither the chat nor replay to the model shows them.
+#[test]
+fn a_chat_saved_with_raw_previews_is_scrubbed_on_load() {
+    let pat = format!("gh{}{}", "p_", "Zq7Lm2Rx9Tb4Kd8Wf3Hs6Jn1Pv5Yc0Ga2Ue7");
+    let dir = std::env::temp_dir().join(format!(
+        "petard-1032b-load-{}-{}",
+        std::process::id(),
+        rid()
+    ));
+    let path = crate::project_store::chat_path(&dir);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        serde_json::to_string(&chat_with_raw_secret(&pat)).unwrap(),
+    )
+    .unwrap();
+    let loaded = crate::project_store::load_project_chat(&dir);
+    assert_eq!(loaded.len(), 1);
+    let text = serde_json::to_string(&loaded).unwrap();
+    assert!(!text.contains(&pat), "loaded chat: {text}");
+    assert!(loaded[0].tool_steps[0].args_preview.is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #1032: a chat archive (`.petard/chat-archive/chat-<ms>.json`) is written scrubbed.
+#[test]
+fn chat_archives_are_written_scrubbed() {
+    let pat = format!("gh{}{}", "p_", "Zq7Lm2Rx9Tb4Kd8Wf3Hs6Jn1Pv5Yc0Ga2Ue7");
+    let dir = std::env::temp_dir().join(format!(
+        "petard-1032b-arch-{}-{}",
+        std::process::id(),
+        rid()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let rel = crate::compact::archive(&dir, &chat_with_raw_secret(&pat), 1).unwrap();
+    let saved = std::fs::read_to_string(dir.join(rel)).unwrap();
+    assert!(saved.contains("tool_steps"), "{saved}");
+    assert!(!saved.contains(&pat), "archive: {saved}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #1032 (a551's re-test, failing first): a secret in JSON-escaped text, glued to `\"`,
+/// doubly escaped or beside an escaped `\n`, in an old chat's previews and gate summary
+/// (whole JSON, or cut so it no longer parses), is scrubbed on load and on save; a
+/// preview that is JSON stays JSON.
+#[test]
+fn escaped_secrets_in_old_previews_are_scrubbed() {
+    let pat = format!("gh{}{}", "p_", "Zq7Lm2Rx9Tb4Kd8Wf3Hs6Jn1Pv5Yc0Ga2Ue7");
+    let escaped = json!({ "stdout": format!("say \"{pat}\" now") }).to_string();
+    let doubly = json!({
+        "body": json!({ "cmd": format!("say \"{pat}\" now") }).to_string()
+    })
+    .to_string();
+    let newline = json!({ "stdout": format!("one\n{pat}\ntwo") }).to_string();
+    let cut = |s: &str| format!("{}...", &s[..s.len() - 3]);
+    let previews = [
+        escaped.clone(),
+        doubly.clone(),
+        newline.clone(),
+        cut(&escaped),
+        cut(&doubly),
+    ];
+    for p in &previews {
+        assert!(p.contains(&pat), "the fixture holds the token: {p}");
+        let text = crate::tool_output::scrub(p);
+        assert!(!text.contains(&pat), "scrub: {p} -> {text}");
+    }
+    let steps: Vec<Value> = previews
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            json!({
+                "id": format!("c{i}"), "round": 1, "name": "exec", "status": "ok",
+                "args_preview": p, "output_preview": p,
+            })
+        })
+        .collect();
+    let gates: Vec<Value> = previews
+        .iter()
+        .enumerate()
+        .map(
+            |(i, p)| json!({ "pause_id": i, "tool": "exec", "decision": "approved", "summary": p }),
+        )
+        .collect();
+    let chat = json!([{
+        "role": "assistant", "text": "done",
+        "tool_steps": steps, "gate_resolutions": gates,
+    }]);
+    let dir =
+        std::env::temp_dir().join(format!("petard-1032b-esc-{}-{}", std::process::id(), rid()));
+    let path = crate::project_store::chat_path(&dir);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, chat.to_string()).unwrap();
+    let loaded = crate::project_store::load_project_chat(&dir);
+    let shown = serde_json::to_string(&loaded).unwrap();
+    assert!(!shown.contains(&pat), "loaded: {shown}");
+    for step in &loaded[0].tool_steps[..3] {
+        let p = step.args_preview.as_deref().unwrap();
+        assert!(serde_json::from_str::<Value>(p).is_ok(), "still JSON: {p}");
+        assert!(p.contains("[redacted]"), "{p}");
+    }
+    let raw: Vec<ChatMessage> = serde_json::from_value(chat).unwrap();
+    crate::project_store::save_project_chat(&dir, &raw).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains(&pat), "saved: {saved}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #1032 (a551's second re-test, failing first): a token before a lone trailing
+/// backslash, as a 512-character preview can end, is scrubbed.
+#[test]
+fn a_token_before_a_trailing_backslash_is_scrubbed() {
+    let pat = format!("gh{}{}", "p_", "Zq7Lm2Rx9Tb4Kd8Wf3Hs6Jn1Pv5Yc0Ga2Ue7");
+    for text in [
+        format!("say {pat}\\"),
+        format!("{{\"o\":\"\\\"{pat}\\"),
+        format!("{{\"o\":\"a {pat}\\\\\\"),
+    ] {
+        let out = crate::tool_output::scrub(&text);
+        assert!(!out.contains(&pat), "{text} -> {out}");
+    }
+}
+
+/// #1032: a backslash before a non-ASCII character still ends the run before a token.
+#[test]
+fn a_token_after_a_backslash_and_non_ascii_is_scrubbed() {
+    let pat = format!("gh{}{}", "p_", "Zq7Lm2Rx9Tb4Kd8Wf3Hs6Jn1Pv5Yc0Ga2Ue7");
+    for text in [format!("x\\é{pat}"), format!("{{\"o\":\"x\\\u{2603}{pat}")] {
+        let out = crate::tool_output::scrub(&text);
+        assert!(!out.contains(&pat), "{text} -> {out}");
+    }
+}
+
+/// #1032: a token cut by literal `\uXXXX` escapes in text that does not parse (a cut
+/// preview) is scrubbed whole: no fragment of it stays.
+#[test]
+fn a_token_split_by_unicode_escapes_is_scrubbed() {
+    let parts = ["Zq7Lm2Rx9Tb4", "d8Wf3Hs6Jn1P", "5Yc0Ga2Ue7Xk"];
+    let text = format!(
+        "{{\"o\":\"say gh{}{}\\u004b{}\\u0076{} now...",
+        "p_", parts[0], parts[1], parts[2]
+    );
+    let out = crate::tool_output::scrub(&text);
+    for part in parts {
+        assert!(!out.contains(part), "{text} -> {out}");
+    }
+    assert!(
+        out.starts_with("{\"o\":\"say ") && out.ends_with(" now..."),
+        "{out}"
+    );
+}
+
+/// #1032: an old chat's JSON previews and gate summary with no secret load and save byte
+/// for byte: key order, `\/`, `\u00e9`, tabs and spacing are kept.
+#[test]
+fn old_json_previews_without_secrets_keep_their_bytes() {
+    let previews = [
+        r#"{"zeta":1,"alpha":"x\/y \u00e9\tz"}"#,
+        r#"{ "b" : [1, 2],  "a" : "C:\\out\\main.o" }"#,
+        r#"{"cmd":"grep -n \"fn main\" src/lib.rs\nok","n":3}"#,
+    ];
+    let steps: Vec<Value> = previews
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            json!({
+                "id": format!("c{i}"), "round": 1, "name": "exec", "status": "ok",
+                "args_preview": p, "output_preview": p,
+            })
+        })
+        .collect();
+    let gates: Vec<Value> = previews
+        .iter()
+        .enumerate()
+        .map(
+            |(i, p)| json!({ "pause_id": i, "tool": "exec", "decision": "approved", "summary": p }),
+        )
+        .collect();
+    let chat = json!([{
+        "role": "assistant", "text": "done",
+        "tool_steps": steps, "gate_resolutions": gates,
+    }]);
+    let dir = std::env::temp_dir().join(format!(
+        "petard-1032b-bytes-{}-{}",
+        std::process::id(),
+        rid()
+    ));
+    let path = crate::project_store::chat_path(&dir);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, chat.to_string()).unwrap();
+    let check = |msgs: &[ChatMessage], when: &str| {
+        for (i, p) in previews.iter().enumerate() {
+            let step = &msgs[0].tool_steps[i];
+            assert_eq!(step.args_preview.as_deref(), Some(*p), "{when} args");
+            assert_eq!(step.output_preview.as_deref(), Some(*p), "{when} output");
+            let g = &msgs[0].gate_resolutions[i];
+            assert_eq!(g.summary.as_deref(), Some(*p), "{when} summary");
+        }
+    };
+    let loaded = crate::project_store::load_project_chat(&dir);
+    check(&loaded, "load");
+    crate::project_store::save_project_chat(&dir, &loaded).unwrap();
+    let saved: Vec<ChatMessage> =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    check(&saved, "save");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #1032 (a4e7's re-test, failing first): a secret in the first of two values for one
+/// key, at the top or nested, is not kept by the disk path's byte-keeping (a parsed value
+/// holds only the last).
+#[test]
+fn a_secret_under_a_duplicate_key_is_scrubbed_on_load() {
+    let pat = format!("gh{}{}", "p_", "Zq7Lm2Rx9Tb4Kd8Wf3Hs6Jn1Pv5Yc0Ga2Ue7");
+    let previews = [
+        format!(r#"{{"a":"say {pat}","a":"x"}}"#),
+        format!(r#"{{"o":{{"k":["{pat}"],"k":1}}}}"#),
+        format!(r#"[{{"n":1}},{{"k":{{"t":"{pat}"}},"k":2}}]"#),
+    ];
+    let steps: Vec<Value> = previews
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            json!({
+                "id": format!("c{i}"), "round": 1, "name": "exec", "status": "ok",
+                "args_preview": p, "output_preview": p,
+            })
+        })
+        .collect();
+    let gates: Vec<Value> = previews
+        .iter()
+        .enumerate()
+        .map(
+            |(i, p)| json!({ "pause_id": i, "tool": "exec", "decision": "approved", "summary": p }),
+        )
+        .collect();
+    let chat = json!([{
+        "role": "assistant", "text": "done",
+        "tool_steps": steps, "gate_resolutions": gates,
+    }]);
+    let dir =
+        std::env::temp_dir().join(format!("petard-1032b-dup-{}-{}", std::process::id(), rid()));
+    let path = crate::project_store::chat_path(&dir);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, chat.to_string()).unwrap();
+    let loaded = crate::project_store::load_project_chat(&dir);
+    let shown = serde_json::to_string(&loaded).unwrap();
+    assert!(!shown.contains(&pat), "loaded: {shown}");
+    let raw: Vec<ChatMessage> = serde_json::from_value(chat).unwrap();
+    crate::project_store::save_project_chat(&dir, &raw).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains(&pat), "saved: {saved}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn empty_reply(reasoning_tokens: u32) -> Value {
     json!({
         "choices": [{
