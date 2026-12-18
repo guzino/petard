@@ -1701,18 +1701,29 @@ fn parse_ephemeral_auth(body: &Value) -> Option<mount::CloneAuth> {
     })
 }
 
-/// The credential a clone of `clean_url` uses (#979). A GitHub repository is cloned with
-/// the person's read-only token: one given in the request or the URL must be a
-/// fine-grained token ([`github_auth::check_read_token`]); without one, the stored read
-/// token is used, or none for a public repository. Another host gets what the request
-/// gave, as before: its scope cannot be read from the token.
+/// The credential a clone of `clean_url` uses (#979). A GitHub token that can write
+/// (classic, OAuth, app) is refused for every host (#1000 review): a percent-encoded or
+/// raw-IP spelling can still reach GitHub. A GitHub repository is cloned with the person's
+/// read-only token: one given in the request or the URL must be a fine-grained token
+/// ([`github_auth::check_read_token`]); without one, the stored read token is used, or
+/// none for a public repository. Another host gets what the request gave, as before: its
+/// scope cannot be read from the token.
 fn clone_credential(
     clean_url: &str,
     given: Option<mount::CloneAuth>,
     read_token: &github_auth::ReadTokenStore,
 ) -> std::result::Result<Option<mount::CloneAuth>, String> {
-    // Any spelling git still reaches GitHub by (case, trailing dot, port, `www.`) takes
-    // the read-token rule (#1000 review).
+    if given
+        .as_ref()
+        .is_some_and(|g| github_auth::is_write_capable_token(&g.token))
+    {
+        return Err(format!(
+            "this is a classic or OAuth GitHub token, which can write. {}",
+            github_auth::READ_TOKEN_HELP
+        ));
+    }
+    // github.com and www.github.com in any spelling git still reaches them by (case,
+    // trailing dot, port) take the read-token rule (#1000 review).
     if !github_repo::is_github_url(clean_url) {
         return Ok(given);
     }
@@ -5462,6 +5473,54 @@ mod clone_credential_tests {
         );
     }
 
+    /// #1000 review: a token that can write is refused for every host (a percent-encoded
+    /// or raw-IP spelling can still reach GitHub), and the stored read token goes only to
+    /// github.com and www.github.com, not any other `*.github.com`.
+    #[test]
+    fn a_write_token_is_refused_everywhere_and_the_read_token_stays_on_github() {
+        let store = github_auth::ReadTokenStore::new();
+        let fine = format!("github_pat_{}", "spelling_1000");
+        store.set(&fine, "guzino");
+        for url in [
+            "https://gitlab.example.invalid/x/y.git",
+            "https://140.82.112.3/o/r.git",
+            "https://%67ithub.com/o/r.git",
+            "https://github%2ecom/o/r.git",
+            "https://gist.github.com/o/r.git",
+        ] {
+            for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+                let token = format!("{prefix}{}", "spelling1000");
+                let err = clone_credential(url, given(&token), &store)
+                    .err()
+                    .unwrap_or_else(|| panic!("{url}: {prefix} was taken"));
+                assert!(!err.contains(&token), "{err}");
+            }
+        }
+        for url in [
+            "https://gist.github.com/o/r.git",
+            "https://api.github.com/o/r.git",
+            "https://codeload.github.com/o/r.git",
+            "https://140.82.112.3/o/r.git",
+        ] {
+            assert!(
+                clone_credential(url, None, &store).unwrap().is_none(),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://www.github.com/o/r.git",
+            "https://GitHub.com./o/r.git",
+        ] {
+            assert_eq!(
+                clone_credential(url, None, &store)
+                    .unwrap()
+                    .map(|a| a.token.clone()),
+                Some(fine.clone()),
+                "{url}"
+            );
+        }
+    }
+
     /// The clone route refuses a classic token in the URL before any job starts.
     #[tokio::test]
     async fn a_github_clone_with_a_classic_token_in_the_url_is_refused() {
@@ -6603,7 +6662,10 @@ b" }),
         state.lock().await.workspace = ws.clone();
 
         // 1. Start an async clone with embedded credentials; verify 202 + zero token leak + cancel.
-        let secret = "ghp_AsyncSecretToken777";
+        // Another host's token: a GitHub token that can write is refused for every host
+        // (#1000 review).
+        let secret_owned = format!("{}-{}", "glpat", "AsyncSecretToken777");
+        let secret = secret_owned.as_str();
         let (code, resp) = handle_project_create(
             &state,
             &json!({

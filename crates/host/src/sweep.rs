@@ -252,7 +252,6 @@ pub async fn run_tool(project_root: &Path, args: &Value) -> Result<Value> {
                 project_root,
                 &json!({ "command": cmd, "timeout_secs": timeout }),
                 None,
-                None,
             )
             .await?;
             let stdout = out["stdout"].as_str().unwrap_or("");

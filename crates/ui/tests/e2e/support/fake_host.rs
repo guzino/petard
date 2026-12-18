@@ -146,6 +146,11 @@ impl FakeHost {
         self.routes.lock().unwrap().routes.remove(path);
     }
 
+    /// Drops the route for `path`: requests for it get 404 again.
+    pub fn unroute(&self, path: &str) {
+        self.routes.lock().unwrap().remove(path);
+    }
+
     /// `METHOD /path?query` of every request so far.
     pub fn requests(&self) -> Vec<String> {
         self.log.lock().unwrap().clone()

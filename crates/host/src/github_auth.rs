@@ -12,9 +12,10 @@
 //! tokens that cannot be limited to reading are refused by their prefix. Nothing here
 //! reads a token from the environment or the desktop sign-in, and no write scope exists.
 //!
-//! The token is used for the signed clone, a single terminal `git fetch`, `pull`,
-//! `clone`, `ls-remote` or `submodule` (through a one-shot askpass, scrubbed from the
-//! output), and the agent's `github_read` tool. A terminal `git push` gets no credential.
+//! The token is used for the person's clone (on the host, in a clean git environment the
+//! agent cannot write: [`crate::mount::CleanGit`]) and the agent's `github_read` tool,
+//! which petard-host runs itself. The sandbox holds no git credential (#1000): no
+//! `terminal` command, git or otherwise, gets this token or any other.
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -23,8 +24,8 @@ use std::sync::atomic::{compiler_fence, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-/// What a token is asked for. Only reads exist: there is no write scope (#979). Git reads
-/// (clone, fetch) take the read token directly ([`ReadTokenStore::current`]).
+/// What a token is asked for. Only reads exist: there is no write scope (#979).
+/// The person's clone takes the read token directly ([`ReadTokenStore::current`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenScope {
     /// Issues, pull requests, comments and repository metadata for `github_read`.
@@ -231,10 +232,24 @@ pub(crate) fn check_read_token(token: &str) -> std::result::Result<(), &'static 
     {
         return Err("this is a classic or OAuth GitHub token, which can write");
     }
-    if !token.starts_with(FINE_GRAINED_PREFIX) {
+    let Some(rest) = token.strip_prefix(FINE_GRAINED_PREFIX) else {
         return Err("this is not a fine-grained GitHub personal access token");
+    };
+    // A fine-grained token is `github_pat_` and then letters, digits and `_` (#1000 review).
+    if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err("this is not a well-formed fine-grained GitHub personal access token");
     }
     Ok(())
+}
+
+/// A classic, OAuth, user-to-server, installation or refresh token: one that can write.
+/// Refused for every host, not only GitHub's (#1000 review): a percent-encoded or raw-IP
+/// spelling can still reach GitHub.
+pub(crate) fn is_write_capable_token(token: &str) -> bool {
+    let token = token.trim();
+    NOT_READ_ONLY_PREFIXES
+        .iter()
+        .any(|prefix| token.starts_with(prefix))
 }
 
 /// The refusal body for a token [`check_read_token`] refused.
@@ -431,6 +446,19 @@ std::thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1000 review: `github_pat_` alone, or with a character a GitHub token cannot have,
+    /// is not a read token.
+    #[test]
+    fn a_malformed_fine_grained_token_is_refused() {
+        for rest in ["", "a-b", "a.b", "a/b", "a:b", "a b"] {
+            let token = format!("{FINE_GRAINED_PREFIX}{rest}");
+            assert!(check_read_token(&token).is_err(), "{token:?}");
+        }
+        assert!(check_read_token(&format!("{FINE_GRAINED_PREFIX}11A_b9")).is_ok());
+        assert!(is_write_capable_token(&format!(" {}x", "ghs_")));
+        assert!(!is_write_capable_token(&format!("{FINE_GRAINED_PREFIX}x")));
+    }
     use crate::provider;
 
     /// A fine-grained-looking test token, built at run time.
