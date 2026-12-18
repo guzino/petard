@@ -544,8 +544,18 @@ const PREVIEW_WINDOW: usize = 4096;
 /// shortened the text before it.
 const PREVIEW_MARGIN: usize = 1024;
 
+/// The most characters of one string a preview scrubs (#1040). A string that scrubs
+/// short (a token glued with `\u` escapes, repeated; blank space) would otherwise be
+/// scrubbed whole, however long, while the window doubles to find `shown` characters.
+const PREVIEW_CEILING: usize = 16 * 1024;
+
 /// The first `shown` characters of `s` and the window past them, scrubbed ([`scrub`]).
+/// The window doubles while the scrubbed text is shorter than `shown` and the margin;
+/// at [`PREVIEW_CEILING`] it stops, and the rest counts as cut: the scrubbed text loses
+/// its last margin (where a secret the ceiling cuts would start) and ends with the
+/// `[N bytes omitted]` marker the full output uses.
 fn scrub_prefix(s: &str, shown: usize) -> String {
+    let ceiling = PREVIEW_CEILING.max(shown.saturating_add(PREVIEW_WINDOW));
     let mut n = shown.saturating_add(PREVIEW_WINDOW);
     loop {
         let end = s.char_indices().nth(n).map_or(s.len(), |(i, _)| i);
@@ -553,7 +563,13 @@ fn scrub_prefix(s: &str, shown: usize) -> String {
         if end == s.len() || out.chars().count() >= shown.saturating_add(PREVIEW_MARGIN) {
             return out;
         }
-        n = n.saturating_mul(2);
+        if n >= ceiling {
+            let keep = out.chars().count().saturating_sub(PREVIEW_MARGIN);
+            let kept = out.char_indices().nth(keep).map_or(out.len(), |(i, _)| i);
+            let omitted = s.len().saturating_sub(kept);
+            return format!("{}\n... [{omitted} bytes omitted] ...", &out[..kept]);
+        }
+        n = n.saturating_mul(2).min(ceiling);
     }
 }
 
@@ -1380,6 +1396,38 @@ mod escape_reference_tests {
         format!("{lead}{}", ref_escapes(&ref_redact(rest)))
     }
 
+    /// #1040: a 16 MiB string that scrubs short (a token glued with `\u` escapes,
+    /// repeated; blank space) is scrubbed only to [`PREVIEW_CEILING`], not whole: the
+    /// preview is quick, shows the omitted marker, and no part of the token.
+    #[test]
+    fn a_preview_of_a_string_that_scrubs_short_is_bounded() {
+        let unit = "Zq7Lm2Rx9Tb4\\u004b";
+        let big = unit.repeat((16 << 20) / unit.len());
+        for (name, v) in [
+            ("token", json!({ "o": big })),
+            ("spaces", json!({ "o": " ".repeat(16 << 20), "k": "v" })),
+        ] {
+            let started = std::time::Instant::now();
+            let p = preview(&v, 512).unwrap();
+            let took = started.elapsed();
+            // Scrubbed whole, the token shape took 6.4 s in release; capped, under 30 ms.
+            let bound =
+                std::time::Duration::from_millis(if cfg!(debug_assertions) { 10_000 } else { 100 });
+            assert!(took < bound, "{name}: {took:?}");
+            assert!(!p.contains("Zq7Lm2Rx"), "{name}: {p}");
+            assert!(p.contains("bytes omitted"), "{name}: {p}");
+        }
+        let t = preview_text(&format!("x {big}"), 512).unwrap();
+        assert!(
+            !t.contains("Zq7Lm2Rx") && t.contains("bytes omitted"),
+            "{t}"
+        );
+        // A short string, and one that scrubs long enough, are as before.
+        assert_eq!(scrub_prefix("plain text", 512), "plain text");
+        let long = "word ".repeat(100_000);
+        assert!(!scrub_prefix(&long, 512).contains("omitted"));
+    }
+
     /// a4e7's 18 leaks of the round-4 prefilter, more of its probes, a weak key or an
     /// auth scheme left open before the next run, and one secret among 200 runs: each
     /// gives the reference's text.
@@ -1387,54 +1435,153 @@ mod escape_reference_tests {
     fn hand_cases_match_the_reference() {
         let tok = format!("{}{}", "Zq7Lm2Rx9Tb4", "Kd8Wf3Hs6Jn1");
         let nodigit = "AbCdEfGhIjKlMnOpQrStUvWx";
-        let mut cases: Vec<(&str, String)> = vec![
-            ("tab_bearer_short", "x\\tBearer abc123".into()),
-            ("tab_bearer_nodigit", format!("x\\tBearer {nodigit}")),
-            ("tab_basic", "x\\tBasic dXNlcjpwYXNz".into()),
-            ("tab_pin", "x\\tpin 4829".into()),
-            ("tab_key", "x\\tkey hunter".into()),
-            ("tab_otp", "x\\totp code 482913".into()),
-            ("tab_pass", "x\\tpass hunter2".into()),
-            ("tab_pin_arrow", "x\\tpin -> 4829".into()),
-            ("pw_tab_val", "{\"o\":\"password\\thunter2\"}".into()),
-            ("bearer_tab_val", "{\"o\":\"Bearer\\tabc123\"}".into()),
-            ("pw_b_val", "{\"o\":\"password\\bhunter2\"}".into()),
-            ("pw_f_val", "{\"o\":\"password\\fhunter2\"}".into()),
-            ("pw_r_val", "{\"o\":\"password\\rhunter2\"}".into()),
-            ("u_colon_pin", "x pin\\u003a1234 y".into()),
-            ("u_eq_token", "x token\\u003dabc y".into()),
-            ("u_space_pw", "x password\\u0020hunter2 y".into()),
-            ("u_tab_pw", "x password\\u0009hunter2 y".into()),
-            ("u_space_bearer", "x Bearer\\u0020abc123 y".into()),
+        let mut cases: Vec<(&str, String, Option<&str>)> = vec![
+            (
+                "tab_bearer_short",
+                "x\\tBearer abc123".into(),
+                Some("abc123"),
+            ),
+            (
+                "tab_bearer_nodigit",
+                format!("x\\tBearer {nodigit}"),
+                Some("AbCdEfGh"),
+            ),
+            (
+                "tab_basic",
+                "x\\tBasic dXNlcjpwYXNz".into(),
+                Some("dXNlcjpw"),
+            ),
+            ("tab_pin", "x\\tpin 4829".into(), Some("4829")),
+            ("tab_key", "x\\tkey hunter".into(), Some("hunter")),
+            ("tab_otp", "x\\totp code 482913".into(), Some("482913")),
+            ("tab_pass", "x\\tpass hunter2".into(), Some("hunter2")),
+            ("tab_pin_arrow", "x\\tpin -> 4829".into(), Some("4829")),
+            (
+                "pw_tab_val",
+                "{\"o\":\"password\\thunter2\"}".into(),
+                Some("hunter2"),
+            ),
+            (
+                "bearer_tab_val",
+                "{\"o\":\"Bearer\\tabc123\"}".into(),
+                Some("abc123"),
+            ),
+            (
+                "pw_b_val",
+                "{\"o\":\"password\\bhunter2\"}".into(),
+                Some("hunter2"),
+            ),
+            (
+                "pw_f_val",
+                "{\"o\":\"password\\fhunter2\"}".into(),
+                Some("hunter2"),
+            ),
+            (
+                "pw_r_val",
+                "{\"o\":\"password\\rhunter2\"}".into(),
+                Some("hunter2"),
+            ),
+            ("u_colon_pin", "x pin\\u003a1234 y".into(), Some("1234")),
+            ("u_eq_token", "x token\\u003dabc y".into(), Some("abc")),
+            (
+                "u_space_pw",
+                "x password\\u0020hunter2 y".into(),
+                Some("hunter2"),
+            ),
+            (
+                "u_tab_pw",
+                "x password\\u0009hunter2 y".into(),
+                Some("hunter2"),
+            ),
+            (
+                "u_space_bearer",
+                "x Bearer\\u0020abc123 y".into(),
+                Some("abc123"),
+            ),
             (
                 "auth_tab_bearer",
                 "{\"o\":\"Authorization:\\tBearer\\tabc123\"}".into(),
+                Some("abc123"),
             ),
-            ("pw_bs_val", "{\"o\":\"password\\\\hunter2\"}".into()),
-            ("u_eq_short", "x pw\\u003dabc y".into()),
-            ("slash_tok", format!("x {}\\/{} y", &tok[..10], &tok[10..])),
+            (
+                "pw_bs_val",
+                "{\"o\":\"password\\\\hunter2\"}".into(),
+                // `password\hunter2` with a real backslash reads as a path, not a key and
+                // its value: neither pass takes it.
+                None,
+            ),
+            (
+                "u_eq_short",
+                "x pw\\u003dabc y".into(),
+                // `text_guard` keeps `pw=abc` unescaped too (`pin=`, `token=` go): a gap
+                // of its own, not of the escapes.
+                None,
+            ),
+            (
+                "slash_tok",
+                format!("x {}\\/{} y", &tok[..10], &tok[10..]),
+                Some("Zq7Lm2Rx9T"),
+            ),
             (
                 "bs_alone_tok",
-                format!("x {}\\{} y", &tok[..10], &tok[10..]),
+                format!("x {}\\{} y", &tok[..11], &tok[11..]),
+                Some("Zq7Lm2Rx9T"),
             ),
-            ("short_tok_esc", format!("x \\\"{}\\\" y", &tok[..18])),
+            (
+                "short_tok_esc",
+                format!("x \\\"{}\\\" y", &tok[..18]),
+                // 18 characters: short of a token's 20, in plain text too.
+                None,
+            ),
             (
                 "jwt_esc",
                 "x \\\"eyJhbGciOi.eyJzdWIiOi.SflKxwRJSM\\\" y".into(),
+                Some("SflKxwRJSM"),
             ),
-            ("pct_esc", "x \\\"pw%3Dhunter2\\\" y".into()),
-            ("url_esc", "x \\\"https://bob:pw@h.example/x\\\" y".into()),
-            ("q_key_val", "x \\\"pin\\\":\\\"4829\\\" y".into()),
-            ("weak_key_then_glued_token", format!("x\\pass\\{tok}9:")),
-            ("bearer_then_token_run", format!("a\\Bearer\\{tok}")),
-            ("key_eq_then_run", "a\\pw=\\hunter2".into()),
-            ("open_bracket_then_run", "a\\secret {\\hunter2".into()),
+            (
+                "pct_esc",
+                "x \\\"pw%3Dhunter2\\\" y".into(),
+                // The `pw=` gap of `text_guard` again (see `u_eq_short`).
+                None,
+            ),
+            (
+                "url_esc",
+                "x \\\"https://bob:pw@h.example/x\\\" y".into(),
+                Some("bob:pw"),
+            ),
+            (
+                "q_key_val",
+                "x \\\"pin\\\":\\\"4829\\\" y".into(),
+                Some("4829"),
+            ),
+            (
+                "weak_key_then_glued_token",
+                format!("x\\pass\\{tok}9:"),
+                Some("Zq7Lm2Rx9T"),
+            ),
+            (
+                "bearer_then_token_run",
+                format!("a\\Bearer\\{tok}"),
+                Some("Zq7Lm2Rx9T"),
+            ),
+            (
+                "key_eq_then_run",
+                "a\\pw=\\hunter2".into(),
+                // The key and its value in different runs, and `pw=` the gap above: a
+                // check that no run carries state into the next, not of the value.
+                None,
+            ),
+            (
+                "open_bracket_then_run",
+                "a\\secret {\\hunter2".into(),
+                Some("hunter2"),
+            ),
         ];
         let mut one_secret = String::new();
         let mut one_token = String::new();
         for i in 0..200 {
             one_secret.push_str(&match i {
-                137 => "\\tpw=hunter2".to_string(),
+                137 => "\\tpin=hunter2".to_string(),
                 _ => format!("\\tabcdefghijklmn{i:03}"),
             });
             one_token.push_str(&match i {
@@ -1442,15 +1589,32 @@ mod escape_reference_tests {
                 _ => format!("\\tabcdefghijklmn{i:03}"),
             });
         }
-        cases.push(("batch_one_secret", one_secret));
-        cases.push(("batch_one_token", one_token));
-        for (name, line) in &cases {
-            assert_eq!(scrub_line(line), ref_line(line), "{name}: {line}");
+        cases.push(("batch_one_secret", one_secret, Some("hunter2")));
+        cases.push(("batch_one_token", one_token, Some("Zq7Lm2Rx9T")));
+        // a4e7's last two: credentials in an escaped URL, a token cut twice by `\\u`.
+        cases.push((
+            "url_creds_esc",
+            "x \\\"https://bob:pw77@h.example/x\\\" y".into(),
+            Some("pw77"),
+        ));
+        cases.push((
+            "u_split_tok_twice",
+            format!(
+                "x {}\\u0041{}\\u0042{} y",
+                &tok[..8],
+                &tok[8..16],
+                &tok[16..]
+            ),
+            Some("Zq7Lm2Rx"),
+        ));
+        for (name, line, secret) in &cases {
+            let out = scrub_line(line);
+            assert_eq!(out, ref_line(line), "{name}: {line}");
+            // Not only as the reference: the value itself is gone (#1040).
+            if let Some(secret) = secret {
+                assert!(!out.contains(secret), "{name}: {line} -> {out}");
+            }
         }
-        // The reference does redact a4e7's values.
-        assert!(!scrub_line("x\\tpass hunter2").contains("hunter2"));
-        assert!(!scrub_line("{\"o\":\"password\\fhunter2\"}").contains("hunter2"));
-        assert!(!scrub_line("x Bearer\\u0020abc123 y").contains("abc123"));
     }
 
     /// a4e7's differential fuzz, seeded: 20k lines of secret words, values, tokens and
