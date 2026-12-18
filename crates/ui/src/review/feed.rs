@@ -492,6 +492,25 @@ pub struct ReviewFeedState {
     pub ir_raw_patch: Option<String>,
     pub ir_raw_patch_loading: bool,
     pub ir_raw_patch_error: Option<String>,
+    /// What the raw IR patch above was fetched for (`revision:etag:href`): another revision
+    /// fetches it again instead of showing a stale one (#985 m4).
+    pub ir_raw_patch_for: String,
+}
+
+/// `last_error` before the first poll answered: not an error to show.
+pub const NOT_POLLED_YET: &str = "not polled yet";
+
+impl ReviewFeedState {
+    /// The feed's error to show in the pane (#985 M6): the last poll failed. `None` while it
+    /// answers, and before the first poll has.
+    pub fn error_to_show(&self) -> Option<&str> {
+        if self.reachable {
+            return None;
+        }
+        self.last_error
+            .as_deref()
+            .filter(|e| *e != NOT_POLLED_YET && !e.trim().is_empty())
+    }
 }
 
 impl Default for ReviewFeedState {
@@ -499,7 +518,7 @@ impl Default for ReviewFeedState {
         Self {
             projection: None,
             reachable: false,
-            last_error: Some("not polled yet".into()),
+            last_error: Some(NOT_POLLED_YET.into()),
             fetched_at: Instant::now(),
             etag_seen: String::new(),
             query: ReviewQuery::default(),
@@ -507,6 +526,7 @@ impl Default for ReviewFeedState {
             ir_raw_patch: None,
             ir_raw_patch_loading: false,
             ir_raw_patch_error: None,
+            ir_raw_patch_for: String::new(),
         }
     }
 }
@@ -664,13 +684,15 @@ pub fn fetch_context_lines_async(
 }
 
 /// Fetches raw `/review/DIFF.ir.patch` text on demand when the user opens the IR patch disclosure.
-pub fn fetch_raw_ir_patch_async(href: String, slot: Arc<Mutex<ReviewFeedState>>) {
+pub fn fetch_raw_ir_patch_async(href: String, key: String, slot: Arc<Mutex<ReviewFeedState>>) {
     if let Ok(mut g) = slot.lock() {
         if g.ir_raw_patch_loading {
             return;
         }
         g.ir_raw_patch_loading = true;
         g.ir_raw_patch_error = None;
+        g.ir_raw_patch = None;
+        g.ir_raw_patch_for = key.clone();
     }
     std::thread::Builder::new()
         .name("petard-review-ir-patch".into())
@@ -691,6 +713,9 @@ pub fn fetch_raw_ir_patch_async(href: String, slot: Arc<Mutex<ReviewFeedState>>)
             };
             if let Ok(mut g) = slot.lock() {
                 g.ir_raw_patch_loading = false;
+                if g.ir_raw_patch_for != key {
+                    return;
+                }
                 match res {
                     Ok(text) => {
                         g.ir_raw_patch = Some(text);
@@ -723,6 +748,8 @@ pub fn percent_encode(input: &str) -> String {
 pub enum ReviewMutationOutcome {
     ToastOk(String),
     ToastErr(String),
+    /// Control took a rejection (its own toast inside): the form's draft is done with.
+    Rejected(Box<ReviewMutationOutcome>),
     /// An Export finished writing (#978).
     Exported(crate::review::export::Written),
     StaleApprove(StaleApproveErrorDto),
@@ -806,12 +833,26 @@ impl ShownTree {
 
     /// Body of `POST /api/review/approve`.
     pub fn approve_body(&self, revision: u32, note: Option<&str>) -> Option<serde_json::Value> {
+        self.approve_body_with(revision, note, false)
+    }
+
+    /// Body of `POST /api/review/approve` with `create_snapshot` (#985 m9).
+    pub fn approve_body_with(
+        &self,
+        revision: u32,
+        note: Option<&str>,
+        snapshot: bool,
+    ) -> Option<serde_json::Value> {
         let sha = self.tree_sha256_for(revision)?;
+        let mut extra = serde_json::json!({ "tree_hash": self.tree_hash, "note": note });
+        if snapshot {
+            extra["create_snapshot"] = serde_json::Value::Bool(true);
+        }
         Some(crate::human_sig::approval_body(
             &self.project_id,
             revision,
             &sha,
-            serde_json::json!({ "tree_hash": self.tree_hash, "note": note }),
+            extra,
         ))
     }
 
@@ -866,13 +907,14 @@ pub fn post_approve_async(
     revision: u32,
     shown: ShownTree,
     note: Option<String>,
+    snapshot: bool,
     dirty: Arc<AtomicBool>,
     inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
 ) {
     std::thread::Builder::new()
         .name("petard-review-approve".into())
         .spawn(move || {
-            let Some(body) = shown.approve_body(revision, note.as_deref()) else {
+            let Some(body) = shown.approve_body_with(revision, note.as_deref(), snapshot) else {
                 push_outcome(
                     &inbox,
                     Some(&dirty),
@@ -1157,10 +1199,12 @@ pub fn post_delete_last_revision_async(
         .ok();
 }
 
-/// A stored revision is on screen only when the projection still names one.
-/// An empty history is a cleared review: no selector entry, no diff, no file list.
+/// The pane shows a diff when the projection still names a stored revision, or holds the
+/// live diff of the working tree before the first proposal (revision 0 with files, #985
+/// m5: it used to stay hidden until the first `project`, leaving Force approve unreachable).
+/// An empty history with no files is a cleared review: no selector entry, no diff.
 pub fn shows_stored_revision_diff(view: &ProjectionViewDto) -> bool {
-    view.history.iter().any(|h| h.rev > 0)
+    view.history.iter().any(|h| h.rev > 0) || (view.revision == 0 && !view.files.is_empty())
 }
 
 /// Where the selector points after the newest stored revision is deleted.
@@ -1259,12 +1303,25 @@ pub fn post_reject_async(
                 ureq::post(&surface(REVIEW_REJECT_PATH)).timeout(Duration::from_millis(2500)),
                 &body,
             ) {
-                Ok(resp) => decided(
+                Ok(resp) => ReviewMutationOutcome::Rejected(Box::new(decided(
                     resp,
                     format!("Rejected rev {revision} - feedback sent to agent"),
+                ))),
+                // Control's reason (`not_proposed`, ...) reaches the person (#985 m2).
+                Err(ureq::Error::Status(409, resp)) => conflict_outcome(
+                    "Reject",
+                    resp.into_json::<serde_json::Value>().unwrap_or_default(),
                 ),
-                Err(ureq::Error::Status(code, _)) => {
-                    ReviewMutationOutcome::ToastErr(format!("Reject failed (HTTP {code})"))
+                Err(ureq::Error::Status(code, resp)) => {
+                    let body = resp.into_json::<serde_json::Value>().unwrap_or_default();
+                    match body["error"].as_str().filter(|e| !e.is_empty()) {
+                        Some(e) => ReviewMutationOutcome::ToastErr(format!(
+                            "Reject failed (HTTP {code}): {e}"
+                        )),
+                        None => {
+                            ReviewMutationOutcome::ToastErr(format!("Reject failed (HTTP {code})"))
+                        }
+                    }
                 }
                 Err(_) => ReviewMutationOutcome::ToastErr("Reject failed (surface offline)".into()),
             };
@@ -1388,6 +1445,12 @@ pub fn post_restore_snapshot_async(
 /// text (both sides, so pure-deletion hunks stay distinct). Matches the FNV-1a 64-bit contract in
 /// `docs/host-surface-api.md`.
 pub fn hunk_content_id(path: &str, lines: &[DiffLineDto]) -> String {
+    hunk_content_id_nth(path, lines, 0)
+}
+
+/// [`hunk_content_id`] of the `nth` repeat of the same lines in one file (#985 m3):
+/// `"\0#" + nth` is hashed after the lines for `nth > 0`.
+pub fn hunk_content_id_nth(path: &str, lines: &[DiffLineDto], nth: u32) -> String {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
@@ -1410,6 +1473,9 @@ pub fn hunk_content_id(path: &str, lines: &[DiffLineDto]) -> String {
         feed_bytes(prefix);
         feed_bytes(line.text.as_bytes());
         feed_bytes(b"\n");
+    }
+    if nth > 0 {
+        feed_bytes(format!("\0#{nth}").as_bytes());
     }
 
     let full = format!("{hash:016x}");
@@ -1741,8 +1807,31 @@ mod tests {
         assert_eq!(view.stats.files, 0);
         assert!(!shows_stored_revision_diff(&view));
 
+        // #985 m5: the working tree's live diff before the first proposal is shown (Force
+        // approve works on it); a revision 0 with no change is not.
         let live = view_of(0, &[], ".env.example");
-        assert!(!shows_stored_revision_diff(&live));
+        assert!(shows_stored_revision_diff(&live));
+        let mut empty = live.clone();
+        empty.files.clear();
+        assert!(!shows_stored_revision_diff(&empty));
+    }
+
+    /// #985 m3: the n-th repeat of a hunk's lines hashes `"\0#n"` too, as control does.
+    #[test]
+    fn repeated_hunks_hash_their_occurrence() {
+        let lines = vec![DiffLineDto {
+            kind: DiffLineKind::Add,
+            old_line: None,
+            new_line: Some(3),
+            text: "x".into(),
+            spans: vec![],
+        }];
+        let first = hunk_content_id("a.c", &lines);
+        assert_eq!(first, hunk_content_id_nth("a.c", &lines, 0));
+        let second = hunk_content_id_nth("a.c", &lines, 1);
+        assert_ne!(first, second);
+        assert_ne!(second, hunk_content_id_nth("a.c", &lines, 2));
+        assert_eq!(second.len(), 12);
     }
 
     #[test]

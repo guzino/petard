@@ -154,6 +154,13 @@ pub fn fnv_hex12(bytes: &[u8]) -> String {
 
 /// Content-hash hunk id: `path + "\0"`, then per line `prefix + text + "\n"` (both sides).
 pub fn hunk_id(path: &str, lines: &[DiffLine]) -> String {
+    hunk_id_nth(path, lines, 0)
+}
+
+/// [`hunk_id`] of the `nth` hunk in a file with these same lines (0 for the first): a
+/// repeat also hashes `"\0#" + nth`, so identical edits at different places of one file get
+/// distinct ids (#985 m3), while a hunk with no twin keeps its id when lines shift.
+pub fn hunk_id_nth(path: &str, lines: &[DiffLine], nth: u32) -> String {
     let mut buf = Vec::with_capacity(path.len() + 1 + lines.len() * 32);
     buf.extend_from_slice(path.as_bytes());
     buf.push(0);
@@ -163,7 +170,23 @@ pub fn hunk_id(path: &str, lines: &[DiffLine]) -> String {
         buf.extend_from_slice(line.text.as_bytes());
         buf.push(b'\n');
     }
+    if nth > 0 {
+        buf.extend_from_slice(format!("\0#{nth}").as_bytes());
+    }
     fnv_hex12(&buf)
+}
+
+/// Gives the 2nd, 3rd, ... hunk of `hunks` whose lines match an earlier one's its
+/// [`hunk_id_nth`], so no two hunks of a file share an id (#985 m3).
+fn disambiguate_hunk_ids(path: &str, hunks: &mut [DiffHunk]) {
+    let mut seen: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    for hunk in hunks.iter_mut() {
+        let n = seen.entry(hunk.id.clone()).or_insert(0);
+        if *n > 0 {
+            hunk.id = hunk_id_nth(path, &hunk.lines, *n);
+        }
+        *n += 1;
+    }
 }
 
 pub fn is_binary(bytes: &[u8]) -> bool {
@@ -399,6 +422,7 @@ pub fn diff_file(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> Option<D
         return Some(file);
     }
     file.hunks = build_hunks(path, &old_lines, &new_lines, ops);
+    disambiguate_hunk_ids(path, &mut file.hunks);
     Some(file)
 }
 
@@ -983,6 +1007,71 @@ mod tests {
         let a = file("f.txt", &old, &(del_a.join("\n") + "\n"));
         let b = file("f.txt", &old, &(del_b.join("\n") + "\n"));
         assert_ne!(a.hunks[0].id, b.hunks[0].id);
+    }
+
+    /// #985 m3: the same edit at two places of a file used to give both hunks one id (egui
+    /// id clashes, checks that toggled together, J/K stuck). Each is distinct now; the first
+    /// keeps the plain content hash, and a unique hunk's id still survives a line shift.
+    #[test]
+    fn identical_edits_in_one_file_get_distinct_hunk_ids() {
+        let mut old: Vec<String> = Vec::new();
+        for block in 0..3 {
+            old.push(format!("fn f{block}() {{"));
+            old.push("    lock();".into());
+            for k in 0..12 {
+                old.push(format!("    step_{block}_{k}();"));
+            }
+            old.push("}".into());
+        }
+        let mut new = old.clone();
+        // The same one-line edit in three functions, far enough apart to make three hunks.
+        let edit = |v: &mut Vec<String>| {
+            for line in v.iter_mut() {
+                if line == "    lock();" {
+                    *line = "    lock_checked();".into();
+                }
+            }
+        };
+        edit(&mut new);
+        let old_txt = old.join("\n") + "\n";
+        let new_txt = new.join("\n") + "\n";
+        let f = file("dup.c", &old_txt, &new_txt);
+        assert_eq!(
+            f.hunks.len(),
+            3,
+            "{:?}",
+            f.hunks.iter().map(|h| &h.header).collect::<Vec<_>>()
+        );
+        let ids: Vec<&str> = f.hunks.iter().map(|h| h.id.as_str()).collect();
+        let mut unique = ids.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "distinct ids: {ids:?}");
+        assert_eq!(f.hunks[0].id, hunk_id("dup.c", &f.hunks[0].lines));
+
+        // Exact twins (same lines and context) are the case the hash alone cannot split.
+        // Two copies of one 30-line block, far enough apart to stay separate hunks.
+        let twin: Vec<String> = (0..60).map(|i| format!("x{}", i % 30)).collect();
+        let mut twin_new = twin.clone();
+        twin_new[7] = "x7 changed".into();
+        twin_new[37] = "x7 changed".into();
+        let t = file(
+            "twin.c",
+            &(twin.join("\n") + "\n"),
+            &(twin_new.join("\n") + "\n"),
+        );
+        assert_eq!(t.hunks.len(), 2);
+        let text = |h: &DiffHunk| -> Vec<(DiffLineKind, String)> {
+            h.lines.iter().map(|l| (l.kind, l.text.clone())).collect()
+        };
+        assert_eq!(
+            text(&t.hunks[0]),
+            text(&t.hunks[1]),
+            "the two hunks are exact twins"
+        );
+        assert_eq!(t.hunks[0].id, hunk_id("twin.c", &t.hunks[0].lines));
+        assert_eq!(t.hunks[1].id, hunk_id_nth("twin.c", &t.hunks[1].lines, 1));
+        assert_ne!(t.hunks[0].id, t.hunks[1].id);
     }
 
     #[test]

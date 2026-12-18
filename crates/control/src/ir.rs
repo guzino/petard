@@ -1420,7 +1420,15 @@ impl IrGraph {
         if key.is_empty() {
             return Err("trace key required".into());
         }
-        // The sandbox audit's records are Petard's evidence, never the agent's (#492).
+        // System traces live under a prefix agents cannot write (#866): an exact ASCII
+        // check on the key as stored, so no spelling of another key can reach that space.
+        if is_system_trace_key(key) {
+            return Err(format!(
+                "trace keys starting with {SYSTEM_TRACE_PREFIX} are reserved for Petard's own traces"
+            ));
+        }
+        // The sandbox audit's records are Petard's evidence, never the agent's (#492). Kept
+        // as a guard; what tells the two apart is the namespace and the author.
         if looks_like_sandbox_denials(key) {
             return Err(format!(
                 "trace keys naming sandbox denials ({SANDBOX_DENIALS_KEY_PREFIX}...) are reserved for the sandbox audit"
@@ -1835,6 +1843,7 @@ impl IrGraph {
                     "label": n.label,
                     "class": node_ui_class(n.kind),
                     "props": n.props,
+                    "author": n.provenance.author,
                     "display": node_display(n, &regions),
                 })
             })
@@ -2202,9 +2211,23 @@ fn node_display(n: &Node, regions: &[RegionSpan]) -> Value {
     }
     rows.truncate(3);
 
+    // Who wrote a trace is shown from its provenance, never from its key (#866): an agent
+    // key that looks like a system one still reads as the agent's.
+    let mut badge = kind_badge(n.kind).to_string();
+    if n.kind == NodeKind::Trace {
+        if n.provenance.author == "system" {
+            title = "SYSTEM TRACE".into();
+            tag = Some("system".into());
+        } else {
+            title = "AGENT TRACE".into();
+            badge = "agent".into();
+            tag = Some("agent".into());
+        }
+    }
+
     json!({
         "title": title,
-        "badge": kind_badge(n.kind),
+        "badge": badge,
         "primary": primary,
         "rows": rows,
         "tag": tag,
@@ -2219,8 +2242,23 @@ impl Default for IrGraph {
     }
 }
 
-/// Trace keys only the sandbox audit writes (#492).
-pub(crate) const SANDBOX_DENIALS_KEY_PREFIX: &str = "sandbox_denials";
+/// Key prefix of the traces Petard itself writes (#866). `record_trace` refuses it, so a
+/// trace under it is always a system trace, however its key is spelled.
+pub const SYSTEM_TRACE_PREFIX: &str = "sys:";
+
+/// Whether `key` is in the system trace namespace: starts with [`SYSTEM_TRACE_PREFIX`],
+/// ignoring ASCII case and surrounding whitespace.
+pub fn is_system_trace_key(key: &str) -> bool {
+    key.trim()
+        .as_bytes()
+        .get(..SYSTEM_TRACE_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(SYSTEM_TRACE_PREFIX.as_bytes()))
+}
+
+/// Trace keys only the sandbox audit writes (#492), in the system namespace (#866).
+pub(crate) const SANDBOX_DENIALS_KEY_PREFIX: &str = "sys:sandbox_denials";
+/// The audit's key before the system namespace (#866): still read, never written.
+pub(crate) const LEGACY_SANDBOX_DENIALS_KEY_PREFIX: &str = "sandbox_denials";
 
 /// Whether a trace key names the sandbox audit's evidence, however it is spelled: after
 /// folding (lowercase; fullwidth forms, long s and Cyrillic or Greek lookalikes to ASCII;
@@ -2303,6 +2341,64 @@ mod tests {
         ] {
             assert!(!looks_like_sandbox_denials(k), "{k:?}");
         }
+    }
+
+    /// #866: the system trace namespace is closed to agents by an exact prefix check, and
+    /// a trace's display names its author from provenance, not from its key.
+    #[test]
+    fn agents_cannot_write_system_trace_keys_and_their_traces_read_as_agent() {
+        let mut g = IrGraph::new();
+        for k in [
+            "sys:sandbox_denials:pid1:1",
+            "sys:x",
+            "SYS:x",
+            "  Sys:audit",
+            "sys:",
+        ] {
+            let err = g.record_trace(k, "forged", None, None).unwrap_err();
+            assert!(err.contains("reserved"), "{k}: {err}");
+        }
+        assert!(g.nodes.is_empty(), "nothing written");
+        // Look-alikes of the prefix are ordinary agent keys.
+        for k in ["\u{455}ys:x", "sуs:x", "s\u{200b}ys:x", "sys_x", "sys :x"] {
+            assert!(!is_system_trace_key(k), "{k:?}");
+        }
+
+        let system = g.record_sandbox_denials(
+            &format!("{SANDBOX_DENIALS_KEY_PREFIX}:pid7:1"),
+            "1 syscall(s) denied",
+            json!({ "total": 1 }),
+        );
+        assert_eq!(system, "trace:sys:sandbox_denials:pid7:1");
+        // A homoglyph of the audit's key (mathematical bold s, which also slips past the
+        // look-alike fold) is an agent key, and its card says so.
+        let (agent, _) = g
+            .record_trace(
+                "\u{1d42c}ys:\u{1d42c}andb0x_denials:pid7:1",
+                "0 syscall(s) denied",
+                None,
+                None,
+            )
+            .unwrap();
+        let regions = g.region_spans();
+        let shown = |id: &str| node_display(&g.nodes[id], &regions);
+        assert_eq!(shown(&system)["title"], "SYSTEM TRACE");
+        assert_eq!(shown(&system)["tag"], "system");
+        assert_eq!(shown(&agent)["title"], "AGENT TRACE");
+        assert_eq!(shown(&agent)["badge"], "agent");
+        assert_eq!(shown(&agent)["tag"], "agent");
+        let view = g.ui_view(100);
+        let author = |id: &str| {
+            view["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|n| n["id"] == id)
+                .unwrap()["author"]
+                .clone()
+        };
+        assert_eq!(author(&system), "system");
+        assert_eq!(author(&agent), "agent");
     }
 
     #[test]
