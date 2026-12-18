@@ -1833,7 +1833,14 @@ mod fetch_tests {
             base,
             remote,
             project,
-            token: format!("github_pat_{}{}", "11FETCH0", "k".repeat(60)),
+            // One per test: the tests run at once, and each checks that its own token is
+            // on no disk once its Fetch ends.
+            token: format!(
+                "github_pat_{}{}{}",
+                "11FETCH0",
+                label.to_ascii_uppercase().replace('-', ""),
+                "k".repeat(60)
+            ),
         }
     }
 
