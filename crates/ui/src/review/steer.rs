@@ -746,7 +746,7 @@ fn draw_discard_confirm(
     let mut note = confirm.note.clone();
     let mut close = false;
     let mut send = false;
-    egui::Frame::NONE
+    let framed = egui::Frame::NONE
         .fill(t.danger.gamma_multiply(0.14))
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(ISLAND_RADIUS))
@@ -779,6 +779,14 @@ fn draw_discard_confirm(
         });
     if let Some(c) = state.pending_discard.as_mut() {
         c.note = note;
+        if !c.revealed {
+            c.revealed = true;
+            // At once: an animated scroll would leave the buttons off screen for a moment.
+            framed.response.scroll_to_me_animation(
+                Some(egui::Align::Max),
+                egui::style::ScrollAnimation::none(),
+            );
+        }
     }
     if close {
         state.pending_discard = None;

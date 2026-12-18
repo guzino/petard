@@ -282,6 +282,9 @@ pub struct DiscardConfirm {
     pub discard_files: Vec<String>,
     pub keep_files: Vec<String>,
     pub note: String,
+    /// Scrolled into view once, when it opened, so its buttons are on screen on a short
+    /// window too.
+    pub revealed: bool,
 }
 
 /// What an Export wrote, for the "Exported to …" sheet (#978).
@@ -506,6 +509,7 @@ impl ReviewViewState {
             discard_files,
             keep_files,
             note: String::new(),
+            revealed: false,
         });
     }
 

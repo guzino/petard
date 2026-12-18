@@ -105,6 +105,34 @@ fn isolate_process() {
     crate::github::set_gh_program(Some(missing.into_os_string()));
 }
 
+/// Gives the app an in-memory signing key (#986), so a scenario can check that what it sends
+/// to a human-only route is signed. Returns the public key, the same on every call.
+pub fn install_signing_key() -> String {
+    crate::human_key::init_ephemeral();
+    crate::human_key::public_key().expect("a signing key is loaded")
+}
+
+/// Checks a request the fake host recorded the way petard-control does: signed by
+/// `public_key` over `method`, `target` and exactly `body`. `header` looks up a header by
+/// lowercase name.
+pub fn verify_signed(
+    public_key: &str,
+    method: &str,
+    target: &str,
+    body: &[u8],
+    header: impl Fn(&str) -> Option<String>,
+) -> Result<(), String> {
+    crate::human_sig::Verifier::new(Some(public_key))
+        .verify(
+            method,
+            &[target.to_string()],
+            body,
+            header,
+            crate::human_sig::now_secs(),
+        )
+        .map_err(|r| format!("{} {}: {}", r.status, r.error, r.detail))
+}
+
 /// The app under test.
 pub struct E2eApp {
     app: PetardApp,
@@ -192,6 +220,23 @@ impl E2eApp {
             .map(|h| h.lines.len())
             .sum();
         Some((p.revision, lines))
+    }
+
+    /// The checked change ids in the Review pane (#986), sorted.
+    pub fn review_selection(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.app.review_view.selection.ids.iter().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Why the last discard was refused or not sent, as the Review pane shows it (#986).
+    pub fn review_discard_error(&self) -> Option<String> {
+        self.app.review_view.discard_error.clone()
+    }
+
+    /// A Review action is in flight (#986).
+    pub fn review_busy(&self) -> bool {
+        self.app.review_view.action_in_flight
     }
 
     /// The Review side dock is open (not collapsed to its rail).
