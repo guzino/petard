@@ -1009,10 +1009,12 @@ fn draw_decision_cluster(
     }
 }
 
-pub const REPIN_LABEL: &str = "Re-pin base to HEAD";
+pub const REPIN_LABEL: &str = "Continue from last reviewed content";
+/// The confirmation's title (#1015 round 9).
+pub const REPIN_TITLE: &str = "Continue review from last reviewed content";
 
 const REPIN_TIP: &str = "The base commit cannot be read and verified any more (removed, or \
-a tree git rejects), so nothing can be proposed or approved against it. Re-pinning continues \
+a tree git rejects), so nothing can be proposed or approved against it. This continues \
 the review from the last reviewed content: every change since then, including commits, is \
 shown. This review's revisions are archived, not deleted, and nothing is approved by it.";
 
@@ -1055,7 +1057,7 @@ pub fn draw_repin_popup(
     };
     let can_confirm = !state.action_in_flight;
     let short: String = head.chars().take(12).collect();
-    let modal = shell::themed_modal(ui.ctx(), t, "review_repin_base", REPIN_LABEL, 460.0, |ui| {
+    let modal = shell::themed_modal(ui.ctx(), t, "review_repin_base", REPIN_TITLE, 460.0, |ui| {
         ui.add(
             egui::Label::new(
                 RichText::new(format!(
@@ -1075,7 +1077,7 @@ pub fn draw_repin_popup(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let mut dismiss = false;
-            if shell::themed_danger_button(ui, t, "Re-pin base", can_confirm).clicked() {
+            if shell::themed_danger_button(ui, t, "Continue review", can_confirm).clicked() {
                 actions.push(ReviewAction::RepinBase {
                     project_id: project_id.clone(),
                     head: head.clone(),
@@ -1318,7 +1320,9 @@ is this commit -> the change set.";
 pub fn base_commit_line(view: &ProjectionViewDto) -> Option<String> {
     let base = view.base_commit.as_ref()?;
     let short: String = base.sha.chars().take(12).collect();
-    let subject = if base.subject.is_empty() {
+    let subject = if base.continued {
+        "(unreadable) - diffed from the last reviewed content".to_string()
+    } else if base.subject.is_empty() {
         "(not verified)".to_string()
     } else {
         base.subject.chars().take(72).collect()
@@ -2379,6 +2383,7 @@ mod tests {
             sha: "a".repeat(40),
             subject: String::new(),
             repin_head: Some("b".repeat(40)),
+            continued: false,
         });
         assert_eq!(
             repin_offer(&view),
@@ -2393,6 +2398,28 @@ mod tests {
         let dto: crate::review::feed::BaseCommitDto =
             serde_json::from_value(serde_json::json!({"sha": "a", "subject": ""})).unwrap();
         assert_eq!(dto.repin_head, None);
+    }
+
+    /// #1015 round 9: after the re-pin the review continues from its last reviewed
+    /// content; control names the commit it continued from, which cannot be read. The base
+    /// line says so, and an approved revision can be exported (its patch applies onto
+    /// that commit).
+    #[test]
+    fn a_continued_review_names_its_base_and_can_be_exported() {
+        let mut view = signable_view();
+        view.status = ProjectionStatus::Approved;
+        view.base_commit = serde_json::from_value(serde_json::json!({
+            "sha": "c".repeat(40), "subject": "", "continued": true,
+        }))
+        .unwrap();
+        let line = base_commit_line(&view).unwrap();
+        assert!(
+            line.starts_with(&format!("Base {}", "c".repeat(12))),
+            "{line}"
+        );
+        assert!(line.contains("last reviewed content"), "{line}");
+        assert_eq!(repin_offer(&view), None);
+        assert!(export_enabled(&view, false));
     }
 
     fn signable_view() -> ProjectionViewDto {

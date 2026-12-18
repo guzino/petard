@@ -229,6 +229,9 @@ pub struct Pause {
     pub tool: Option<String>,
     pub class: Option<ToolClass>,
     pub summary: String,
+    /// The first address in the call's arguments as the model wrote them, for the gate
+    /// pill when there is no memory preview: taken before `summary` is scrubbed (#1032).
+    pub summary_addr: Option<String>,
     pub args_detail: Option<String>,
     pub memory_preview: Option<MemoryPreview>,
 }
@@ -665,7 +668,16 @@ impl RunControl {
         self.pauses += 1;
         let id = self.pauses;
         let args_text = args.map(|a| serde_json::to_string(a).unwrap_or_default());
-        let summary = match (tool, args_text.as_deref()) {
+        // The summary goes into chat (`gate_resolutions`, `chat.json`) and the `run_gate`
+        // audit, so it is made from the scrubbed arguments, before it is cut (#1032).
+        // `args_detail` shows the person the call they are deciding, live only: it is
+        // never saved or audited.
+        let scrubbed = args
+            .map(|a| serde_json::to_string(&crate::tool_output::scrub_json(a)).unwrap_or_default());
+        let summary_addr = args_text
+            .as_deref()
+            .and_then(|a| extract_hex_addr(&truncate(a, SUMMARY_MAX)));
+        let summary = match (tool, scrubbed.as_deref()) {
             (Some(_), Some(a)) => truncate(a, SUMMARY_MAX),
             (Some(_), None) => match boundary {
                 Boundary::Post => "completed".to_string(),
@@ -681,6 +693,7 @@ impl RunControl {
             tool: tool.map(str::to_string),
             class: tool.map(classify),
             summary,
+            summary_addr,
             args_detail: args_text.map(|a| truncate(&a, ARGS_DETAIL_MAX)),
             memory_preview: None,
         });
@@ -746,7 +759,7 @@ impl RunControl {
         if let Some(ref mp) = p.memory_preview {
             obj["addr"] = json!(mp.addr_hex);
             obj["len"] = json!(mp.len as u64);
-        } else if let Some(addr_hex) = extract_hex_addr(&p.summary) {
+        } else if let Some(ref addr_hex) = p.summary_addr {
             obj["addr"] = json!(addr_hex);
         }
         obj

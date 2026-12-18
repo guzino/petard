@@ -437,7 +437,25 @@ impl GitBase {
         commit: &str,
         deadline: Option<Instant>,
     ) -> Option<Self> {
-        if !is_oid(commit) || !may_run(root) {
+        if !is_oid(commit) {
+            return None;
+        }
+        let mut base = Self::spawn_in(root, git_dir, deadline)?;
+        let body = base.object(commit, "commit", MAX_OBJECT_BYTES)?;
+        let first = body.split(|b| *b == b'\n').next()?;
+        let tree = std::str::from_utf8(first.strip_prefix(b"tree ")?).ok()?;
+        if !is_oid(tree) || tree.len() != commit.len() {
+            return None;
+        }
+        base.root_tree = tree.to_string();
+        base.subject = commit_subject(&body);
+        Some(base)
+    }
+
+    /// A `cat-file --batch` reader of the repository at `git_dir` (work tree `root`),
+    /// with no commit open.
+    fn spawn_in(root: &Path, git_dir: &Path, deadline: Option<Instant>) -> Option<Self> {
+        if !may_run(root) {
             return None;
         }
         let mut child = git_command_in(root, git_dir)
@@ -456,7 +474,7 @@ impl GitBase {
             deadline,
             git_timeout(),
         ));
-        let mut base = Self {
+        Some(Self {
             child,
             stdin,
             stdout,
@@ -465,16 +483,7 @@ impl GitBase {
             trees: HashMap::new(),
             watchdog,
             walked: 0,
-        };
-        let body = base.object(commit, "commit", MAX_OBJECT_BYTES)?;
-        let first = body.split(|b| *b == b'\n').next()?;
-        let tree = std::str::from_utf8(first.strip_prefix(b"tree ")?).ok()?;
-        if !is_oid(tree) || tree.len() != commit.len() {
-            return None;
-        }
-        base.root_tree = tree.to_string();
-        base.subject = commit_subject(&body);
-        Some(base)
+        })
     }
 
     /// The commit message's first line (lossy UTF-8, at most 200 characters).
@@ -733,6 +742,27 @@ pub fn read_base_files<'a>(
         subject: base.subject().to_string(),
         files,
     })
+}
+
+/// The blobs `oids` of the repository at `root`, each verified against its id (#1015
+/// round 9: a skip-worktree file's index entry). `None` when any cannot be read.
+pub fn read_blobs<'a>(
+    root: &Path,
+    oids: impl IntoIterator<Item = &'a String>,
+) -> Option<HashMap<String, Vec<u8>>> {
+    if !is_git_dir(root) {
+        return None;
+    }
+    let mut reader = GitBase::spawn_in(root, &project_git_dir(root), Some(child_deadline()))?;
+    let mut out = HashMap::new();
+    for oid in oids {
+        if !is_oid(oid) {
+            return None;
+        }
+        let body = reader.object(oid, "blob", MAX_OBJECT_BYTES)?;
+        out.insert(oid.clone(), body);
+    }
+    Some(out)
 }
 
 /// Writes commit `commit`'s whole tree under `dest`, every object verified. It replaces
