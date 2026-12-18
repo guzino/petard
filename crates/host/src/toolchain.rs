@@ -1305,21 +1305,29 @@ async fn build_go(project_root: &Path, args: &Value) -> Result<Value> {
         .and_then(|v| v.as_str())
         .unwrap_or("main");
     let out = resolve_in_project(project_root, output)?;
-    let target = if project_root.join("go.mod").is_file() {
-        go_package_arg(project_root, args)?
+    let (target, overlay) = if project_root.join("go.mod").is_file() {
+        (go_package_arg(project_root, args)?, None)
     } else {
         let source = args
             .get("source")
             .and_then(|v| v.as_str())
             .unwrap_or("main.go");
+        // A clear early error; the overlay below is what closes the window.
         no_go_mod_above_project(project_root)?;
         if !resolve_in_project(project_root, source)?.is_file() {
             bail!("source not found: {source} (and no go.mod in the project)");
         }
+        let overlay = GoModOverlay::create(project_root, limit).await?;
         // `./` keeps a file named like a flag from being read as one.
-        format!("./{}", safe_rel(source)?.display())
+        (format!("./{}", safe_rel(source)?.display()), Some(overlay))
     };
-    let argv = go_build_argv(output, &target);
+    let mut argv = go_build_argv(output, &target);
+    if let Some(overlay) = &overlay {
+        argv.splice(
+            2..2,
+            ["-overlay".to_string(), overlay.json.display().to_string()],
+        );
+    }
     let mut cmd = Command::new(&argv[0]);
     cmd.current_dir(project_root).args(&argv[1..]);
     apply_go_env(&mut cmd, project_root);
@@ -1367,16 +1375,137 @@ fn no_go_mod_above_project(project_root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A `go build -overlay` that puts a generated `go.mod` at the project root of a project
+/// that has none (#573). Go looks for the main module's `go.mod` through the overlay, so it
+/// stops at the project root and never reads a `go.mod` above it, however late one appears
+/// there: `no_go_mod_above_project` alone left a window between its check and Go's own
+/// lookup. `GO111MODULE=off` would close it too, but GOPATH mode builds relative imports
+/// (`import "../../outside/x"`) and `$GOPATH/src` packages, both outside the project. The
+/// generated module requires nothing, so a single file builds against the standard library
+/// only, as it does in module mode with no `go.mod` at all, and its source paths (DWARF)
+/// stay the project's own. The files live in a fresh private directory, removed on drop.
+struct GoModOverlay {
+    dir: PathBuf,
+    json: PathBuf,
+}
+
+impl GoModOverlay {
+    async fn create(project_root: &Path, limit: Duration) -> Result<Self> {
+        let dir = private_temp_dir("petard-go-overlay")?;
+        let overlay = Self {
+            json: dir.join("overlay.json"),
+            dir,
+        };
+        let version = go_language_version(&overlay.dir, project_root, limit).await?;
+        let go_mod = overlay.dir.join("go.mod");
+        write_new(
+            &go_mod,
+            format!("module petard.invalid/single-file\n\ngo {version}\n").as_bytes(),
+        )?;
+        // Go resolves its working directory physically (getcwd), so the overlay names the
+        // project root both as given and physically.
+        let mut replace = serde_json::Map::new();
+        let mut roots = vec![std::path::absolute(project_root)?];
+        if let Ok(physical) = canonical(project_root) {
+            roots.push(physical);
+        }
+        for root in roots {
+            replace.insert(
+                root.join("go.mod").display().to_string(),
+                json!(go_mod.display().to_string()),
+            );
+        }
+        write_new(
+            &overlay.json,
+            json!({ "Replace": replace }).to_string().as_bytes(),
+        )?;
+        Ok(overlay)
+    }
+}
+
+impl Drop for GoModOverlay {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.json);
+        let _ = std::fs::remove_file(self.dir.join("go.mod"));
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+/// A new directory under the host's temp dir, private to petard-host (0700 on Unix). It must
+/// not exist yet: a name planted in advance, as a directory or a link, is refused.
+fn private_temp_dir(prefix: &str) -> Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "{prefix}-{}-{}-{nanos}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&dir)
+        .with_context(|| format!("create {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// Writes a file that must not exist yet (no following a planted link).
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))?;
+    f.write_all(bytes)
+        .with_context(|| format!("write {}", path.display()))
+}
+
+/// The installed toolchain's language version (`1.27.4` for `go1.27.4`), so a generated
+/// `go.mod` builds with the same language as a single file with no module would. Run in
+/// `dir`, with no module to find, and the build's environment.
+async fn go_language_version(dir: &Path, project_root: &Path, limit: Duration) -> Result<String> {
+    let mut cmd = Command::new("go");
+    cmd.current_dir(dir).args(["env", "GOVERSION"]);
+    apply_go_env(&mut cmd, project_root);
+    let (code, stdout, stderr) = run_cmd(cmd, limit).await?;
+    let version = stdout
+        .trim()
+        .strip_prefix("go")
+        .and_then(|v| v.split_whitespace().next())
+        .unwrap_or("");
+    if code != 0
+        || version.is_empty()
+        || !version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.')
+    {
+        bail!("could not read the Go version (go env GOVERSION): {stdout}{stderr}");
+    }
+    Ok(version.to_string())
+}
+
 /// Build and module caches on the workspace volume; never download another toolchain.
 /// The host process's own `GOFLAGS` (`-toolexec=...` would run a program per compile step)
 /// and any `go env -w` file are ignored; the build gets only the flags `go_build_argv` gives.
 /// `GOWORK=off`: no `go.work`, in the project or above it, adds modules from outside the
-/// project to the build (#573).
+/// project to the build (#573). `GO111MODULE=on`, whatever the host has: GOPATH mode would
+/// build relative imports and `$GOPATH/src` packages from outside the project, and a project
+/// with no `go.mod` gets a generated one through `GoModOverlay`.
 fn apply_go_env(cmd: &mut Command, project_root: &Path) {
     let workspace = workspace_dir(project_root);
     cmd.env_remove("GOFLAGS")
         .env("GOENV", "off")
         .env("GOWORK", "off")
+        .env("GO111MODULE", "on")
         .env("GOCACHE", workspace.join(".gocache"))
         .env("GOPATH", workspace.join(".go"))
         .env("GOTOOLCHAIN", "local");
@@ -3857,21 +3986,21 @@ mod tests {
     }
 
     /// #573: a host `GOWORK` (a go.work outside the project) never reaches the build, and
-    /// go.work discovery is off.
+    /// go.work discovery is off; a host `GO111MODULE=off` (GOPATH mode) is overridden.
     #[test]
     fn go_build_env_turns_workspaces_off() {
         let root = temp_project();
         let mut cmd = Command::new("go");
-        cmd.env("GOWORK", "/outside/go.work");
+        cmd.env("GOWORK", "/outside/go.work")
+            .env("GO111MODULE", "off");
         apply_go_env(&mut cmd, &root);
         let envs: Vec<_> = cmd.as_std().get_envs().collect();
-        assert!(
-            envs.contains(&(
-                std::ffi::OsStr::new("GOWORK"),
-                Some(std::ffi::OsStr::new("off"))
-            )),
-            "{envs:?}"
-        );
+        for (k, v) in [("GOWORK", "off"), ("GO111MODULE", "on")] {
+            assert!(
+                envs.contains(&(std::ffi::OsStr::new(k), Some(std::ffi::OsStr::new(v)))),
+                "{k}: {envs:?}"
+            );
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -3970,6 +4099,124 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(single["ok"], true, "{single}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// #573, with go installed: a `go.mod` that comes and goes above a project with none,
+    /// while it builds, never makes the outer module part of the build. Go's own lookup
+    /// reads the generated `go.mod` at the project root, so the window between the early
+    /// check and that lookup is closed, not only narrowed. Relative imports and
+    /// `$GOPATH/src` packages (GOPATH mode) do not build either.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_outer_go_mod_racing_the_build_never_joins_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        if !ToolchainProfile::GoStable.installed() {
+            eprintln!("skip: go not on PATH");
+            return;
+        }
+        let base = temp_project();
+        let root = base.join("projects").join("p1");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(base.join("lib")).unwrap();
+        fs::write(
+            base.join("lib").join("l.go"),
+            "package lib\n\nfunc Hi() string { return \"outside\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("main.go"),
+            "package main\n\nimport \"example.com/outer/lib\"\n\nfunc main() { println(lib.Hi()) }\n",
+        )
+        .unwrap();
+
+        // Control: with the outer go.mod in place throughout and only the early check
+        // skipped, Go builds the outside package. This is what the race used to reach.
+        let outer = base.join("go.mod");
+        fs::write(&outer, "module example.com/outer\n\ngo 1.22\n").unwrap();
+        let mut plain = Command::new("go");
+        plain
+            .current_dir(&root)
+            .args(&go_build_argv("control", "./main.go")[1..]);
+        apply_go_env(&mut plain, &root);
+        let (code, _, stderr) = run_cmd(plain, Duration::from_secs(300)).await.unwrap();
+        assert_eq!(code, 0, "control build: {stderr}");
+        fs::remove_file(root.join("control")).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (stop, outer) = (stop.clone(), outer.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = fs::write(&outer, "module example.com/outer\n\ngo 1.22\n");
+                    std::thread::sleep(Duration::from_micros(500));
+                    let _ = fs::remove_file(&outer);
+                    std::thread::sleep(Duration::from_micros(500));
+                }
+                let _ = fs::remove_file(&outer);
+            })
+        };
+        let (mut refused, mut failed) = (0, 0);
+        for i in 0..40 {
+            let output = format!("race{i}");
+            match build_go(&root, &json!({ "output": output })).await {
+                Err(e) => {
+                    assert!(e.to_string().contains("above the project root"), "{e}");
+                    refused += 1;
+                }
+                Ok(built) => {
+                    assert_eq!(
+                        built["ok"], false,
+                        "build {i} compiled the outer module's package: {built}"
+                    );
+                    assert!(!root.join(&output).exists());
+                    failed += 1;
+                }
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        eprintln!("refused early: {refused}, failed in go: {failed}");
+
+        // GOPATH-mode ways out stay shut: a relative import and a `$GOPATH/src` package.
+        fs::write(
+            root.join("main.go"),
+            "package main\n\nimport \"../../lib\"\n\nfunc main() { println(lib.Hi()) }\n",
+        )
+        .unwrap();
+        let rel = build_go(&root, &json!({ "output": "rel" })).await.unwrap();
+        assert_eq!(rel["ok"], false, "{rel}");
+        let gopath_src = workspace_dir(&root).join(".go").join("src").join("example.com").join("x");
+        fs::create_dir_all(&gopath_src).unwrap();
+        fs::write(
+            gopath_src.join("x.go"),
+            "package x\n\nfunc Hi() string { return \"gopath\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("main.go"),
+            "package main\n\nimport \"example.com/x\"\n\nfunc main() { println(x.Hi()) }\n",
+        )
+        .unwrap();
+        let src = build_go(&root, &json!({ "output": "src" })).await.unwrap();
+        assert_eq!(src["ok"], false, "{src}");
+
+        // A standard-library-only file still builds, with the current language version
+        // (range over an int is Go 1.22) and its own path in the debug info.
+        fs::write(
+            root.join("main.go"),
+            "package main\n\nfunc main() {\n\tfor i := range 2 {\n\t\tprintln(i)\n\t}\n}\n",
+        )
+        .unwrap();
+        let single = build_go(&root, &json!({ "output": "single" })).await.unwrap();
+        assert_eq!(single["ok"], true, "{single}");
+        let bin = fs::read(root.join("single")).unwrap();
+        let wanted = root.join("main.go").display().to_string();
+        assert!(
+            bin.windows(wanted.len()).any(|w| w == wanted.as_bytes()),
+            "debug info names {wanted}"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
