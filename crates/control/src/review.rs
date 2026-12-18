@@ -4255,12 +4255,28 @@ fn symlink_files(
                     .and_then(|b| b.get(&link.rel))
                     .map(|t| ("120000".to_string(), t.clone().into_bytes())),
             };
+            // Its file id (#1035), so the person can select it whole like any file: from
+            // each side's mode and bytes, so a link and a file with the same bytes differ.
+            let side = |mode: &str, bytes: &[u8]| {
+                let mut buf = mode.as_bytes().to_vec();
+                buf.push(0);
+                buf.extend_from_slice(bytes);
+                sha256_hex(&buf)
+            };
+            let old_side = old.as_ref().map(|(mode, bytes)| side(mode, bytes));
+            let new_side = link.target.as_ref().map(|t| side("120000", t.as_bytes()));
+            let id = diff_engine::file_id(
+                &link.rel,
+                old_side.as_deref().map(|h| (h, false)),
+                new_side.as_deref().map(|h| (h, false)),
+            );
             let Some(new) = link.target.as_ref().map(String::as_bytes) else {
                 // The base commit's link is gone (#1011).
                 let old = old.map(|(_, bytes)| bytes).unwrap_or_default();
                 let mut f = diff_engine::diff_file(&link.rel, Some(&old), None)
                     .unwrap_or_else(|| diff_engine::mode_change(&link.rel, "120000"));
                 f.mode = Some("120000".to_string());
+                f.file_id = id;
                 return f;
             };
             let mut f = match &old {
@@ -4273,6 +4289,11 @@ fn symlink_files(
                     .unwrap_or_else(|| diff_engine::mode_change(&link.rel, "120000")),
             };
             f.mode = Some("120000".to_string());
+            let same =
+                matches!(&old, Some((mode, bytes)) if mode == "120000" && bytes.as_slice() == new);
+            if !same {
+                f.file_id = id;
+            }
             f
         })
         .collect()
