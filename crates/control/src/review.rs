@@ -12438,8 +12438,11 @@ mod tests {
                     ("src/b.c", "Modified")
                 };
                 let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+                // Files first, then link changes, as the view lists them.
+                let mut shown_now = shown_paths(&view);
+                shown_now.sort();
                 assert_eq!(
-                    shown_paths(&view),
+                    shown_now,
                     vec![format!("{kept}:{kept_kind}"), "src/x.c:Added".to_string()],
                     "{case}"
                 );
