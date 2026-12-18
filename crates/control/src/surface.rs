@@ -621,6 +621,20 @@ struct ForceApproveReq {
     note: Option<String>,
 }
 
+/// `POST /api/review/hunks/discard` (#986).
+#[derive(Deserialize)]
+struct DiscardReq {
+    project_id: String,
+    revision: u32,
+    /// The fingerprint of revision N the person saw and signed.
+    #[serde(default)]
+    tree_sha256: String,
+    #[serde(default)]
+    hunk_ids: Vec<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct RejectReq {
     revision: u32,
@@ -754,6 +768,7 @@ async fn review_api_signed(
         ("POST", "/api/review/force-approve") => post_force_approve(body, state, signed).await,
         ("POST", "/api/review/revisions/last") => post_delete_last_revision(state).await,
         ("POST", "/api/review/reject") => post_reject(body, state, signed).await,
+        ("POST", "/api/review/hunks/discard") => post_discard(body, state, signed).await,
         ("GET", "/api/constraints") => {
             let project_override = params.get("project_id").cloned();
             with_app(state, move |app| {
@@ -1063,6 +1078,132 @@ async fn post_reject(body: &[u8], state: &Arc<Mutex<AppState>>, signed: Signed<'
         "feedback": feedback,
         "host_feedback": host_feedback,
     })))
+}
+
+/// The person's Discard of selected hunks (#986). Refused while an agent turn runs in the
+/// project: the agent could be writing the very files. Past this check, a write that
+/// still lands meanwhile is caught by the store (`409 stale` before, `409 drifted` while).
+async fn post_discard(body: &[u8], state: &Arc<Mutex<AppState>>, signed: Signed<'_>) -> Routed {
+    let req: DiscardReq = parse_body(body)?;
+    let cached = with_app(state, |app| {
+        app.events.recent_snapshot()["agent_state"].clone()
+    })
+    .await?;
+    if let Some(busy) = agent_turn_running(&host_base(), cached, &req.project_id).await {
+        return Err(Reply::json(
+            409,
+            &json!({
+                "reason": "agent_turn_running",
+                "error": "the agent is working in this project; stop or finish its turn before discarding",
+                "run_state": busy,
+            }),
+        ));
+    }
+    let request = stored_approval(signed);
+    let feedback = with_app(state, move |app| {
+        // Again under the lock, from the state the host last published: a turn that
+        // started while the host was asked is refused here, not raced.
+        if let Some(busy) = cached_turn_running(&app.events.recent_snapshot()["agent_state"]) {
+            return Err(Reply::json(
+                409,
+                &json!({
+                    "reason": "agent_turn_running",
+                    "error": "the agent is working in this project; stop or finish its turn before discarding",
+                    "run_state": busy,
+                }),
+            ));
+        }
+        let ir = app.session.ir.clone();
+        let feedback = app
+            .review
+            .discard_hunks(
+                &ir,
+                &req.project_id,
+                req.revision,
+                &req.tree_sha256,
+                &req.hunk_ids,
+                req.note.as_deref(),
+                request.as_ref(),
+            )
+            .map_err(Reply::error)?;
+        app.events
+            .emit_review_decided(req.revision, "discard", feedback["note"].as_str());
+        app.events.emit_review_discarded(&feedback);
+        app.emit_projection();
+        Ok::<_, Reply>(feedback)
+    })
+    .await??;
+    let host_feedback = forward_feedback(&host_base(), &feedback, signed).await;
+    Ok(Reply::ok(json!({
+        "ok": true,
+        "revision": feedback["revision"],
+        "from_rev": feedback["from_rev"],
+        "status": "proposed",
+        "tree_sha256": feedback["tree_sha256"],
+        "feedback": feedback,
+        "host_feedback": host_feedback,
+    })))
+}
+
+/// The host's run state when an agent turn is under way in `project_id` (`running`,
+/// `pausing`, `paused` or `stopping`, or a worker agent running or waiting at a gate);
+/// `None` when none is. Asks the host; if it cannot be reached, the last state it
+/// published (`cached`) decides.
+async fn agent_turn_running(base: &str, cached: Value, project_id: &str) -> Option<String> {
+    let busy = |state: &str| matches!(state, "running" | "pausing" | "paused" | "stopping");
+    let worker = |agents: &Value| {
+        agents.as_array().and_then(|a| {
+            a.iter()
+                .find(|w| matches!(w["status"].as_str(), Some("running" | "waiting_gate")))
+                .map(|w| format!("worker {}", w["agent_id"].as_str().unwrap_or("?")))
+        })
+    };
+    let asked = match host_addr(base) {
+        Some(addr) => tokio::time::timeout(
+            Duration::from_secs(2),
+            forward_http(&addr, "GET", "/status", b"", &[]),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .filter(|(status, _)| *status == 200)
+        .and_then(|(_, body)| serde_json::from_slice::<Value>(&body).ok()),
+        None => None,
+    };
+    match asked {
+        Some(status) => {
+            let state = status["run"]["state"].as_str().unwrap_or("");
+            let host = status["status"].as_str().unwrap_or("");
+            let host_busy = matches!(host, "running" | "starting" | "stopping");
+            // A turn in another project writes another root.
+            let here = status["project"]["id"]
+                .as_str()
+                .is_none_or(|p| p == project_id);
+            let shown = if busy(state) { state } else { host };
+            if !here {
+                return None;
+            }
+            if busy(state) || host_busy {
+                return Some(shown.to_string());
+            }
+            worker(&status["agents"])
+        }
+        None => cached_turn_running(&cached),
+    }
+}
+
+/// [`agent_turn_running`] from the state the host last published: the host's `run` object
+/// (`/events/agent_state`), with the worker list folded in.
+fn cached_turn_running(cached: &Value) -> Option<String> {
+    let state = cached["state"].as_str().unwrap_or("");
+    if matches!(state, "running" | "pausing" | "paused" | "stopping") {
+        return Some(state.to_string());
+    }
+    cached["agents"].as_array().and_then(|a| {
+        a.iter()
+            .find(|w| matches!(w["status"].as_str(), Some("running" | "waiting_gate")))
+            .map(|w| format!("worker {}", w["agent_id"].as_str().unwrap_or("?")))
+    })
 }
 
 async fn post_constraint(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
@@ -1782,6 +1923,75 @@ mod tests {
             String::from_utf8(raw).unwrap()
         });
         (base, handle)
+    }
+
+    /// #986: a discard waits for the agent's turn. The host's `/status` decides: its run
+    /// state, its status, a worker still running, and only in the same project. When the
+    /// host cannot be reached, the run state it last published decides.
+    #[tokio::test]
+    async fn discard_waits_for_a_running_agent_turn_in_the_project() {
+        async fn host_says(status: Value) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let raw = read_http_message(&mut sock, 1 << 20).await.unwrap();
+                assert!(raw.starts_with(b"GET /status "));
+                let body = status.to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(reply.as_bytes()).await.unwrap();
+            });
+            base
+        }
+        let idle = json!({ "status": "idle", "project": { "id": "p1" }, "run": { "state": "awaiting_review" }, "agents": [] });
+        let cases = [
+            (idle.clone(), None),
+            (
+                json!({ "status": "running", "project": { "id": "p1" }, "run": { "state": "running" } }),
+                Some("running"),
+            ),
+            (
+                json!({ "status": "idle", "project": { "id": "p1" }, "run": { "state": "paused" } }),
+                Some("paused"),
+            ),
+            (
+                json!({ "status": "stopping", "project": { "id": "p1" }, "run": { "state": "idle" } }),
+                Some("stopping"),
+            ),
+            (
+                json!({ "status": "running", "project": { "id": "p2" }, "run": { "state": "running" } }),
+                None,
+            ),
+            (
+                json!({ "status": "idle", "project": { "id": "p1" }, "run": { "state": "idle" },
+                        "agents": [{ "agent_id": "w1", "status": "completed" }, { "agent_id": "w2", "status": "waiting_gate" }] }),
+                Some("worker w2"),
+            ),
+        ];
+        for (status, want) in cases {
+            let base = host_says(status.clone()).await;
+            let got = agent_turn_running(&base, Value::Null, "p1").await;
+            assert_eq!(got.as_deref(), want, "{status}");
+        }
+        // The host is unreachable: the cached run state decides.
+        let gone = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        assert_eq!(
+            agent_turn_running(&gone, json!({ "state": "running" }), "p1")
+                .await
+                .as_deref(),
+            Some("running")
+        );
+        assert_eq!(
+            agent_turn_running(&gone, json!({ "state": "idle" }), "p1").await,
+            None
+        );
+        assert_eq!(agent_turn_running(&gone, Value::Null, "p1").await, None);
     }
 
     #[test]

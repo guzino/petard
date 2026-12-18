@@ -85,6 +85,8 @@ impl HostRoutes {
                     "/api/review/approve"
                         | "/api/review/force-approve"
                         | "/api/review/reject"
+                        // Writes the project's files back to the base (#986).
+                        | "/api/review/hunks/discard"
                         | "/api/review/revisions/last"
                         // Records the constraint as human-authored.
                         | "/api/constraints"
