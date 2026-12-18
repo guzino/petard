@@ -508,6 +508,11 @@ struct HostState {
     context_index: context_index::IndexState,
     /// The person's GitHub read token (#979). RAM only. Dropped with this state.
     github_read_token: Arc<github_auth::ReadTokenStore>,
+    /// Where Fetch may fetch each project from (#1031), by project id: the URL a clone
+    /// made here came from, or one the person typed and signed. RAM only, because every
+    /// file in the sandbox is the agent's to write (the project's `meta.json` included);
+    /// a project with no entry here asks the person to type its URL.
+    fetch_origins: std::collections::HashMap<String, String>,
     /// GitHub API base for the read token's user lookup and `github_read`. Production is
     /// `https://api.github.com`.
     github_api_base: String,
@@ -695,6 +700,7 @@ impl HostState {
             mcp_ext: mcp_ext::Pool::default(),
             context_index: context_index::IndexState::default(),
             github_read_token: Arc::new(github_auth::ReadTokenStore::new()),
+            fetch_origins: std::collections::HashMap::new(),
             github_api_base: "https://api.github.com".to_string(),
             multiagent: Arc::new(std::sync::Mutex::new(
                 multiagent::MultiAgentRegistry::default(),
@@ -1096,6 +1102,8 @@ impl HostState {
             "control": self.control,
             "ok": self.status != HostStatus::Error,
             "project": self.project,
+            // Where Fetch fetches the open project from (#1031); `null` when unrecorded.
+            "fetch_origin": self.project.as_ref().and_then(|p| self.fetch_origins.get(&p.id)),
             "chat": self.chat,
             "provider": self.model.label(),
             "provider_ready": self.model.ready(),
@@ -3595,6 +3603,16 @@ async fn handle_projects_list(state: &Arc<Mutex<HostState>>) -> (u16, Value) {
 
 async fn activate_created_project(state: &Arc<Mutex<HostState>>, project: Project) -> (u16, Value) {
     let mut st = state.lock().await;
+    // A clone made here, under a new id: Fetch may update its origin/* from that URL only.
+    if matches!(project.kind.as_str(), "clone" | "github") && project.mount_status == "ready" {
+        if let Some(url) = project
+            .source
+            .as_deref()
+            .filter(|u| u.starts_with("https://"))
+        {
+            st.fetch_origins.insert(project.id.clone(), url.to_string());
+        }
+    }
     if st.is_turn_busy() {
         return (
             409,
@@ -4637,11 +4655,16 @@ async fn handle_project_close(state: &Arc<Mutex<HostState>>, body_json: &Value) 
     )
 }
 
-/// `POST /projects/:id/export {revision, worktree_hash}` (human-only, #978): what the
-/// desktop app writes into the folder the person picks. Nothing is written here.
-/// `POST /projects/:id/fetch` (#1031), signed by the person: fetches the https URL in the
-/// body (the one the app showed them) into the project's `origin/*`, with the read token
-/// for a GitHub URL. One Fetch per project at a time.
+/// `POST /projects/:id/fetch {url, record?}` (#1031), signed by the person: fetches the
+/// https URL in the body into the project's `origin/*`, with the read token for a GitHub
+/// URL. One Fetch per project at a time.
+///
+/// The URL must be the project's recorded origin ([`HostState::fetch_origins`]): the one
+/// a clone made here came from, never the agent-writable `meta.json`. Another URL is
+/// `409 source_mismatch`. A project with no record (made before this run of petard-host,
+/// or not cloned here) is `409 source_unrecorded` unless the body says `"record": true`,
+/// which the app sends only with a URL the person typed themselves; that URL becomes the
+/// record once its Fetch succeeds.
 async fn handle_project_fetch(
     state: &Arc<Mutex<HostState>>,
     project_id: &str,
@@ -4681,6 +4704,36 @@ async fn handle_project_fetch(
     if parsed.inline_auth.is_some() {
         return bad("the URL must not carry a credential".into());
     }
+    let record = body.get("record").and_then(Value::as_bool) == Some(true);
+    let recorded = state.lock().await.fetch_origins.get(&project_id).cloned();
+    match &recorded {
+        Some(origin) if *origin != parsed.clean_url => {
+            return (
+                409,
+                json!({
+                    "ok": false,
+                    "reason": "source_mismatch",
+                    "origin": origin,
+                    "error": format!(
+                        "this project's origin is {origin}; Fetch updates origin/* from it only"
+                    ),
+                }),
+            )
+        }
+        Some(_) => {}
+        None if record => {}
+        None => {
+            return (
+                409,
+                json!({
+                    "ok": false,
+                    "reason": "source_unrecorded",
+                    "error": "petard-host has no record of where this project came from; \
+                              type the repository URL to fetch from",
+                }),
+            )
+        }
+    }
     let auth = match clone_credential(&parsed.clean_url, None, &read_token) {
         Ok(auth) => auth,
         Err(err) => return bad(err),
@@ -4717,7 +4770,18 @@ async fn handle_project_fetch(
     )
     .await
     {
-        Ok(value) => (200, value),
+        Ok(value) => {
+            if recorded.is_none() {
+                // The person typed and signed this URL, and it fetched: it is the record now.
+                state
+                    .lock()
+                    .await
+                    .fetch_origins
+                    .entry(project_id.clone())
+                    .or_insert_with(|| parsed.clean_url.clone());
+            }
+            (200, value)
+        }
         Err(err) => {
             tracing::warn!(project = %project_id, reason = err.reason, "fetch failed: {}", err.message);
             (err.status, err.to_json())
@@ -4725,6 +4789,8 @@ async fn handle_project_fetch(
     }
 }
 
+/// `POST /projects/:id/export {revision, worktree_hash}` (human-only, #978): what the
+/// desktop app writes into the folder the person picks. Nothing is written here.
 async fn handle_review_export(
     state: &Arc<Mutex<HostState>>,
     project_id: &str,
@@ -6745,6 +6811,65 @@ b" }),
             assert_eq!(code, 400, "expected 400 for {label}, got {body}");
             assert_eq!(body["ok"], false);
         }
+    }
+
+    /// #1031 (ab3d #1034 item 1): a clone made here records its URL as the project's Fetch
+    /// origin, in memory; other projects (and a failed clone) record none, and the status
+    /// names the open project's origin.
+    #[tokio::test]
+    async fn a_clone_made_here_records_the_fetch_origin() {
+        let (surface, _seen) = fake_surface(|_, _| (200, r#"{"ok":true}"#.into())).await;
+        let state = test_state(&surface);
+        let ws = project_dir("fetch-origin-ws");
+        state.lock().await.workspace = ws.clone();
+        let project = |id: &str, kind: &str, status: &str, source: Option<&str>| Project {
+            id: id.into(),
+            name: id.into(),
+            kind: kind.into(),
+            toolchain: "none".into(),
+            source: source.map(str::to_string),
+            git_branch: None,
+            workspace_path: ws.join(id).display().to_string(),
+            mount_status: status.into(),
+            mount_note: String::new(),
+            created_at_ms: 0,
+            last_opened_at_ms: 0,
+        };
+        for p in [
+            project("p-local", "local", "ready", Some("repos/x")),
+            project(
+                "p-upload",
+                "upload",
+                "ready",
+                Some("https://github.com/o/u"),
+            ),
+            project(
+                "p-failed",
+                "github",
+                "failed",
+                Some("https://github.com/o/f"),
+            ),
+        ] {
+            let (code, v) = activate_created_project(&state, p).await;
+            assert_eq!(code, 200, "{v}");
+        }
+        assert!(state.lock().await.fetch_origins.is_empty());
+        assert_eq!(state.lock().await.snapshot()["fetch_origin"], Value::Null);
+        let (code, v) = activate_created_project(
+            &state,
+            project("p-gh", "github", "ready", Some("https://github.com/o/r")),
+        )
+        .await;
+        assert_eq!(code, 200, "{v}");
+        let st = state.lock().await;
+        assert_eq!(
+            st.fetch_origins.get("p-gh").map(String::as_str),
+            Some("https://github.com/o/r")
+        );
+        assert_eq!(st.fetch_origins.len(), 1);
+        assert_eq!(st.snapshot()["fetch_origin"], "https://github.com/o/r");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[tokio::test]
