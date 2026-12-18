@@ -364,11 +364,17 @@ impl Dir {
             return Err(e);
         }
         let mut out = Vec::new();
-        loop {
+        let listed = loop {
+            // `readdir` returns NULL both at the end and on an error; only errno tells
+            // them apart, so a failed read is an error, never a shorter listing.
+            nix::errno::Errno::clear();
             // SAFETY: `dir` is a valid stream until `closedir` below.
             let entry = unsafe { libc::readdir(dir) };
             if entry.is_null() {
-                break;
+                match nix::errno::Errno::last_raw() {
+                    0 => break Ok(()),
+                    raw => break Err(io::Error::from_raw_os_error(raw)),
+                }
             }
             // SAFETY: `d_name` is NUL-terminated within the entry `readdir` returned.
             let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
@@ -376,10 +382,10 @@ impl Dir {
             if name != "." && name != ".." {
                 out.push(name.into_owned());
             }
-        }
+        };
         // SAFETY: `dir` came from `fdopendir` and is closed once.
         unsafe { libc::closedir(dir) };
-        Ok(out)
+        listed.map(|()| out)
     }
 }
 
