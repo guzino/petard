@@ -2111,6 +2111,27 @@ impl ReviewStore {
         }
         let root = session.state.root.clone();
         let links = links_of(session);
+        // A link that reaches git's own data: `.git`, a path inside it, or a directory
+        // holding one (the project root, an ancestor, a nested repository), changed or
+        // not, tracked or not, at the end of a chain of links too (#1035). Applied in a
+        // checkout, a write through it edits `.git/config` (`core.hooksPath`) or a hook.
+        let changes = link_changes(session, TreeRef::Rev(revision));
+        let reaching_git = links
+            .iter()
+            .chain(changes.iter())
+            .chain(safe_symlinks(&root).iter())
+            .find_map(|l| {
+                let target = l.target.as_deref()?;
+                link_reaches_git(&root, &l.rel, target).then(|| l.rel.clone())
+            });
+        if let Some(path) = reaching_git {
+            return Err(ReviewError::conflict(json!({
+                "reason": "symlink_git",
+                "error": "a link that reaches .git (or a directory holding it, such as the \
+                          project root) is not exported",
+                "path": path,
+            })));
+        }
         // A link git lists or the base commit has leaves the project, under any name,
         // or an untracked link the review does not show is there (#1011).
         let escaping = links
@@ -2146,7 +2167,6 @@ impl ReviewStore {
         }
         // What the revision changes in links, frozen with it (#1035); unchanged links are
         // not carried. An absolute target is refused there too.
-        let changes = link_changes(session, TreeRef::Rev(revision));
         if let Some(path) = changes
             .iter()
             .find(|l| l.target.as_deref().is_some_and(|t| t.starts_with('/')))
@@ -4264,6 +4284,60 @@ fn safe_symlinks(root: &Path) -> Vec<ExportLink> {
     let mut out = Vec::new();
     walk(root, root, "", &mut out);
     out
+}
+
+/// Whether `name` is git's directory name as some checkout would read it: `.git` in any
+/// case, with the trailing dots or spaces Windows drops, or its 8.3 short name (#1035).
+fn names_git_dir(name: &str) -> bool {
+    let n = name.trim_end_matches(['.', ' ']);
+    n.eq_ignore_ascii_case(".git") || n.eq_ignore_ascii_case("git~1")
+}
+
+/// Whether the link at `rel` with `target` reaches git's own data (#1035): `.git`, a
+/// path inside it, or a directory holding one (the project root or an ancestor of it,
+/// a nested repository). Read from the target's text, then from where the link (and any
+/// chain it starts) resolves now.
+fn link_reaches_git(root: &Path, rel: &str, target: &str) -> bool {
+    if !target.starts_with('/') {
+        let mut parts: Vec<&str> = rel.split('/').collect();
+        parts.pop();
+        let mut above = false;
+        for part in target.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    if parts.pop().is_none() {
+                        above = true;
+                    }
+                }
+                name => {
+                    if above {
+                        // Back down from above the root: where it lands is read below.
+                        break;
+                    }
+                    parts.push(name);
+                }
+            }
+        }
+        // Above the root, the text says nothing about this project: where it lands is
+        // read below, and a link that leaves the project is `symlink_escape`'s.
+        if !above && (parts.is_empty() || parts.iter().any(|p| names_git_dir(p))) {
+            return true;
+        }
+    }
+    let (Ok(resolved), Ok(root)) = (root.join(rel).canonicalize(), root.canonicalize()) else {
+        return false;
+    };
+    if root.starts_with(&resolved) {
+        return true;
+    }
+    if resolved.strip_prefix(&root).is_ok_and(|rest| {
+        rest.components()
+            .any(|c| names_git_dir(&c.as_os_str().to_string_lossy()))
+    }) {
+        return true;
+    }
+    resolved.is_dir() && resolved.join(".git").symlink_metadata().is_ok()
 }
 
 fn link_escapes(root: &Path, link: &Path) -> bool {
@@ -9680,6 +9754,72 @@ mod tests {
         assert_eq!(files[0]["mode"], "120000");
         assert_eq!(files[0]["content_base64"], base64_encode(b"probe"));
         assert_eq!(human_sig::export_tree_hash(&export).unwrap(), tree);
+    }
+
+    /// #1035 follow-up: a link that reaches `.git`, or a directory holding it, is never
+    /// exported, added or unchanged, alone or at the end of a chain: written through in
+    /// a checkout, it edits `.git/config` or a hook. A normal link is still exported.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_reaches_git_is_never_exported() {
+        use std::os::unix::fs::symlink;
+        let cases = [
+            ("tools/cfg", "../.git/config"),
+            ("tools/up", ".."),
+            ("x", "."),
+            ("y", ".git"),
+            ("z", "./"),
+            ("tools/hooks", "../.GIT/hooks"),
+        ];
+        for (rel, target) in cases {
+            let (env, mut store) = tool_links("review-1035-git-link", true);
+            symlink(target, env.root.join(rel)).unwrap();
+            store.propose(&IrGraph::new(), &[], &args(rel)).unwrap();
+            approve_latest(&mut store);
+            let worktree = store.test_stamp().1.unwrap();
+            let err = store.export_files("p1", 1, &worktree).unwrap_err();
+            assert_eq!(
+                reason(&err),
+                "symlink_git",
+                "{rel} -> {target}: {}",
+                err.body
+            );
+            assert_eq!(err.body["path"], rel);
+        }
+        // A chain whose first hop looks harmless.
+        let (env, mut store) = tool_links("review-1035-git-chain", true);
+        symlink("hop", env.root.join("tools/a")).unwrap();
+        symlink("../.git", env.root.join("tools/hop")).unwrap();
+        store.propose(&IrGraph::new(), &[], &args("chain")).unwrap();
+        approve_latest(&mut store);
+        let worktree = store.test_stamp().1.unwrap();
+        let err = store.export_files("p1", 1, &worktree).unwrap_err();
+        assert_eq!(reason(&err), "symlink_git", "{}", err.body);
+        // Unchanged: a tracked link to the root in the base commit stops Export too.
+        let env = Env::new("review-1035-git-base");
+        env.write("src/a.c", &c_source("<="));
+        symlink("..", env.root.join("src/top")).unwrap();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", &c_source("<"));
+        assert_eq!(
+            shown_paths(&live_view(&mut store)),
+            vec!["src/a.c:Modified"]
+        );
+        store.propose(&IrGraph::new(), &[], &args("bound")).unwrap();
+        approve_latest(&mut store);
+        let worktree = store.test_stamp().1.unwrap();
+        let err = store.export_files("p1", 1, &worktree).unwrap_err();
+        assert_eq!(reason(&err), "symlink_git", "{}", err.body);
+        assert_eq!(err.body["path"], "src/top");
+        // A normal link is fine.
+        let (env, mut store) = tool_links("review-1035-git-ok", true);
+        symlink("../src/a.c", env.root.join("tools/src.c")).unwrap();
+        store.propose(&IrGraph::new(), &[], &args("ok")).unwrap();
+        approve_latest(&mut store);
+        assert!(commit_check(&mut store, 1).is_ok());
     }
 
     /// #1035: the fingerprint the person signs covers the link targets. A revision's
