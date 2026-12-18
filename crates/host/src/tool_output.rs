@@ -332,8 +332,8 @@ fn scrub_value(v: &Value, room: &mut usize) -> Value {
 pub(crate) fn preview(v: &Value, cap: usize) -> Option<String> {
     let mut room = cap;
     let shown = serde_json::to_string(&scrub_value(v, &mut room)).ok()?;
-    let longer = serde_json::to_string(v).is_ok_and(|s| s.chars().count() > cap)
-        || shown.chars().count() > cap;
+    let longer = serde_json::to_string(v).is_ok_and(|s| s.chars().nth(cap).is_some())
+        || shown.chars().nth(cap).is_some();
     let mut out: String = shown.chars().take(cap).collect();
     if longer {
         out.push_str("...");
