@@ -1536,6 +1536,110 @@ pub fn themed_selectable(
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
+/// Output of [`themed_tab`].
+pub struct TabResponse {
+    /// The tab: click selects, middle-click is the caller's to read.
+    pub tab: Response,
+    /// The close icon, on a closable tab.
+    pub close: Option<Response>,
+}
+
+/// Room before a [`themed_tab`]'s label: its status dot, or its close icon.
+const TAB_LEAD_W: f32 = 10.0;
+
+/// A compact tab for a one-row strip ([`themed_tab_strip`]): a status dot and a label cut at
+/// `max_label_w` (the caller's tooltip carries the whole name), selected like
+/// [`themed_selectable`]. On a `closable` tab the dot turns into a close icon while the tab
+/// is hovered or selected.
+pub fn themed_tab(
+    ui: &mut Ui,
+    t: &Tokens,
+    selected: bool,
+    label: &str,
+    dot: Color32,
+    closable: bool,
+    max_label_w: f32,
+) -> TabResponse {
+    const PAD_L: f32 = 4.0;
+    const GAP: f32 = 3.0;
+    const PAD_R: f32 = 7.0;
+    let font = FontId::proportional(12.5);
+    let fitted = fit_single_line(ui, label, &font, max_label_w);
+    let text_w = ui.fonts(|f| {
+        f.layout_no_wrap(fitted.clone(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+    });
+    let w = PAD_L + TAB_LEAD_W + GAP + text_w + PAD_R;
+    let (rect, tab) = ui.allocate_exact_size(Vec2::new(w, CONTROL_HEIGHT - 1.0), Sense::click());
+    let lead = Rect::from_center_size(
+        Pos2::new(rect.left() + PAD_L + TAB_LEAD_W * 0.5, rect.center().y),
+        Vec2::new(TAB_LEAD_W + 4.0, rect.height()),
+    );
+    let close = closable.then(|| {
+        let r = ui.interact(lead, tab.id.with("close"), Sense::click());
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close tab"));
+        r.on_hover_text("Close tab")
+            .on_hover_cursor(CursorIcon::PointingHand)
+    });
+    let hovered = tab.hovered() || close.as_ref().is_some_and(Response::hovered);
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let fill = if selected {
+            CONTROL_SELECTED_BG
+        } else if hovered {
+            CONTROL_BG
+        } else {
+            Color32::TRANSPARENT
+        };
+        if fill != Color32::TRANSPARENT {
+            p.rect_filled(rect, CornerRadius::same(CONTROL_RADIUS - 1), fill);
+        }
+        match &close {
+            Some(c) if selected || hovered => {
+                if c.hovered() {
+                    p.circle_filled(lead.center(), 7.0, crate::chat::palette::SURFACE_3);
+                }
+                let ink = if c.hovered() {
+                    crate::chat::palette::TEXT_HEADING
+                } else {
+                    crate::chat::palette::TEXT_MUTED
+                };
+                crate::chat::palette::paint_glyph_icon(
+                    p,
+                    lead.center(),
+                    crate::chat::palette::GlyphIcon::Close,
+                    ink,
+                );
+            }
+            _ => {
+                p.circle_filled(lead.center(), 3.2, dot);
+            }
+        }
+        let ink = if selected {
+            crate::chat::palette::VIOLET_TEXT
+        } else if hovered {
+            t.ink
+        } else {
+            crate::chat::palette::TEXT_SECONDARY
+        };
+        p.text(
+            Pos2::new(rect.left() + PAD_L + TAB_LEAD_W + GAP, rect.center().y),
+            Align2::LEFT_CENTER,
+            fitted,
+            font,
+            ink,
+        );
+    }
+    tab.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)
+    });
+    TabResponse {
+        tab: tab.on_hover_cursor(CursorIcon::PointingHand),
+        close,
+    }
+}
+
 /// Narrowest a context menu gets: a menu of short labels still reads as a menu.
 pub const MENU_MIN_W: f32 = 160.0;
 
@@ -2349,6 +2453,9 @@ struct TabStripMemory {
     content_w: f32,
     /// The strip's width last frame.
     view_w: f32,
+    /// The widget with keyboard focus last frame: a tab that newly takes focus scrolls into
+    /// view, even one scrolled out of the strip.
+    focused: Option<Id>,
 }
 
 /// The tab a strip keeps in view: an id that changes when another tab becomes active, and
@@ -2416,15 +2523,38 @@ impl TabStripScroll {
         // added or closed), brings the active tab into view.
         let resized = (self.mem.view_w - viewport.width()).abs() > 0.5
             || (self.mem.content_w - content_w).abs() > 0.5;
+        let vw = viewport.width();
+        let reveal = |off: &mut f32, left: f32, right: f32| {
+            if left - TAB_STRIP_REVEAL_PAD < *off {
+                *off = left - TAB_STRIP_REVEAL_PAD;
+            } else if right + TAB_STRIP_REVEAL_PAD > *off + vw {
+                *off = right + TAB_STRIP_REVEAL_PAD - vw;
+            }
+        };
         if let Some(a) = active {
             if self.mem.active != Some(a.key) || resized {
                 self.mem.active = Some(a.key);
-                let vw = viewport.width();
-                if a.left - TAB_STRIP_REVEAL_PAD < off {
-                    off = a.left - TAB_STRIP_REVEAL_PAD;
-                } else if a.right + TAB_STRIP_REVEAL_PAD > off + vw {
-                    off = a.right + TAB_STRIP_REVEAL_PAD - vw;
-                }
+                reveal(&mut off, a.left, a.right);
+            }
+        }
+        // Every tab stays focusable and in the AccessKit tree while scrolled out of view
+        // (only its pointer area is clipped). A tab of this strip that newly takes keyboard
+        // focus (Tab, arrow keys) scrolls into view.
+        let focused = ui.memory(|m| m.focused());
+        if focused != self.mem.focused {
+            self.mem.focused = focused;
+            let origin = viewport.left() - self.mem.offset;
+            let tab = focused
+                .and_then(|id| ui.ctx().read_response(id))
+                .filter(|r| {
+                    r.layer_id == ui.layer_id()
+                        && r.rect.top() >= viewport.top() - 1.0
+                        && r.rect.bottom() <= viewport.bottom() + 1.0
+                        && r.rect.left() >= origin - 1.0
+                        && r.rect.right() <= origin + content_w + 1.0
+                });
+            if let Some(r) = tab {
+                reveal(&mut off, r.rect.left() - origin, r.rect.right() - origin);
             }
         }
         off = off.clamp(0.0, max);
@@ -3392,6 +3522,128 @@ mod tests {
             "the wheel brings the last segment in: {last:?} in {:?}",
             scrolled.rect
         );
+    }
+
+    fn tab_key_events() -> Vec<Event> {
+        [true, false]
+            .into_iter()
+            .map(|pressed| Event::Key {
+                key: Key::Tab,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            })
+            .collect()
+    }
+
+    /// A tab strip's and a segmented control's hidden tabs keep focusable widgets: Tab-key
+    /// focus reaches them, and the focused one scrolls into view.
+    #[test]
+    fn hidden_tabs_and_segments_take_focus_and_scroll_into_view() {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 200.0));
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Choice {
+            A,
+            B,
+            C,
+            D,
+        }
+        let opts = [
+            SegmentOption::new(Choice::A, "Semantic step"),
+            SegmentOption::new(Choice::B, "Tool step"),
+            SegmentOption::new(Choice::C, "Mutation gate"),
+            SegmentOption::new(Choice::D, "Hardware watch"),
+        ];
+        let mut current = Choice::A;
+        let mut frame = |events: Vec<Event>| {
+            let mut tabs: Vec<(Id, Rect)> = Vec::new();
+            let mut strip = Rect::NOTHING;
+            let mut seg = None;
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE.fill(t.bg_island))
+                        .show(ctx, |ui| {
+                            strip =
+                                themed_tab_strip(ui, "focus_strip", CONTROL_HEIGHT, None, |ui| {
+                                    for i in 0..20 {
+                                        let r = themed_selectable(
+                                            ui,
+                                            &t,
+                                            i == 0,
+                                            &format!("tab {i}"),
+                                            false,
+                                        );
+                                        tabs.push((r.id, r.rect));
+                                    }
+                                    tabs.first().copied().map(|(_, r)| (Id::new("t0"), r))
+                                });
+                            ui.add_space(8.0);
+                            ui.allocate_ui(Vec2::new(150.0, CONTROL_HEIGHT), |ui| {
+                                seg = Some(themed_segmented_control(
+                                    ui,
+                                    &t,
+                                    "focus_seg",
+                                    &mut current,
+                                    &opts,
+                                ));
+                            });
+                        });
+                },
+            );
+            let focused = ctx.memory(|m| m.focused());
+            (tabs, strip, seg.unwrap(), focused)
+        };
+        frame(Vec::new());
+        let (tabs, strip, _, _) = frame(Vec::new());
+        assert!(
+            tabs.iter().any(|(_, r)| r.left() > strip.right()),
+            "some tabs are hidden"
+        );
+        let mut hidden_tabs = 0;
+        let mut hidden_segs = 0;
+        for _ in 0..30 {
+            frame(tab_key_events());
+            frame(Vec::new());
+            let (tabs, strip, seg, focused) = frame(Vec::new());
+            assert!(
+                seg.rect.width() <= 150.5,
+                "the control is narrower than its segments"
+            );
+            let Some(fid) = focused else { continue };
+            if let Some((_, r)) = tabs.iter().find(|(id, _)| *id == fid) {
+                assert!(
+                    r.left() >= strip.left() - 0.5 && r.right() <= strip.right() + 0.5,
+                    "a focused tab is in view: {r:?} in {strip:?}"
+                );
+                hidden_tabs += 1;
+            }
+            let seg_focus = ctx
+                .read_response(fid)
+                .map(|r| r.rect)
+                .filter(|r| (r.center().y - seg.rect.center().y).abs() < 2.0);
+            if let Some(r) = seg_focus {
+                assert!(
+                    r.left() >= seg.rect.left() - 0.5 && r.right() <= seg.rect.right() + 0.5,
+                    "a focused segment is in view: {r:?} in {:?}",
+                    seg.rect
+                );
+                hidden_segs += 1;
+            }
+        }
+        assert!(
+            hidden_tabs >= 15,
+            "Tab reaches the strip's tabs: {hidden_tabs}"
+        );
+        assert!(hidden_segs >= 4, "Tab reaches every segment: {hidden_segs}");
     }
 
     /// The kit's tab strip: one row that never wraps, no scroll bar or anything painted

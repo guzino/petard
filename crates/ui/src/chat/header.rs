@@ -532,14 +532,15 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
 
     let p_track = p;
     let p = p_track.with_clip_rect(tabs_clip);
+    // Tabs take the pointer only where they show, but every tab, scrolled out of view or
+    // not, keeps a focusable widget with its full rect, so Tab-key focus and AccessKit reach
+    // it (focus scrolls it into view).
+    let mut strip_ui = ui.new_child(egui::UiBuilder::new().max_rect(tabs_clip));
+    strip_ui.set_clip_rect(tabs_clip);
     for lay in &layouts {
         let tab = lay.tab;
         let seg = lay.rect;
         let clipped_seg = seg.intersect(tabs_clip);
-        if clipped_seg.width() < 1.0 {
-            // Scrolled out of the strip: nothing to paint or click.
-            continue;
-        }
         let status_word = match tab.status {
             AgentTabStatus::Running => "Running",
             AgentTabStatus::Ok => "Ready",
@@ -553,12 +554,8 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         if tab.holds_debugger_lease {
             tip_parts.push("Debugger lease".to_string());
         }
-        let tab_resp = ui
-            .interact(
-                clipped_seg,
-                ui.id().with(("agent_tab", &tab.id)),
-                Sense::click(),
-            )
+        let tab_resp = strip_ui
+            .interact(seg, ui.id().with(("agent_tab", &tab.id)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(tip_parts.join(" · "));
         // AccessKit name and selection, so assistive tech and the e2e harness (#980) can find
@@ -571,7 +568,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
                 &tab.title,
             )
         });
-        crate::shell::paint_row_focus(ui, &tab_resp);
+        crate::shell::paint_row_focus(&strip_ui, &tab_resp);
 
         let ccy = seg.center().y;
         let close_rect = if tab.closable {
@@ -1823,6 +1820,78 @@ mod tests {
             "{} problems, first: {:#?}",
             problems.len(),
             &problems[..problems.len().min(12)]
+        );
+    }
+
+    fn tab_key() -> Vec<egui::Event> {
+        [true, false]
+            .into_iter()
+            .map(|pressed| egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            })
+            .collect()
+    }
+
+    /// The label of the AccessKit node with keyboard focus.
+    fn focused_label(out: &egui::FullOutput) -> Option<String> {
+        let u = out.platform_output.accesskit_update.as_ref()?;
+        u.nodes
+            .iter()
+            .find(|(id, _)| *id == u.focus)
+            .and_then(|(_, n)| n.label().map(str::to_string))
+    }
+
+    /// Tabs scrolled out of the strip stay in the AccessKit tree and take Tab-key focus,
+    /// and a tab that takes focus scrolls into view.
+    #[test]
+    fn hidden_tabs_stay_accessible_and_focus_scrolls_them_into_view() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let m = workers(30, "worker");
+        let mut f = 0;
+        let mut next = |ev: Vec<egui::Event>| {
+            f += 1;
+            matrix_frame(&ctx, f, 640.0, 600.0, &m, ev).0
+        };
+        next(vec![]);
+        next(vec![]);
+        let out = next(vec![]);
+        let hidden: Vec<String> = m
+            .tabs
+            .iter()
+            .filter(|t| shown_whole(&out, &t.title).is_none())
+            .map(|t| t.title.clone())
+            .collect();
+        assert!(hidden.len() > 10, "30 tabs do not fit 640 pt: {hidden:?}");
+        for title in &hidden {
+            assert!(
+                node_rect(&out, title).is_some(),
+                "{title} is in the AccessKit tree"
+            );
+        }
+        let mut reached = Vec::new();
+        for _ in 0..80 {
+            next(tab_key());
+            next(vec![]);
+            let out = next(vec![]);
+            let Some(label) = focused_label(&out) else {
+                continue;
+            };
+            if hidden.contains(&label) {
+                assert!(
+                    shown_whole(&out, &label).is_some(),
+                    "{label} took focus but is not in view"
+                );
+                reached.push(label);
+            }
+        }
+        assert!(
+            reached.len() > 5,
+            "Tab reaches the hidden tabs: {reached:?}"
         );
     }
 

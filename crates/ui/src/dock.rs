@@ -326,12 +326,15 @@ pub enum DockHeaderSlot {
 
 /// Header above an open dock: the open tool (icon + title, raised), the tool's own controls
 /// (`extras`, see [`DockHeaderSlot`]), then the expand / collapse controls on the right. The
-/// other tools are switched from the title bar, so they are not repeated here.
+/// other tools are switched from the title bar, so they are not repeated here. With
+/// `compact_title` the open tool shows as its icon alone (its name in the tooltip and the
+/// accessible label), leaving the room to the tool's own controls (the Terminal's tabs).
 pub fn draw_tab_strip(
     ui: &mut Ui,
     t: &Tokens,
     layout: &DockLayout,
     dot: &dyn Fn(DockTab) -> Option<Color32>,
+    compact_title: bool,
     extras: &mut dyn FnMut(&mut Ui, DockHeaderSlot),
 ) -> Option<DockAction> {
     let mut action = None;
@@ -349,8 +352,10 @@ pub fn draw_tab_strip(
                     .fonts(|f| f.layout_no_wrap(tab.title().into(), font.clone(), Color32::WHITE))
                     .size()
                     .x;
-                let has_dot = dot(tab).is_some();
-                let w = 10.0 + 16.0 + 6.0 + text_w + if has_dot { 12.0 } else { 0.0 } + 10.0;
+                // Compact, the tool's own controls carry its status (the Terminal's tab dots).
+                let has_dot = !compact_title && dot(tab).is_some();
+                let label_w = if compact_title { 0.0 } else { 6.0 + text_w };
+                let w = 10.0 + 16.0 + label_w + if has_dot { 12.0 } else { 0.0 } + 10.0;
                 let (rect, resp) =
                     ui.allocate_exact_size(Vec2::new(w, shell::CONTROL_HEIGHT), Sense::hover());
                 if ui.is_rect_visible(rect) {
@@ -371,15 +376,18 @@ pub fn draw_tab_strip(
                         ink,
                     );
                     let text_x = rect.left() + 10.0 + 16.0 + 6.0;
-                    p.text(
-                        Pos2::new(text_x, rect.center().y),
-                        Align2::LEFT_CENTER,
-                        tab.title(),
-                        font,
-                        ink,
-                    );
-                    if let Some(c) = dot(tab) {
-                        p.circle_filled(Pos2::new(text_x + text_w + 8.0, rect.center().y), 3.0, c);
+                    if !compact_title {
+                        p.text(
+                            Pos2::new(text_x, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            tab.title(),
+                            font,
+                            ink,
+                        );
+                    }
+                    if let Some(c) = dot(tab).filter(|_| has_dot) {
+                        let x = rect.left() + 10.0 + 16.0 + label_w + 8.0;
+                        p.circle_filled(Pos2::new(x, rect.center().y), 3.0, c);
                     }
                 }
                 let resp = resp.on_hover_text(tab.tooltip());
@@ -388,7 +396,8 @@ pub fn draw_tab_strip(
                 });
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+                // Icon buttons sit close together, so a tool's controls get the room.
+                ui.spacing_mut().item_spacing.x = if compact_title { 1.0 } else { 4.0 };
                 let collapse = shell::themed_icon_button(
                     ui,
                     t,
@@ -594,7 +603,8 @@ mod tests {
                         .frame(egui::Frame::NONE)
                         .show(ctx, |ui| {
                             let top = ui.cursor().top();
-                            let _ = draw_tab_strip(ui, &t, &layout, &|_| None, &mut |_, _| {});
+                            let _ =
+                                draw_tab_strip(ui, &t, &layout, &|_| None, false, &mut |_, _| {});
                             strip = Rect::from_min_max(
                                 Pos2::new(0.0, top),
                                 Pos2::new(400.0, ui.cursor().top() - ui.spacing().item_spacing.y),
@@ -648,6 +658,7 @@ mod tests {
                             &t,
                             &layout,
                             &|_| Some(Color32::GREEN),
+                            false,
                             &mut |_, _| {},
                         );
                     });

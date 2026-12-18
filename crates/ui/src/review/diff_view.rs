@@ -2168,7 +2168,7 @@ mod tests {
                     |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
                             let mut pending = None;
-                            out = draw_source_diff(
+                            let o = draw_source_diff(
                                 ui,
                                 &t,
                                 &view,
@@ -2182,6 +2182,12 @@ mod tests {
                                 &mut cache,
                                 false,
                             );
+                            // A frame can run twice (a menu that resizes redraws the frame);
+                            // the pane applies each pass's output, so keep them all.
+                            out.toggle_reviewed = out.toggle_reviewed.take().or(o.toggle_reviewed);
+                            out.activate_unit = out.activate_unit.take().or(o.activate_unit);
+                            out.jump_to_unit = out.jump_to_unit.take().or(o.jump_to_unit);
+                            out.actions.extend(o.actions);
                         });
                     },
                 );

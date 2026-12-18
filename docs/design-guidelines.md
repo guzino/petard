@@ -134,7 +134,7 @@ All controls follow the same states (`shell::paint_control_border` draws the bor
 | Search | `themed_search_input` |
 | Pick one of many | `themed_dropdown(DropdownOption)` |
 | Pick one of 2-5 | `themed_segmented_control(SegmentOption)` |
-| Row of tabs | `themed_tab_strip` (tabs laid out in a `Ui`), `TabStripScroll` (tabs placed by hand) |
+| Row of tabs | `themed_tab_strip` (tabs laid out in a `Ui`), `TabStripScroll` (tabs placed by hand), `themed_tab` (a compact tab with a status dot or close icon) |
 | Selectable row / pill / radio list | `themed_selectable(selected, label, full_width)` |
 | On/off setting | `themed_toggle` |
 | Checkbox | `themed_checkbox` |
@@ -255,12 +255,20 @@ text), the `…` glyph is allowed instead. Copy is plain English: "Opened ir.rs:
   second. Tabs that do not fit scroll sideways inside the strip with the mouse wheel while the
   pointer is over it (vertical wheel, Shift+wheel and trackpad swipes alike), with no scroll
   bar and no overflow menu; an optional fade marks a cut-off edge. A newly active tab, or the
-  active tab after the strip changes size, scrolls into view. Build them from
-  `themed_tab_strip` / `TabStripScroll`.
-- **Terminal dock:** the header is the `Terminal` title, the session tabs (newest first,
-  titled from the program on, the whole command in the tooltip), the settings gear, Expand
-  and Collapse. Under it one status line: exit status and command left; Stop, Fetch, Find,
-  Copy and Clear right. The gear opens the prompt policy in a movable `themed_modal` window
+  active tab after the strip changes size, scrolls into view. Tabs and segments scrolled out
+  of view keep their focusable, accessible widgets, and one that takes keyboard focus scrolls
+  into view. Build them from `themed_tab_strip` / `TabStripScroll`, and compact tabs from
+  `themed_tab`.
+- **Terminal dock:** the header is the compact `Terminal` title (its icon, named for screen
+  readers), the session tabs taking all the remaining width (newest first, a status dot and a
+  short title from the program on, the whole command in the tooltip; a finished session's dot
+  turns into a close icon on hover or selection), the settings gear, Expand and Collapse.
+  Under it one status line: exit status left; Stop, Fetch, Find, Copy and Clear right. Under
+  that, the whole command exactly as it runs (`VAR=value` settings, `env` and the program's
+  directory included), wrapping to up to three lines before `…`, with the full text in the
+  tooltip. Nothing in it can hide: line breaks show as `\n`, invisible characters (zero-width,
+  BOM, bidi controls, separators, non-ASCII spaces) as `\u{…}`, and a run of spaces as
+  `·×N`. The gear opens the prompt policy in a movable `themed_modal` window
   (X or Esc closes it; it reopens where it was moved for the session).
 - **Panel alignment:** every page island and the side dock's top island start at the same top
   edge and end at the same bottom edge. A panel's header row sits inside its top island, never

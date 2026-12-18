@@ -40,10 +40,11 @@ fn tabs(h: &Harness<'_, E2eApp>) -> Vec<(usize, egui::Rect)> {
 /// Where the strip shows tabs: from the `Terminal` title to the gear.
 fn strip(h: &Harness<'_, E2eApp>) -> egui::Rect {
     let gear = support::button_bounds(h, GEAR).expect("the settings gear");
-    let title = support::painted(h, "Terminal")
-        .into_iter()
-        .find(|(t, r, _)| t == "Terminal" && (r.center().y - gear.center().y).abs() < 6.0)
-        .map(|(_, r, _)| r)
+    // The compact title: the Terminal icon, named in the AccessKit tree.
+    let title = h
+        .query_all_by(|n| support::name(n) == "Terminal")
+        .filter_map(|n| n.raw_bounds().map(support::rect))
+        .find(|r| (r.center().y - gear.center().y).abs() < 6.0)
         .expect("the Terminal title in the header");
     egui::Rect::from_min_max(
         egui::pos2(title.right(), gear.top()),
@@ -101,6 +102,13 @@ fn tabs_one_row_wheel_and_reveal(size: WindowSize) {
         "the selected (newest) tab is in view"
     );
     assert!(!shown(&h, 1), "thirty tabs do not fit the dock");
+    let in_view = (1..=fx::SESSIONS).filter(|&i| shown(&h, i)).count();
+    let want = if size.points().x >= 1400.0 { 3 } else { 2 };
+    assert!(
+        in_view >= want,
+        "{in_view} session tabs in view at {}, want {want}",
+        size.tag()
+    );
 
     // No scroll bar: nothing small is painted in the band under the tabs.
     let band = egui::Rect::from_min_max(

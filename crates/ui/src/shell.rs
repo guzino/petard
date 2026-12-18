@@ -150,9 +150,9 @@ pub use crate::widgets::{
     themed_disclosure, themed_dropdown, themed_ghost_button, themed_ghost_button_with_icon,
     themed_icon_button, themed_menu_item, themed_menu_separator, themed_modal,
     themed_primary_button, themed_region_menu, themed_secondary_button, themed_segmented_control,
-    themed_selectable, themed_slider_i32, themed_stepper_i32, themed_tab_strip, themed_text_area,
-    themed_text_input, themed_toggle, ButtonVariant, DropdownOption, KitIcon, MenuItem,
-    SegmentOption, TabStripActive, TabStripScroll, TextInputOptions, MODAL_BACKDROP,
+    themed_selectable, themed_slider_i32, themed_stepper_i32, themed_tab, themed_tab_strip,
+    themed_text_area, themed_text_input, themed_toggle, ButtonVariant, DropdownOption, KitIcon,
+    MenuItem, SegmentOption, TabStripActive, TabStripScroll, TextInputOptions, MODAL_BACKDROP,
     MODAL_HEADER_H,
 };
 
