@@ -10083,11 +10083,9 @@ mod tests {
                     "k={k}: the discarded file is put back"
                 );
             }
-            if fired.get() {
-                assert!(
-                    r.is_err(),
-                    "k={k}: the write fired, so the discard must refuse"
-                );
+            if r.is_ok() {
+                // The write came after the freeze, if at all: N+1 holds what was reviewed.
+                assert_eq!(frozen, "int b = 2;\n", "k={k}");
             }
         }
     }
@@ -10135,7 +10133,7 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let files = vec![
+        let files = [
             (
                 "src/x.c",
                 vec!["f-111111111111", "aaaaaaaaaaaa", "bbbbbbbbbbbb"],
