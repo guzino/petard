@@ -2047,13 +2047,13 @@ mod fetch_tests {
         .err()
         .expect("main.lock taken late");
         assert_eq!((err.status, err.reason), (409, "busy"), "{err:?}");
-        assert_eq!(ref_files(&f.project), before);
         assert_eq!(
             locks_under(&git_dir),
             vec![held.display().to_string()],
             "only the other process's lock is left"
         );
         fs::remove_file(&held).unwrap();
+        assert_eq!(ref_files(&f.project), before);
 
         // `packed-refs.lock` taken late: every ref lock is released.
         let err = write_remote_refs_with(&git_dir, &branches, &mut || {
