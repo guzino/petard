@@ -1367,6 +1367,7 @@ mod tests {
                     label: "hello".into(),
                     class: "logic".into(),
                     props: BTreeMap::new(),
+                    author: None,
                     display: None,
                 },
                 IrNodeDto {
@@ -1375,6 +1376,7 @@ mod tests {
                     label: "[stack]".into(),
                     class: "memory".into(),
                     props: BTreeMap::new(),
+                    author: None,
                     display: None,
                 },
             ],
@@ -1458,6 +1460,7 @@ mod tests {
             label: "tid 1".into(),
             class: "logic".into(),
             props: BTreeMap::new(),
+            author: None,
             display: None,
         });
         feed.graph = Some(g3);
@@ -1494,6 +1497,7 @@ mod tests {
             label: "tid 1".into(),
             class: "logic".into(),
             props: BTreeMap::new(),
+            author: None,
             display: None,
         });
         feed.graph = Some(g2);

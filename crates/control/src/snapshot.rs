@@ -361,12 +361,15 @@ impl SnapshotStore {
 }
 
 /// The sandbox audit's evidence node (#492): a `Trace` Petard wrote (`system`,
-/// `sandbox_audit`) under the audit's reserved key.
+/// `sandbox_audit`) under the audit's reserved key: `sys:sandbox_denials` (#866), or the
+/// key it had before the system namespace, still read.
 fn is_sandbox_denials(n: &crate::ir::Node) -> bool {
+    let key = n.id.strip_prefix("trace:").unwrap_or("");
     n.kind == NodeKind::Trace
         && n.provenance.author == "system"
         && n.provenance.source == "sandbox_audit"
-        && n.id.starts_with("trace:sandbox_denials")
+        && (key.starts_with(crate::ir::SANDBOX_DENIALS_KEY_PREFIX)
+            || key.starts_with(crate::ir::LEGACY_SANDBOX_DENIALS_KEY_PREFIX))
 }
 
 fn sanitize_id(id: &str) -> Result<String> {
@@ -589,5 +592,29 @@ mod tests {
             .as_object()
             .unwrap()
             .contains_key("revision"));
+    }
+}
+
+#[cfg(test)]
+mod system_trace_tests {
+    use super::*;
+
+    /// #866: the audit's trace is told by namespace and author; its key from before the
+    /// namespace is still read, and an agent trace under either key never counts.
+    #[test]
+    fn sandbox_denials_are_told_by_namespace_and_author() {
+        let mut g = IrGraph::new();
+        let new = g.record_sandbox_denials("sys:sandbox_denials:pid1:1", "1 denied", json!({}));
+        let old = g.record_sandbox_denials("sandbox_denials:pid1:0", "1 denied", json!({}));
+        let forged = g.upsert_node(
+            NodeKind::Trace,
+            "sys:sandbox_denials:pid1:2",
+            "trace:sys:sandbox_denials:pid1:2".to_string(),
+            BTreeMap::new(),
+            Provenance::agent("record_trace"),
+        );
+        assert!(is_sandbox_denials(&g.nodes[&new]));
+        assert!(is_sandbox_denials(&g.nodes[&old]));
+        assert!(!is_sandbox_denials(&g.nodes[&forged]));
     }
 }

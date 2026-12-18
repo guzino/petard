@@ -39,6 +39,9 @@ pub struct IrNodeDto {
     pub class: String,
     #[serde(default)]
     pub props: BTreeMap<String, serde_json::Value>,
+    /// Who wrote the node (`system`, `agent`, `human`), from its provenance (#866).
+    #[serde(default)]
+    pub author: Option<String>,
     #[serde(default)]
     pub display: Option<IrDisplayDto>,
 }
@@ -473,7 +476,39 @@ fn fetch_url(url: &str) -> Result<String, String> {
 fn parse_live_or_file(raw: &str, preferred_source: &str) -> Result<IrGraphDto, String> {
     let mut dto = parse_graph(raw, preferred_source)?;
     fill_missing_display(&mut dto);
+    mark_trace_authors(&mut dto);
     Ok(dto)
+}
+
+/// Every trace card names its author from provenance, never from its key (#866): only a
+/// trace Petard wrote (`author: system`) reads as a system trace. Anything else, an
+/// unknown author included, reads `AGENT TRACE` with an `agent` badge and tag, so an agent
+/// key that looks like a system one (a homoglyph, leetspeak, an RTL override) cannot pass.
+/// The kind is matched ignoring case and surrounding whitespace, and a card of any other
+/// kind whose title reads `SYSTEM TRACE` (a file node's fallback title from its kind, say)
+/// keeps it only when Petard wrote the node.
+pub(crate) fn mark_trace_authors(graph: &mut IrGraphDto) {
+    for node in graph.nodes.iter_mut() {
+        let system = node.author.as_deref() == Some("system");
+        let is_trace = node.kind.trim().eq_ignore_ascii_case("trace");
+        let claims_system = node
+            .display
+            .as_ref()
+            .is_some_and(|d| d.title.trim().eq_ignore_ascii_case("SYSTEM TRACE"));
+        if !is_trace && (system || !claims_system) {
+            continue;
+        }
+        let display = node.display.get_or_insert_with(Default::default);
+        if system {
+            display.title = "SYSTEM TRACE".into();
+            display.badge = "trace".into();
+            display.tag = Some("system".into());
+        } else {
+            display.title = "AGENT TRACE".into();
+            display.badge = "agent".into();
+            display.tag = Some("agent".into());
+        }
+    }
 }
 
 fn parse_graph(raw: &str, preferred_source: &str) -> Result<IrGraphDto, String> {
@@ -527,12 +562,17 @@ fn adapt_canonical(raw: &str, source: &str) -> Result<IrGraphDto, String> {
                 .get("props")
                 .and_then(|p| serde_json::from_value(p.clone()).ok())
                 .unwrap_or_default();
+            let author = n
+                .pointer("/provenance/author")
+                .and_then(|a| a.as_str())
+                .map(str::to_string);
             Some(IrNodeDto {
                 id,
                 kind,
                 label,
                 class,
                 props,
+                author,
                 display: None,
             })
         })
@@ -632,8 +672,135 @@ mod tests {
             label: label.into(),
             class: ui_class(kind).into(),
             props: serde_json::from_value(props).expect("props"),
+            author: None,
             display: None,
         }
+    }
+
+    /// #866: the trace kind is matched ignoring case and surrounding whitespace, and no
+    /// card, a file node's fallback title included, reads `SYSTEM TRACE` unless Petard
+    /// wrote it.
+    #[test]
+    fn no_card_reads_system_trace_unless_petard_wrote_it() {
+        let claimed =
+            json!({ "title": "SYSTEM TRACE", "badge": "trace", "primary": "x", "tag": "system" });
+        let raw = json!({
+            "version": 1,
+            "nodes": [
+                { "id": "a", "kind": "Trace", "label": "a", "author": "agent", "display": claimed },
+                { "id": "b", "kind": " TRACE ", "label": "b", "author": "agent", "display": claimed },
+                { "id": "c", "kind": "Trace", "label": "c", "author": "system" },
+                { "id": "d", "kind": "note", "label": "d", "author": "agent", "display": claimed },
+            ],
+            "edges": [],
+        })
+        .to_string();
+        let g = parse_live_or_file(&raw, "live").expect("graph");
+        let title = |g: &IrGraphDto, id: &str| {
+            let d = g
+                .nodes
+                .iter()
+                .find(|n| n.id == id)
+                .unwrap()
+                .display
+                .clone()
+                .unwrap();
+            (d.title, d.badge, d.tag)
+        };
+        let agent = (
+            "AGENT TRACE".to_string(),
+            "agent".to_string(),
+            Some("agent".to_string()),
+        );
+        for id in ["a", "b", "d"] {
+            assert_eq!(title(&g, id), agent, "{id}");
+        }
+        assert_eq!(title(&g, "c").0, "SYSTEM TRACE");
+
+        // The file shape has no display: a kind whose fallback title would read
+        // `SYSTEM TRACE` does so only for Petard's own node.
+        let canonical = json!({
+            "nodes": {
+                "e": { "id": "e", "kind": "system_trace", "label": "e",
+                       "provenance": { "author": "agent" } },
+                "f": { "id": "f", "kind": " System_Trace ", "label": "f" },
+                "g": { "id": "g", "kind": "system_trace", "label": "g",
+                       "provenance": { "author": "system" } },
+            },
+            "edges": {},
+        })
+        .to_string();
+        let g = parse_live_or_file(&canonical, "file").expect("graph");
+        for id in ["e", "f"] {
+            assert_eq!(title(&g, id), agent, "{id}");
+        }
+        assert_eq!(title(&g, "g").0, "SYSTEM TRACE");
+    }
+
+    /// #866: a homoglyph of the audit's key written by the agent renders as an agent trace;
+    /// only a system-authored trace renders as a system one, whatever either key says.
+    #[test]
+    fn traces_render_their_author_not_their_key() {
+        let raw = json!({
+            "version": 1,
+            "nodes": [
+                { "id": "trace:sys:sandbox_denials:pid7:1", "kind": "trace",
+                  "label": "trace:sys:sandbox_denials:pid7:1", "author": "system",
+                  "display": { "title": "TRACE", "badge": "trace", "primary": "x" } },
+                { "id": "trace:\u{1d42c}ys:sandbox_denials:pid7:1", "kind": "trace",
+                  "label": "\u{1d42c}ys:sandbox_denials:pid7:1", "author": "agent",
+                  "display": { "title": "SYSTEM TRACE", "badge": "trace", "primary": "x", "tag": "system" } },
+                { "id": "trace:sandb0x_denials", "kind": "trace", "label": "sandb0x_denials" },
+            ],
+            "edges": [],
+        })
+        .to_string();
+        let g = parse_live_or_file(&raw, "live").expect("graph");
+        let shown = |id: &str| {
+            g.nodes
+                .iter()
+                .find(|n| n.id == id)
+                .and_then(|n| n.display.clone())
+                .expect("display")
+        };
+        let system = shown("trace:sys:sandbox_denials:pid7:1");
+        assert_eq!(system.title, "SYSTEM TRACE");
+        assert_eq!(system.tag.as_deref(), Some("system"));
+        for id in [
+            "trace:\u{1d42c}ys:sandbox_denials:pid7:1",
+            "trace:sandb0x_denials",
+        ] {
+            let agent = shown(id);
+            assert_eq!(agent.title, "AGENT TRACE", "{id}");
+            assert_eq!(agent.badge, "agent", "{id}");
+            assert_eq!(agent.tag.as_deref(), Some("agent"), "{id}");
+        }
+
+        // The canonical file shape carries the author in provenance.
+        let canonical = json!({
+            "nodes": {
+                "a": { "id": "trace:sys:x", "kind": "trace", "label": "sys:x",
+                       "provenance": { "author": "agent" } },
+                "b": { "id": "trace:sys:y", "kind": "trace", "label": "sys:y",
+                       "provenance": { "author": "system" } },
+            },
+            "edges": {},
+        })
+        .to_string();
+        let g = parse_live_or_file(&canonical, "file").expect("graph");
+        let title = |id: &str| {
+            g.nodes
+                .iter()
+                .find(|n| n.id == id)
+                .unwrap()
+                .display
+                .as_ref()
+                .unwrap()
+                .title
+                .clone()
+        };
+        assert_eq!(title("trace:sys:x"), "AGENT TRACE");
+        assert_eq!(title("trace:sys:y"), "SYSTEM TRACE");
     }
 
     fn ld_region() -> IrNodeDto {
