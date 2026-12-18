@@ -25,6 +25,12 @@ const ROUTES: &[(&str, &str, &str)] = &[
         r#"{"revision":1,"reason":"no"}"#,
     ),
     ("POST", "/api/review/revisions/last", "{}"),
+    // Writes the project's files (#986).
+    (
+        "POST",
+        "/api/review/hunks/discard",
+        r#"{"project_id":"p1","revision":1,"hunk_ids":["0123456789ab"]}"#,
+    ),
     // Records the constraint as human-authored, so only the person may add one this way.
     (
         "POST",
@@ -254,6 +260,12 @@ async fn checking_host() -> (String, tokio::sync::mpsc::UnboundedReceiver<(u16, 
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
             let (head, body) = read_request(&mut sock).await;
+            // A discard first asks whether an agent turn is running (#986): none is.
+            if head.starts_with("GET /status ") {
+                let idle = r#"{"status":"idle","project":{"id":"p1"},"run":{"state":"idle"}}"#;
+                reply_json(&mut sock, 200, idle).await;
+                continue;
+            }
             let headers: std::collections::HashMap<String, String> = head
                 .lines()
                 .skip(1)
@@ -318,10 +330,35 @@ async fn reply_json(sock: &mut TcpStream, status: u16, body: &str) {
 
 /// A surface with a review session on a project whose working tree has a change.
 async fn surface_with_change() -> (String, Arc<Mutex<AppState>>, std::path::PathBuf) {
+    surface_with(false).await
+}
+
+/// The same with the base committed to git, as a discard needs (#986).
+async fn surface_with_git_change() -> (String, Arc<Mutex<AppState>>, std::path::PathBuf) {
+    surface_with(true).await
+}
+
+async fn surface_with(git: bool) -> (String, Arc<Mutex<AppState>>, std::path::PathBuf) {
     let base = scratch("human-feedback");
     let root = base.join("workspace").join("p1");
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("src/a.c"), "int a;\n").unwrap();
+    let head = git.then(|| {
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        run(&["init", "-q"]);
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "base"]);
+        run(&["rev-parse", "HEAD"]).trim().to_string()
+    });
     let state = Arc::new(Mutex::new(AppState::new(
         base.join("workspace"),
         base.join("review"),
@@ -329,7 +366,9 @@ async fn surface_with_change() -> (String, Arc<Mutex<AppState>>, std::path::Path
     let (bus, gate, memory) = {
         let mut app = state.lock().await;
         let ir = app.session.ir.clone();
-        app.review.register_session("p1", &root, None, &ir).unwrap();
+        app.review
+            .register_session("p1", &root, head.as_deref(), &ir)
+            .unwrap();
         (
             Arc::new(app.events.clone()),
             app.session.interrupt_gate(),
@@ -527,4 +566,56 @@ fn the_examples_python_signer_matches_the_verifier() {
     assert!(human_sig::Verifier::new(Some(&other))
         .verify(&method, &targets, body.as_bytes(), header, ts)
         .is_err());
+}
+
+/// A discard (#986) over HTTP: signed with the fingerprint of the revision shown, it puts
+/// the change back, freezes the rest and the host accepts the feedback.
+#[tokio::test]
+async fn a_signed_discard_reaches_the_host() {
+    let (host, mut seen) = checking_host().await;
+    crate::surface::HOST_BASE_FOR_TEST.with(|b| *b.borrow_mut() = Some(host));
+    let (addr, state, root) = surface_with_git_change().await;
+    // The person drops b.c's change and keeps a.c's; control writes the
+    // tree, freezes the rest as the next revision and the host accepts the feedback.
+    std::fs::write(root.join("src/a.c"), "int a = 4;\n").unwrap();
+    std::fs::write(root.join("src/b.c"), "int b;\n").unwrap();
+    let rev = propose(&state, "four").await;
+    let (_, view) = send(&addr, "GET", &format!("/api/review?rev={rev}"), "", &[]).await;
+    let b_id = view["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "src/b.c")
+        .and_then(|f| f["file_id"].as_str())
+        .unwrap()
+        .to_string();
+    let sha = view["tree_sha256"].as_str().unwrap().to_string();
+    // Without the fingerprint it was shown, nothing is discarded.
+    let bare = format!(r#"{{"project_id":"p1","revision":{rev},"hunk_ids":["{b_id}"]}}"#);
+    let (code, reply) = signed_post(&addr, "/api/review/hunks/discard", &bare).await;
+    assert_eq!(code, 400, "{reply}");
+    let body = format!(
+        r#"{{"project_id":"p1","revision":{rev},"tree_sha256":"{sha}","hunk_ids":["{b_id}"]}}"#
+    );
+    let (code, reply) = signed_post(&addr, "/api/review/hunks/discard", &body).await;
+    assert_eq!(code, 200, "{reply}");
+    assert_eq!(
+        (reply["revision"].as_u64(), reply["from_rev"].as_u64()),
+        (Some(rev + 1), Some(rev))
+    );
+    assert_eq!(reply["host_feedback"]["delivered"], true, "{reply}");
+    let (status, fb) = seen.recv().await.unwrap();
+    assert_eq!((status, fb["decision"].as_str()), (200, Some("discard")));
+    assert!(!root.join("src/b.c").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/a.c")).unwrap(),
+        "int a = 4;\n"
+    );
+    // The same request again: rev is no longer the latest.
+    let (code, reply) = signed_post(&addr, "/api/review/hunks/discard", &body).await;
+    assert_eq!(
+        (code, reply["reason"].as_str()),
+        (409, Some("stale")),
+        "{reply}"
+    );
 }

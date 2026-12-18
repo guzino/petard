@@ -31,7 +31,7 @@ Covered routes:
 
 | Listener | Method | Path | Also reached as |
 |----------|--------|------|-----------------|
-| Surface `:7410` | POST | `/api/review/approve`, `/api/review/force-approve`, `/api/review/reject` | - |
+| Surface `:7410` | POST | `/api/review/approve`, `/api/review/force-approve`, `/api/review/reject`, `/api/review/hunks/discard` | - |
 | Surface `:7410` | POST | `/api/review/revisions/last` (delete the newest revision) | - |
 | Surface `:7410` | POST | `/api/constraints` (records a human-authored constraint) | - |
 | Surface `:7410` | DELETE | `/api/constraints/:id` | - |
@@ -51,7 +51,7 @@ Covered routes:
 
 None of these is an MCP tool, and no MCP tool or agent-side code holds the private key, so the agent cannot sign one. The agent's own MCP tools cannot overwrite a person's constraint (`apply_constraint` refuses its key) or drop or revive one with a rollback (`restore_snapshot` leaves the set of human-authored constraints as it was before the restore).
 
-What the signature does not stop: a process of the agent's uid that stands in for a daemon on its port can capture a signed request in flight and replay it to the real daemon within the 60 s window, if that daemon has not already seen its nonce. For review feedback the decision stays bound to what the person signed; `note`, `hunk_ids`, `constraint_id` and `project_id` are not. The revision is bound too, except for a force-approve of revision 0: one that control refused (for example `409 stale` because revision 1 was proposed meanwhile) and never forwarded can be replayed to petard-host as feedback "approve revision 1, `forced`", whatever revision 1 is by then. If the agent's turn is running, that ends it and resumes any held pause, whatever paused it; otherwise petard-host records the approval and starts nothing. In both cases it clears the turn's proposed flag, moves a run awaiting review to idle and posts a system chat line saying revision 1 was approved. A replay whose `project_id` is not the open project's is refused before any of that: `409 project_mismatch` (`no_active_project` when none is open), with no state change and no chat line. It does not approve anything in the review store, so Export is unaffected. A same-uid `ptrace` of either daemon is refused: both are non-dumpable (#775), so standing in on the port is the remaining way to capture a request.
+What the signature does not stop: a process of the agent's uid that stands in for a daemon on its port can capture a signed request in flight and replay it to the real daemon within the 60 s window, if that daemon has not already seen its nonce. For review feedback the decision stays bound to what the person signed; `note`, `hunk_ids`, `hunks`, `constraint_id` and `project_id` are not, except that a discard's `hunk_ids` (and its `from_rev`) must be the ones signed. The revision is bound too, except for a force-approve of revision 0: one that control refused (for example `409 stale` because revision 1 was proposed meanwhile) and never forwarded can be replayed to petard-host as feedback "approve revision 1, `forced`", whatever revision 1 is by then. If the agent's turn is running, that ends it and resumes any held pause, whatever paused it; otherwise petard-host records the approval and starts nothing. In both cases it clears the turn's proposed flag, moves a run awaiting review to idle and posts a system chat line saying revision 1 was approved. A replay whose `project_id` is not the open project's is refused before any of that: `409 project_mismatch` (`no_active_project` when none is open), with no state change and no chat line. It does not approve anything in the review store, so Export is unaffected. A same-uid `ptrace` of either daemon is refused: both are non-dumpable (#775), so standing in on the port is the remaining way to capture a request.
 
 The review store under `/review` stays writable by the agent's uid, so an approval there is only a signature the app made: Export verifies it against the tree it exports, twice: petard-host, then the desktop app before it writes ([Signed approvals](#signed-approvals-export-verifies-the-tree-it-exports-782)). Snapshots are not signed: a doctored snapshot that the person restores brings in its IR, including constraints marked `author: human`, and its copy of the project files.
 
@@ -105,6 +105,7 @@ The desktop app and agents should prefer **surface** proxies (`/api/host/*`, `/a
 | GET | `/api/review/patch` | — | Clean `text/plain` `git apply`-compatible patch (`a/<path>`, `b/<path>`) |
 | POST | `/api/review/approve` | — | Human-only, signed: approve (`409 Conflict` if stale); forwards to host `/review/feedback` |
 | POST | `/api/review/reject` | — | Human-only, signed: reject with note (+ optional constraint); forwards to host `/review/feedback` |
+| POST | `/api/review/hunks/discard` | — | Human-only, signed: put selected hunks back to the base in the working tree and freeze the rest as the next revision (#986); forwards to host `/review/feedback` |
 | POST | `/api/review/session` | — | Host-only: register active project root & capture per-project baseline |
 | POST | `/api/review/touch` | — | Host-only: notify `workspace_write` for 400 ms debounced live diff |
 | GET/POST | `/api/constraints` | — | List active constraints (+ `hash`) / add human-authored `contract` or `intent` (POST is human-only, signed) |
@@ -477,7 +478,7 @@ When `needs_full` is true, clients should refetch `GET /api/ir`.
 MCP `project` freezes the active session's working tree as the next `proposed` revision and writes two IR files: `/review/ir.json` (canonical graph) and `/review/DIFF.ir.patch` (unified diff against the previous `ir.json`). Its result lists `files`, IR counts, and the proposed revision under `review`.
 
 **Human-only accountability invariants:**
-- `POST /api/review/approve`, `POST /api/review/reject`, `DELETE /api/constraints/:id`, and `POST /api/snapshots/:id/restore` are **HTTP-only** and are never exposed as MCP tools to the agent.
+- `POST /api/review/approve`, `POST /api/review/reject`, `POST /api/review/hunks/discard`, `DELETE /api/constraints/:id`, and `POST /api/snapshots/:id/restore` are **HTTP-only** and are never exposed as MCP tools to the agent.
 - An approved revision leaves the review store only through the human-only, signed host action Export (`POST /projects/:id/export`), never an MCP tool; Petard holds no VCS write credentials (#979).
 - MCP `restore_snapshot` is the deliberate exception for IR: it restores the snapshot's IR only and never writes the workspace, refuses while a live target is attached, and is offered to the coordinator only (debugger workers never get it). Restoring files on disk stays the human HTTP route above.
 - Optional `project` MCP args (`summary`, `rationale`, `confidence`, `confidence_note`, `evidence_node_ids`) cannot advance status past `proposed`.
@@ -498,7 +499,7 @@ Returns `ProjectionView` (checked-in fixtures: `fixtures/review/projection-rev3.
 {
   "project_id": "proj-bugsum",
   "revision": 3,
-  "status": "idle|evolving|proposed|approved|needs_revision",
+  "status": "idle|evolving|proposed|approved|needs_revision|superseded",
   "etag": "3:proposed:a94f1c2e7b08",
   "updated_at_unix_ms": 1764245000000,
   "ir_version": 28,
@@ -619,7 +620,7 @@ Query: `?scope=cumulative|delta&rev=<N>`. Returns `text/plain` `git apply`-compa
 
 ### `POST /api/review/approve` (surface only, human-only)
 
-Body: `{ "project_id": "p1", "revision": 3, "tree_sha256": "<64 hex>", "note": "optional", "create_snapshot": false }`. Succeeds only if `revision` is the latest proposed revision **and** the current working tree hash matches the frozen revision's `tree_hash`. Otherwise returns `409 Conflict`:
+Body: `{ "project_id": "p1", "revision": 3, "tree_sha256": "<64 hex>", "note": "optional", "create_snapshot": false }`. Succeeds only if `revision` is the latest proposed revision **and** the current working tree matches the frozen revision: its `tree_hash`, and by SHA-256 its fingerprint (#986; `changed_files` is then empty). Otherwise returns `409 Conflict`:
 
 ```json
 { "reason": "stale", "current_rev": 3, "changed_files": ["src/bugsum.c"] }
@@ -644,6 +645,23 @@ The signed body must also name the active project and the `tree_sha256` the app 
 ### `POST /api/review/reject` (surface only, human-only)
 
 Body: `{ "revision": 3, "reason": "Add NULL guard before dereference", "hunk_ids": ["…"], "constraint": { "kind": "contract|intent", "text": "…" } }`. Records the rejection note in projection `history` (not as a persistent constraint unless `constraint` is provided), broadcasts `review_decided`, and forwards to host `POST /review/feedback`.
+
+Each id in `hunk_ids` must be a hunk of revision N: in its whole change set (cumulative scope) or in its delta from N-1, as the screen the person flagged it on showed it. An id it does not have is refused with `400 unknown_hunk` (`ids` lists them); at most 500 ids. The feedback carries `hunks`, each `{ id, path, header, symbol, start, end, lines, more_lines }` (the first 12 changed lines, `+`/`-` prefixed, secrets redacted), so the agent reads `src/a.c:120-134 (in pick_slot)` and the lines, not bare ids.
+
+### `POST /api/review/hunks/discard` (surface only, human-only) (#986)
+
+Body: `{ "project_id": "p1", "revision": 3, "tree_sha256": "<64 hex>", "hunk_ids": ["a1b2c3d4e5f6", "f-0123456789ab"], "note": "optional" }`, signed by the desktop app like approve. `tree_sha256` is revision N's fingerprint as the view showed it (`400` without it). Puts the named changes of proposed revision N back to the base version in the project's working tree and freezes what is left as revision N+1, `proposed`; N becomes `superseded` (its history note says how many changes were discarded and which revision followed). Everything else in N is kept as it is; a kept hunk keeps its id.
+
+- **Ids.** A hunk id (12 hex) names one hunk of N's whole change set (cumulative scope). A file id, `f-` and 12 hex, is each `files[]` entry's `file_id` in the view: it names the whole file, which is how a binary, added, deleted or mode-only change is discarded. The ids are the view's: a hunk repeated in one file hashes in `#n` (#985 m3), so each copy is discarded on its own; when the first copy is discarded, the next one takes the plain id in N+1. An id is 48 bits, so two hunks or files can still be made to share one, in one file or across files: such an id is refused (`400 ambiguous_hunk`, `ids`, `paths`), and the file id still works.
+- **What is restored.** The old side is the base commit's file read from git and verified, never the review store's baseline copy (which the agent can write, and which only an FNV hash checks); `409 base_unverified` when git cannot read it, and when the project has no base commit. The new side is the live file, and only while it still matches N's frozen tree (`409 stale` otherwise). An added file discarded is removed; a deleted one is written back with its mode.
+- **What the person saw is what is discarded from.** N's frozen tree must still have the fingerprint recorded when it was frozen, and that must be the signed `tree_sha256` (`409 tree_changed` otherwise). The working tree's bytes must give the same fingerprint, by SHA-256, not only N's FNV manifest (`409 stale`): a file swapped after N for one with the same FNV-64 hash is never frozen into N+1 as the person's.
+- **Who writes the tree.** petard-control, as for snapshot restore (`restore_snapshot`): control and the agent run as the same uid, so there is no other writer to hand it to. Each file is written to a temporary file in its directory and renamed over the old one, with every directory on the way opened without following links, and only if its bytes are still the ones read (a symlink, or a directory swapped for one, is refused). After writing, control scans the tree again; if anything other than the discarded changes moved, it puts back every file it wrote and answers `409 drifted`. N+1 is then frozen and read back before it is committed: unless its fingerprint is exactly the one the verified bytes and the written ones give, nothing is frozen, every file is put back and the answer is `409 drifted`, so an agent write between the check and the freeze never ends up in N+1.
+- **The agent's turn.** Refused with `409 agent_turn_running` (`run_state`) while petard-host reports a turn running, pausing, paused or stopping in the project; ask it to stop, or wait for the turn to end. When the host cannot be reached, the last run state it published decides. The last published state is checked again under the review lock, just before the discard. A write that slips in after the check is caught by `stale` before control writes and `drifted` while it does or before N+1 is frozen.
+- **Refusals.** `409 stale` (N is not the latest, or the tree moved), `409 tree_changed`, `409 base_unverified`, `409 not_proposed`, `409 project_mismatch`, `400 unknown_hunk` / `ambiguous_hunk` / `not_discardable` (a symlink or submodule in the base), `409 empty_diff` (nothing would be left: reject, or discard fewer), `409 drifted`.
+- **Audit.** Every discard broadcasts `review_decided` (`decision: "discard"`) and `review_discarded` (`actor: "human"`, `from_rev`, `revision`, `hunk_ids`, `paths`, `note`). Revision N+1's `rev.json` keeps `origin`: `{ author: "human", reason: "discard", from_rev, note, discarded: [hunks], human_request }`, the person's signed request verbatim.
+- **Reply.** `{ ok, revision: N+1, from_rev: N, status: "proposed", tree_sha256, feedback, host_feedback }`. The feedback (decision `discard`, `from_rev`, `hunks`) goes to host `POST /review/feedback`; the agent gets a system line naming each discarded change and asking it not to reintroduce them, and no revision turn starts. N+1 is approved like any revision.
+
+A UI that does not know a status shows it as a neutral `superseded` pill rather than failing the view.
 
 ### Leaving the review store: Export only
 
@@ -731,9 +749,10 @@ Host-local summaries that carry commands, filters or URLs (`terminal`, `sweep`, 
 
 ### `POST /review/feedback` (host `:7420`, control-only)
 
-Body: `{ "decision": "approve|reject", "revision": 3, "note": "optional", "hunk_ids": [], "constraint_id": null, "forced": true?, "human_request": { "method", "target", "body" } }` plus the person's three signature headers; see [Human-only routes](#human-only-routes-signed-by-the-desktop-app-778).
+Body: `{ "decision": "approve|reject|discard", "revision": 3, "note": "optional", "hunk_ids": [], "hunks": [], "from_rev": 2?, "constraint_id": null, "forced": true?, "human_request": { "method", "target", "body" } }` plus the person's three signature headers; see [Human-only routes](#human-only-routes-signed-by-the-desktop-app-778).
 - On `reject`: injects `[Human Review - Rejected rev N]` into the running turn at the next round, or starts a revision turn automatically when idle.
 - On `approve`: injects `"approved rev N; stop editing"` and ends the active turn.
+- On `discard` (#986): posts `[Human Review - Discarded K changes of rev N-1; rev N is now proposed]` as a system line, with the discarded hunks, and starts nothing; the run keeps waiting for review. `revision` must be the signed revision plus one and `from_rev` the signed one, or the feedback is refused.
 
 ---
 

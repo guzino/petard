@@ -365,12 +365,18 @@ impl Verifier {
             ("POST", "/api/review/approve") => ("approve", false),
             ("POST", "/api/review/force-approve") => ("approve", true),
             ("POST", "/api/review/reject") => ("reject", false),
-            _ => return Err(invalid("the signed request is not an approve or reject")),
+            ("POST", "/api/review/hunks/discard") => ("discard", false),
+            _ => {
+                return Err(invalid(
+                    "the signed request is not an approve, reject or discard",
+                ))
+            }
         };
         self.verify(method, &[target.to_string()], body.as_bytes(), header, now)?;
         let claimed = match feedback["decision"].as_str().map(str::trim) {
             Some("approve" | "approved") => "approve",
             Some("reject" | "rejected" | "needs_revision") => "reject",
+            Some("discard") => "discard",
             _ => "",
         };
         if claimed != decision {
@@ -378,12 +384,36 @@ impl Verifier {
                 "the feedback's decision is not the one the person signed",
             ));
         }
-        let Some(signed_rev) = serde_json::from_str::<serde_json::Value>(body)
-            .ok()
-            .and_then(|v| v["revision"].as_u64())
-        else {
+        let signed_body = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
+        let Some(signed_rev) = signed_body["revision"].as_u64() else {
             return Err(invalid("the signed request names no revision"));
         };
+        // A discard (#986) freezes the next revision from the one the person signed, so
+        // the feedback names that next one and the signed one as `from_rev`, and the very
+        // ids the person picked.
+        if decision == "discard" {
+            let ids = |v: &serde_json::Value| -> Option<std::collections::BTreeSet<String>> {
+                v.as_array()?
+                    .iter()
+                    .map(|id| id.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                    .collect()
+            };
+            if feedback["from_rev"].as_u64() != Some(signed_rev)
+                || feedback["revision"].as_u64() != Some(signed_rev + 1)
+            {
+                return Err(invalid(
+                    "the feedback's revisions are not the discard the person signed",
+                ));
+            }
+            if ids(&feedback["hunk_ids"])
+                .is_none_or(|got| Some(got) != ids(&signed_body["hunk_ids"]))
+            {
+                return Err(invalid(
+                    "the feedback's hunks are not the ones the person discarded",
+                ));
+            }
+            return Ok(());
+        }
         let expected = if forced && signed_rev == 0 {
             if feedback["forced"] != serde_json::Value::Bool(true) {
                 return Err(invalid(
