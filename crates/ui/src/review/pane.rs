@@ -754,7 +754,7 @@ fn draw_open_review_body(
                                         nav.toggle_reviewed,
                                     );
                                     if let Some(on) = nav.select_all {
-                                        state.selection.set_all(&units, on);
+                                        state.set_all_selected(&units, on);
                                     }
                                     actions.extend(nav.actions);
                                 });
@@ -835,7 +835,7 @@ fn draw_open_review_body(
                     );
                     apply_nav_response(state, nav.jump_to_unit, nav.toggle_reviewed);
                     if let Some(on) = nav.select_all {
-                        state.selection.set_all(&units, on);
+                        state.set_all_selected(&units, on);
                     }
                     actions.extend(nav.actions);
                     ui.add_space(4.0);
@@ -948,7 +948,7 @@ fn apply_nav_response(
     toggle_reviewed: Option<String>,
 ) {
     if let Some(id) = toggle_reviewed {
-        state.selection.toggle(&id);
+        state.toggle_selected(&id);
     }
     if let Some(id) = jump_to_unit {
         state.active_unit_id = Some(id.clone());
@@ -1468,7 +1468,7 @@ pub fn superseded_tip(view: &ProjectionViewDto) -> String {
 fn superseded_pill(ui: &mut Ui, t: &Tokens, view: &ProjectionViewDto) {
     egui::Frame::NONE
         .fill(crate::shell::CONTROL_BG)
-        .corner_radius(egui::CornerRadius::same(crate::shell::CONTROL_RADIUS))
+        .corner_radius(crate::chat::palette::R_CHIP)
         .inner_margin(egui::Margin::symmetric(6, 1))
         .show(ui, |ui| {
             ui.label(
@@ -1490,6 +1490,7 @@ fn status_label(status: ProjectionStatus) -> &'static str {
         ProjectionStatus::Approved => "APPROVED",
         ProjectionStatus::NeedsRevision => "NEEDS REV",
         ProjectionStatus::Superseded => "SUPERSEDED",
+        ProjectionStatus::Unknown => "UNKNOWN STATUS",
     }
 }
 
@@ -1500,7 +1501,7 @@ fn status_color(t: &Tokens, status: ProjectionStatus) -> Color32 {
         ProjectionStatus::Proposed => t.purple,
         ProjectionStatus::Approved => t.ok,
         ProjectionStatus::NeedsRevision => t.danger,
-        ProjectionStatus::Superseded => t.muted,
+        ProjectionStatus::Superseded | ProjectionStatus::Unknown => t.muted,
     }
 }
 

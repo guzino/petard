@@ -221,7 +221,7 @@ fn toggle_active_reviewed(state: &mut ReviewViewState, units: &[ChangeUnit]) {
         return;
     }
     let id = id.to_string();
-    state.selection.toggle(&id);
+    state.toggle_selected(&id);
 }
 
 /// Checks (`on`) or unchecks every change of the active change's file (#986).
@@ -234,7 +234,7 @@ fn set_active_file(state: &mut ReviewViewState, units: &[ChangeUnit], on: bool) 
     else {
         return;
     };
-    state.selection.set_file(units, &path, on);
+    state.set_file_selected(units, &path, on);
 }
 
 fn step_unit(state: &mut ReviewViewState, units: &[ChangeUnit], forward: bool, hunks_only: bool) {
@@ -613,6 +613,9 @@ fn accept_label(plan: &SelectionPlan) -> String {
     format!("Accept selected ({})", plan.selected.len())
 }
 
+const TURN_RUNNING_TIP: &str =
+    "An agent turn is running: stop the agent or wait for its turn to end";
+
 pub const SELECT_HINT: &str =
     "Check the changes first: X or Space checks the active change, F a whole file, Shift+F clears it";
 
@@ -626,6 +629,9 @@ pub fn selection_gate(
 ) -> Result<(), &'static str> {
     if state.action_in_flight {
         return Err("Action in flight");
+    }
+    if state.turn_running {
+        return Err(TURN_RUNNING_TIP);
     }
     if no_signing(view) {
         return Err(no_signing_tip(view));
@@ -756,6 +762,8 @@ fn draw_discard_confirm(
             ui.add_space(2.0);
             ui.label(RichText::new(body).size(11.0).color(t.muted));
             ui.add_space(4.0);
+            draw_discard_items(ui, t, &confirm);
+            ui.add_space(4.0);
             let width = ui.available_width();
             shell::themed_text_input(
                 ui,
@@ -795,8 +803,85 @@ fn draw_discard_confirm(
     }
 }
 
-/// Sends the confirmed discard, once. A confirmation opened for another revision or tree
-/// than the one on screen now sends nothing: the person checks the changes again.
+/// The changes the confirmation discards, one per line, so the person sees exactly what
+/// is signed. A long list scrolls inside a bounded box.
+fn draw_discard_items(ui: &mut Ui, t: &Tokens, confirm: &crate::review::DiscardConfirm) {
+    let heading = if confirm.accept {
+        "Unchecked, put back:"
+    } else {
+        "Checked, put back:"
+    };
+    ui.label(RichText::new(heading).size(10.5).color(t.muted));
+    egui::ScrollArea::vertical()
+        .id_salt("review_discard_items")
+        .max_height(DISCARD_ITEMS_MAX_H)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for item in &confirm.items {
+                ui.add(
+                    egui::Label::new(RichText::new(item).monospace().size(10.5).color(t.ink))
+                        .wrap(),
+                );
+            }
+        });
+}
+
+const DISCARD_ITEMS_MAX_H: f32 = 96.0;
+
+/// Why a confirmed discard must not be sent now, checked at the click: another revision or
+/// tree on screen, a revision that is no longer the latest proposed one, an agent turn
+/// running, or checks that no longer match what the confirmation named.
+fn discard_still_valid(
+    view: &ProjectionViewDto,
+    state: &ReviewViewState,
+    confirm: &crate::review::DiscardConfirm,
+) -> Result<(), String> {
+    if crate::review::feed::ShownTree::of(view) != confirm.shown {
+        return Err(
+            "Not sent: the revision on screen changed before you confirmed. Check \
+             the changes again."
+                .into(),
+        );
+    }
+    let latest = view
+        .history
+        .iter()
+        .map(|h| h.rev)
+        .max()
+        .unwrap_or(view.revision);
+    if view.status != ProjectionStatus::Proposed || view.revision != latest {
+        return Err(format!(
+            "Not sent: rev {} is no longer the latest proposed revision. Review the latest \
+             one and check the changes again.",
+            view.revision
+        ));
+    }
+    if state.turn_running {
+        return Err(
+            "Not sent: an agent turn is running in this project. Stop the agent or \
+             wait for its turn to end, then confirm again."
+                .into(),
+        );
+    }
+    let plan = selection_plan(view, state);
+    let (discard, keep) = if confirm.accept {
+        (plan.unselected, plan.selected.len())
+    } else {
+        (plan.selected, plan.unselected.len())
+    };
+    if discard != confirm.discard || keep != confirm.keep {
+        return Err(
+            "Not sent: the selection changed after the confirmation opened. Check \
+             the changes and confirm again."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Sends the confirmed discard, once, only if it is still what the person confirmed on
+/// the revision on screen (see `discard_still_valid`); otherwise it sends nothing and
+/// says why, keeping the checks.
 pub fn submit_discard(
     view: &ProjectionViewDto,
     state: &mut ReviewViewState,
@@ -808,12 +893,8 @@ pub fn submit_discard(
     if state.action_in_flight {
         return;
     }
-    if crate::review::feed::ShownTree::of(view) != confirm.shown {
-        state.discard_error = Some(
-            "Not sent: the revision on screen changed before you confirmed. Check the \
-             changes again."
-                .into(),
-        );
+    if let Err(why) = discard_still_valid(view, state, &confirm) {
+        state.discard_error = Some(why);
         return;
     }
     let note = confirm.note.trim();
@@ -2933,6 +3014,166 @@ mod tests {
         assert!(state.pending_discard.is_none());
         assert!(state.selection.ids.is_empty());
         assert!(state.discard_error.is_none());
+    }
+
+    /// #1038, failing first: while a Discard or Accept confirmation is open the checks are
+    /// frozen. Space, X, F, Shift+F, a check in the diff or the story, All and None change
+    /// nothing, and the confirmation sends exactly what it names.
+    #[test]
+    fn the_checks_freeze_while_a_confirmation_is_open() {
+        let view = five_hunk_view(2);
+        let units = build_change_units(&view.files);
+        for (accept, sent) in [(false, vec!["a2", "b1"]), (true, vec!["a1", "a3", "b2"])] {
+            let mut state = ReviewViewState::default();
+            state.follow_revision("p1", 2);
+            state.toggle_selected("a2");
+            state.toggle_selected("b1");
+            let plan = selection_plan(&view, &state);
+            state.open_discard_confirm(&view, &plan, accept);
+            let before = state.selection.clone();
+            state.active_unit_id = Some("a2".into());
+            for cmd in [
+                ReviewShortcut::ToggleReviewed,
+                ReviewShortcut::ClearFile,
+                ReviewShortcut::SelectFile,
+            ] {
+                apply_shortcut_command(&mut state, &units, cmd);
+            }
+            state.toggle_selected("a3");
+            state.set_file_selected(&units, "src/b.c", true);
+            state.set_all_selected(&units, false);
+            state.set_all_selected(&units, true);
+            assert_eq!(state.selection, before, "accept={accept}: the checks moved");
+            let mut actions = Vec::new();
+            submit_discard(&view, &mut state, &mut actions);
+            let [ReviewAction::DiscardHunks { hunk_ids, .. }] = actions.as_slice() else {
+                panic!("accept={accept}: {actions:?} {:?}", state.discard_error);
+            };
+            assert_eq!(hunk_ids, &sent, "accept={accept}");
+            // Closed, the checks move again.
+            state.action_in_flight = false;
+            state.toggle_selected("a3");
+            assert!(state.selection.ids.contains("a3"));
+        }
+    }
+
+    /// #1038, failing first: a selection that changed under the confirmation anyway is not
+    /// sent, for Discard and Accept, whether a change was unchecked (the counts move) or
+    /// swapped for another in the same file (the counts and files read the same).
+    #[test]
+    fn a_selection_changed_under_the_confirmation_is_not_sent() {
+        let view = five_hunk_view(2);
+        type Edit = fn(&mut crate::review::selection::HunkSelection);
+        let unchecked: Edit = |s| s.toggle("a2");
+        let swapped: Edit = |s| {
+            s.toggle("a2");
+            s.toggle("a3");
+        };
+        for accept in [false, true] {
+            for (what, edit) in [("unchecked", unchecked), ("swapped", swapped)] {
+                let mut state = ReviewViewState::default();
+                state.follow_revision("p1", 2);
+                state.toggle_selected("a2");
+                state.toggle_selected("b1");
+                let plan = selection_plan(&view, &state);
+                state.open_discard_confirm(&view, &plan, accept);
+                edit(&mut state.selection);
+                let now = state.selection.clone();
+                let mut actions = Vec::new();
+                submit_discard(&view, &mut state, &mut actions);
+                assert!(actions.is_empty(), "accept={accept} {what}: {actions:?}");
+                let why = state.discard_error.clone().unwrap_or_default();
+                assert!(
+                    why.starts_with("Not sent: the selection changed"),
+                    "accept={accept} {what}: {why}"
+                );
+                assert!(state.pending_discard.is_none());
+                assert!(!state.action_in_flight);
+                assert_eq!(state.selection, now, "the checks stay as they are");
+            }
+        }
+    }
+
+    /// #1038: at submit the revision must still be the latest proposed one, and no agent
+    /// turn may run; otherwise nothing is sent and the reason shows.
+    #[test]
+    fn a_discard_is_sent_only_for_the_latest_proposed_revision_with_no_turn_running() {
+        let view = five_hunk_view(2);
+        let open = |state: &mut ReviewViewState| {
+            state.follow_revision("p1", 2);
+            state.toggle_selected("a2");
+            let plan = selection_plan(&view, state);
+            state.open_discard_confirm(&view, &plan, false);
+        };
+        let mut newer = view.clone();
+        newer.history.push(brief(3, ProjectionStatus::Proposed));
+        let mut not_proposed = view.clone();
+        not_proposed.status = ProjectionStatus::Superseded;
+        for (what, shown, turn, needle) in [
+            ("newer", &newer, false, "no longer the latest proposed"),
+            (
+                "superseded",
+                &not_proposed,
+                false,
+                "no longer the latest proposed",
+            ),
+            ("turn", &view, true, "agent turn is running"),
+        ] {
+            let mut state = ReviewViewState::default();
+            open(&mut state);
+            state.turn_running = turn;
+            let mut actions = Vec::new();
+            submit_discard(shown, &mut state, &mut actions);
+            assert!(actions.is_empty(), "{what}: {actions:?}");
+            let why = state.discard_error.clone().unwrap_or_default();
+            assert!(
+                why.starts_with("Not sent") && why.contains(needle),
+                "{what}: {why}"
+            );
+            assert!(
+                state.selection.ids.contains("a2"),
+                "{what}: the checks stay"
+            );
+        }
+        let mut state = ReviewViewState {
+            turn_running: true,
+            ..Default::default()
+        };
+        state.follow_revision("p1", 2);
+        state.toggle_selected("a2");
+        let plan = selection_plan(&view, &state);
+        assert!(selection_gate(&view, &state, &plan, false).is_err());
+    }
+
+    /// #1038: the confirmation lists each change it discards, by file and lines, not just
+    /// the counts.
+    #[test]
+    fn the_confirmation_lists_each_discarded_change() {
+        let mut view = five_hunk_view(2);
+        for (i, h) in view.files[0].hunks.iter_mut().enumerate() {
+            h.new_start = 10 * (i as u32 + 1);
+            h.new_lines = 4;
+        }
+        view.files[1].hunks[0].old_start = 7;
+        view.files[1].hunks[0].old_lines = 2;
+        let mut state = ReviewViewState::default();
+        state.follow_revision("p1", 2);
+        state.toggle_selected("a2");
+        state.toggle_selected("b1");
+        let plan = selection_plan(&view, &state);
+        state.open_discard_confirm(&view, &plan, false);
+        let items = &state.pending_discard.as_ref().unwrap().items;
+        assert_eq!(
+            items,
+            &[
+                "src/a.c  lines 20-23  +0 -0",
+                "src/b.c  old lines 7-8  +0 -0"
+            ]
+        );
+        state.open_discard_confirm(&view, &plan, true);
+        let items = &state.pending_discard.as_ref().unwrap().items;
+        assert_eq!(items.len(), 3, "Accept lists the unchecked ones: {items:?}");
+        assert!(items[0].starts_with("src/a.c  lines 10-13"), "{items:?}");
     }
 
     /// #986: a refused discard keeps the selection and shows the reason until another

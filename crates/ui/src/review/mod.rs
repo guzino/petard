@@ -196,6 +196,9 @@ pub struct ReviewViewState {
     pub pending_discard: Option<DiscardConfirm>,
     /// Why control refused the last discard; shown until dismissed or another revision.
     pub discard_error: Option<String>,
+    /// An agent turn runs in this project (set by the app each frame): a discard waits for
+    /// it, as control would refuse it.
+    pub turn_running: bool,
     pub active_unit_id: Option<String>,
     pub pending_scroll_to_unit: Option<String>,
     pub expanded_gaps: HashMap<FoldKey, ExpandedGapState>,
@@ -281,6 +284,8 @@ pub struct DiscardConfirm {
     pub keep: usize,
     pub discard_files: Vec<String>,
     pub keep_files: Vec<String>,
+    /// Each discarded change as the person reads it: its file and lines, in unit order.
+    pub items: Vec<String>,
     pub note: String,
     /// Scrolled into view once, when it opened, so its buttons are on screen on a short
     /// window too.
@@ -313,6 +318,7 @@ impl Default for ReviewViewState {
             selection: Default::default(),
             pending_discard: None,
             discard_error: None,
+            turn_running: false,
             active_unit_id: None,
             pending_scroll_to_unit: None,
             expanded_gaps: HashMap::new(),
@@ -450,6 +456,33 @@ impl ReviewViewState {
         }
     }
 
+    /// The checks are frozen while a Discard or Accept confirmation is open (#986): what it
+    /// names is what is sent, so nothing may change them under it.
+    pub fn selection_frozen(&self) -> bool {
+        self.pending_discard.is_some()
+    }
+
+    /// Checks or unchecks one change, unless a confirmation is open.
+    pub fn toggle_selected(&mut self, id: &str) {
+        if !self.selection_frozen() {
+            self.selection.toggle(id);
+        }
+    }
+
+    /// Checks or unchecks every change (All, None), unless a confirmation is open.
+    pub fn set_all_selected(&mut self, units: &[layout::ChangeUnit], on: bool) {
+        if !self.selection_frozen() {
+            self.selection.set_all(units, on);
+        }
+    }
+
+    /// Checks or unchecks every change of a file (F, Shift+F), unless a confirmation is open.
+    pub fn set_file_selected(&mut self, units: &[layout::ChangeUnit], path: &str, on: bool) {
+        if !self.selection_frozen() {
+            self.selection.set_file(units, path, on);
+        }
+    }
+
     pub fn has_inline_form(&self) -> bool {
         self.reject_open
             || self.pending_retire.is_some()
@@ -501,6 +534,7 @@ impl ReviewViewState {
                 plan.unselected_files.clone(),
             )
         };
+        let items = selection::change_lines(&view.files, &discard);
         self.pending_discard = Some(DiscardConfirm {
             accept,
             shown: feed::ShownTree::of(view),
@@ -508,6 +542,7 @@ impl ReviewViewState {
             keep,
             discard_files,
             keep_files,
+            items,
             note: String::new(),
             revealed: false,
         });

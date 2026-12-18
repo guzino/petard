@@ -40,10 +40,11 @@ pub enum ProjectionStatus {
     Approved,
     NeedsRevision,
     /// The person discarded some of its hunks, which froze the next revision (#986).
-    /// Any status this build does not know reads as this neutral one too, so a newer
+    Superseded,
+    /// A status this build does not know: shown as "Unknown status", neutral, so a newer
     /// control never breaks the whole view or files a revision under the wrong status.
     #[serde(other)]
-    Superseded,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1160,8 +1161,8 @@ fn undelivered_reason(body: &serde_json::Value) -> Option<String> {
     )
 }
 
-/// What a refused discard says to the person (#986). `stale`, `drifted` and
-/// `agent_turn_running` get the next step in words; anything else carries control's own.
+/// What a refused discard says to the person (#986). Each reason control gives gets the
+/// next step in words; one this build does not know carries control's own.
 pub fn discard_refusal(status: u16, body: &serde_json::Value) -> String {
     let reason = body["reason"].as_str().unwrap_or("");
     let detail = body["error"].as_str().filter(|e| !e.is_empty());
@@ -1181,6 +1182,25 @@ pub fn discard_refusal(status: u16, body: &serde_json::Value) -> String {
             .to_string(),
         "base_unverified" => "there is no verified base commit to put the changes back to; \
             nothing was discarded. Reject the revision with a note instead."
+            .to_string(),
+        "ambiguous_hunk" => {
+            let paths: Vec<&str> = body["paths"]
+                .as_array()
+                .map(|p| p.iter().filter_map(|p| p.as_str()).collect())
+                .unwrap_or_default();
+            let place = if paths.is_empty() {
+                String::new()
+            } else {
+                format!(" in {}", paths.join(", "))
+            };
+            format!(
+                "two changes{place} are identical, so petard-control cannot tell which one to \
+                 put back; nothing was discarded. Uncheck them, or Reject the revision with a \
+                 note instead."
+            )
+        }
+        "unknown_hunk" => "the revision no longer holds one of the checked changes; nothing \
+            was discarded. Review the latest revision and check the changes again."
             .to_string(),
         _ => match (reason.is_empty(), detail) {
             (false, Some(e)) => format!("{reason}: {e}"),
@@ -2000,15 +2020,15 @@ mod tests {
         assert_eq!(second.len(), 12);
     }
 
-    /// #986: a revision the person discarded hunks of is `superseded`, and a status this
-    /// build does not know reads as that neutral one, so the view still loads and every
+    /// #986: a revision the person discarded hunks of is `superseded`; a status this build
+    /// does not know is `Unknown` (never Superseded), so the view still loads and every
     /// other revision keeps its own status.
     #[test]
-    fn superseded_and_unknown_statuses_load_as_a_neutral_pill() {
-        for raw in ["\"superseded\"", "\"archived_by_a_newer_control\""] {
-            let s: ProjectionStatus = serde_json::from_str(raw).unwrap();
-            assert_eq!(s, ProjectionStatus::Superseded, "{raw}");
-        }
+    fn superseded_and_unknown_statuses_load_apart() {
+        let s: ProjectionStatus = serde_json::from_str("\"superseded\"").unwrap();
+        assert_eq!(s, ProjectionStatus::Superseded);
+        let s: ProjectionStatus = serde_json::from_str("\"archived_by_a_newer_control\"").unwrap();
+        assert_eq!(s, ProjectionStatus::Unknown);
         let view: ProjectionViewDto = serde_json::from_value(serde_json::json!({
             "project_id": "p1",
             "revision": 3,
@@ -2028,7 +2048,7 @@ mod tests {
                 ProjectionStatus::NeedsRevision,
                 ProjectionStatus::Superseded,
                 ProjectionStatus::Proposed,
-                ProjectionStatus::Superseded,
+                ProjectionStatus::Unknown,
             ]
         );
         assert_eq!(view.status, ProjectionStatus::Proposed);
@@ -2337,12 +2357,35 @@ mod tests {
         assert!(r("empty_diff").contains("Reject"));
         assert!(r("tree_changed").contains("Review it again"));
         assert!(r("base_unverified").contains("no verified base commit"));
+        // Control's ids and wording never show raw: a sentence, naming the files it gives.
+        let unknown = discard_refusal(
+            400,
+            &serde_json::json!({ "reason": "unknown_hunk", "error": "no such hunk" }),
+        );
+        assert!(
+            unknown.contains("no longer holds one of the checked changes")
+                && !unknown.contains("unknown_hunk"),
+            "{unknown}"
+        );
+        let twins = discard_refusal(
+            400,
+            &serde_json::json!({
+                "reason": "ambiguous_hunk", "error": "identical hunks share these ids",
+                "ids": ["00e2e0000002"], "paths": ["src/a.c"],
+            }),
+        );
+        assert!(
+            twins.contains("two changes in src/a.c are identical")
+                && twins.contains("Reject the revision")
+                && !twins.contains("ambiguous_hunk"),
+            "{twins}"
+        );
         assert_eq!(
             discard_refusal(
                 400,
-                &serde_json::json!({ "reason": "unknown_hunk", "error": "no such hunk" })
+                &serde_json::json!({ "reason": "newer_reason", "error": "no such thing" })
             ),
-            "Discard refused: unknown_hunk: no such hunk"
+            "Discard refused: newer_reason: no such thing"
         );
         assert_eq!(
             discard_refusal(500, &serde_json::json!({})),

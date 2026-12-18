@@ -10,7 +10,8 @@
 //! has not looked at. A unit is selectable when it has an id control can discard: a hunk's
 //! id, or a whole-file unit's `f-` file id (binary, too large, added, deleted, mode-only).
 
-use crate::review::layout::ChangeUnit;
+use crate::review::feed::DiffFileDto;
+use crate::review::layout::{build_change_units, ChangeUnit};
 use std::collections::{BTreeSet, HashSet};
 
 /// The checked changes, and the revision they belong to.
@@ -106,6 +107,72 @@ impl HunkSelection {
         plan.unselected_files = unsel_files.into_iter().collect();
         plan
     }
+}
+
+/// Checked and checkable changes among `units`, each id counted once, as `plan` counts
+/// them: the change story's `n/N` and the confirmation agree when two units share an id.
+pub fn checked_counts(units: &[ChangeUnit], checked: &HashSet<String>) -> (usize, usize) {
+    let mut seen = HashSet::new();
+    let ids: Vec<&str> = units
+        .iter()
+        .filter(|u| selectable(u) && seen.insert(u.id.as_str()))
+        .map(|u| u.id.as_str())
+        .collect();
+    let n = ids.iter().filter(|id| checked.contains(**id)).count();
+    (n, ids.len())
+}
+
+/// Each of `ids` as the person reads it in the confirmation (#986): the file, then the
+/// hunk's lines on the new side (the old side for a pure removal) and its size, or the
+/// whole file. An id two units share is named once, at the first, with the count of the
+/// others.
+pub fn change_lines(files: &[DiffFileDto], ids: &[String]) -> Vec<String> {
+    let units = build_change_units(files);
+    ids.iter()
+        .map(|id| {
+            let mut same = units.iter().filter(|u| &u.id == id);
+            let Some(unit) = same.next() else {
+                return format!("change {id}");
+            };
+            let mut line = format!("{}  {}", unit.file_path, where_in_file(files, unit));
+            let more = same.count();
+            if more > 0 {
+                line.push_str(&format!(" (and {more} more with the same id)"));
+            }
+            line
+        })
+        .collect()
+}
+
+fn where_in_file(files: &[DiffFileDto], unit: &ChangeUnit) -> String {
+    let span = |start: u32, n: u32| {
+        if n <= 1 {
+            format!("line {start}")
+        } else {
+            format!("lines {start}-{}", start + n - 1)
+        }
+    };
+    let hunk = unit
+        .hunk_idx
+        .and_then(|h| files.get(unit.file_idx).and_then(|f| f.hunks.get(h)));
+    let Some(hunk) = hunk else {
+        let what = if unit.is_binary {
+            "binary".to_string()
+        } else if unit.too_large {
+            "too large to show".to_string()
+        } else {
+            format!("{:?}", unit.change_kind).to_lowercase()
+        };
+        return format!("whole file ({what})");
+    };
+    let at = if hunk.new_lines > 0 {
+        span(hunk.new_start, hunk.new_lines)
+    } else if hunk.old_lines > 0 {
+        format!("old {}", span(hunk.old_start, hunk.old_lines))
+    } else {
+        hunk.header.trim().to_string()
+    };
+    format!("{at}  +{} -{}", unit.additions, unit.deletions)
 }
 
 /// `src/a.c, src/b.c and 3 more`, for the confirmation.

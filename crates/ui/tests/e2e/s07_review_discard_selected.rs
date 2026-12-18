@@ -9,6 +9,8 @@
 //! - Rev 3 on screen clears the checks. Accept selected sends the discard of the unchecked
 //!   changes first, then the signed approve of the revision it made, in that order.
 //! - A superseded revision shows a SUPERSEDED pill and no selection actions.
+//! - The confirmation lists each change by file and lines, and freezes the checks: Space,
+//!   X, F, Shift+F, All and None change nothing until it closes (#1038).
 //!
 //! Snapshots: the confirmation, the stale refusal, the superseded revision.
 
@@ -155,6 +157,16 @@ fn discard_selected(size: WindowSize) {
         support::painted(&h, "Discard")
     );
     assert!(!support::painted(&h, A).is_empty() && !support::painted(&h, B).is_empty());
+    for item in [
+        format!("{A}  lines 20-22  +1 -0"),
+        format!("{B}  lines 40-42  +1 -0"),
+    ] {
+        assert!(
+            !support::painted(&h, &item).is_empty(),
+            "the confirmation lists {item:?}; painted: {:?}",
+            support::painted(&h, "lines")
+        );
+    }
     assert!(
         host.posted().is_empty(),
         "nothing is sent before the confirmation"
@@ -280,4 +292,69 @@ fn s07_review_discard_selected_at_1440x900() {
 #[test]
 fn s07_review_discard_selected_at_2560x1440_2x() {
     discard_selected(support::LARGE_HIDPI);
+}
+
+/// #1038, failing first: with the confirmation open, no key or button changes the checks
+/// (the confirmation would still name the old ones), and it sends what it names.
+#[test]
+fn s07_the_checks_freeze_while_the_confirmation_is_open() {
+    let _serial = support::serial();
+    let size = support::MEDIUM;
+    let _public = e2e_support::install_signing_key();
+    let host = FakeHost::start();
+    host.route("/api/host/status", fixtures::host_status(0));
+    host.route("/api/review", rev2());
+    host.script_post(
+        DISCARD,
+        vec![(
+            200,
+            json!({
+                "ok": true, "revision": 3, "from_rev": 2, "status": "proposed",
+                "tree_sha256": "3".repeat(64), "feedback": {},
+                "host_feedback": { "delivered": true },
+            }),
+        )],
+    );
+    let mut h = support::app_at(size, &host.url());
+    support::step_until(&mut h, Duration::from_secs(15), "rev 2 loads", |h| {
+        h.state().in_workspace() && h.state().review_loaded() == Some((2, 15))
+    });
+    support::settle(&mut h, 20);
+    key(&mut h, egui::Key::J);
+    key(&mut h, egui::Key::Space);
+    let checked = h.state().review_selection();
+    assert_eq!(checked.len(), 1, "{checked:?}");
+    click(&mut h, "Discard selected (1)");
+    assert!(!support::painted(&h, "Discard 1 change(s)").is_empty());
+
+    // Uncheck it, check the next one in the same file, check or clear the file: nothing.
+    for k in [egui::Key::Space, egui::Key::X, egui::Key::F] {
+        key(&mut h, k);
+    }
+    let at = in_pane(&h);
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    h.press_key_modifiers(egui::Modifiers::SHIFT, egui::Key::F);
+    support::settle(&mut h, 2);
+    key(&mut h, egui::Key::J);
+    key(&mut h, egui::Key::Space);
+    for label in ["None", "All"] {
+        if let Some(b) = h.query_all_by_label(label).next() {
+            b.click();
+        }
+        support::settle(&mut h, 4);
+    }
+    assert_eq!(
+        h.state().review_selection(),
+        checked,
+        "the checks moved under the confirmation"
+    );
+    assert!(
+        !support::painted(&h, "Discard 1 change(s)").is_empty(),
+        "the confirmation stays open"
+    );
+    click(&mut h, "Discard 1 change(s)");
+    wait_idle(&mut h, "the discard");
+    let posted = host.posted();
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    assert_eq!(posted[0].json()["hunk_ids"], json!(checked));
 }

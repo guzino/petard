@@ -105,13 +105,10 @@ pub fn draw_change_story(
     docked_open: &mut bool,
 ) -> NavResponse {
     let mut resp = NavResponse::default();
-    // n/N: checked among the changes that have a check (#986).
-    let selectable = crate::review::selection::selectable;
-    let checkable = units.iter().filter(|u| selectable(u)).count();
-    let reviewed_count = units
-        .iter()
-        .filter(|u| selectable(u) && reviewed_hunks.contains(&u.id))
-        .count();
+    // n/N: checked among the changes that have a check (#986), each id once, as the
+    // confirmation counts them.
+    let (reviewed_count, checkable) =
+        crate::review::selection::checked_counts(units, reviewed_hunks);
 
     if compact {
         ui.horizontal(|ui| {
