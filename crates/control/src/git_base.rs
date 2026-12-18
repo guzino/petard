@@ -35,6 +35,12 @@ const MAX_BASELINE_OBJECT_BYTES: usize = 512 * 1024 * 1024;
 /// promisor remote and every transport protocol are off, the fsmonitor hook and replace
 /// objects are ignored, `safe.directory` names only `root`, and no repository above
 /// `root` is looked for.
+///
+/// The repository and its work tree are pinned (#1011): `GIT_DIR` is `root/.git` and
+/// `GIT_WORK_TREE` is `root`, which `core.worktree` and `core.bare` cannot move, and
+/// the config that changes what the index or the work tree is taken to hold
+/// (`core.ignoreCase`, sparse checkout, a sparse or split index) is set on the command
+/// line, where `.git/config` cannot override it.
 pub fn git_command(root: &Path) -> Command {
     let root_path = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut cmd = Command::new("git");
@@ -49,18 +55,35 @@ pub fn git_command(root: &Path) -> Command {
             "protocol.allow=never",
             "-c",
             "core.hooksPath=/dev/null",
+            "-c",
+            "core.bare=false",
+            "-c",
+            "core.ignoreCase=false",
+            "-c",
+            "core.sparseCheckout=false",
+            "-c",
+            "core.sparseCheckoutCone=false",
+            "-c",
+            "index.sparse=false",
+            "-c",
+            "core.splitIndex=false",
         ])
         .arg("-C")
         .arg(root)
+        .env("GIT_DIR", root_path.join(".git"))
+        .env("GIT_WORK_TREE", &root_path)
+        // A `commondir` file in `.git` would take refs, objects and config from
+        // anywhere; the common directory is `.git` itself.
+        .env("GIT_COMMON_DIR", root_path.join(".git"))
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_NAMESPACE")
+        .env_remove("GIT_QUARANTINE_PATH")
         .env_remove("GIT_OBJECT_DIRECTORY")
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .env_remove("GIT_CONFIG_PARAMETERS")
@@ -73,6 +96,11 @@ pub fn git_command(root: &Path) -> Command {
         cmd.env("GIT_CEILING_DIRECTORIES", parent);
     }
     cmd
+}
+
+/// Whether `root/.git` is a directory, not a link to one and not a `gitdir:` file.
+pub fn is_git_dir(root: &Path) -> bool {
+    std::fs::symlink_metadata(root.join(".git")).is_ok_and(|m| m.is_dir())
 }
 
 /// How long git may take (#782): one view's git children share this budget, and a
@@ -123,6 +151,11 @@ fn mark_failed(root: &Path) {
 /// Whether git may run for `root` now: not in backoff, and the view's budget (if any)
 /// is not spent. A spent budget counts as a failure.
 fn may_run(root: &Path) -> bool {
+    // A `.git` that is a file (`gitdir:` names a repository anywhere) or a link is not
+    // read (#1011): the agent can point it at a repository it made.
+    if !is_git_dir(root) {
+        return false;
+    }
     let now = Instant::now();
     if let Ok(mut map) = backoff().lock() {
         match map.get(root) {
