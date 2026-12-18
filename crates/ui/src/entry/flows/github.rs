@@ -2,30 +2,27 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Connect GitHub: the local `gh` sign-in, a searchable repository picker, and `Clone and
-//! open`, which hands the URL to the Clone sheet. A private repository's `gh auth token` is
-//! read only for that one request; a masked one-shot token is the fallback without `gh`.
+//! open`, which hands the URL to the Clone sheet. The `gh` sign-in only lists repositories
+//! on this machine; no token from it goes to petard-host. A private repository clones with
+//! the GitHub read token set in Settings > Connection, which petard-host holds (#979).
 
-use super::clone::{parse_clone_url, validate_branch, AuthSource};
+use super::clone::{parse_clone_url, validate_branch};
 use super::{FlowAction, FlowEnv};
 use crate::entry::sheet::{self, Job, JobEvent};
-use crate::github::{self, GhAuthStatus, GithubRepo, RepoFilter, RepoScope, TransientToken};
+use crate::github::{self, GhAuthStatus, GithubRepo, RepoFilter, RepoScope};
 use crate::shell::{self, TextInputOptions};
 use crate::theme::Tokens;
 use eframe::egui::{self, RichText, Ui};
 
 pub const LIST_STEP: usize = 100;
 pub const LIST_MAX: usize = 1000;
-const PAT_ID: &str = "petard_github_pat";
+const READ_TOKEN_HINT: &str =
+    "Private repositories clone with the GitHub read token in Settings > Connection.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
     Mine,
     Org,
-}
-
-/// Overwrites a text buffer that held a secret, then empties it.
-fn wipe(s: &mut String) {
-    drop(TransientToken::new(std::mem::take(s)));
 }
 
 /// `owner/repo` or a GitHub HTTPS URL, as a credential-free clone URL.
@@ -62,8 +59,6 @@ pub fn normalize_repo_input(raw: &str) -> Result<String, String> {
     Ok(parsed.clean)
 }
 
-/// Names the session bar: the token the host uses for git fetch, pull, push and clone.
-const SESSION_PREFIX: &str = "Sandbox git access:";
 /// What the gh CLI sign-in is for in this sheet, and nothing more.
 const GH_LIST_ONLY: &str = "used only to list repositories to clone";
 
@@ -81,23 +76,10 @@ pub struct GithubFlow {
     pub limit: usize,
     pub selected: Option<String>,
     pub branch: String,
-    /// Not signed in: `owner/repo` or URL, plus a masked one-shot token.
+    /// Not signed in: `owner/repo` or URL.
     pub manual: String,
-    pat: String,
-    wipe_editor: bool,
-    handoff: Option<AuthSource>,
-    /// One-shot PAT taken by Connect. `None` means the worker runs `gh auth token`.
-    session_offer: Option<TransientToken>,
-    session_text: String,
-    session_connected: bool,
-    session_busy: bool,
-    session_error: Option<String>,
-}
-
-impl Drop for GithubFlow {
-    fn drop(&mut self) {
-        wipe(&mut self.pat);
-    }
+    /// The GitHub read token status line; `None` while it is read.
+    session: Option<Result<crate::github_session::SessionView, String>>,
 }
 
 impl Default for GithubFlow {
@@ -122,62 +104,12 @@ impl GithubFlow {
             selected: None,
             branch: String::new(),
             manual: String::new(),
-            pat: String::new(),
-            wipe_editor: false,
-            handoff: None,
-            session_offer: None,
-            session_text: "Not connected".to_string(),
-            session_connected: false,
-            session_busy: false,
-            session_error: None,
+            session: None,
         }
     }
 
-    /// Moves the one-shot fallback, if Connect captured one, into the worker.
-    pub fn take_session_offer(&mut self) -> Option<TransientToken> {
-        self.session_offer.take()
-    }
-
-    pub fn on_session(&mut self, update: crate::github_session::SessionUpdate) {
-        if update.refresh && self.session_busy {
-            return;
-        }
-        if !update.refresh {
-            self.session_busy = false;
-        }
-        match update.result {
-            Ok(view) => {
-                self.session_connected = view.connected;
-                self.session_text = view.text;
-                self.session_error = None;
-            }
-            Err(_) if update.refresh => {}
-            Err(err) => self.session_error = Some(err),
-        }
-    }
-
-    fn connect_clicked(&mut self) -> Option<FlowAction> {
-        let signed_in = matches!(
-            self.status,
-            Some(github::GhAuthStatus::Authenticated { .. })
-        );
-        match crate::github_session::take_connect_offer(signed_in, &mut self.pat) {
-            Ok(offer) => {
-                if offer.is_some() {
-                    self.wipe_editor = true;
-                }
-                self.session_offer = offer;
-                self.session_busy = true;
-                self.session_error = None;
-                Some(FlowAction::ConnectSession)
-            }
-            Err(err) => {
-                self.wipe_editor = true;
-                self.session_busy = false;
-                self.session_error = Some(err);
-                None
-            }
-        }
+    pub fn on_session(&mut self, result: Result<crate::github_session::SessionView, String>) {
+        self.session = Some(result);
     }
 
     pub fn login(&self) -> Option<&str> {
@@ -230,17 +162,6 @@ impl GithubFlow {
         }
     }
 
-    #[cfg(test)]
-    pub fn set_pat(&mut self, value: &str) {
-        wipe(&mut self.pat);
-        self.pat.push_str(value);
-    }
-
-    #[cfg(test)]
-    pub fn pat_is_empty(&self) -> bool {
-        self.pat.is_empty()
-    }
-
     pub fn visible(&self) -> Vec<GithubRepo> {
         github::filter_repos(
             &self.repos,
@@ -262,8 +183,8 @@ impl GithubFlow {
         None
     }
 
-    /// `Clone and open` on the selected repository. A private one reads `gh auth token`
-    /// for that single request; a public one sends no credential.
+    /// `Clone and open` on the selected repository. No credential is handed on: petard-host
+    /// clones a private one with its GitHub read token.
     pub fn clone_selected(&mut self) -> Option<FlowAction> {
         let name = self.selected.clone()?;
         let repo = self
@@ -279,12 +200,10 @@ impl GithubFlow {
             Ok(u) => u,
             Err(e) => return self.fail(e),
         };
-        self.handoff = repo.is_private.then(|| AuthSource::Gh(repo));
         Some(FlowAction::OpenClone { url, branch })
     }
 
-    /// Not signed in: `owner/repo` with an optional one-shot token. The token field is wiped
-    /// as soon as it is read.
+    /// Not signed in: `owner/repo` or a GitHub URL, with no credential.
     pub fn clone_manual(&mut self) -> Option<FlowAction> {
         let url = match normalize_repo_input(&self.manual) {
             Ok(u) => u,
@@ -294,89 +213,44 @@ impl GithubFlow {
             Ok(b) => b,
             Err(e) => return self.fail(e),
         };
-        let token = if self.pat.trim().is_empty() {
-            None
-        } else {
-            let t = github::validate_one_shot_pat(&self.pat);
-            wipe(&mut self.pat);
-            self.wipe_editor = true;
-            match t {
-                Ok(t) => Some(t),
-                Err(e) => return self.fail(e),
-            }
-        };
-        self.handoff = token.map(AuthSource::Pat);
         Some(FlowAction::OpenClone { url, branch })
     }
 
-    /// Public URL shortcut: straight to Clone Repo, never with a token.
-    pub fn public_shortcut(&mut self) -> FlowAction {
-        wipe(&mut self.pat);
-        self.wipe_editor = true;
-        self.handoff = None;
-        FlowAction::OpenClone {
-            url: normalize_repo_input(&self.manual).unwrap_or_default(),
-            branch: validate_branch(&self.branch).ok().flatten(),
-        }
-    }
-
-    /// The credential for the clone this flow just handed off, if any.
-    pub fn take_auth(&mut self) -> Option<AuthSource> {
-        self.handoff.take()
-    }
-
-    fn show_session_bar(&mut self, ui: &mut Ui, t: &Tokens) -> Vec<FlowAction> {
-        let mut out = Vec::new();
+    fn show_session_line(&self, ui: &mut Ui, t: &Tokens) {
         egui::Frame::NONE
             .fill(egui::Color32::from_rgb(0x0B, 0x0D, 0x11))
             .inner_margin(egui::Margin::symmetric(8, 6))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    // Two sign-ins meet here: this bar is the host's git token, the gh line
-                    // below only lists repositories. Name each (#993 M5).
-                    ui.label(
-                        RichText::new(format!("{SESSION_PREFIX} {}", self.session_text))
-                            .size(12.5)
-                            .color(t.ink),
-                    );
-                    if self.session_busy {
+            .show(ui, |ui| match &self.session {
+                None => {
+                    ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().size(12.0).color(shell::ACCENT));
-                    } else if self.session_connected {
-                        if shell::themed_secondary_button(ui, t, "Disconnect", true).clicked() {
-                            self.session_busy = true;
-                            self.session_error = None;
-                            out.push(FlowAction::DisconnectSession);
-                        }
-                    } else if shell::themed_secondary_button(ui, t, "Connect", true).clicked() {
-                        if let Some(action) = self.connect_clicked() {
-                            out.push(action);
-                        }
-                    }
-                });
-                if let Some(err) = &self.session_error {
-                    ui.add(egui::Label::new(RichText::new(err).size(12.0).color(t.danger)).wrap());
-                } else if !self.session_connected && !self.session_busy {
-                    let needs_pat = matches!(
-                        self.status,
-                        Some(
-                            github::GhAuthStatus::NotAuthenticated { .. }
-                                | github::GhAuthStatus::GhNotInstalled
-                        )
-                    );
-                    if needs_pat {
                         ui.label(
-                            RichText::new("Uses gh auth token, or the one-shot token below.")
-                                .size(12.0)
+                            RichText::new("Checking the GitHub read token...")
+                                .size(12.5)
                                 .color(t.muted),
+                        );
+                    });
+                }
+                Some(Ok(view)) => {
+                    ui.label(RichText::new(&view.text).size(12.5).color(t.ink));
+                    if !view.connected {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(READ_TOKEN_HINT).size(12.0).color(t.muted),
+                            )
+                            .wrap(),
                         );
                     }
                 }
+                Some(Err(err)) => {
+                    ui.add(egui::Label::new(RichText::new(err).size(12.0).color(t.danger)).wrap());
+                }
             });
-        out
     }
 
     pub fn show(&mut self, ui: &mut Ui, t: &Tokens, env: &FlowEnv<'_>) -> Vec<FlowAction> {
-        let mut out = self.show_session_bar(ui, t);
+        self.show_session_line(ui, t);
+        let mut out = Vec::new();
         ui.spacing_mut().item_spacing.y = 6.0;
         match self.status.clone() {
             None => {
@@ -406,7 +280,7 @@ impl GithubFlow {
                 ui.label(RichText::new("Not signed in").size(13.0).color(t.ink));
                 ui.label(
                     RichText::new(
-                        "Run gh auth login in a terminal, then press Check again. Or clone one repository below with a token that is used once and not saved.",
+                        "Run gh auth login in a terminal, then press Check again to browse your repositories. Or name one repository below.",
                     )
                     .size(12.0)
                     .color(t.muted),
@@ -421,7 +295,7 @@ impl GithubFlow {
                 );
                 ui.label(
                     RichText::new(
-                        "Install it from cli.github.com and run gh auth login to browse your repositories. Or clone one repository below with a token that is used once and not saved.",
+                        "Install it from cli.github.com and run gh auth login to browse your repositories. Or name one repository below.",
                     )
                     .size(12.0)
                     .color(t.muted),
@@ -603,29 +477,11 @@ impl GithubFlow {
             true,
         )
         .changed();
-        sheet::field_label(ui, t, "TOKEN (PRIVATE REPOSITORIES ONLY)");
-        // `themed_text_input` keys its editor on `ui.make_persistent_id(PAT_ID)`.
-        let pat_id = ui.make_persistent_id(PAT_ID);
-        if std::mem::take(&mut self.wipe_editor) {
-            egui::text_edit::TextEditState::default().store(ui.ctx(), pat_id);
-        }
-        edited |= shell::themed_text_input(
-            ui,
-            t,
-            PAT_ID,
-            &mut self.pat,
-            TextInputOptions::new("Used for this clone only, then wiped", w).password(true),
-        )
-        .text_response
-        .changed();
         if edited {
             self.job.apply(JobEvent::Edit);
         }
         if let Some(e) = self.job.error() {
             ui.label(RichText::new(e).size(12.0).color(t.danger));
-        }
-        if shell::themed_ghost_button(ui, t, "Clone a public URL instead", true).clicked() {
-            out.push(self.public_shortcut());
         }
         if !env.can_submit {
             ui.label(RichText::new(env.blocked_reason).size(12.0).color(t.amber));
@@ -687,9 +543,12 @@ mod tests {
 
     #[test]
     fn the_two_github_sign_ins_are_named_so_they_never_contradict() {
-        // #993 M5: "Not connected [Connect]" sat over "Signed in as alice via gh".
+        // #993 M5: "Not connected [Connect]" sat over "Signed in as alice via gh". The
+        // session line names the read token petard-host holds (#979); the gh line says it
+        // only lists repositories.
         let mut f = GithubFlow::new();
         f.on_status(signed_in());
+        f.on_session(Ok(crate::github_session::SessionView::default()));
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let env = FlowEnv::test();
@@ -711,15 +570,13 @@ mod tests {
             .filter_map(|(_, n)| n.label().or(n.value()).map(str::to_string))
             .collect();
         assert!(
-            texts
-                .iter()
-                .any(|t| t == "Sandbox git access: Not connected"),
+            texts.iter().any(|t| t == "No GitHub read token"),
             "session bar unnamed: {texts:?}"
         );
         assert!(
             texts
                 .iter()
-                .any(|t| t == "gh CLI signed in as alice: used only to list repositories to clone"),
+                .any(|t| *t == format!("gh CLI signed in as alice: {GH_LIST_ONLY}")),
             "gh line does not say what it is for: {texts:?}"
         );
         assert!(!texts.iter().any(|t| t == "Not connected"), "{texts:?}");
@@ -792,10 +649,9 @@ mod tests {
     }
 
     #[test]
-    fn one_shot_token_field_is_a_masked_kit_input() {
+    fn manual_form_uses_kit_inputs_and_has_no_token_field() {
         let mut f = GithubFlow::new();
         f.on_status(GhAuthStatus::GhNotInstalled);
-        f.set_pat("ghp_FixtureOnly0");
         let ctx = egui::Context::default();
         let env = FlowEnv::test();
         let mut out = None;
@@ -810,8 +666,8 @@ mod tests {
         for c in &out.shapes {
             if let egui::epaint::Shape::Text(ts) = &c.shape {
                 assert!(
-                    !ts.galley.text().contains("FixtureOnly"),
-                    "token painted in clear: {:?}",
+                    !ts.galley.text().contains("TOKEN"),
+                    "no token field: {:?}",
                     ts.galley.text()
                 );
             }
@@ -899,7 +755,7 @@ mod tests {
     }
 
     #[test]
-    fn f18_private_repo_uses_gh_token_public_sends_none() {
+    fn f18_clone_hands_on_no_credential_for_private_or_public_repos() {
         let mut f = GithubFlow::new();
         f.on_status(signed_in());
         f.on_repos(Ok(vec![
@@ -916,10 +772,6 @@ mod tests {
                 branch: Some("main".into()),
             })
         );
-        assert!(
-            matches!(f.take_auth(), Some(AuthSource::Gh(r)) if r.name_with_owner == "alice/notes")
-        );
-        assert!(f.take_auth().is_none(), "handed off once");
 
         f.selected = Some("alice/site".into());
         f.branch = "dev".into();
@@ -930,10 +782,6 @@ mod tests {
                 branch: Some("dev".into()),
             })
         );
-        assert!(
-            f.take_auth().is_none(),
-            "public repositories never read gh auth token"
-        );
 
         f.branch = "bad..branch".into();
         assert_eq!(f.clone_selected(), None);
@@ -941,37 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn f19_one_shot_token_is_wiped_when_read() {
-        let mut f = GithubFlow::new();
-        f.on_status(GhAuthStatus::GhNotInstalled);
-        f.manual = "alice/notes".into();
-        f.set_pat("ghp_secret123");
-        let action = f.clone_manual();
-        assert_eq!(
-            action,
-            Some(FlowAction::OpenClone {
-                url: "https://github.com/alice/notes".into(),
-                branch: None,
-            })
-        );
-        assert!(f.pat_is_empty(), "field wiped as soon as the token is read");
-        let auth = f.take_auth();
-        assert!(matches!(&auth, Some(AuthSource::Pat(t)) if t.as_str() == "ghp_secret123"));
-        let dbg = format!("{auth:?} {action:?}");
-        assert!(!dbg.contains("ghp_secret123"), "{dbg}");
-
-        f.set_pat("bad token");
-        assert_eq!(f.clone_manual(), None);
-        assert!(f.pat_is_empty(), "wiped even when rejected");
-        assert!(f.take_auth().is_none());
-
-        f.manual = "https://gitlab.com/a/b".into();
-        assert_eq!(f.clone_manual(), None);
-        assert!(f.job.error().unwrap().contains("Clone Repo"));
-    }
-
-    #[test]
-    fn f20_public_url_shortcut_and_repo_input_normalization() {
+    fn f19_manual_clone_and_repo_input_normalization() {
         assert_eq!(
             normalize_repo_input(" alice/notes/ ").unwrap(),
             "https://github.com/alice/notes"
@@ -985,64 +803,55 @@ mod tests {
         assert!(normalize_repo_input("-x/y").is_err());
 
         let mut f = GithubFlow::new();
-        f.on_status(GhAuthStatus::NotAuthenticated {
-            detail: String::new(),
-        });
-        f.manual = "alice/site".into();
-        f.set_pat("ghp_unused");
+        f.on_status(GhAuthStatus::GhNotInstalled);
+        f.manual = "alice/notes".into();
         assert_eq!(
-            f.public_shortcut(),
-            FlowAction::OpenClone {
-                url: "https://github.com/alice/site".into(),
+            f.clone_manual(),
+            Some(FlowAction::OpenClone {
+                url: "https://github.com/alice/notes".into(),
                 branch: None,
-            }
+            })
         );
-        assert!(f.pat_is_empty());
-        assert!(f.take_auth().is_none());
-        f.manual.clear();
-        assert_eq!(
-            f.public_shortcut(),
-            FlowAction::OpenClone {
-                url: String::new(),
-                branch: None,
-            }
-        );
+        f.manual = "https://gitlab.com/a/b".into();
+        assert_eq!(f.clone_manual(), None);
+        assert!(f.job.error().unwrap().contains("Clone Repo"));
     }
 
     #[test]
-    fn connect_posts_the_session_and_disconnect_clears_it_without_showing_a_token() {
-        let mut signed = GithubFlow::new();
-        signed.on_status(signed_in());
-        assert_eq!(signed.connect_clicked(), Some(FlowAction::ConnectSession));
-        assert!(signed.take_session_offer().is_none());
-        assert!(signed.pat_is_empty());
-        signed.on_session(crate::github_session::SessionUpdate {
-            refresh: false,
-            result: Ok(crate::github_session::SessionView {
-                text: "Connected as alice".into(),
-                connected: true,
-            }),
-        });
-        assert!(signed.session_connected);
-        assert_eq!(signed.session_text, "Connected as alice");
-        assert!(!signed.session_text.contains("ghp_"));
-
-        let mut manual = GithubFlow::new();
-        manual.on_status(GhAuthStatus::GhNotInstalled);
-        manual.set_pat("ghp_OneShotToken42");
-        assert_eq!(manual.connect_clicked(), Some(FlowAction::ConnectSession));
-        let offer = manual.take_session_offer().unwrap();
-        assert_eq!(offer.as_str(), "ghp_OneShotToken42");
-        assert!(manual.pat_is_empty());
-        drop(offer);
-        manual.on_session(crate::github_session::SessionUpdate {
-            refresh: false,
-            result: Err("session status included a token".into()),
-        });
-        assert!(!manual.session_connected);
-        assert_eq!(
-            manual.session_error.as_deref(),
-            Some("session status included a token")
-        );
+    fn session_line_shows_the_read_token_status_and_the_settings_hint() {
+        fn texts(f: &mut GithubFlow) -> Vec<String> {
+            let ctx = egui::Context::default();
+            let env = FlowEnv::test();
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    f.show(ui, &Tokens::default(), &env);
+                });
+            });
+            out.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::epaint::Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect()
+        }
+        let mut f = GithubFlow::new();
+        f.on_status(signed_in());
+        assert!(texts(&mut f)
+            .iter()
+            .any(|t| t.contains("Checking the GitHub read token")));
+        f.on_session(Ok(crate::github_session::SessionView::default()));
+        let none = texts(&mut f);
+        assert!(none.iter().any(|t| t == "No GitHub read token"));
+        assert!(none.iter().any(|t| t == READ_TOKEN_HINT));
+        f.on_session(Ok(crate::github_session::SessionView {
+            text: "Read token connected as alice".into(),
+            connected: true,
+        }));
+        let connected = texts(&mut f);
+        assert!(connected
+            .iter()
+            .any(|t| t == "Read token connected as alice"));
+        assert!(!connected.iter().any(|t| t == READ_TOKEN_HINT));
     }
 }

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Human Review projection: per-project baselines, live working tree, stored revisions,
-//! and the stale-approval guard. Approved revisions leave only through the git actions
-//! (commit / pull request), which read the frozen tree via `export_files`.
+//! and the stale-approval guard. Approved revisions leave only through the person's Export,
+//! which reads the frozen tree via `export_files`; Petard holds no VCS write credential.
 //! The newest `revs/rev-<N>` directory can be deleted. Earlier revisions stay.
 //!
 //! Layout under `/review/projects/<project_id>/`:
@@ -86,7 +86,7 @@ pub enum ProjectionStatus {
     Evolving,
     Proposed,
     /// `"exported"` is accepted from projection state saved before export was removed
-    /// (git actions are now the only way out); it reads back as approved.
+    /// earlier; it reads back as approved.
     #[serde(alias = "exported")]
     Approved,
     NeedsRevision,
@@ -341,14 +341,14 @@ pub struct RevisionBrief {
     /// Human decision note (approve note or reject reason); kept out of the constraint list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// Fingerprint of the change set Commit would export for this revision
+    /// Fingerprint of the change set Export carries for this revision
     /// (`human_sig::approval_tree_hash`), computed when it was frozen. The app signs it
     /// when the person approves (#782).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_sha256: Option<String>,
     /// For an approved revision in `GET /api/review`: whether a stored approval signed by
     /// the desktop app's key covers it. Derived on every view, never trusted from disk;
-    /// `false` means Commit will refuse until the person approves it again.
+    /// `false` means Export will refuse until the person approves it again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed: Option<bool>,
 }
@@ -396,7 +396,7 @@ pub struct ProjectionView {
     pub git_unavailable: bool,
     /// The commit the change set is committed onto (#782): the project's git HEAD when
     /// the review started (or when it moved before the first proposal). The agent can
-    /// move HEAD, so the pane shows it next to Approve, and the host refuses Commit unless
+    /// move HEAD, so the pane shows it next to Approve, and the host refuses Export unless
     /// it is the target branch's head or an ancestor of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_commit: Option<BaseCommit>,
@@ -733,7 +733,7 @@ pub struct ReviewStore {
     dirty: bool,
     touch_gen: u64,
     /// The desktop app's public key, to tell signed approvals from unsigned ones in the
-    /// view (#782). petard-host checks the same signature again before Commit.
+    /// view (#782). petard-host checks the same signature again before Export.
     human: crate::human_sig::Verifier,
 }
 
@@ -1491,8 +1491,8 @@ impl ReviewStore {
 
         // The old side of the whole change set is the base commit's tree, read from git
         // and verified, never the agent-writable baseline copy: the diff is exactly
-        // "base commit -> signed tree", which is what Commit creates (#782). Without a
-        // base commit nothing can be committed; if it cannot be read and verified, the
+        // "base commit -> signed tree", which is what Export's patch applies (#782). Without a
+        // base commit nothing can be exported; if it cannot be read and verified, the
         // view offers nothing to sign.
         let git_old = match (base, session.state.git_head.as_deref()) {
             (TreeRef::Baseline, Some(head)) => {
@@ -1617,7 +1617,7 @@ impl ReviewStore {
     ///
     /// `approval` is the person's signed request (`human_sig::stored_approval`); its body
     /// must name this project and the fingerprint of the revision as it is now, and it is
-    /// kept with the revision as the proof Commit checks (#782). An approved revision with
+    /// kept with the revision as the proof Export checks (#782). An approved revision with
     /// no valid stored approval (approved before approvals were signed) can be approved
     /// again with one.
     pub fn approve(
@@ -5797,7 +5797,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&s).unwrap(), "\"approved\"");
     }
 
-    // ---- #782: approvals are signed; Commit's check runs on what export really sends ----
+    // ---- #782: approvals are signed; Export's check runs on what export really sends ----
 
     use crate::human_sig::{self, test_keys, Verifier, APPROVE_TARGET, FORCE_APPROVE_TARGET};
 
@@ -5907,7 +5907,7 @@ mod tests {
         view.history.iter().find(|h| h.rev == rev).unwrap().signed
     }
 
-    /// Commit's input and check: control's export, then petard-host's verification.
+    /// Export's input and check: control's export, then petard-host's verification.
     fn commit_check(store: &mut ReviewStore, rev: u32) -> Result<Value, String> {
         let worktree = store.test_stamp().1.unwrap();
         let export = store.export_files("p1", rev, &worktree).unwrap();
@@ -5947,14 +5947,14 @@ mod tests {
             .view(&IrGraph::new(), Vec::new(), ViewQuery::default())
             .unwrap();
         assert_eq!(view.status, ProjectionStatus::Approved);
-        // ... but nothing signed it: the view says so and Commit refuses.
+        // ... but nothing signed it: the view says so and Export refuses.
         assert_eq!(signed_flag(&mut store, 1), Some(false));
         assert_eq!(commit_check(&mut store, 1).unwrap_err(), "approval_missing");
     }
 
     /// #978: Export's snapshot carries each changed path's old side, read from the base
-    /// commit in git and verified, never from the agent-writable baseline copy; Commit's
-    /// snapshot is unchanged. A base blob that cannot be read refuses `base_unverified`.
+    /// commit in git and verified, never from the agent-writable baseline copy; the
+    /// snapshot without `with_base` is unchanged. A base blob that cannot be read refuses `base_unverified`.
     #[test]
     fn export_with_base_carries_the_verified_base_side() {
         let (env, mut store) = proposed("review-978-base");
@@ -6163,7 +6163,7 @@ mod tests {
 
     /// A store written before #782: no `tree_sha256` in `rev.json` or `history`. Its
     /// approved revision still shows a fingerprint (from the frozen tree), can be approved
-    /// again with a signature, and then passes Commit's check.
+    /// again with a signature, and then passes Export's check.
     #[test]
     fn a_revision_frozen_before_782_gets_a_fingerprint_and_can_be_approved_again() {
         let (env, mut store) = proposed("review-782-true-legacy");
@@ -6454,7 +6454,7 @@ mod tests {
     /// agent makes the real change (a.c `<` -> `<=`, check.c deleted) plus a decoy, and
     /// rewrites the baseline copies to match. The diff's old side is the base commit's
     /// tree read from git, so the real change and the deletion are on screen, and every
-    /// path Commit exports is listed.
+    /// path Export exports is listed.
     #[test]
     fn a_rewritten_baseline_copy_does_not_hide_a_change() {
         for rev0 in [false, true] {

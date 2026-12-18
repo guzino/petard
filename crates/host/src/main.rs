@@ -15,7 +15,7 @@ mod facts;
 mod fast_lane;
 mod github;
 mod github_auth;
-mod github_pr;
+mod github_repo;
 mod host_ops;
 #[cfg(test)]
 mod human_routes_tests;
@@ -505,18 +505,10 @@ struct HostState {
     mcp_ext: mcp_ext::Pool,
     /// Background source and guidance index (`GET /index/status`).
     context_index: context_index::IndexState,
-    /// Desktop GitHub session. RAM only. Dropped with this state.
-    github_session: Arc<github_auth::DesktopSessionStore>,
-    /// Installation id on disk. Minted app tokens stay in this store's RAM cache.
-    github_installs: Arc<github_auth::InstallationStore>,
-    /// Publish destinations a person pinned, by project id (#965). RAM only.
-    repo_pins: Arc<github_pr::PinStore>,
-    /// Tests only: holds a pin request between its project lookup and the pin (#970), so a
-    /// test can run a delete in that gap. The first `Notify` says the lookup is done; the
-    /// pin goes on when the second is notified.
-    #[cfg(test)]
-    pin_gate: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
-    /// User lookup and installation mint base. Production is `https://api.github.com`.
+    /// The person's GitHub read token (#979). RAM only. Dropped with this state.
+    github_read_token: Arc<github_auth::ReadTokenStore>,
+    /// GitHub API base for the read token's user lookup and `github_read`. Production is
+    /// `https://api.github.com`.
     github_api_base: String,
     /// Multi-agent Coordinator registry (active workers, single-debugger lease, single-writer lock).
     multiagent: Arc<std::sync::Mutex<multiagent::MultiAgentRegistry>>,
@@ -701,11 +693,7 @@ impl HostState {
             facts: facts::FactsCache::default(),
             mcp_ext: mcp_ext::Pool::default(),
             context_index: context_index::IndexState::default(),
-            github_session: Arc::new(github_auth::DesktopSessionStore::new()),
-            github_installs: Arc::new(github_auth::InstallationStore::new()),
-            repo_pins: Arc::new(github_pr::PinStore::default()),
-            #[cfg(test)]
-            pin_gate: None,
+            github_read_token: Arc::new(github_auth::ReadTokenStore::new()),
             github_api_base: "https://api.github.com".to_string(),
             multiagent: Arc::new(std::sync::Mutex::new(
                 multiagent::MultiAgentRegistry::default(),
@@ -1105,12 +1093,6 @@ impl HostState {
             "control": self.control,
             "ok": self.status != HostStatus::Error,
             "project": self.project,
-            // The open project's pinned publish destination (#965); the Commit dialog shows it.
-            "publish_pin": self
-                .project
-                .as_ref()
-                .and_then(|p| self.repo_pins.get(&p.id))
-                .map(|pin| pin.json()),
             "chat": self.chat,
             "provider": self.model.label(),
             "provider_ready": self.model.ready(),
@@ -1717,7 +1699,49 @@ fn parse_ephemeral_auth(body: &Value) -> Option<mount::CloneAuth> {
     })
 }
 
-async fn create_project(workspace: &Path, body: &Value) -> Result<Project> {
+/// The credential a clone of `clean_url` uses (#979). A GitHub token that can write
+/// (classic, OAuth, app) is refused for every host (#1000 review): a percent-encoded or
+/// raw-IP spelling can still reach GitHub. A GitHub repository is cloned with the person's
+/// read-only token: one given in the request or the URL must be a fine-grained token
+/// ([`github_auth::check_read_token`]); without one, the stored read token is used, or
+/// none for a public repository. Another host gets what the request gave, as before: its
+/// scope cannot be read from the token.
+fn clone_credential(
+    clean_url: &str,
+    given: Option<mount::CloneAuth>,
+    read_token: &github_auth::ReadTokenStore,
+) -> std::result::Result<Option<mount::CloneAuth>, String> {
+    if given
+        .as_ref()
+        .is_some_and(|g| github_auth::is_write_capable_token(&g.token))
+    {
+        return Err(format!(
+            "this is a classic or OAuth GitHub token, which can write. {}",
+            github_auth::READ_TOKEN_HELP
+        ));
+    }
+    // github.com and www.github.com in any spelling git still reaches them by (case,
+    // trailing dot, port) take the read-token rule (#1000 review).
+    if !github_repo::is_github_url(clean_url) {
+        return Ok(given);
+    }
+    if let Some(given) = given {
+        return match github_auth::check_read_token(given.token.trim()) {
+            Ok(()) => Ok(Some(given)),
+            Err(why) => Err(format!("{why}. {}", github_auth::READ_TOKEN_HELP)),
+        };
+    }
+    Ok(read_token.current().map(|token| mount::CloneAuth {
+        username: "x-access-token".into(),
+        token: token.as_str().to_string(),
+    }))
+}
+
+async fn create_project(
+    workspace: &Path,
+    body: &Value,
+    read_token: &github_auth::ReadTokenStore,
+) -> Result<Project> {
     let kind = body
         .get("kind")
         .and_then(|v| v.as_str())
@@ -1874,7 +1898,12 @@ async fn create_project(workspace: &Path, body: &Value) -> Result<Project> {
                 } else {
                     mount::validate_clone_url(raw_source.as_deref().unwrap_or(""))?
                 };
-                let effective_auth = explicit_auth.or(parsed.inline_auth);
+                let effective_auth = clone_credential(
+                    &parsed.clean_url,
+                    explicit_auth.or(parsed.inline_auth),
+                    read_token,
+                )
+                .map_err(|e| anyhow!(e))?;
                 let clean_url = parsed.clean_url;
                 let id = project_store::generate_project_id(&name);
                 let dest = mount::project_dir(workspace, &id);
@@ -3214,12 +3243,7 @@ fn github_human_route(path: &str) -> Option<github_auth::SessionRoute> {
     }
 }
 
-fn github_install_route(path: &str) -> bool {
-    matches!(path, "/github/installation" | "/api/github/installation")
-}
-
-/// `DELETE /projects/:id`, or its `/api/projects/:id` alias (#970), as the pin and publish
-/// routes take both: the project id it names.
+/// `DELETE /projects/:id`, or its `/api/projects/:id` alias (#970): the project id it names.
 fn route_project_delete<'a>(method: &str, path: &'a str) -> Option<&'a str> {
     if method != "DELETE" {
         return None;
@@ -3232,9 +3256,8 @@ fn route_project_delete<'a>(method: &str, path: &'a str) -> Option<&'a str> {
 /// Each test mirrors the router in `handle_http`, so no spelling of the action skips it.
 /// - model settings: `POST /model` (can point `base_url` anywhere the stored key is then
 ///   sent), `/model/key`, `/model/test` (sends the key to the configured endpoint);
-/// - git: `POST /projects/:id/github/commit`, `/github/pr` and `/github/pin` (#965);
 /// - Export of an approved revision: `POST /projects/:id/export` (#978);
-/// - GitHub session and installation hand-off (any method but `GET`);
+/// - the GitHub read token hand-off (#979; any method but `GET`);
 /// - deleting a project: `DELETE /projects/:id` and its `/api` alias (#970);
 /// - starting or stopping an external MCP server: `POST /facts/mcp/servers/{name}`.
 fn human_route(method: &str, path: &str) -> bool {
@@ -3258,10 +3281,8 @@ fn human_route(method: &str, path: &str) -> bool {
                 | "/chat/answer"
         ))
         || route_project_delete(method, path).is_some()
-        || github_pr::route_publish(method, path).is_some()
-        || github_pr::route_pin(method, path).is_some()
         || review_export::route_export(method, path).is_some()
-        || (method != "GET" && (github_human_route(path).is_some() || github_install_route(path)))
+        || (method != "GET" && github_human_route(path).is_some())
         || (method == "POST" && path.starts_with("/facts/mcp/servers/"))
 }
 
@@ -3620,11 +3641,7 @@ async fn activate_created_project(state: &Arc<Mutex<HostState>>, project: Projec
     )
 }
 
-async fn handle_project_create(
-    state: &Arc<Mutex<HostState>>,
-    body_json: &Value,
-    signed: bool,
-) -> (u16, Value) {
+async fn handle_project_create(state: &Arc<Mutex<HostState>>, body_json: &Value) -> (u16, Value) {
     let is_async = body_json
         .get("async")
         .and_then(Value::as_bool)
@@ -3636,7 +3653,7 @@ async fn handle_project_create(
         .trim()
         .to_ascii_lowercase();
     if is_async && matches!(kind.as_str(), "clone" | "github") {
-        return handle_project_create_async(state, body_json, kind, signed).await;
+        return handle_project_create_async(state, body_json, kind).await;
     }
 
     let target_action = match parse_target_action(body_json) {
@@ -3661,24 +3678,9 @@ async fn handle_project_create(
     if let Err(reply) = enforce_target_action(state, target_action).await {
         return reply;
     }
-    match create_project(&workspace, body_json).await {
-        Ok(project) => {
-            let pin = matches!(kind.as_str(), "clone" | "github")
-                .then(|| {
-                    github_pr::clone_pin(
-                        signed,
-                        project.source.as_deref().unwrap_or(""),
-                        project.git_branch.as_deref(),
-                    )
-                })
-                .flatten();
-            let id = project.id.clone();
-            let reply = activate_created_project(state, project).await;
-            if let Some(pin) = pin.filter(|_| reply.0 == 200) {
-                state.lock().await.repo_pins.set(&id, pin);
-            }
-            reply
-        }
+    let read_token = Arc::clone(&state.lock().await.github_read_token);
+    match create_project(&workspace, body_json, &read_token).await {
+        Ok(project) => activate_created_project(state, project).await,
         Err(e) => (400, json!({ "ok": false, "error": e.to_string() })),
     }
 }
@@ -3689,7 +3691,6 @@ async fn handle_project_create_async(
     state: &Arc<Mutex<HostState>>,
     body_json: &Value,
     kind: String,
-    signed: bool,
 ) -> (u16, Value) {
     let target_action = match parse_target_action(body_json) {
         Ok(a) => a,
@@ -3777,7 +3778,20 @@ async fn handle_project_create_async(
         .collect::<String>();
 
     let explicit_auth = parse_ephemeral_auth(body_json);
-    let effective_auth = explicit_auth.or(parsed.inline_auth);
+    let read_token = Arc::clone(&state.lock().await.github_read_token);
+    let effective_auth = match clone_credential(
+        &parsed.clean_url,
+        explicit_auth.or(parsed.inline_auth),
+        &read_token,
+    ) {
+        Ok(auth) => auth,
+        Err(detail) => {
+            return (
+                400,
+                json!({ "ok": false, "error": "read_token_refused", "detail": detail }),
+            )
+        }
+    };
     let clean_url = parsed.clean_url;
 
     let workspace = {
@@ -3858,7 +3872,6 @@ async fn handle_project_create_async(
             auto_toolchain,
             effective_auth,
             cancel_rx,
-            signed,
         )
         .await;
     });
@@ -3887,7 +3900,6 @@ async fn run_clone_job(
     auto_toolchain: bool,
     auth: Option<mount::CloneAuth>,
     cancel_rx: tokio::sync::watch::Receiver<bool>,
-    signed: bool,
 ) {
     let id = project_store::generate_project_id(&name);
     let dest = mount::project_dir(&workspace, &id);
@@ -4034,12 +4046,8 @@ async fn run_clone_job(
             }
             let _ = project_store::sync_registry(&workspace, Some(&meta), None);
 
-            let pin = github_pr::clone_pin(signed, &clean_url, project.git_branch.as_deref());
             let (code, reply) = activate_created_project(&state, project.clone()).await;
             let mut st = state.lock().await;
-            if let Some(pin) = pin.filter(|_| code == 200) {
-                st.repo_pins.set(&project.id, pin);
-            }
             if let Some(entry) = st.jobs.get_mut(&job_id) {
                 if code == 200 {
                     entry.job.state = "succeeded".into();
@@ -4619,71 +4627,6 @@ async fn handle_project_close(state: &Arc<Mutex<HostState>>, body_json: &Value) 
     )
 }
 
-async fn handle_github_pr(
-    state: &Arc<Mutex<HostState>>,
-    project_id: &str,
-    kind: github_pr::PublishKind,
-    body: &mut Value,
-    raw: &mut [u8],
-) -> (u16, Value) {
-    let project_id = match project_store::validate_project_id(project_id) {
-        Ok(id) => id,
-        Err(err) => {
-            return (
-                400,
-                json!({ "ok": false, "reason": "bad_request", "error": err.to_string() }),
-            )
-        }
-    };
-    let (workspace, surface, api_base, session, installs, human, pin) = {
-        let st = state.lock().await;
-        (
-            st.workspace.clone(),
-            st.surface_url.clone(),
-            st.github_api_base.clone(),
-            Arc::clone(&st.github_session),
-            Arc::clone(&st.github_installs),
-            Arc::clone(&st.human),
-            st.repo_pins.get(&project_id),
-        )
-    };
-    let meta = match project_store::find_project(&workspace, &project_id) {
-        Ok(Some((meta, _))) => meta,
-        Ok(None) => {
-            return (
-                404,
-                json!({ "ok": false, "reason": "not_found", "error": "project not found" }),
-            )
-        }
-        Err(err) => {
-            return (
-                400,
-                json!({ "ok": false, "reason": "bad_request", "error": err.to_string() }),
-            )
-        }
-    };
-    // The route's id names the folder; the record's `id` and `workspace_path` are
-    // agent-writable and are not used for anything the host writes (#965).
-    let project_dir = workspace.join("projects").join(&project_id);
-    github_pr::handle(
-        github_pr::PrEnv {
-            project_id,
-            source: meta.source_display,
-            pin,
-            surface,
-            api_base,
-            session,
-            installs,
-            project_dir,
-            kind,
-            human,
-        },
-        body,
-        raw,
-    )
-    .await
-}
-
 /// `POST /projects/:id/export {revision, worktree_hash}` (human-only, #978): what the
 /// desktop app writes into the folder the person picks. Nothing is written here.
 async fn handle_review_export(
@@ -4739,67 +4682,6 @@ async fn handle_review_export(
     .await
 }
 
-/// `POST /projects/:id/github/pin {repo, base_branch?}` (human-only, #965): pins the
-/// repository Commit and Create PR may publish this project to. The project must exist; the
-/// pin lives in memory only and is gone after a restart, when the person pins again.
-async fn handle_github_pin(
-    state: &Arc<Mutex<HostState>>,
-    raw_id: &str,
-    body: &Value,
-) -> (u16, Value) {
-    let id = match project_store::validate_project_id(raw_id) {
-        Ok(id) => id,
-        Err(e) => {
-            return (
-                400,
-                json!({ "ok": false, "reason": "bad_request", "error": e.to_string() }),
-            )
-        }
-    };
-    let pin = match github_pr::pin_from_request(body) {
-        Ok(pin) => pin,
-        Err(reply) => return reply,
-    };
-    // One lock from the lookup to the pin (#970): a signed delete takes the same lock to
-    // drop the pin, so it cannot fall between them and leave a pin for a project it removed.
-    let mut st = state.lock().await;
-    match project_store::find_project(&st.workspace, &id) {
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            return (
-                404,
-                json!({ "ok": false, "reason": "not_found", "error": "project not found" }),
-            )
-        }
-        Err(e) => {
-            return (
-                400,
-                json!({ "ok": false, "reason": "bad_request", "error": e.to_string() }),
-            )
-        }
-    }
-    tracing::info!(
-        target: "petard_host::audit",
-        project_id = %id,
-        repo = %pin.repo,
-        base_branch = pin.base_branch.as_deref().unwrap_or(""),
-        "publish destination pinned by the person"
-    );
-    #[cfg(test)]
-    if let Some(gate) = st.pin_gate.clone() {
-        gate.0.notify_one();
-        gate.1.notified().await;
-    }
-    st.repo_pins.set(&id, pin.clone());
-    if st.project.as_ref().is_some_and(|p| p.id == id) {
-        st.bump_project_rev();
-    }
-    (
-        200,
-        json!({ "ok": true, "project_id": id, "pin": pin.json() }),
-    )
-}
-
 /// `POST /project/rename {project_id, name}` (#291): a new display name for a sandbox
 /// project; the open project's name changes with it.
 async fn handle_project_rename(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, Value) {
@@ -4847,10 +4729,6 @@ async fn handle_project_delete(state: &Arc<Mutex<HostState>>, raw_id: &str) -> (
         st.workspace.clone()
     };
     let deleted = project_store::delete_project(&workspace, &id);
-    // The person asked for the project to go: its pin goes with it whatever the delete
-    // found (#968). The agent can remove the folder and registry entry first, making this
-    // a 404; a pin left behind would then follow a project re-planted under the same id.
-    state.lock().await.repo_pins.remove(&id);
     match deleted {
         Ok(true) => (200, json!({ "ok": true, "deleted_project_id": id })),
         Ok(false) => (
@@ -5000,15 +4878,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 }),
             )
         }
-        ("POST", "/project") => {
-            // The route is open (the agent can create projects too); only a clone the
-            // desktop app signed pins its repository as the publish destination (#965).
-            let signed = headers.contains_key(human_sig::SIG_HEADER) && {
-                let verifier = Arc::clone(&state.lock().await.human);
-                authorize_human(&verifier, &method, &path, &query, &body_bytes, &headers).is_ok()
-            };
-            handle_project_create(&state, &body_json, signed).await
-        }
+        ("POST", "/project") => handle_project_create(&state, &body_json).await,
         ("POST", "/project/open") => handle_project_open(&state, &body_json).await,
         ("POST", "/project/close") => handle_project_close(&state, &body_json).await,
         ("POST", "/project/rename") => handle_project_rename(&state, &body_json).await,
@@ -5330,50 +5200,26 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 Err((code, err)) => (code, json!({ "ok": false, "error": err })),
             }
         }
-        (method, path) if github_pr::route_pin(method, path).is_some() => {
-            let id = github_pr::route_pin(method, path).expect("pin route");
-            handle_github_pin(&state, &id, &body_json).await
-        }
         (method, path) if review_export::route_export(method, path).is_some() => {
             let id = review_export::route_export(method, path).expect("export route");
             handle_review_export(&state, &id, &body_json).await
         }
-        (method, path) if github_pr::route_publish(method, path).is_some() => {
-            let (id, kind) = github_pr::route_publish(method, path).expect("publish route");
-            handle_github_pr(&state, &id, kind, &mut body_json, &mut body_bytes).await
-        }
-        (method, path) if github_install_route(path) => {
-            let installs = Arc::clone(&state.lock().await.github_installs);
-            github_auth::ingest_github_installation(
-                &installs,
-                method,
-                &mut body_json,
-                &mut body_bytes,
-            )
-            .await
-        }
         (method, path) if github_human_route(path).is_some() => {
             let route = github_human_route(path).expect("route");
-            let (store, workspace, api_base, install) = {
+            let (store, api_base) = {
                 let st = state.lock().await;
-                let install = st.github_installs.record();
                 (
-                    Arc::clone(&st.github_session),
-                    st.workspace.clone(),
+                    Arc::clone(&st.github_read_token),
                     st.github_api_base.clone(),
-                    install,
                 )
             };
-            github_auth::ingest_github_session(
+            github_auth::ingest_read_token(
                 &store,
-                &workspace,
                 method,
                 route,
                 &mut body_json,
                 &mut body_bytes,
                 &api_base,
-                install.as_ref(),
-                &crate::env_source::EnvSource::process(),
             )
             .await
         }
@@ -5399,8 +5245,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                     "/projects", "/project", "/project/open", "/project/close", "/chat", "/chat/clear", "/chat/summarize", "/chat/answer",
                     "/workspace/list", "/workspace/read", "/workspace/write", "/index/status",
                     "/toolchains", "/exec_build", "/exec_test", "/run_binary", "/review/feedback",
-                    "/github/session", "/github/status", "/github/installation",
-                    "/projects/:id/github/commit", "/projects/:id/github/pr", "/projects/:id/github/pin", "/test/script"
+                    "/github/session", "/github/status", "/test/script"
                 ]
             }),
         ),
@@ -5497,11 +5342,10 @@ async fn main() -> Result<()> {
         model = %model.model,
         "petard-host starting"
     );
-    github_auth::note_retired_workspace_record(&workspace);
     let state = Arc::new(Mutex::new(HostState::new(control, workspace, model)));
     if let Some(reason) = state.lock().await.human.unconfigured_reason() {
         tracing::warn!(
-            "{} {reason}: model settings, git commit/PR, GitHub session and MCP server start refuse every request",
+            "{} {reason}: model settings, the GitHub read token and MCP server start refuse every request",
             human_sig::PUBKEY_ENV
         );
     }
@@ -5510,6 +5354,185 @@ async fn main() -> Result<()> {
     facts::spawn_ticker(Arc::clone(&state));
     context_index::spawn_ticker(Arc::clone(&state));
     serve_http(&bind, state).await
+}
+
+#[cfg(test)]
+mod clone_credential_tests {
+    use super::*;
+
+    /// #1000 review (tester's p1000 probe): every spelling of github.com git still reaches
+    /// takes the read-token rule: a classic token is refused and the stored read token is
+    /// used, never a GitHub token sent past the check.
+    #[test]
+    fn p1000_clone_credential_host_spellings() {
+        let classic = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+        let spellings = [
+            "https://github.com/octo/r.git",
+            "https://GitHub.com/octo/r.git",
+            "https://GITHUB.COM/octo/r.git",
+            "https://www.github.com/octo/r.git",
+            "https://github.com:443/octo/r.git",
+            "https://github.com./octo/r.git",
+            "HTTPS://github.com/octo/r.git",
+            "https://github.com/octo/r.git/",
+            "https://github.com//octo/r.git",
+            "https://github.com/octo/r.git?x=1",
+        ];
+        let store = github_auth::ReadTokenStore::new();
+        for kind in ["github", "clone"] {
+            for raw in spellings {
+                let with_tok = raw.replacen("://", &format!("://x-access-token:{classic}@"), 1);
+                let parsed = if kind == "github" {
+                    mount::validate_github_url(&with_tok)
+                } else {
+                    mount::validate_clone_url(&with_tok)
+                };
+                let Ok(parsed) = parsed else {
+                    continue; // refused outright: no clone, no token
+                };
+                let r = clone_credential(&parsed.clean_url, parsed.inline_auth, &store);
+                assert!(
+                    r.is_err(),
+                    "kind={kind} {raw} (clean {}): a classic token was taken",
+                    parsed.clean_url
+                );
+            }
+        }
+        let fine = format!("github_pat_11AAAAAAA0{}", "b".repeat(60));
+        store.set(&fine, "octo");
+        for kind in ["github", "clone"] {
+            for raw in spellings {
+                let parsed = if kind == "github" {
+                    mount::validate_github_url(raw)
+                } else {
+                    mount::validate_clone_url(raw)
+                };
+                let Ok(parsed) = parsed else { continue };
+                let r = clone_credential(&parsed.clean_url, None, &store).unwrap();
+                assert_eq!(
+                    r.map(|a| a.token.clone()),
+                    Some(fine.clone()),
+                    "kind={kind} {raw}: the read token is not used"
+                );
+            }
+        }
+    }
+
+    fn given(token: &str) -> Option<mount::CloneAuth> {
+        Some(mount::CloneAuth {
+            username: "x-access-token".into(),
+            token: token.into(),
+        })
+    }
+
+    /// #979: a GitHub clone uses the person's read token: one given must be fine-grained,
+    /// and without one the stored token is used. Another host gets what was given.
+    #[test]
+    fn a_github_clone_takes_only_a_fine_grained_read_token() {
+        let store = github_auth::ReadTokenStore::new();
+        let github = "https://github.com/guzino/petard.git";
+        let fine = format!("github_pat_{}", "clone_979");
+        for classic in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+            let token = format!("{classic}clone979");
+            let err = clone_credential(github, given(&token), &store)
+                .err()
+                .unwrap_or_else(|| panic!("{classic} was taken"));
+            assert!(err.contains("fine-grained"), "{err}");
+            assert!(!err.contains(&token), "{err}");
+        }
+        assert_eq!(
+            clone_credential(github, given(&fine), &store)
+                .unwrap()
+                .map(|a| a.token.clone()),
+            Some(fine.clone())
+        );
+        assert!(clone_credential(github, None, &store).unwrap().is_none());
+        store.set(&fine, "guzino");
+        assert_eq!(
+            clone_credential(github, None, &store)
+                .unwrap()
+                .map(|a| a.token.clone()),
+            Some(fine.clone())
+        );
+        // Not GitHub: the stored GitHub token is never sent there.
+        let other = "https://gitlab.example.invalid/x/y.git";
+        assert!(clone_credential(other, None, &store).unwrap().is_none());
+        let theirs = format!("glpat-{}", "x");
+        assert_eq!(
+            clone_credential(other, given(&theirs), &store)
+                .unwrap()
+                .map(|a| a.token.clone()),
+            Some(theirs)
+        );
+    }
+
+    /// #1000 review: a token that can write is refused for every host (a percent-encoded
+    /// or raw-IP spelling can still reach GitHub), and the stored read token goes only to
+    /// github.com and www.github.com, not any other `*.github.com`.
+    #[test]
+    fn a_write_token_is_refused_everywhere_and_the_read_token_stays_on_github() {
+        let store = github_auth::ReadTokenStore::new();
+        let fine = format!("github_pat_{}", "spelling_1000");
+        store.set(&fine, "guzino");
+        for url in [
+            "https://gitlab.example.invalid/x/y.git",
+            "https://140.82.112.3/o/r.git",
+            "https://%67ithub.com/o/r.git",
+            "https://github%2ecom/o/r.git",
+            "https://gist.github.com/o/r.git",
+        ] {
+            for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+                let token = format!("{prefix}{}", "spelling1000");
+                let err = clone_credential(url, given(&token), &store)
+                    .err()
+                    .unwrap_or_else(|| panic!("{url}: {prefix} was taken"));
+                assert!(!err.contains(&token), "{err}");
+            }
+        }
+        for url in [
+            "https://gist.github.com/o/r.git",
+            "https://api.github.com/o/r.git",
+            "https://codeload.github.com/o/r.git",
+            "https://140.82.112.3/o/r.git",
+        ] {
+            assert!(
+                clone_credential(url, None, &store).unwrap().is_none(),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://www.github.com/o/r.git",
+            "https://GitHub.com./o/r.git",
+        ] {
+            assert_eq!(
+                clone_credential(url, None, &store)
+                    .unwrap()
+                    .map(|a| a.token.clone()),
+                Some(fine.clone()),
+                "{url}"
+            );
+        }
+    }
+
+    /// The clone route refuses a classic token in the URL before any job starts.
+    #[tokio::test]
+    async fn a_github_clone_with_a_classic_token_in_the_url_is_refused() {
+        let state = crate::tests::test_state("http://127.0.0.1:1");
+        let secret = format!("ghp_{}", "url_secret_979");
+        let (code, reply) = handle_project_create(
+            &state,
+            &json!({
+                "kind": "clone",
+                "async": true,
+                "source": format!("https://x-access-token:{secret}@github.com/guzino/petard.git"),
+            }),
+        )
+        .await;
+        assert_eq!(code, 400, "{reply}");
+        assert_eq!(reply["error"], "read_token_refused");
+        assert!(!reply.to_string().contains(&secret));
+        assert!(state.lock().await.jobs.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -5579,9 +5602,10 @@ y",
         let text = snap.to_string();
         assert!(!text.contains("sk-sentinel"));
         assert!(!text.contains("api_key"));
-        st.github_session.set("ghp_snapshot_sentinel", "guzino");
-        let with_session = st.snapshot().to_string();
-        assert!(!with_session.contains("ghp_snapshot_sentinel"));
+        st.github_read_token
+            .set("github_pat_snapshot_sentinel", "guzino");
+        let with_token = st.snapshot().to_string();
+        assert!(!with_token.contains("github_pat_snapshot_sentinel"));
         assert_eq!(snap["context_window_tokens"], 256_000);
         assert_eq!(snap["context_window_max_tokens"], 256_000);
         assert_eq!(snap["context_used_tokens"], 12_000);
@@ -6291,7 +6315,6 @@ y",
         let (code, created) = handle_project_create(
             &state,
             &json!({ "name": "bugsum", "kind": "chat", "toolchain": "c-gnu" }),
-            false,
         )
         .await;
         assert_eq!(code, 200, "{created}");
@@ -6438,8 +6461,7 @@ b" }),
         // Traversal and outside-mount paths must fail with 400 and leave project unset.
         for bad in ["../outside", "repos/../../outside", "/etc", ".petard", ""] {
             let (code, err) =
-                handle_project_create(&state, &json!({ "kind": "local", "source": bad }), false)
-                    .await;
+                handle_project_create(&state, &json!({ "kind": "local", "source": bad })).await;
             assert_eq!(code, 400, "expected 400 for {bad:?}, got {err}");
             assert_eq!(err["ok"], false);
             assert!(state.lock().await.project.is_none());
@@ -6449,7 +6471,6 @@ b" }),
         let (code, created) = handle_project_create(
             &state,
             &json!({ "kind": "local", "source": "repos/bitkit-demo" }),
-            false,
         )
         .await;
         assert_eq!(code, 200, "{created}");
@@ -6620,7 +6641,7 @@ b" }),
                 }),
             ),
         ] {
-            let (code, body) = handle_project_create(&state, &payload, false).await;
+            let (code, body) = handle_project_create(&state, &payload).await;
             assert_eq!(code, 400, "expected 400 for {label}, got {body}");
             assert_eq!(body["ok"], false);
         }
@@ -6634,7 +6655,10 @@ b" }),
         state.lock().await.workspace = ws.clone();
 
         // 1. Start an async clone with embedded credentials; verify 202 + zero token leak + cancel.
-        let secret = "ghp_AsyncSecretToken777";
+        // Another host's token: a GitHub token that can write is refused for every host
+        // (#1000 review).
+        let secret_owned = format!("{}-{}", "glpat", "AsyncSecretToken777");
+        let secret = secret_owned.as_str();
         let (code, resp) = handle_project_create(
             &state,
             &json!({
@@ -6645,7 +6669,6 @@ b" }),
                 "branch": "main",
                 "depth": 1,
             }),
-            false,
         )
         .await;
         assert_eq!(code, 202, "{resp}");
@@ -6756,7 +6779,6 @@ b" }),
                 true,
                 None,
                 rx,
-                false,
             )
             .await;
 
