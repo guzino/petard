@@ -2,7 +2,7 @@
 # Copyright 2026 Guzino (https://github.com/guzino)
 # SPDX-License-Identifier: Apache-2.0
 """
-Tiny petard Phase 0 agent loop.
+A small scripted agent loop over Petard's MCP debugger tools.
 
 Connects to the control-process MCP endpoint (newline-delimited JSON-RPC),
 launches hello, inspects regs/maps, plants a breakpoint, reads memory, projects.
@@ -63,7 +63,7 @@ class McpClient:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="petard Phase 0 example agent")
+    parser = argparse.ArgumentParser(description="Petard example agent")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7400)
     args = parser.parse_args()

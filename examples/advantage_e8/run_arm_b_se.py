@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Guzino (https://github.com/guzino)
 # SPDX-License-Identifier: Apache-2.0
-"""Advantage E8 Arm B: fair Cursor/file agent (restart loops, no live attach)."""
+"""Advantage E8 Arm B: a file-only agent (restart loops, no live attach)."""
 
 from __future__ import annotations
 

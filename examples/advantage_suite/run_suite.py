@@ -4,7 +4,7 @@
 """
 Run advantage experiments E1–E8 and score advantage vs fair file Arm B.
 
-Arm B for E6–E8 is a real Cursor/file LLM agent (same model env as host), not a
+Arm B for E6-E8 is a real file-only LLM agent (same model env as host), not a
 scripted SE oracle. Score exposes fair_arm_b_met + wall_claim_ok on ratios.
 
 Usage:

@@ -84,9 +84,8 @@ def main() -> int:
     binary = built.get("binary") or f"{root}/bugsum"
     assert built.get("binary_rel") == "bugsum", built
 
-    # Debugger path via control MCP through a short chat or direct... use host chat if ready,
-    # else drive via stub-incapable path: call control through surface isn't exposed.
-    # Use model if ready; otherwise use a minimal scripted MCP via smoke pattern.
+    # The surface exposes no MCP route, so the debugger path needs a live model; offline,
+    # the smoke proves the build and a run_binary only.
     _, before = req("GET", "/events/recent")
     before_n = len(
         [e for e in (before.get("events") or []) if e.get("type") == "op_started"]
@@ -103,7 +102,6 @@ def main() -> int:
         idle = wait_idle(timeout=240)
         assert idle.get("status") == "idle", idle
     else:
-        # Offline: still prove build; launch via run_binary smoke only.
         _, ran = req(
             "POST",
             "/api/host/run_binary",
@@ -118,7 +116,6 @@ def main() -> int:
         if e.get("type") == "op_started"
     ]
     new_tools = tools[before_n:]
-    # exec_build emits host_op
     assert "exec_build" in tools or "exec_build" in new_tools or built.get("ok"), tools[-20:]
 
     print(

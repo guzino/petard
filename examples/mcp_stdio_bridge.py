@@ -16,7 +16,7 @@ Cursor mcpServers example:
       "petard": {
         "command": "python",
         "args": [
-          "C:/Users/Public/repos/petard/examples/mcp_stdio_bridge.py",
+          "<path-to-petard>/examples/mcp_stdio_bridge.py",
           "--host", "127.0.0.1",
           "--port", "7400"
         ]
@@ -86,8 +86,7 @@ def main() -> int:
     sock.settimeout(120.0)
     rfile = sock.makefile("rb")
 
-    # Drain unsolicited TCP lines (should not happen) in a side thread if needed.
-    # Request/response is strictly sequential for Cursor tool use.
+    # One request at a time, answered in order.
     try:
         while True:
             msg = read_stdio_message()
@@ -116,6 +115,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    # Keep stderr quiet for MCP hosts; log only if needed.
     threading.current_thread().name = "mcp-stdio-bridge"
     raise SystemExit(main())

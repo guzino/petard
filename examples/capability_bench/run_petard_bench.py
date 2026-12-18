@@ -105,7 +105,6 @@ def main() -> int:
         print("FAIL provider", st)
         return 1
 
-    # --- T0 ---
     t0 = time.perf_counter()
     evidence["t0_epoch"] = time.time()
 

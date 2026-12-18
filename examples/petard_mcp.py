@@ -10,7 +10,7 @@ Cursor mcpServers:
       "petard-host": {
         "command": "python",
         "args": [
-          "C:/Users/Public/repos/petard/examples/petard_mcp.py",
+          "<path-to-petard>/examples/petard_mcp.py",
           "--base-url", "http://127.0.0.1:7410"
         ]
       }
