@@ -359,7 +359,7 @@ Implement in **9 self-contained, testable phases**. Each phase compiles cleanly 
 
 ### Phase 8 — Cross-IDE Wiring, Native Popups & Flat Toast Feedback (`popups.rs` + `main.rs`)
 
-**Goal:** Wire every single chat button, chip, artifact action, and slash command into real Petard IDE behavior with crisp flat toast feedback.
+**Goal:** Wire every single chat button, chip, artifact action, and slash command into real Petard behavior with crisp flat toast feedback.
 
 **Files:**
 - `crates/ui/src/chat/popups.rs` *(new)*
