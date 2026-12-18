@@ -38,14 +38,14 @@ pub fn tool_schema() -> Value {
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "Shell command with {param} placeholders, e.g. \"build/tool --threads={t} {file} 2>&1 >/dev/null\"" },
+                    "command": { "type": "string", "description": "Shell command with {param} placeholders, for example \"build/tool --threads={t} {file} 2>&1 >/dev/null\"" },
                     "params": {
                         "type": "object",
                         "additionalProperties": { "type": "array", "items": { "type": ["string", "integer", "number"] } },
-                        "description": "Values per parameter, e.g. {\"t\": [1, 2, 4], \"file\": [\"a.wv\", \"b.wv\"]}"
+                        "description": "Values per parameter, for example {\"t\": [1, 2, 4], \"file\": [\"a.wv\", \"b.wv\"]}"
                     },
-                    "extract": { "type": "string", "description": "Marker text; the value is the first number after it in stdout+stderr (e.g. \"detected in \"). Omit to compare exit codes and output only." },
-                    "default": { "type": "string", "description": "Value when the marker is absent (e.g. \"0\")" },
+                    "extract": { "type": "string", "description": "Marker text; the value is the first number after it in stdout+stderr (for example \"detected in \"). Omit to compare exit codes and output only." },
+                    "default": { "type": "string", "description": "Value when the marker is absent (for example \"0\")" },
                     "repeat": { "type": "integer", "description": "Runs per combination, 1-5 (default 1); >1 reports nondeterministic combinations" },
                     "timeout_secs": { "type": "integer", "description": "Per-run timeout (default 60)" }
                 },

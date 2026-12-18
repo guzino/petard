@@ -768,7 +768,7 @@ pub fn orchestration_tool_defs() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "handoff_debugger_lease",
-                "description": "Explicitly transfer the exclusive Single-Debugger Lease between `primary` (Coordinator) and a `debugger` worker when no debugger op is in flight.",
+                "description": "Transfer the exclusive Single-Debugger Lease between `primary` (Coordinator) and a `debugger` worker when no debugger op is in flight.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -837,12 +837,12 @@ pub fn multiagent_enabled() -> bool {
 }
 
 pub const COORDINATOR_PROMPT_SECTION: &str = "\n\n--- Multi-Agent Coordinator ---\n\
-You are the Coordinator (`primary`) for this chat thread. For simple tasks you may work directly, \
-and for multi-part investigations you may delegate bounded sub-tasks via `spawn_agent` / `wait_agents` / `cancel_agent`.\n\
+You are the Coordinator (`primary`) for this chat thread. Do simple tasks yourself. \
+For multi-part investigations, delegate bounded sub-tasks with `spawn_agent`, `wait_agents` and `cancel_agent`.\n\
 Hard rules:\n\
-- Single-Debugger Lease: ONLY ONE agent at a time may use live debugger tools (`launch`, `attach`, `continue`, `step`, `set_breakpoint`, `read_memory`, `write_memory`, `get_regs`, `set_regs`, `maps`, `evaluate`, etc.).\n\
+- Single-Debugger Lease: one agent at a time may use the live debugger tools (`launch`, `attach`, `continue`, `step`, `set_breakpoint`, `read_memory`, `write_memory`, `get_regs`, `set_regs`, `maps`, `evaluate` and the rest).\n\
 - Never spawn more than one `debugger` worker concurrently. While a `debugger` worker holds the lease, debugger tools are removed from your toolset until it finishes or hands the lease back.\n\
-- Use `researcher` workers in parallel for read-only code/IR/GitHub/web exploration, and `verifier` for build/test runs.\n\
+- Run `researcher` workers in parallel for read-only exploration of code, IR, GitHub and the web, and a `verifier` for build and test runs.\n\
 - Only one `editor` worker may write workspace files at a time.\n\
 - Only you (the Coordinator) may call `project` after aggregating worker results and evidence.\n";
 
