@@ -44,7 +44,7 @@ body:
         - Desktop app (Agents, Memory, IR Graph, Console, Human Review)
         - Debugger / MCP tools (petard-control)
         - Host / model tool loop (petard-host)
-        - Review, constraints, snapshots, Commit / Create PR
+        - Review, constraints, snapshots, Export
         - Build, Docker, CI
         - Docs
         - Other
