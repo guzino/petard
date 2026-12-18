@@ -876,6 +876,7 @@ pub fn get_context() -> Result<Value, String> {
 }
 
 pub(crate) fn get_host_json(surface_path: &str, host_path: &str) -> Result<Value, String> {
+    let _held = crate::endpoints::hold();
     let urls = crate::endpoints::current().candidates(surface_path, host_path);
     let mut last_err = "unreachable".to_string();
     for (_, url) in urls {
@@ -984,6 +985,7 @@ pub(crate) fn post_host_json(
     host_path: &str,
     body: Value,
 ) -> Result<(u16, Value), String> {
+    let _held = crate::endpoints::hold();
     let urls = crate::endpoints::current().candidates(surface_path, host_path);
     let mut last_err = "unreachable".to_string();
     for (_, url) in urls {
@@ -1264,6 +1266,7 @@ pub fn dispatch_reset_and_restore_async(
                 return;
             }
             let encoded = percent_encode_segment(&snapshot_id);
+            let _held = crate::endpoints::hold();
             let url = crate::endpoints::surface(&format!("/api/snapshots/{encoded}/restore"));
             match crate::human_key::call(ureq::post(&url).timeout(Duration::from_secs(6))) {
                 Ok(_) => {
@@ -1495,6 +1498,7 @@ pub fn index_sweep_span(time: f64, reduced: bool) -> (f32, f32) {
 
 /// Blocking poll of the surface route. 404 and transport failures hide the strip.
 pub fn fetch_index_status() -> Option<IndexStatus> {
+    let _held = crate::endpoints::hold();
     let url = crate::endpoints::surface("/api/index/status");
     let got = match ureq::get(&url).timeout(Duration::from_millis(800)).call() {
         Ok(resp) => {

@@ -453,6 +453,7 @@ pub fn spawn_ir_poller(slot: Arc<Mutex<IrFeedState>>) {
 }
 
 fn fetch_ir() -> Result<IrGraphDto, String> {
+    let _held = crate::endpoints::hold();
     match fetch_url(&crate::endpoints::surface("/api/ir")) {
         Ok(raw) => parse_live_or_file(&raw, "live"),
         Err(live_err) => {

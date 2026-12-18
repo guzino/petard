@@ -48,14 +48,24 @@ pub fn set_parking_surface(surface: &str) {
     }
 }
 
-/// Points the process-wide endpoints at the parking surface, if one is set. The app's
-/// background pollers outlive the harness and read the endpoints on every request.
+/// Points the process-wide endpoints at the parking surface, if one is set, then waits for
+/// every request that read the old endpoints to end. The app's background pollers outlive
+/// the harness and read the endpoints on every request; one that read them just before the
+/// switch (a status poll's second request, say) would otherwise still connect to the old
+/// port after the caller released it.
 fn park_endpoints() {
     let parking = PARKING.lock().ok().and_then(|p| p.clone());
     if let Some(parking) = parking {
         endpoints::configure(Endpoints::new(&parking, None));
+        if !endpoints::wait_for_earlier_requests(PARK_WAIT) {
+            eprintln!("[e2e] requests on the old surface still running after {PARK_WAIT:?}");
+        }
     }
 }
+
+/// Longest a park waits for the requests already running: longer than any poller's request
+/// timeout against a host that answers or closes at once.
+const PARK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Forgets `surface`: the fake host behind it is going away, and its port may then belong to
 /// anything. If the endpoints still point at it, they move to the parking surface first. The

@@ -738,6 +738,7 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(16 * 60);
 /// Signed `POST /projects/:id/fetch` with the URL the person confirmed; `record` when they
 /// typed it because petard-host had none.
 fn fetch_request(project: &str, url: &str, record: bool) -> Result<String, String> {
+    let _held = crate::endpoints::hold();
     let endpoints = crate::endpoints::current();
     let host_path = format!("/projects/{project}/fetch");
     let target = endpoints

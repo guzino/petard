@@ -84,32 +84,38 @@ pub struct UreqFactsApi;
 
 impl FactsApi for UreqFactsApi {
     fn get(&self, path: &str) -> Result<(u16, String), String> {
+        let _held = crate::endpoints::hold();
         let req = ureq::get(&crate::endpoints::surface(path)).timeout(REQUEST_TIMEOUT);
         finish(req.call())
     }
 
     /// Signed: starting or stopping an MCP server is human-only (#778).
     fn post(&self, path: &str, body: &Value) -> Result<(u16, String), String> {
+        let _held = crate::endpoints::hold();
         let req = ureq::post(&crate::endpoints::surface(path)).timeout(REQUEST_TIMEOUT);
         finish(crate::human_key::send_json(req, body))
     }
 
     fn post_slow(&self, path: &str, body: &Value) -> Result<(u16, String), String> {
+        let _held = crate::endpoints::hold();
         let req = ureq::post(&crate::endpoints::surface(path)).timeout(SLOW_REQUEST_TIMEOUT);
         finish(req.send_json(body.clone()))
     }
 
     fn put(&self, path: &str, body: &Value) -> Result<(u16, String), String> {
+        let _held = crate::endpoints::hold();
         let req = ureq::put(&crate::endpoints::surface(path)).timeout(REQUEST_TIMEOUT);
         finish(req.send_json(body.clone()))
     }
 
     fn patch(&self, path: &str, body: &Value) -> Result<(u16, String), String> {
+        let _held = crate::endpoints::hold();
         let req = ureq::request("PATCH", &crate::endpoints::surface(path)).timeout(REQUEST_TIMEOUT);
         finish(req.send_json(body.clone()))
     }
 
     fn delete(&self, path: &str) -> Result<(u16, String), String> {
+        let _held = crate::endpoints::hold();
         let req = ureq::delete(&crate::endpoints::surface(path)).timeout(REQUEST_TIMEOUT);
         finish(req.call())
     }
