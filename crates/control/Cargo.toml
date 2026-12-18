@@ -8,7 +8,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "petard Phase 0 control process: ptrace tools over MCP"
+description = "Petard control process: the sandbox's ptrace debugger, Semantic IR and review store over MCP and HTTP"
 
 [[bin]]
 name = "petard-control"

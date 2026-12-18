@@ -8,7 +8,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Petard native desktop shell (egui) — R0 chrome talking to surface/host APIs"
+description = "Petard desktop app (egui), the human UI over the surface API"
 
 [lib]
 name = "petard_ui"

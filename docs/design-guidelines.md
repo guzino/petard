@@ -164,7 +164,10 @@ links), use `shell::themed_region_menu(ui, id, rect, |ui| -> bool)` instead: it 
 sense over the region, so selection and links inside still work. Return `true` from the closure
 once an item ran, to close the menu.
 
-- Menus open `MENU_MIN_W` (200 pt) wide with full-width rows.
+- A menu is as wide as its widest row (icon, label, shortcut and padding), at least
+  `MENU_MIN_W` (160 pt) and at most `MENU_MAX_W` (360 pt), never the width of the panel it
+  opens over. Longer labels end in `…` with the full text on hover. Rows and separators span
+  the menu, and the menu stays inside the window.
 - Labels are sentence-case verbs ("Copy path", "Show in Console") with no trailing shortcut
   text: shortcuts go in `.shortcut("Ctrl+C")`, drawn right-aligned and muted.
 - Actions that cannot run right now stay in the menu, disabled (`.enabled(false)`), so the

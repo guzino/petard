@@ -159,6 +159,24 @@ pub fn wheel(h: &mut Harness<'_, E2eApp>, at: egui::Pos2, delta: egui::Vec2, shi
     h.input_mut().modifiers = egui::Modifiers::NONE;
 }
 
+/// Moves the pointer to `at`, clicks the secondary (right) button there, and lets a few
+/// frames run, so a context menu opened by the click is laid out.
+pub fn right_click(h: &mut Harness<'_, E2eApp>, at: egui::Pos2) {
+    let button = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Secondary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.input_mut().events.push(button(true));
+    h.step();
+    h.input_mut().events.push(button(false));
+    h.step();
+    settle(h, 6);
+}
+
 /// Moves the pointer to `at`, presses and releases `key`, and lets a few frames run.
 pub fn key_at(h: &mut Harness<'_, E2eApp>, at: egui::Pos2, key: egui::Key) {
     h.input_mut().events.push(egui::Event::PointerMoved(at));

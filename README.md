@@ -2,7 +2,7 @@
 
 <img src="crates/ui/assets/petard-logo.svg" alt="Petard flame logo" width="72">
 
-**Agent-native debugging workspace: you direct and review, the agent debugs live processes.**
+**Agent-native development environment: you direct and review, the agent works on live processes in a sandbox.**
 
 An AI agent works inside an isolated Linux sandbox. It builds the program, runs it under a real ptrace debugger (breakpoints, stepping, registers, reading and writing live memory), keeps a live **Semantic IR Graph** of the process, and proposes each fix as a frozen, evidenced revision. You approve it, or reject it with a note and an optional rule the agent must follow next time.
 

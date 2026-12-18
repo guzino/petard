@@ -2081,7 +2081,7 @@ fn docs_are_linked_automatically_offered_on_request_and_capped_on_their_own() {
     write(
         &root,
         "README.md",
-        "# Petard\n\nAn agent-native debugger.\n",
+        "# Petard\n\nAn agent-native development environment.\n",
     );
     write(&root, "CONTRIBUTING.md", "# Contributing\n\nOpen a PR.\n");
     write(&root, "docs/design.md", "# Design\n\nFlat dark neon.\n");
