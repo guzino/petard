@@ -490,23 +490,22 @@ pub fn skipped_note(view: &ProjectionViewDto) -> Option<(String, String, bool)> 
     }
     let n = skipped.count;
     let plural = if n == 1 { "" } else { "s" };
+    // Short, so the strip does not wrap in a narrow dock (#1011); the tip says the rest.
+    // A git project's skipped paths always flag the evidence, so a note without the flag
+    // is a project without git.
     let (text, lead) = if skipped.unreviewed_changes {
         (
-            format!("Built with unreviewed changes: {n} untracked file{plural} skipped"),
-            "Untracked files under build-output folders (build/, target/, node_modules/, ...) \
-are not in this review, and a build or test may have read them. Add them to .gitignore if \
-they are build output, or to git if they are source:",
+            format!("Unreviewed changes: {n} skipped"),
+            "Built with unreviewed changes. Untracked files and links under build-output \
+folders (build/, target/, node_modules/, ...), or untracked links that leave the project, \
+are not in this review, and a build or test may have read them. List them in .gitignore \
+and commit it if they are build output, or add them to git if they are source:",
         )
-    } else if skipped.dirs {
+    } else {
         (
             format!("Skipped {n} build folder{plural}"),
             "This project has no git repository, so build-output folders (build/, target/, \
 node_modules/, ...) are left out of the review whole:",
-        )
-    } else {
-        (
-            format!("Skipped {n} untracked path{plural}"),
-            "Untracked paths under build-output folders are left out of the review:",
         )
     };
     let mut tip = String::from(lead);
@@ -808,10 +807,10 @@ mod tests {
         .unwrap();
         view.skipped = git.skipped;
         let (text, tip, warn) = skipped_note(&view).unwrap();
-        assert_eq!(
-            text,
-            "Built with unreviewed changes: 2 untracked files skipped"
-        );
+        assert_eq!(text, "Unreviewed changes: 2 skipped");
+        // Short enough to sit on the strip of a 380 pt dock without wrapping (#1011).
+        assert!(text.chars().count() <= 32, "{text}");
+        assert!(tip.starts_with("Built with unreviewed changes."), "{tip}");
         assert!(warn);
         assert!(
             tip.contains("sub/build/gen.c") && tip.contains("and 1 more"),

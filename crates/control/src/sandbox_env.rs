@@ -419,7 +419,7 @@ pub fn deny_same_uid_inspection() -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn os(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
@@ -801,15 +801,82 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn entrypoint_hands_secrets_to_the_daemons_and_keeps_none() {
+        let (own, daemon_env, status) = run_entrypoint(Some("host-token-772"), "keep");
+        assert!(
+            !own.contains("-772"),
+            "the entrypoint keeps secrets:\n{own}"
+        );
+        assert!(own.lines().any(|l| l == "PETARD_SANDBOX=docker"), "{own}");
+        // The desktop app's public key (#778) is not a secret: the supervisor keeps it.
+        let pubkey = format!("PETARD_HUMAN_PUBKEY={HUMAN_PUBKEY}");
+        assert!(own.lines().any(|l| l == pubkey), "{own}");
+        assert_eq!(daemon_env.len(), 2, "both daemons start");
+        for env in &daemon_env {
+            assert!(
+                env.contains("PETARD_HOST_TOKEN=host-token-772")
+                    && env.contains("OPENAI_API_KEY=openai-key-772")
+                    && env.lines().any(|l| l == pubkey),
+                "a daemon did not get the secrets and the human key:\n{env}"
+            );
+        }
+        let status = status.expect("the entrypoint stops on SIGTERM");
+        assert!(status.success(), "{status:?}");
+    }
+
+    /// #1015: with no `PETARD_HOST_TOKEN` set (the compose default), the entrypoint makes
+    /// one: both daemons get the same random 64-hex token and the supervisor keeps none.
+    /// (control's routes refusing a caller without it: `host_routes` tests.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn entrypoint_makes_a_host_token_when_none_is_set() {
+        let token_of = |env: &str| {
+            env.lines()
+                .find_map(|l| l.strip_prefix("PETARD_HOST_TOKEN="))
+                .map(str::to_string)
+        };
+        let mut seen = Vec::new();
+        for given in [None, Some("")] {
+            let (own, daemon_env, status) = run_entrypoint(given, "drop");
+            assert_eq!(daemon_env.len(), 2, "both daemons start");
+            let tokens: Vec<Option<String>> = daemon_env.iter().map(|e| token_of(e)).collect();
+            let token = tokens[0].clone().expect("control gets a host token");
+            assert_eq!(
+                tokens[1].as_deref(),
+                Some(token.as_str()),
+                "host gets the same"
+            );
+            assert_eq!(token.len(), 64, "{token}");
+            assert!(token.bytes().all(|b| b.is_ascii_hexdigit()), "{token}");
+            assert!(
+                !own.contains(&token),
+                "the supervisor keeps the token:\n{own}"
+            );
+            assert!(!own.contains("PETARD_HOST_TOKEN"), "{own}");
+            assert!(status.expect("stops on SIGTERM").success());
+            seen.push(token);
+        }
+        assert_ne!(seen[0], seen[1], "a token is made per start, not fixed");
+    }
+
+    /// Starts `scripts/entrypoint.sh` with fake daemons and the test secrets (the host
+    /// token only if `token` is `Some`; `""` is set but empty), waits until the
+    /// supervisor runs, stops it and returns the supervisor's environment, each daemon's,
+    /// and the exit status.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn run_entrypoint(
+        token: Option<&str>,
+        tag: &str,
+    ) -> (String, Vec<String>, Option<std::process::ExitStatus>) {
         use std::os::unix::fs::PermissionsExt;
         use std::path::Path;
         use std::time::{Duration, Instant};
 
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/entrypoint.sh");
         let dir = std::env::temp_dir().join(format!(
-            "petard-entrypoint-{}-{}",
+            "petard-entrypoint-{}-{}-{tag}-{}",
             env!("CARGO_PKG_NAME"),
-            std::process::id()
+            std::process::id(),
+            token.map_or(0, |t| t.len() + 1)
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -818,13 +885,13 @@ mod tests {
             std::fs::write(&fake, "#!/bin/sh\nexec sleep 61\n").unwrap();
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let mut entry = std::process::Command::new("/bin/bash")
+        let mut entry = std::process::Command::new("/bin/bash");
+        entry
             .arg(&script)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("PETARD_BIN_DIR", &dir)
             .env("PETARD_SANDBOX", "docker")
-            .env("PETARD_HOST_TOKEN", "host-token-772")
             .env("PETARD_MODEL_API_KEY", "model-key-772")
             .env("OPENAI_API_KEY", "openai-key-772")
             .env("GITHUB_TOKEN", "github-token-772")
@@ -839,9 +906,11 @@ mod tests {
             .env("PETARD_HUMAN_PUBKEY", HUMAN_PUBKEY)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+            .stderr(std::process::Stdio::null());
+        if let Some(token) = token {
+            entry.env("PETARD_HOST_TOKEN", token);
+        }
+        let mut entry = entry.spawn().unwrap();
         let pid = entry.id();
         let environ = |pid: u32| {
             std::fs::read(format!("/proc/{pid}/environ"))
@@ -908,25 +977,6 @@ mod tests {
                 .status();
         }
         let _ = std::fs::remove_dir_all(&dir);
-
-        assert!(
-            !own.contains("-772"),
-            "the entrypoint keeps secrets:\n{own}"
-        );
-        assert!(own.lines().any(|l| l == "PETARD_SANDBOX=docker"), "{own}");
-        // The desktop app's public key (#778) is not a secret: the supervisor keeps it.
-        let pubkey = format!("PETARD_HUMAN_PUBKEY={HUMAN_PUBKEY}");
-        assert!(own.lines().any(|l| l == pubkey), "{own}");
-        assert_eq!(daemons.len(), 2, "both daemons start");
-        for env in &daemon_env {
-            assert!(
-                env.contains("PETARD_HOST_TOKEN=host-token-772")
-                    && env.contains("OPENAI_API_KEY=openai-key-772")
-                    && env.lines().any(|l| l == pubkey),
-                "a daemon did not get the secrets and the human key:\n{env}"
-            );
-        }
-        let status = status.expect("the entrypoint stops on SIGTERM");
-        assert!(status.success(), "{status:?}");
+        (own, daemon_env, status)
     }
 }

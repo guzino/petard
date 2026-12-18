@@ -128,6 +128,11 @@ pub enum ReviewAction {
     },
     /// Delete the newest revision directory in the review store. No revision id.
     DeleteLastRevision,
+    /// Re-pin an unreadable base to the project's HEAD the person confirmed (#1015).
+    RepinBase {
+        project_id: String,
+        head: String,
+    },
     Reject {
         revision: u32,
         reason: String,
@@ -243,6 +248,9 @@ pub struct ReviewViewState {
     pub pending_restore_snap: Option<String>,
     /// Confirmation popup for deleting the newest stored revision.
     pub confirm_delete_last: bool,
+    /// Confirmation popup for re-pinning an unreadable base: the project and the HEAD
+    /// offered (#1015).
+    pub confirm_repin: Option<(String, String)>,
     // Mutation status & 409 stale banner.
     pub stale_approve_error: Option<StaleApproveErrorDto>,
     pub action_in_flight: bool,
@@ -350,6 +358,7 @@ impl Default for ReviewViewState {
             snapshot_note: String::new(),
             pending_restore_snap: None,
             confirm_delete_last: false,
+            confirm_repin: None,
             stale_approve_error: None,
             action_in_flight: false,
             pending_action_results: Arc::new(Mutex::new(Vec::new())),
@@ -490,6 +499,7 @@ impl ReviewViewState {
             || self.snapshot_open
             || self.pending_restore_snap.is_some()
             || self.confirm_delete_last
+            || self.confirm_repin.is_some()
             || self.pending_discard.is_some()
     }
 
@@ -507,6 +517,7 @@ impl ReviewViewState {
         self.snapshot_note.clear();
         self.pending_restore_snap = None;
         self.confirm_delete_last = false;
+        self.confirm_repin = None;
         self.pending_discard = None;
     }
 
@@ -914,6 +925,10 @@ impl ReviewViewState {
             ReviewAction::DeleteLastRevision => {
                 self.action_in_flight = true;
                 feed::post_delete_last_revision_async(Arc::clone(dirty), inbox);
+            }
+            ReviewAction::RepinBase { project_id, head } => {
+                self.action_in_flight = true;
+                feed::post_repin_base_async(project_id, head, Arc::clone(dirty), inbox);
             }
             ReviewAction::Reject {
                 revision,

@@ -3258,6 +3258,9 @@ mod tests {
             "touch",
             // #986: discarding hunks writes the project tree for the person.
             "discard",
+            // #1015: re-pinning the base archives the revisions.
+            "repin",
+            "base",
         ] {
             assert!(
                 !names.iter().any(|n| n.contains(forbidden)),

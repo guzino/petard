@@ -2849,7 +2849,10 @@ async fn handle_review_feedback(state: &Arc<Mutex<HostState>>, body: &Value) -> 
 
 /// Best effort: control scopes the live review diff to this project and captures its baseline.
 async fn register_review_session(state: &Arc<Mutex<HostState>>, project: &Project) -> Result<()> {
-    let surface = state.lock().await.surface_url.clone();
+    let (surface, token) = {
+        let st = state.lock().await;
+        (st.surface_url.clone(), st.host_token.clone())
+    };
     let head = workspace_fs::git_head(Path::new(&project.workspace_path));
     let payload = review_client::session_payload(
         &project.id,
@@ -2857,7 +2860,7 @@ async fn register_review_session(state: &Arc<Mutex<HostState>>, project: &Projec
         &project.kind,
         head.as_deref(),
     );
-    let result = review_client::register_session(&surface, &payload).await;
+    let result = review_client::register_session(&surface, &payload, token.as_deref()).await;
     let mut st = state.lock().await;
     if st.project.as_ref().map(|p| p.id.as_str()) != Some(project.id.as_str()) {
         return Ok(());
