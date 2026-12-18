@@ -47,6 +47,7 @@ services:
       PETARD_MODEL_FAST: ${PETARD_MODEL_FAST:-}
       PETARD_REASONING_EFFORT: ${PETARD_REASONING_EFFORT:-}
       PETARD_MODEL_MAX_ROUNDS: ${PETARD_MODEL_MAX_ROUNDS:-}
+      # Unset or empty: the entrypoint makes a random one for this container (#1015).
       PETARD_HOST_TOKEN: ${PETARD_HOST_TOKEN:-}
       # No `init: true`: an init as PID 1 keeps these secrets readable at /proc/1/environ
       # for every agent command; the entrypoint drops them itself (#772).

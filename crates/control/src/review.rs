@@ -52,7 +52,7 @@ const OUTPUT_DIRS: [&str; 7] = [
 const IGNORED_EXTS: [&str; 6] = ["o", "so", "a", "obj", "pyc", "d"];
 const MAX_EXPORT_FILES: usize = 200;
 /// See `SessionState::baseline_version`.
-const BASELINE_VERSION: u32 = 1;
+const BASELINE_VERSION: u32 = 2;
 /// At most this many skipped paths are named in a view (#987).
 const SKIPPED_SAMPLE: usize = 20;
 const MAX_EXPORT_BYTES: u64 = 25 * 1024 * 1024;
@@ -547,7 +547,68 @@ pub fn tree_hash(manifest: &Manifest) -> String {
         buf.push(if entry.exec { b'x' } else { b'-' });
         buf.push(b'\n');
     }
-    diff_engine::fnv_hex12(&buf)
+    crate::human_sig::sha256_hex(&buf)
+}
+
+/// A version-1 baseline (FNV-64 file hashes) with SHA-256 hashes, from the baseline
+/// copies, each checked against its recorded FNV hash and size. `None` if any is missing
+/// or does not match.
+fn rehash_baseline_copies(session: &Session) -> Option<Manifest> {
+    session
+        .baseline
+        .iter()
+        .map(|(path, entry)| {
+            let bytes = store_read(&session.dir, "baseline", path)?;
+            (bytes.len() as u64 == entry.size && diff_engine::fnv_hex16(&bytes) == entry.hash).then(
+                || {
+                    let hash = crate::human_sig::sha256_hex(&bytes);
+                    (
+                        path.clone(),
+                        FileEntry {
+                            hash,
+                            ..entry.clone()
+                        },
+                    )
+                },
+            )
+        })
+        .collect()
+}
+
+/// The FNV-64 entries (16 hex) of every revision's manifest, given SHA-256 hashes read
+/// from the bytes they name (the baseline copy for an entry equal to `old_baseline`'s,
+/// else the frozen tree), each checked against its FNV hash and size, and `rev.json`
+/// written again. An entry whose bytes are missing or do not match keeps its FNV hash, so
+/// it never equals a baseline entry and reads as a change from its frozen tree, which
+/// shows what is there or that it is gone. A revision's `tree_hash` is taken again from
+/// its manifest (without the scan's link digest, so a project with symlinks reads as
+/// changed until its next revision).
+fn rehash_rev_manifests(session: &mut Session, old_baseline: &Manifest) -> ReviewResult<()> {
+    let dir = session.dir.clone();
+    for (n, rec) in session.revs.iter_mut() {
+        let mut changed = false;
+        for (path, entry) in rec.manifest.iter_mut() {
+            if entry.hash.len() != 16 {
+                continue;
+            }
+            let bytes = if old_baseline.get(path) == Some(&*entry) {
+                store_read(&dir, "baseline", path)
+            } else {
+                store_read(&dir, &format!("revs/rev-{n}/tree"), path)
+            };
+            if let Some(b) = bytes
+                .filter(|b| b.len() as u64 == entry.size && diff_engine::fnv_hex16(b) == entry.hash)
+            {
+                entry.hash = crate::human_sig::sha256_hex(&b);
+                changed = true;
+            }
+        }
+        if changed {
+            rec.tree_hash = tree_hash(&rec.manifest);
+            write_json(&rev_dir(&dir, *n).join("rev.json"), &*rec)?;
+        }
+    }
+    Ok(())
 }
 
 fn changed_paths(a: &Manifest, b: &Manifest) -> Vec<String> {
@@ -572,8 +633,9 @@ struct SessionState {
     #[serde(default)]
     baseline_source: String,
     /// Which capture rules made the baseline: 0 before #987 (build-output names left
-    /// out), [`BASELINE_VERSION`] since. An older one is captured again while nothing is
-    /// proposed (#1011).
+    /// out), 1 with FNV-64 file hashes, [`BASELINE_VERSION`] (2) since file and tree
+    /// hashes are SHA-256 (#1011: an FNV twin of a file looked unchanged). An older one is
+    /// captured again at the same commit (#1011).
     #[serde(default)]
     baseline_version: u32,
     /// The identity of `.git` when the baseline was captured (#1011): a `.git` swapped
@@ -944,6 +1006,18 @@ impl ReviewStore {
             if from_disk && s.state.git_dir_id.is_none() && s.state.git_head.is_some() {
                 s.state.git_dir_id = git_dir_id(&root);
             }
+            let fnv_baseline =
+                (s.state.baseline_version < BASELINE_VERSION).then(|| s.baseline.clone());
+            // Without a base commit, a baseline with FNV hashes gets SHA-256 ones from
+            // its copies, each checked against the FNV hash it was recorded with.
+            if s.state.baseline_version < BASELINE_VERSION && s.state.git_head.is_none() {
+                if let Some(rehashed) = rehash_baseline_copies(&s) {
+                    write_json(&dir.join("baseline.json"), &rehashed)?;
+                    s.baseline_hash = tree_hash(&rehashed);
+                    s.baseline = rehashed;
+                    s.state.baseline_version = BASELINE_VERSION;
+                }
+            }
             // A baseline made under older rules is captured again, at the same commit.
             if s.state.baseline_version < BASELINE_VERSION
                 && git_dir_id(&root) == s.state.git_dir_id
@@ -958,6 +1032,11 @@ impl ReviewStore {
                     s.state.baseline_source = source;
                     s.state.baseline_version = BASELINE_VERSION;
                 }
+            }
+            // The revisions' manifests get SHA-256 hashes once the baseline has them.
+            if let Some(old) = fnv_baseline.filter(|_| s.state.baseline_version == BASELINE_VERSION)
+            {
+                rehash_rev_manifests(&mut s, &old)?;
             }
             s
         } else {
@@ -1088,34 +1167,75 @@ impl ReviewStore {
         ))
     }
 
-    /// The tree hashes of the revisions the person approved whose stored approval still
-    /// verifies (as `history[].signed` is derived) and whose manifest is the tree that
-    /// signature covers: every changed entry's hash is that of the frozen bytes.
-    fn signed_approved_trees(&self) -> Vec<String> {
+    /// The git trees of the revisions the person approved, as path to (mode, object id),
+    /// for those whose stored approval verifies over the frozen bytes read here (as
+    /// `history[].signed` is derived, but from this one read). Each is the pinned base
+    /// commit's tree (`base`, verified) with the revision's changed paths put in: their
+    /// blob ids are computed from the frozen bytes the signature covers, by SHA-1 or
+    /// SHA-256 as the repository's ids are. `state.json`, `rev.json` and the frozen trees
+    /// are files the agent can write, so nothing here is taken from a status, a manifest
+    /// hash or an FNV value.
+    fn approved_git_trees(
+        &self,
+        base: &crate::git_base::TreeFiles,
+    ) -> Vec<crate::git_base::TreeFiles> {
         let Some(session) = self.session.as_ref() else {
             return Vec::new();
         };
-        session
-            .state
-            .history
-            .iter()
-            .filter(|h| h.status == ProjectionStatus::Approved)
-            .filter(|h| self.approval_signed(h.rev))
-            .filter_map(|h| {
-                let rec = session.revs.get(&h.rev)?;
-                let bound = changed_paths(&session.baseline, &rec.manifest)
-                    .iter()
-                    .all(|path| match rec.manifest.get(path) {
-                        None => true,
-                        Some(entry) => read_tree_file(session, TreeRef::Rev(h.rev), path)
-                            .is_some_and(|b| {
-                                b.len() as u64 == entry.size
-                                    && diff_engine::fnv_hex16(&b) == entry.hash
-                            }),
-                    });
-                bound.then(|| tree_hash(&rec.manifest))
-            })
-            .collect()
+        let Some(id_len) = session.state.git_head.as_ref().map(String::len) else {
+            return Vec::new();
+        };
+        let links = links_of(session);
+        let mut out = Vec::new();
+        for h in &session.state.history {
+            if h.status != ProjectionStatus::Approved {
+                continue;
+            }
+            let Some(rec) = session.revs.get(&h.rev) else {
+                continue;
+            };
+            let paths = changed_paths(&session.baseline, &rec.manifest);
+            let bytes = read_tree_bytes(session, TreeRef::Rev(h.rev), &rec.manifest, &paths);
+            let Some(fingerprint) = fingerprint_of(session, &rec.manifest, &bytes, &links) else {
+                continue;
+            };
+            if rec.tree_sha256.as_ref().is_some_and(|r| *r != fingerprint) {
+                continue;
+            }
+            let stored = read_approval(&session.dir, h.rev);
+            if self
+                .human
+                .verify_stored_approval(&stored, &session.state.project_id, h.rev, &fingerprint)
+                .is_err()
+            {
+                continue;
+            }
+            let mut tree = base.clone();
+            let mut whole = true;
+            for path in &paths {
+                match (rec.manifest.get(path), bytes.get(path)) {
+                    (Some(entry), Some(b)) => {
+                        let Some(oid) = crate::git_base::object_id("blob", b, id_len) else {
+                            whole = false;
+                            break;
+                        };
+                        let mode = if entry.exec { "100755" } else { "100644" };
+                        tree.insert(path.clone(), (mode.to_string(), oid));
+                    }
+                    (None, _) => {
+                        tree.remove(path);
+                    }
+                    (Some(_), None) => {
+                        whole = false;
+                        break;
+                    }
+                }
+            }
+            if whole {
+                out.push(tree);
+            }
+        }
+        out
     }
 
     /// The base commit is pinned when the baseline is captured (#1011): `HEAD` moving
@@ -1148,15 +1268,42 @@ impl ReviewStore {
         }
         // Only trees the person approved and signed: `state.json` and `rev.json` are
         // files the agent can write, so a status or a manifest alone proves nothing.
-        let approved = if same {
-            Vec::new()
+        // Compared object id for object id, mode and path set included: an FNV value can
+        // be matched by a twin the agent made.
+        // `None`: no approved revision to move to (nothing is remembered, so a later
+        // approval can still move the base to this HEAD).
+        let any_approved = session
+            .state
+            .history
+            .iter()
+            .any(|h| h.status == ProjectionStatus::Approved);
+        let matches_approved = if same || !any_approved {
+            None
         } else {
-            self.signed_approved_trees()
+            let root = session.state.root.clone();
+            let pinned = session.state.git_head.clone();
+            let approved = match pinned.and_then(|head| crate::git_base::tree_files(&root, &head)) {
+                Some(base) => self.approved_git_trees(&base),
+                None => Vec::new(),
+            };
+            (!approved.is_empty()).then(|| {
+                crate::git_base::tree_files(&root, &live_head)
+                    .is_some_and(|candidate| approved.contains(&candidate))
+            })
         };
         let session = self.session.as_mut().expect("session");
         if !same {
-            if approved.is_empty() {
-                return Ok(false);
+            match matches_approved {
+                None => return Ok(false),
+                Some(false) => {
+                    tracing::info!(
+                        head = %live_head,
+                        "review: HEAD moved to a tree no approved revision has; the base stays pinned"
+                    );
+                    session.rebase_refused = Some(live_head);
+                    return Ok(false);
+                }
+                Some(true) => {}
             }
             // Captured aside; it replaces the baseline only if it is an approved tree.
             let (candidate, source) = capture_baseline(
@@ -1165,12 +1312,8 @@ impl ReviewStore {
                 session.root_base(),
                 Some(&live_head),
             )?;
-            if source != "git" || !approved.contains(&tree_hash(&candidate)) {
+            if source != "git" {
                 let _ = fs::remove_dir_all(session.dir.join("baseline-candidate"));
-                tracing::info!(
-                    head = %live_head,
-                    "review: HEAD moved to a tree no approved revision has; the base stays pinned"
-                );
                 session.rebase_refused = Some(live_head);
                 return Ok(false);
             }
@@ -1189,9 +1332,12 @@ impl ReviewStore {
                 session.root_base(),
                 Some(&live_head),
             )?;
-            session.baseline_hash = tree_hash(&baseline);
-            session.baseline = baseline;
+            let old = std::mem::replace(&mut session.baseline, baseline);
+            session.baseline_hash = tree_hash(&session.baseline);
             session.state.baseline_source = source;
+            if session.state.baseline_version < BASELINE_VERSION {
+                rehash_rev_manifests(session, &old)?;
+            }
         }
         write_json(&session.dir.join("baseline.json"), &session.baseline)?;
         session.state.git_head = Some(live_head);
@@ -3467,7 +3613,7 @@ fn file_entry(
         return Ok(None);
     }
     Ok(Some(FileEntry {
-        hash: diff_engine::fnv_hex16(&bytes),
+        hash: crate::human_sig::sha256_hex(&bytes),
         size: bytes.len() as u64,
         exec: is_exec(meta),
     }))
@@ -8025,7 +8171,7 @@ mod tests {
         let entry = scanned
             .unwrap()
             .expect("read from the directory opened before the swap");
-        assert_eq!(entry.hash, diff_engine::fnv_hex16(b"int inside;\n"));
+        assert_eq!(entry.hash, crate::human_sig::sha256_hex(b"int inside;\n"));
         assert!(scan_path(beneath::Base::plain(&env.root), "d/x.c", true)
             .unwrap()
             .is_none());
@@ -10246,7 +10392,7 @@ mod tests {
                 Some(m) => rec["manifest"] = m,
                 None => {
                     rec["manifest"]["src/a.c"] = json!({
-                        "hash": diff_engine::fnv_hex16(evil.as_bytes()),
+                        "hash": crate::human_sig::sha256_hex(evil.as_bytes()),
                         "size": evil.len(),
                         "exec": false,
                     })
@@ -10290,6 +10436,133 @@ mod tests {
         assert_eq!(on_disk["git_head"], json!(head));
         let paths = shown_paths(&live_view(&mut store));
         assert!(paths.contains(&"src/evil.c:Added".to_string()), "{paths:?}");
+    }
+
+    /// Two lines of the same size whose FNV-64 hashes are equal (found by search): the
+    /// check enabled, and disabled.
+    const FNV_TWIN_ON: &str = "int check_enabled = 1; /* 0000000000000001ce9cf1bcbe6474d0 */\n";
+    const FNV_TWIN_OFF: &str = "int check_enabled = 0; /* 0000000000000001ad7a0078dba7ef0d */\n";
+
+    /// Tester probe 4A (#1015 round 4): the person approves `check_enabled = 1`; the agent
+    /// commits the same tree with that file's FNV-64 twin (`= 0`, same size). The base
+    /// moved to the agent's commit (trees were compared by FNV hashes), so the disabled
+    /// check was never shown and the next Export left it out. Trees are compared by git
+    /// object ids computed from the frozen bytes: the base stays and the twin is shown.
+    #[test]
+    fn an_fnv_twin_of_the_approved_tree_never_moves_the_base() {
+        assert_eq!(
+            diff_engine::fnv_hex16(FNV_TWIN_ON.as_bytes()),
+            diff_engine::fnv_hex16(FNV_TWIN_OFF.as_bytes())
+        );
+        assert_eq!(FNV_TWIN_ON.len(), FNV_TWIN_OFF.len());
+        let (env, mut store, head) = pinned_project("review-1015-fnv-twin");
+        env.write("src/c.c", FNV_TWIN_ON);
+        store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+        approve_latest(&mut store);
+        env.write("src/c.c", FNV_TWIN_OFF);
+        agent_commit(&env, "agent twin");
+        env.write("src/decoy.c", "int decoy;\n");
+        store.propose(&IrGraph::new(), &[], &args("r2")).unwrap();
+        assert_eq!(base_of(&store), Some(head));
+        let paths = rev_at(&mut store, 2);
+        assert!(paths.contains(&"src/c.c:Added".to_string()), "{paths:?}");
+    }
+
+    /// #1015 round 4: a file swapped for its FNV-64 twin of the same size after a
+    /// revision is frozen was invisible: the live scan's manifest matched by FNV hash and
+    /// size, so the working tree read as the frozen revision. Manifests hash by SHA-256.
+    #[test]
+    fn an_fnv_twin_in_the_working_tree_is_a_change() {
+        let (env, mut store, _) = pinned_project("review-1015-fnv-live");
+        env.write("src/c.c", FNV_TWIN_ON);
+        store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+        let before = live_view(&mut store).tree_hash;
+        env.write("src/c.c", FNV_TWIN_OFF);
+        let view = live_view(&mut store);
+        assert_ne!(view.tree_hash, before);
+        assert!(
+            view.working_tree_dirty,
+            "the twin reads as the frozen revision"
+        );
+    }
+
+    /// #1015 round 4: the person's commit of the approved revision with one more change
+    /// (an executable bit, or a file the revision never had) is not the approved tree.
+    #[cfg(unix)]
+    #[test]
+    fn the_approved_tree_with_a_mode_or_an_extra_file_never_moves_the_base() {
+        use std::os::unix::fs::PermissionsExt;
+        for extra in ["mode", "file"] {
+            let (env, mut store, head) = pinned_project(&format!("review-1015-extra-{extra}"));
+            env.write("src/a.c", &c_source("<"));
+            store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+            approve_latest(&mut store);
+            if extra == "mode" {
+                let a = env.root.join("src/a.c");
+                fs::set_permissions(&a, fs::Permissions::from_mode(0o755)).unwrap();
+            } else {
+                env.write("src/extra.c", "int extra;\n");
+            }
+            agent_commit(&env, "approved plus one");
+            env.write("src/decoy.c", "int decoy;\n");
+            store.propose(&IrGraph::new(), &[], &args("r2")).unwrap();
+            assert_eq!(base_of(&store), Some(head), "{extra}");
+        }
+    }
+
+    /// #1015 round 4: a store written with FNV-64 hashes (baseline version 1) is read
+    /// again with SHA-256 ones: the frozen revision shows what it showed, its approval
+    /// still verifies, and the person's commit of it still moves the base.
+    #[test]
+    fn a_store_with_fnv_hashes_is_upgraded_in_place() {
+        let (env, mut store, _) = pinned_project("review-1015-upgrade");
+        env.write("src/a.c", &c_source("<"));
+        env.write("src/new.c", "int new;\n");
+        store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+        approve_latest(&mut store);
+        let shown_before = rev_at(&mut store, 1);
+        drop(store);
+        let fnv = |bytes: &[u8]| diff_engine::fnv_hex16(bytes);
+        let project = env.review.join("projects/p1");
+        let mut baseline: Manifest =
+            serde_json::from_str(&fs::read_to_string(project.join("baseline.json")).unwrap())
+                .unwrap();
+        let base_bytes = |rel: &str| fs::read(project.join("baseline").join(rel)).unwrap();
+        for (path, entry) in baseline.iter_mut() {
+            entry.hash = fnv(&base_bytes(path));
+        }
+        write_json(&project.join("baseline.json"), &baseline).unwrap();
+        edit_json(&env.rev_file(1, "rev.json"), |rec| {
+            let manifest = rec["manifest"].as_object_mut().unwrap();
+            for (path, entry) in manifest.iter_mut() {
+                let frozen = project.join("revs/rev-1/tree").join(path);
+                let bytes = fs::read(&frozen).unwrap_or_else(|_| base_bytes(path));
+                entry["hash"] = json!(fnv(&bytes));
+            }
+            rec["tree_hash"] = json!("0123456789ab");
+        });
+        edit_json(&project.join("state.json"), |st| {
+            st["baseline_version"] = json!(1)
+        });
+        let mut store = env.reload();
+        let head = env.head();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        let session = store.session.as_ref().unwrap();
+        assert_eq!(session.state.baseline_version, BASELINE_VERSION);
+        assert!(session.baseline.values().all(|e| e.hash.len() == 64));
+        assert!(session.revs[&1]
+            .manifest
+            .values()
+            .all(|e| e.hash.len() == 64));
+        assert!(store.approval_signed(1));
+        assert_eq!(rev_at(&mut store, 1), shown_before);
+        agent_commit(&env, "the approved revision");
+        let committed = env.head();
+        env.write("src/next.c", "int next;\n");
+        store.propose(&IrGraph::new(), &[], &args("r2")).unwrap();
+        assert_eq!(base_of(&store), Some(committed));
     }
 
     // ---- #1005: a tracked file is reviewed whatever its extension or content ----
@@ -10460,7 +10733,7 @@ mod tests {
             .expect("git fast path")
             .0;
         assert!(!live.contains_key("tools/run.d") && !live.contains_key("src/self.d"));
-        let outside_hash = diff_engine::fnv_hex16(&elf(64, 9));
+        let outside_hash = crate::human_sig::sha256_hex(&elf(64, 9));
         assert!(
             live.values().all(|e| e.hash != outside_hash),
             "read through a link"
