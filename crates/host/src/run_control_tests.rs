@@ -3585,6 +3585,106 @@ fn escaped_secrets_in_old_previews_are_scrubbed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #1032 (a551's second re-test, failing first): a token before a lone trailing
+/// backslash, as a 512-character preview can end, is scrubbed.
+#[test]
+fn a_token_before_a_trailing_backslash_is_scrubbed() {
+    let pat = format!("gh{}{}", "p_", "Zq7Lm2Rx9Tb4Kd8Wf3Hs6Jn1Pv5Yc0Ga2Ue7");
+    for text in [
+        format!("say {pat}\\"),
+        format!("{{\"o\":\"\\\"{pat}\\"),
+        format!("{{\"o\":\"a {pat}\\\\\\"),
+    ] {
+        let out = crate::tool_output::scrub(&text);
+        assert!(!out.contains(&pat), "{text} -> {out}");
+    }
+}
+
+/// #1032: a backslash before a non-ASCII character still ends the run before a token.
+#[test]
+fn a_token_after_a_backslash_and_non_ascii_is_scrubbed() {
+    let pat = format!("gh{}{}", "p_", "Zq7Lm2Rx9Tb4Kd8Wf3Hs6Jn1Pv5Yc0Ga2Ue7");
+    for text in [format!("x\\é{pat}"), format!("{{\"o\":\"x\\\u{2603}{pat}")] {
+        let out = crate::tool_output::scrub(&text);
+        assert!(!out.contains(&pat), "{text} -> {out}");
+    }
+}
+
+/// #1032: a token cut by literal `\uXXXX` escapes in text that does not parse (a cut
+/// preview) is scrubbed whole: no fragment of it stays.
+#[test]
+fn a_token_split_by_unicode_escapes_is_scrubbed() {
+    let parts = ["Zq7Lm2Rx9Tb4", "d8Wf3Hs6Jn1P", "5Yc0Ga2Ue7Xk"];
+    let text = format!(
+        "{{\"o\":\"say gh{}{}\\u004b{}\\u0076{} now...",
+        "p_", parts[0], parts[1], parts[2]
+    );
+    let out = crate::tool_output::scrub(&text);
+    for part in parts {
+        assert!(!out.contains(part), "{text} -> {out}");
+    }
+    assert!(
+        out.starts_with("{\"o\":\"say ") && out.ends_with(" now..."),
+        "{out}"
+    );
+}
+
+/// #1032: an old chat's JSON previews and gate summary with no secret load and save byte
+/// for byte: key order, `\/`, `\u00e9`, tabs and spacing are kept.
+#[test]
+fn old_json_previews_without_secrets_keep_their_bytes() {
+    let previews = [
+        r#"{"zeta":1,"alpha":"x\/y \u00e9\tz"}"#,
+        r#"{ "b" : [1, 2],  "a" : "C:\\out\\main.o" }"#,
+        r#"{"cmd":"grep -n \"fn main\" src/lib.rs\nok","n":3}"#,
+    ];
+    let steps: Vec<Value> = previews
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            json!({
+                "id": format!("c{i}"), "round": 1, "name": "exec", "status": "ok",
+                "args_preview": p, "output_preview": p,
+            })
+        })
+        .collect();
+    let gates: Vec<Value> = previews
+        .iter()
+        .enumerate()
+        .map(
+            |(i, p)| json!({ "pause_id": i, "tool": "exec", "decision": "approved", "summary": p }),
+        )
+        .collect();
+    let chat = json!([{
+        "role": "assistant", "text": "done",
+        "tool_steps": steps, "gate_resolutions": gates,
+    }]);
+    let dir = std::env::temp_dir().join(format!(
+        "petard-1032b-bytes-{}-{}",
+        std::process::id(),
+        rid()
+    ));
+    let path = crate::project_store::chat_path(&dir);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, chat.to_string()).unwrap();
+    let check = |msgs: &[ChatMessage], when: &str| {
+        for (i, p) in previews.iter().enumerate() {
+            let step = &msgs[0].tool_steps[i];
+            assert_eq!(step.args_preview.as_deref(), Some(*p), "{when} args");
+            assert_eq!(step.output_preview.as_deref(), Some(*p), "{when} output");
+            let g = &msgs[0].gate_resolutions[i];
+            assert_eq!(g.summary.as_deref(), Some(*p), "{when} summary");
+        }
+    };
+    let loaded = crate::project_store::load_project_chat(&dir);
+    check(&loaded, "load");
+    crate::project_store::save_project_chat(&dir, &loaded).unwrap();
+    let saved: Vec<ChatMessage> =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    check(&saved, "save");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn empty_reply(reasoning_tokens: u32) -> Value {
     json!({
         "choices": [{

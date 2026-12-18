@@ -55,33 +55,114 @@ fn scrub_line(line: &str) -> String {
     format!("{lead}{}", scrub_between_escapes(&redacted))
 }
 
-/// `s` with each run between JSON escape sequences (`\"`, `\\`, `\n`, `\u0041`, ...)
-/// checked again on its own (#1032). `redact_text` splits words at quotes and spaces, not
-/// at a backslash, so a token in JSON-escaped text (`say \"ghp_...\" now`, or doubly
-/// escaped, `\\\"ghp_...\\\"`) is one word with the backslash in it and not token-shaped
-/// there. The escapes are kept as they are, so JSON text stays JSON.
+/// `s` with each run between backslashes checked again on its own, then each span that
+/// holds an escape checked once more decoded (#1032). `redact_text` splits words at quotes
+/// and spaces, not at a backslash, so a token in JSON-escaped text (`say \"ghp_...\" now`,
+/// doubly escaped `\\\"ghp_...\\\"`, or a cut preview ending `ghp_...\`) is one word with
+/// the backslash in it and not token-shaped there. The escapes are kept as they are, so
+/// JSON text stays JSON.
 fn scrub_between_escapes(s: &str) -> String {
     if !s.contains('\\') {
         return s.to_string();
     }
-    let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let (mut start, mut i) = (0, 0);
-    while i < b.len() {
-        if b[i] == b'\\' && i + 1 < b.len() && b[i + 1].is_ascii() {
-            let unicode = b[i + 1] == b'u'
-                && i + 6 <= b.len()
-                && b[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit);
-            let len = if unicode { 6 } else { 2 };
-            out.push_str(&rescrub_run(&s[start..i]));
-            out.push_str(&s[i..i + len]);
-            i += len;
-            start = i;
-        } else {
-            i += 1;
-        }
+    while let Some(at) = s[i..].find('\\') {
+        let at = i + at;
+        let len = escape_len(&s[at..]);
+        out.push_str(&rescrub_run(&s[start..at]));
+        out.push_str(&s[at..at + len]);
+        i = at + len;
+        start = i;
     }
     out.push_str(&rescrub_run(&s[start..]));
+    scrub_decoded_spans(&out)
+}
+
+/// The length of the escape `s` starts with (`s` starts with a backslash): `\uXXXX`, a
+/// backslash and one of `"\/bfnrt`, a backslash and a non-ASCII character (no token
+/// holds one, so the token after it starts its own run: `\éghp_...`), or the backslash
+/// alone (at the end, or before any other ASCII character, which starts the next run).
+fn escape_len(s: &str) -> usize {
+    let b = s.as_bytes();
+    match b.get(1) {
+        Some(b'u') if b.len() >= 6 && b[2..6].iter().all(u8::is_ascii_hexdigit) => 6,
+        Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => 2,
+        Some(c) if !c.is_ascii() => 1 + s[1..].chars().next().map_or(1, char::len_utf8),
+        _ => 1,
+    }
+}
+
+/// `s` with each span (between whitespace, an unescaped quote and JSON punctuation) that
+/// holds a backslash replaced by `[redacted]` when its decoded text (`\uXXXX` and the
+/// simple escapes undone) redacts more than the decoded text already shows: a token cut
+/// by a literal `A`, which no run between escapes shows whole.
+fn scrub_decoded_spans(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut span_start: Option<usize> = None;
+    let mut i = 0;
+    let flush = |out: &mut String, span: &str| {
+        if !span.contains('\\') {
+            out.push_str(span);
+            return;
+        }
+        let decoded = decode_escapes(span);
+        let redacted = text_guard::redact_text(&decoded, usize::MAX / 8);
+        if redacted.matches(REDACTED).count() > decoded.matches(REDACTED).count() {
+            out.push_str(REDACTED);
+        } else {
+            out.push_str(span);
+        }
+    };
+    while i < s.len() {
+        let c = s[i..].chars().next().unwrap_or(' ');
+        if c == '\\' {
+            span_start.get_or_insert(i);
+            i += escape_len(&s[i..]);
+            continue;
+        }
+        let ends = c.is_whitespace() || matches!(c, '"' | ',' | ':' | '{' | '}' | '[' | ']');
+        if ends {
+            if let Some(st) = span_start.take() {
+                flush(&mut out, &s[st..i]);
+            }
+            out.push(c);
+        } else {
+            span_start.get_or_insert(i);
+        }
+        i += c.len_utf8();
+    }
+    if let Some(st) = span_start {
+        flush(&mut out, &s[st..]);
+    }
+    out
+}
+
+/// `s` with JSON escapes undone; a backslash that starts no escape is dropped.
+fn decode_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while let Some(at) = s[i..].find('\\') {
+        let at = i + at;
+        out.push_str(&s[i..at]);
+        let len = escape_len(&s[at..]);
+        match &s[at + 1..at + len] {
+            "" => {}
+            "n" | "r" | "t" | "b" | "f" => out.push(' '),
+            u if len == 6 => {
+                let ch = u32::from_str_radix(&u[1..], 16)
+                    .ok()
+                    .and_then(char::from_u32);
+                out.push(ch.unwrap_or(' '));
+            }
+            other => out.push_str(other),
+        }
+        i = at + len;
+    }
+    out.push_str(&s[i..]);
     out
 }
 
@@ -248,11 +329,37 @@ pub(crate) fn chat_message_for_disk(m: &crate::ChatMessage) -> crate::ChatMessag
 /// unescaped; otherwise scrubbed as text ([`scrub`]).
 fn scrub_json_text(s: &mut String) {
     let out = match serde_json::from_str::<Value>(s) {
-        Ok(v) => serde_json::to_string(&scrub_json(&v)).unwrap_or_else(|_| scrub(s)),
+        // Rewritten only when scrubbing took something out, so JSON with no secret keeps
+        // its bytes (key order, `\/`, `\u00e9`, tabs, spacing).
+        Ok(v) => {
+            let scrubbed = scrub_json(&v);
+            if same_but_spacing(&scrubbed, &v) {
+                return;
+            }
+            serde_json::to_string(&scrubbed).unwrap_or_else(|_| scrub(s))
+        }
         Err(_) => scrub(s),
     };
     if out != *s {
         *s = out;
+    }
+}
+
+/// Whether `a` and `b` differ at most in the spacing of their strings, which is all
+/// [`scrub`] changes in a string it redacts nothing in (tabs and controls become spaces,
+/// lines are trimmed).
+fn same_but_spacing(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::String(x), Value::String(y)) => x.split_whitespace().eq(y.split_whitespace()),
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_but_spacing(x, y))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, xv)| y.get(k).is_some_and(|yv| same_but_spacing(xv, yv)))
+        }
+        _ => a == b,
     }
 }
 
