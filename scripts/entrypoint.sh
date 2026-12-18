@@ -73,6 +73,20 @@ if [ "${1:-}" = "--supervise" ]; then
   exit 1
 fi
 
+# The host token guards control's host-only routes (Pause/Stop/Reset, the event feeds and
+# /api/review/session, which sets what Review diffs against). Unset, those routes are open
+# to any agent command that can reach :7410, so one is made here for this container's
+# life (#1015). Both daemons get it and seal it like any secret; the supervisor below
+# drops it, and agent commands, started by the sealed daemons, never see it.
+if [ -z "${PETARD_HOST_TOKEN:-}" ]; then
+  PETARD_HOST_TOKEN=$(head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \n')
+  if [ "${#PETARD_HOST_TOKEN}" -ne 64 ]; then
+    echo "petard-entrypoint: could not make a host token" >&2
+    exit 1
+  fi
+  export PETARD_HOST_TOKEN
+fi
+
 CONTROL_BIND="${PETARD_CONTROL_BIND:-0.0.0.0:7400}"
 SURFACE_BIND="${PETARD_SURFACE_BIND:-0.0.0.0:7410}"
 HOST_BIND="${PETARD_HOST_BIND:-127.0.0.1:7420}"

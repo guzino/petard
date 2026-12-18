@@ -87,6 +87,8 @@ impl HostRoutes {
                         | "/api/review/reject"
                         // Writes the project's files back to the base (#986).
                         | "/api/review/hunks/discard"
+                        // Starts a new review at HEAD when the base is gone (#1015).
+                        | "/api/review/base/repin"
                         | "/api/review/revisions/last"
                         // Records the constraint as human-authored.
                         | "/api/constraints"
@@ -128,6 +130,7 @@ impl HostRoutes {
                 "/api/debug/interrupt"
                     | "/api/debug/reset"
                     | "/api/debug/lease"
+                    | "/api/review/session"
                     | "/api/review/session/clear"
                     | "/events/agent_state"
                     | "/events/chat_state"
@@ -159,6 +162,11 @@ impl HostRoutes {
     ) -> HostReply {
         if let Err(reply) = self.authorize(presented_token) {
             return reply;
+        }
+        // Registering scopes Review to a project root and records its base (#1015).
+        if path == "/api/review/session" {
+            let (status, out) = crate::surface::register_session_reply(body, state).await;
+            return HostReply::json(status, out);
         }
         let body: Value = if body.iter().all(u8::is_ascii_whitespace) {
             Value::Null
@@ -506,6 +514,36 @@ mod tests {
         )))
     }
 
+    /// #1015: started with no `PETARD_HOST_TOKEN` (the compose default), the entrypoint
+    /// makes one and control builds its guard from it (`main.rs` reads the env), so an
+    /// agent command, which runs under the sealed daemons and never sees the token, gets
+    /// `401` on `/api/review/session` and every other host route.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn without_a_token_set_the_entrypoint_makes_one_and_the_session_route_is_guarded() {
+        let (_, daemon_env, _) = tokio::task::spawn_blocking(|| {
+            crate::sandbox_env::tests::run_entrypoint(None, "guard")
+        })
+        .await
+        .unwrap();
+        let token = daemon_env[0]
+            .lines()
+            .find_map(|l| l.strip_prefix("PETARD_HOST_TOKEN="))
+            .map(str::to_string)
+            .expect("control is started with a host token");
+        let r = routes(Some(&token));
+        assert_eq!(r.guard_label(), "on");
+        let state = app();
+        let bus = state.lock().await.events.clone();
+        let body = br#"{"project_id":"p1","root":"/workspace/p1"}"#;
+        for path in ["/api/review/session", "/api/review/session/clear"] {
+            for presented in [None, Some(""), Some("host-token-772")] {
+                let reply = r.handle(path, presented, body, &bus, &state).await;
+                assert_eq!(reply.status, 401, "{path} with {presented:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn token_guard_rejects_missing_or_wrong_token_on_every_route() {
         let r = routes(Some("s3cret"));
@@ -516,6 +554,7 @@ mod tests {
         for path in [
             "/api/debug/interrupt",
             "/api/debug/reset",
+            "/api/review/session",
             "/api/review/session/clear",
             "/events/agent_state",
             "/events/chat_state",

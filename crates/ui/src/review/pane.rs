@@ -1082,6 +1082,7 @@ fn draw_header(
     });
 
     draw_delete_last_popup(ui, t, state, actions);
+    crate::review::steer::draw_repin_popup(ui, t, state, actions);
 
     let Some(view) = projection else {
         return;

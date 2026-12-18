@@ -621,6 +621,14 @@ struct ForceApproveReq {
     note: Option<String>,
 }
 
+/// `POST /api/review/base/repin` (#1015).
+#[derive(Deserialize)]
+struct RepinReq {
+    project_id: String,
+    /// The project's `HEAD` the person saw and confirmed.
+    head: String,
+}
+
 /// `POST /api/review/hunks/discard` (#986).
 #[derive(Deserialize)]
 struct DiscardReq {
@@ -763,13 +771,13 @@ async fn review_api_signed(
         ("GET", "/api/review") => get_view(&params, if_none_match, state).await,
         ("GET", "/api/review/context") => get_context(&params, state).await,
         ("GET", "/api/review/patch") => get_patch(&params, state).await,
-        ("POST", "/api/review/session") => post_session(body, state).await,
         ("POST", "/api/review/touch") => post_touch(body, state).await,
         ("POST", "/api/review/approve") => post_approve(body, state, signed).await,
         ("POST", "/api/review/force-approve") => post_force_approve(body, state, signed).await,
         ("POST", "/api/review/revisions/last") => post_delete_last_revision(state).await,
         ("POST", "/api/review/reject") => post_reject(body, state, signed).await,
         ("POST", "/api/review/hunks/discard") => post_discard(body, state, signed).await,
+        ("POST", "/api/review/base/repin") => post_repin(body, state).await,
         ("GET", "/api/constraints") => {
             let project_override = params.get("project_id").cloned();
             with_app(state, move |app| {
@@ -877,6 +885,20 @@ async fn get_patch(
         content_type: "text/plain; charset=utf-8",
         body: patch.into_bytes(),
     })
+}
+
+/// `POST /api/review/session`, the host's own call (#1015): a host route, so with
+/// `PETARD_HOST_TOKEN` set only petard-host reaches it (`host_routes`). Registering an
+/// open project again never moves its pinned base (`ReviewStore::register_session`).
+pub(crate) async fn register_session_reply(
+    body: &[u8],
+    state: &Arc<Mutex<AppState>>,
+) -> (u16, Value) {
+    let reply = match post_session(body, state).await {
+        Ok(r) | Err(r) => r,
+    };
+    let value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
+    (reply.status, value)
 }
 
 async fn post_session(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
@@ -1020,6 +1042,23 @@ fn stored_approval(signed: Signed<'_>) -> Option<Value> {
         &String::from_utf8_lossy(body),
         header,
     ))
+}
+
+/// Human-only and signed (checked before routing, `HostRoutes::is_human_route`); never an
+/// MCP tool (#1015).
+async fn post_repin(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
+    let req: RepinReq = parse_body(body)?;
+    let out = with_app(state, move |app| {
+        let ir = app.session.ir.clone();
+        let out = app
+            .review
+            .repin_base(&req.project_id, &req.head, &ir)
+            .map_err(Reply::error)?;
+        app.emit_projection();
+        Ok::<_, Reply>(out)
+    })
+    .await??;
+    Ok(Reply::ok(out))
 }
 
 async fn post_delete_last_revision(state: &Arc<Mutex<AppState>>) -> Routed {
@@ -2675,7 +2714,7 @@ mod tests {
         assert_eq!((status, body["reason"].as_str()), (409, Some("no_session")));
 
         let session = json!({ "project_id": "p1", "root": root.display().to_string() });
-        let (status, body) = call(&state, "POST", "/api/review/session", session).await;
+        let (status, body) = register_session_reply(session.to_string().as_bytes(), &state).await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["captured"], true);
 
@@ -2885,11 +2924,11 @@ mod tests {
         std::fs::write(root_b.join("src/b.c"), "int b;\n").unwrap();
         let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
 
-        let (status, _) = call(
+        let (status, _) = register_session_reply(
+            json!({ "project_id": "proj-a", "root": root_a.display().to_string() })
+                .to_string()
+                .as_bytes(),
             &state,
-            "POST",
-            "/api/review/session",
-            json!({ "project_id": "proj-a", "root": root_a.display().to_string() }),
         )
         .await;
         assert_eq!(status, 200);
@@ -2904,11 +2943,11 @@ mod tests {
         assert_eq!(body["constraints"].as_array().unwrap().len(), 1);
         assert_eq!(body["constraints"][0]["key"], "guard");
 
-        let (status, _) = call(
+        let (status, _) = register_session_reply(
+            json!({ "project_id": "proj-b", "root": root_b.display().to_string() })
+                .to_string()
+                .as_bytes(),
             &state,
-            "POST",
-            "/api/review/session",
-            json!({ "project_id": "proj-b", "root": root_b.display().to_string() }),
         )
         .await;
         assert_eq!(status, 200);
