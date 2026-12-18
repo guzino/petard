@@ -20,6 +20,7 @@ Go build inputs: `exec_build` refuses a `package` whose directory, its module's 
 Known limits of the review boundary (#573, accepted policy): code a build pulls in by these means is not scoped to the project, and a reviewer sees only the project's files.
 - A symlinked directory reached through an import (`lib -> /outside/lib`, imported as `example.com/t/lib`).
 - A `go.mod` `replace` with a relative or absolute path.
+- A project whose own `go.mod` is deleted while a build runs, with a `go.mod` above the project root: the build saw the project's `go.mod` when it started and does not use the overlay, so Go's lookup can reach the outer one. This needs a deletion inside the project and a writer above it at the same moment.
 - A `vendor/` directory, or a package directory inside it, that is a symlink resolving outside the project: with `-mod=vendor` (the default when `vendor/modules.txt` is present) the vendored packages are compiled from wherever the link points.
 - `CC`, `CXX`, `CGO_CFLAGS`, `CGO_CPPFLAGS`, `CGO_LDFLAGS` and the rest of the cgo environment petard-host inherits: they reach cgo builds as they are.
 - A C `#include "../.."` (or an absolute one), in every toolchain.
