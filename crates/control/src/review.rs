@@ -382,6 +382,12 @@ pub struct BaseCommit {
     /// against it (`base_unverified` is then set too). The re-pin does not adopt it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repin_head: Option<String>,
+    /// The review continued from its last reviewed content after the person's re-pin
+    /// (#1015 round 9): `sha` is the commit it was pinned to, which cannot be read; the
+    /// diff's old side is the baseline copy, verified file by file against its SHA-256
+    /// entries, and Export's patch applies onto `sha`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continued: bool,
 }
 
 /// See [`BaseCommit::head_not_adopted`].
@@ -639,6 +645,9 @@ fn rehash_rev_manifests(session: &mut Session, old_baseline: &Manifest) -> Revie
 /// A re-pinned review's baseline as a git tree (#1015 round 7): each file's blob id from
 /// its copy, checked against its SHA-256 entry; `None` when one is missing or differs.
 fn baseline_git_tree(session: &Session, id_len: usize) -> Option<crate::git_base::TreeFiles> {
+    if !baseline_links_recorded(session) {
+        return None;
+    }
     let mut tree = crate::git_base::TreeFiles::new();
     for (path, entry) in &session.baseline {
         let bytes = store_read(&session.dir, "baseline", path)?;
@@ -650,6 +659,90 @@ fn baseline_git_tree(session: &Session, id_len: usize) -> Option<crate::git_base
         tree.insert(path.clone(), (mode.to_string(), oid));
     }
     Some(tree)
+}
+
+/// The Review button that continues a review whose base commit cannot be read (#1015):
+/// the person's signed `POST /api/review/base/repin`.
+pub const REPIN_ACTION: &str = "Continue from last reviewed content";
+
+/// The bytes of `rel` in the baseline copy, checked against its baseline entry (#1015
+/// round 9): `None` when the copy is missing, or its size or SHA-256 is not the entry's.
+/// The copy is in the review store, which the agent can write: a copy changed to match
+/// an edit would hide it. A baseline with FNV hashes (before [`BASELINE_VERSION`]) is
+/// read as it is; it is captured again or rehashed when it is loaded.
+fn baseline_read(session: &Session, rel: &str) -> Option<Vec<u8>> {
+    let entry = session.baseline.get(rel)?;
+    let bytes = store_read(&session.dir, "baseline", rel)?;
+    if session.state.baseline_version >= BASELINE_VERSION
+        && (bytes.len() as u64 != entry.size || crate::human_sig::sha256_hex(&bytes) != entry.hash)
+    {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// The first of `paths` in the baseline whose copy does not verify ([`baseline_read`]).
+fn baseline_copy_unverified<'a>(
+    session: &Session,
+    paths: impl IntoIterator<Item = &'a String>,
+) -> Option<String> {
+    paths
+        .into_iter()
+        .filter(|p| session.baseline.contains_key(*p))
+        .find(|p| baseline_read(session, p).is_none())
+        .cloned()
+}
+
+/// `409 base_unverified` for a baseline copy that does not verify at `path`.
+fn baseline_copy_refused(path: &str) -> ReviewError {
+    ReviewError::conflict(json!({
+        "reason": "base_unverified",
+        "error": format!(
+            "the last reviewed content of {path} (the baseline copy in the review store) is \
+             not the file recorded, so nothing can be diffed against it"
+        ),
+        "path": path,
+    }))
+}
+
+/// A re-pinned review's old side (#1015 round 9), as `read_base_files` gives a base
+/// commit's: each path's mode and bytes from the baseline copy, verified, or `None` where
+/// the baseline has no file. `Err` names the first copy that does not verify.
+fn repinned_base_files<'a>(
+    session: &Session,
+    paths: impl IntoIterator<Item = &'a String>,
+) -> Result<HashMap<String, BaseFile>, String> {
+    let mut out = HashMap::new();
+    for path in paths {
+        let file = match session.baseline.get(path) {
+            Some(entry) => {
+                let bytes = baseline_read(session, path).ok_or_else(|| path.clone())?;
+                Some((git_mode(entry).to_string(), bytes))
+            }
+            None => None,
+        };
+        out.insert(path.clone(), file);
+    }
+    Ok(out)
+}
+
+/// The base commit a change set is fingerprinted and exported on: the pinned one, or
+/// for a re-pinned review the one it continued from (#1015 round 9), whose content the
+/// verified baseline copy is. Empty without either.
+fn fingerprint_base(session: &Session) -> &str {
+    session
+        .state
+        .git_head
+        .as_deref()
+        .or(session.state.repinned_from.as_deref())
+        .unwrap_or("")
+}
+
+/// Whether the baseline records its base's links. It does not (#1039 records them): a
+/// re-pinned review's baseline has no links, so a tree is never matched against it, or
+/// a link the agent deleted would move the base unseen (#1015 round 9).
+fn baseline_links_recorded(_session: &Session) -> bool {
+    false
 }
 
 fn changed_paths(a: &Manifest, b: &Manifest) -> Vec<String> {
@@ -751,6 +844,13 @@ struct Session {
     links: Option<Vec<ExportLink>>,
     /// A `HEAD` the base was not moved to, already checked (#1011).
     rebase_refused: Option<(String, &'static str)>,
+    /// The files the last live scan read from the index (#1015 round 9): skip-worktree
+    /// or assume-unchanged paths absent from the working tree whose index entry is not
+    /// the baseline's (a change committed, then hidden). Read as the live tree's bytes.
+    index_files: BTreeMap<String, Vec<u8>>,
+    /// The git blob id of a baseline file, by its SHA-256, exec bit and id length: an
+    /// absent skip-worktree file's index entry is compared with it on every scan.
+    index_oids: std::sync::Mutex<HashMap<(String, bool, usize), String>>,
 }
 
 /// Removes a directory when dropped, unless disarmed: a revision being frozen leaves
@@ -995,6 +1095,8 @@ impl ReviewStore {
             rules: Default::default(),
             links: None,
             rebase_refused: None,
+            index_files: BTreeMap::new(),
+            index_oids: Default::default(),
         })
     }
 
@@ -1120,6 +1222,8 @@ impl ReviewStore {
                 rules: Default::default(),
                 links: None,
                 rebase_refused: None,
+                index_files: BTreeMap::new(),
+                index_oids: Default::default(),
             }
         };
         write_json(&session.dir.join("state.json"), &session.state)?;
@@ -1447,7 +1551,8 @@ impl ReviewStore {
         // away mid-scan does not make the files read after it look deleted.
         let held = beneath::hold(session.root_base())?;
         let base = session.root_base().through(&held);
-        let (manifest, git_unavailable, skipped, scan) = match git_live_manifest(session, base) {
+        let (manifest, git_unavailable, skipped, mut scan) = match git_live_manifest(session, base)
+        {
             Some((manifest, scan)) => {
                 let mut skipped = SkippedPaths::files(scan.skipped.clone());
                 skipped.unreviewed_changes |= !scan.unreviewed_links.is_empty();
@@ -1498,6 +1603,10 @@ impl ReviewStore {
         let unreviewed_links = scan
             .as_ref()
             .map(|s| s.unreviewed_links.clone())
+            .unwrap_or_default();
+        session.index_files = scan
+            .as_mut()
+            .map(|s| std::mem::take(&mut s.index_files))
             .unwrap_or_default();
         session.links = scan.map(|s| s.links);
         let changed_at_ms = match &self.live {
@@ -1606,16 +1715,30 @@ impl ReviewStore {
                     && git_dir_id(&s.state.root) == s.state.git_dir_id
             }) {
                 if session.rules().is_none() {
-                    return Err(ReviewError::conflict(json!({
+                    // The button is named only when the view offers it: with a HEAD
+                    // that reads (`BaseCommit::repin_head`, the same test).
+                    let mut body = json!({
                         "reason": "base_commit_unavailable",
-                        "error": "the base commit this review is pinned to cannot be read \
-                                  or verified (removed or rewritten); in Review, use \
-                                  \"Re-pin base to HEAD\" (POST /api/review/base/repin, \
-                                  the person's signed action) to continue the review from the \
-                                  last reviewed content, every change since then shown",
-                        "action": "/api/review/base/repin",
                         "base": session.state.git_head,
-                    })));
+                    });
+                    if read_git_head(&session.state.root).is_some() {
+                        body["error"] = json!(format!(
+                            "the base commit this review is pinned to cannot be read or \
+                             verified (removed or rewritten); in Review, the person can use \
+                             \"{REPIN_ACTION}\" (POST /api/review/base/repin, their signed \
+                             action) to continue the review from the last reviewed content, \
+                             every change since then shown"
+                        ));
+                        body["action"] = json!("/api/review/base/repin");
+                    } else {
+                        body["error"] = json!(
+                            "the base commit this review is pinned to cannot be read or \
+                             verified (removed or rewritten), and the project's HEAD cannot \
+                             be read either; nothing can be proposed until HEAD reads, when \
+                             the person can continue the review from the last reviewed content"
+                        );
+                    }
+                    return Err(ReviewError::conflict(body));
                 }
             }
             return Err(ReviewError::conflict(json!({
@@ -1623,6 +1746,19 @@ impl ReviewStore {
                 "error": "git could not list the project's paths, so the working tree \
                           cannot be told apart from gitignored files; nothing is frozen",
             })));
+        }
+        {
+            // Without a base commit the old side is the baseline copy: each changed
+            // path's copy must be the file recorded, or the revision would be frozen
+            // against bytes the agent wrote (#1015 round 9).
+            let live = self.live.as_ref().expect("refreshed");
+            let session = self.session.as_ref().expect("session");
+            if session.state.git_head.is_none() {
+                let changed = changed_paths(&session.baseline, &live.manifest);
+                if let Some(path) = baseline_copy_unverified(session, &changed) {
+                    return Err(baseline_copy_refused(&path));
+                }
+            }
         }
         if skip_grounding {
             let live = self.live.as_ref().expect("refreshed");
@@ -1681,7 +1817,19 @@ impl ReviewStore {
         let tree = stage.join("tree");
         fs::create_dir_all(&tree)?;
         for path in changed_paths(&session.baseline, &live.manifest) {
-            if live.manifest.contains_key(&path) {
+            if let Some(bytes) = session.index_files.get(&path) {
+                // Absent from the working tree, read from the index (#1015 round 9).
+                let to = tree.join(&path);
+                if let Some(parent) = to.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&to, bytes)?;
+                #[cfg(unix)]
+                if live.manifest[&path].exec {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&to, fs::Permissions::from_mode(0o755))?;
+                }
+            } else if live.manifest.contains_key(&path) {
                 copy_rel(session.root_base().through(&held), &tree, &path)?;
             }
         }
@@ -1948,6 +2096,12 @@ impl ReviewStore {
             } else {
                 !baseline_copy_present(session)
             };
+        // Without a base commit every shown path's baseline copy is checked against its
+        // entry, whatever the scope (#1015 round 9: a copy changed to match an edit hid
+        // it); one that does not verify is read as missing, never shown.
+        let base_unverified = base_unverified
+            || (session.state.git_head.is_none()
+                && baseline_copy_unverified(session, &shown_paths).is_some());
         let base_commit = session.state.git_head.as_ref().map(|sha| BaseCommit {
             sha: sha.clone(),
             subject: git_old
@@ -1968,6 +2122,19 @@ impl ReviewStore {
                 && git_dir_id(&session.state.root) == session.state.git_dir_id)
                 .then(|| read_git_head(&session.state.root))
                 .flatten(),
+            continued: false,
+        });
+        // A re-pinned review (#1015 round 9) names the commit it continued from: the
+        // change set is fingerprinted and exported on it, its old side the verified
+        // baseline copy (its last reviewed content), as the commit itself cannot be read.
+        let base_commit = base_commit.or_else(|| {
+            session.state.repinned_from.as_ref().map(|sha| BaseCommit {
+                sha: sha.clone(),
+                subject: String::new(),
+                head_not_adopted: None,
+                repin_head: None,
+                continued: true,
+            })
         });
         let git_old = git_old.ok().map(|read| read.files);
         let tree_sha256 = if base_unverified {
@@ -2415,7 +2582,7 @@ impl ReviewStore {
                 "path": path,
             })));
         }
-        let base_sha = session.state.git_head.clone().unwrap_or_default();
+        let base_sha = fingerprint_base(session).to_string();
         let baseline = session.baseline.clone();
         let manifest = rec.manifest.clone();
         let mut files = Vec::new();
@@ -2488,7 +2655,16 @@ impl ReviewStore {
             "deleted": deleted,
             "approval": approval,
         });
-        if with_base {
+        if with_base && session.state.git_head.is_none() && !base_sha.is_empty() {
+            // A re-pinned review (#1015 round 9): the old side is the last reviewed
+            // content, the baseline copy, each file verified; the patch applies onto the
+            // commit it was (`base_sha`), which cannot be read here.
+            let paths = snapshot_paths(&out);
+            let read = repinned_base_files(session, &paths)
+                .map_err(|path| baseline_copy_refused(&path))?;
+            out["base_files"] = json!(base_side(&paths, &read));
+            out["base_subject"] = json!("");
+        } else if with_base {
             let (base_files, subject) = export_base_files(&root, &base_sha, &out)?;
             out["base_files"] = json!(base_files);
             out["base_subject"] = json!(subject);
@@ -2650,6 +2826,8 @@ impl ReviewStore {
             rules: Default::default(),
             links: None,
             rebase_refused: None,
+            index_files: BTreeMap::new(),
+            index_oids: Default::default(),
         };
         write_json(&session.dir.join("state.json"), &session.state)?;
         self.session = Some(session);
@@ -3479,6 +3657,18 @@ fn export_base_files(
             "error": "the project has no base commit, so there is nothing a patch could apply onto",
         })));
     }
+    let paths = snapshot_paths(snapshot);
+    let read = crate::git_base::read_base_files(root, base_sha, paths.iter()).ok_or_else(|| {
+        ReviewError::conflict(json!({
+            "reason": "base_unverified",
+            "error": "the base commit's files could not be read from git and verified, so no patch can be made against it",
+        }))
+    })?;
+    Ok((base_side(&paths, &read.files), read.subject))
+}
+
+/// Every path of an export snapshot: its `files`, then its `deleted`.
+fn snapshot_paths(snapshot: &Value) -> Vec<String> {
     let mut paths: Vec<String> = snapshot["files"]
         .as_array()
         .into_iter()
@@ -3492,15 +3682,14 @@ fn export_base_files(
             .flatten()
             .filter_map(|d| d.as_str().map(str::to_string)),
     );
-    let read = crate::git_base::read_base_files(root, base_sha, paths.iter()).ok_or_else(|| {
-        ReviewError::conflict(json!({
-            "reason": "base_unverified",
-            "error": "the base commit's files could not be read from git and verified, so no patch can be made against it",
-        }))
-    })?;
-    let base_files = paths
+    paths
+}
+
+/// Export's `base_files`: each of `paths` with its old mode and bytes, or `absent`.
+fn base_side(paths: &[String], read: &HashMap<String, BaseFile>) -> Vec<Value> {
+    paths
         .iter()
-        .map(|path| match read.files.get(path) {
+        .map(|path| match read.get(path) {
             Some(Some((mode, bytes))) => json!({
                 "path": path,
                 "mode": mode,
@@ -3510,8 +3699,7 @@ fn export_base_files(
             }),
             _ => json!({ "path": path, "absent": true }),
         })
-        .collect();
-    Ok((base_files, read.subject))
+        .collect()
 }
 
 /// `human_sig::approval_tree_hash` of the change set `export_files` sends for tree `t`:
@@ -3574,8 +3762,7 @@ fn fingerprint_of(
                 .map(|t| ("120000".to_string(), sha256_hex(t.as_bytes()))),
         });
     }
-    let base = session.state.git_head.as_deref().unwrap_or("");
-    crate::human_sig::approval_tree_hash(base, &entries).ok()
+    crate::human_sig::approval_tree_hash(fingerprint_base(session), &entries).ok()
 }
 
 /// The links of the project: in a git project, the ones its last live scan found
@@ -4072,12 +4259,16 @@ fn read_tree_file(session: &Session, t: TreeRef, rel: &str) -> Option<Vec<u8>> {
     match t {
         // No symlink is followed from the checked root or the store's `projects/` to the
         // file (#782): see `crate::beneath`.
-        TreeRef::Baseline => store_read(&session.dir, "baseline", rel),
-        TreeRef::Live => beneath::read(session.root_base(), rel),
+        // The baseline copy, each read checked against its entry (#1015 round 9).
+        TreeRef::Baseline => baseline_read(session, rel),
+        TreeRef::Live => match session.index_files.get(rel) {
+            Some(bytes) => Some(bytes.clone()),
+            None => beneath::read(session.root_base(), rel),
+        },
         TreeRef::Rev(n) => {
             let entry = session.revs.get(&n)?.manifest.get(rel)?;
             if session.baseline.get(rel) == Some(entry) {
-                store_read(&session.dir, "baseline", rel)
+                baseline_read(session, rel)
             } else if let Some((_, stage)) = session.staged.as_ref().filter(|(s, _)| *s == n) {
                 store_read(&session.dir, stage, rel)
             } else {
@@ -4295,6 +4486,12 @@ fn verified_base(
     paths: &[String],
 ) -> ReviewResult<Option<HashMap<String, BaseFile>>> {
     let Some(head) = session.state.git_head.as_deref() else {
+        // A re-pinned review's base is its verified baseline copy (#1015 round 9).
+        if session.state.repinned_from.is_some() {
+            return repinned_base_files(session, paths)
+                .map(Some)
+                .map_err(|path| baseline_copy_refused(&path));
+        }
         return Ok(None);
     };
     crate::git_base::read_base_files(&session.state.root, head, paths.iter())
@@ -4688,20 +4885,21 @@ fn git_live_manifest(session: &Session, base: beneath::Base) -> Option<(Manifest
         })
         .collect();
     let mut out = Manifest::new();
+    let mut hidden = Vec::new();
     for (rel, scanned) in scan_paths(base, &paths) {
         match scanned {
             Ok(Some(entry)) => {
                 out.insert(rel.clone(), entry);
             }
             Ok(None) => {
-                let skip_worktree = listed.get(rel).is_some_and(|l| l.skip_worktree);
+                let flagged = listed
+                    .get(rel)
+                    .is_some_and(|l| l.skip_worktree || l.assume_unchanged);
                 // Absent, not merely unreadable: a path under a directory that is now
                 // a symlink is not kept (it shows as Deleted, as `scan_tree` sees it).
                 let absent = matches!(beneath::open(base, rel), Ok(beneath::Opened::Missing));
-                if skip_worktree && absent {
-                    if let Some(entry) = session.baseline.get(rel) {
-                        out.insert(rel.clone(), entry.clone());
-                    }
+                if flagged && absent {
+                    hidden.push(rel.clone());
                 }
             }
             Err(e) => {
@@ -4710,12 +4908,107 @@ fn git_live_manifest(session: &Session, base: beneath::Base) -> Option<(Manifest
             }
         }
     }
+    // A file git keeps out of the working tree on purpose (sparse checkout,
+    // skip-worktree, assume-unchanged) is its index entry, not a deletion; and not the
+    // baseline's either, or a change committed and then hidden this way was never shown
+    // (#1015 round 9, a639 `p9`).
+    let index_files = hidden_index_files(session, root, &hidden, &mut out)?;
     let mut scan = link_scan(root, &rules.links, &listed, &out);
+    scan.index_files = index_files;
     skipped.append(&mut scan.unreviewed_links.clone());
     skipped.sort();
     skipped.dedup();
     scan.skipped = skipped;
     Some((out, scan))
+}
+
+/// The index entries of `hidden` (absent files git keeps out of the working tree), put
+/// in `out`: the baseline's entry where the index holds exactly the baseline's file,
+/// else one made from the index blob, whose bytes are returned. A path with no stage-0
+/// regular-file entry in the index is left out (a deletion). `None` when the index or a
+/// blob cannot be read: the scan falls back to a full one.
+fn hidden_index_files(
+    session: &Session,
+    root: &Path,
+    hidden: &[String],
+    out: &mut Manifest,
+) -> Option<BTreeMap<String, Vec<u8>>> {
+    let mut read = BTreeMap::new();
+    if hidden.is_empty() {
+        return Some(read);
+    }
+    let stdout = crate::git_base::run(root, &["ls-files", "-z", "-s", "--cached"])?;
+    let wanted: BTreeSet<&str> = hidden.iter().map(String::as_str).collect();
+    // path -> (mode, oid), stage 0 only.
+    let mut index: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for record in stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let record = std::str::from_utf8(record).ok()?;
+        let (meta, path) = record.split_once('\t')?;
+        if !wanted.contains(path) {
+            continue;
+        }
+        let mut parts = meta.split(' ');
+        let (mode, oid, stage) = (parts.next()?, parts.next()?, parts.next()?);
+        if stage == "0" {
+            index.insert(path.to_string(), (mode.to_string(), oid.to_string()));
+        }
+    }
+    let mut blobs = Vec::new();
+    for (path, (mode, oid)) in &index {
+        if mode != "100644" && mode != "100755" {
+            continue;
+        }
+        let exec = mode == "100755";
+        let same = session
+            .baseline
+            .get(path)
+            .filter(|e| e.exec == exec)
+            .is_some_and(|e| baseline_oid(session, path, e, oid.len()).as_deref() == Some(oid));
+        if same {
+            out.insert(path.clone(), session.baseline[path].clone());
+        } else {
+            blobs.push((path.clone(), oid.clone(), exec));
+        }
+    }
+    if blobs.is_empty() {
+        return Some(read);
+    }
+    let got = crate::git_base::read_blobs(root, blobs.iter().map(|(_, oid, _)| oid))?;
+    for (path, oid, exec) in blobs {
+        let bytes = got.get(&oid)?.clone();
+        out.insert(
+            path.clone(),
+            FileEntry {
+                hash: sha256_hex(&bytes),
+                size: bytes.len() as u64,
+                exec,
+            },
+        );
+        read.insert(path, bytes);
+    }
+    Some(read)
+}
+
+/// The git blob id of the baseline's file at `path` (entry `entry`), from its verified
+/// copy, remembered by content; `None` when the copy does not verify.
+fn baseline_oid(session: &Session, path: &str, entry: &FileEntry, id_len: usize) -> Option<String> {
+    let key = (entry.hash.clone(), entry.exec, id_len);
+    if let Some(oid) = session
+        .index_oids
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&key)
+    {
+        return Some(oid.clone());
+    }
+    let bytes = baseline_read(session, path)?;
+    let oid = crate::git_base::object_id("blob", &bytes, id_len)?;
+    session
+        .index_oids
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key, oid.clone());
+    Some(oid)
 }
 
 /// What a git project's live scan found besides its files (#1011).
@@ -4731,6 +5024,9 @@ struct GitScan {
     unreviewed_links: Vec<String>,
     /// The links that differ from the base commit's, digested; `None` when none does.
     link_digest: Option<String>,
+    /// Absent skip-worktree or assume-unchanged files read from the index, by path
+    /// (`Session::index_files`).
+    index_files: BTreeMap<String, Vec<u8>>,
 }
 
 /// The base commit's rules for reviewing its working tree (#1011).
@@ -5077,10 +5373,12 @@ struct Listed {
     /// Skip-worktree (`S`, or `s` when the entry is also assume-unchanged; sparse
     /// checkout included).
     skip_worktree: bool,
+    /// Assume-unchanged (a lowercase tag, `ls-files -v`).
+    assume_unchanged: bool,
 }
 
-/// The index's paths and the untracked paths no ignore rule matches (`ls-files -t
-/// --cached --others`), each with whether it is tracked and whether it is skip-worktree:
+/// The index's paths and the untracked paths no ignore rule matches (`ls-files -v
+/// --cached --others`), each with whether it is tracked, skip-worktree or assume-unchanged:
 /// names only, no file is hashed. The ignore rules are `excludes` (the base commit's,
 /// [`base_excludes`]); without them, the working tree's `.gitignore` files. Never
 /// `.git/info/exclude` or `core.excludesFile` (#1011).
@@ -5092,7 +5390,7 @@ fn git_listed_paths(root: &Path, excludes: Option<&[String]>) -> Option<BTreeMap
         "core.ignoreCase=false",
         "ls-files",
         "-z",
-        "-t",
+        "-v",
         "--cached",
         "--others",
     ]
@@ -5112,6 +5410,7 @@ fn git_listed_paths(root: &Path, excludes: Option<&[String]>) -> Option<BTreeMap
         let path = String::from_utf8(record[2..].to_vec()).ok()?;
         let entry: &mut Listed = paths.entry(path).or_default();
         entry.skip_worktree |= record[0].eq_ignore_ascii_case(&b'S');
+        entry.assume_unchanged |= record[0].is_ascii_lowercase();
         entry.tracked |= record[0] != b'?';
     }
     Some(paths)
@@ -8377,6 +8676,7 @@ mod tests {
                 subject: "base".into(),
                 head_not_adopted: None,
                 repin_head: None,
+                continued: false,
             })
         );
         let paths: Vec<&str> = v.files.iter().map(|f| f.path.as_str()).collect();
@@ -11865,7 +12165,7 @@ mod tests {
         assert!(err.body["error"]
             .as_str()
             .unwrap()
-            .contains("Re-pin base to HEAD"));
+            .contains("Continue from last reviewed content"));
         // The view offers the person's re-pin, to the project's HEAD.
         let now = env.head();
         let view = live_view(&mut store);
@@ -11897,7 +12197,11 @@ mod tests {
         assert_eq!(base_of(&store), None);
         assert_eq!(store.latest_rev(), 0);
         let view = live_view(&mut store);
-        assert!(view.base_commit.is_none() && !view.base_unverified);
+        assert!(!view.base_unverified);
+        // It names the commit it continued from, whose content its old side is.
+        let base = view.base_commit.unwrap();
+        assert_eq!((base.sha.as_str(), base.continued), (head.as_str(), true));
+        assert_eq!(base.repin_head, None);
         // Nothing approved by it: the next change is revision 1, proposed, and it holds
         // the approved-but-never-pinned edit and the agent's files as changes.
         env.write("src/next.c", "int next;\n");
@@ -11917,8 +12221,9 @@ mod tests {
     /// 409 asks for it; re-pinning to HEAD would have made `evil.c` part of the base,
     /// never shown and never exported. The re-pin continues from the last reviewed
     /// content instead: `evil.c` is Added in revision 1, in the change set Export
-    /// carries. Once the person approves it and HEAD's tree is exactly that revision, the
-    /// base is a git commit again, the usual way.
+    /// carries, exported as a patch onto the base it continued from. The base's links are
+    /// not recorded (#1039), so it is not pinned to a git commit again (round 9): a link
+    /// the agent deleted would move it unseen.
     #[cfg(unix)]
     #[test]
     fn a_repin_never_adopts_the_agents_commit() {
@@ -11963,10 +12268,144 @@ mod tests {
             .filter_map(|f| f["path"].as_str())
             .collect();
         assert_eq!(exported, vec!["src/evil.c"]);
-        // HEAD's tree is exactly the approved revision: the base is pinned to it again.
+        let out = store.export_files_with_base("p1", 1, &worktree).unwrap();
+        assert_eq!(out["base_sha"], json!(head));
+        assert_eq!(
+            out["base_files"],
+            json!([{ "path": "src/evil.c", "absent": true }])
+        );
+        host().verify_export(&out, "p1", 1).unwrap();
+        // HEAD's tree is exactly the approved revision, but without the base's links
+        // recorded no tree is matched against it: the base stays unpinned.
         env.write("src/later.c", "int later;\n");
         let _ = store.propose(&IrGraph::new(), &[], &args("r2"));
-        assert_eq!(base_of(&store), Some(agents));
+        assert_eq!(base_of(&store), None);
+    }
+
+    /// #1015 round 9 (a639 `p2_copy_only_after_repin`): after a re-pin, with no restart,
+    /// the agent edits `src/a.c` and writes the same bytes into the baseline copy, leaving
+    /// `baseline.json` alone. The view showed a.c Modified with no hunk. Every read of the
+    /// copy is checked against its SHA-256 entry now: the view is `base_unverified` and
+    /// offers nothing to sign, never shows the copy's bytes, and propose, discard and
+    /// Export refuse `base_unverified`.
+    #[test]
+    fn a_baseline_copy_changed_to_match_an_edit_is_never_shown() {
+        let (env, store, head) = pinned_project("review-1015-p2");
+        let mut store = wedge_by_gc(&env, store, &head);
+        let now = env.head();
+        store.repin_base("p1", &now, &IrGraph::new()).unwrap();
+        let copy = env.review.join("projects/p1/baseline/src/a.c");
+        let original = fs::read(&copy).unwrap();
+        env.write("src/a.c", &c_source("<"));
+        fs::write(&copy, c_source("<")).unwrap();
+        let view = live_view(&mut store);
+        assert!(view.base_unverified, "{:?}", shown_paths(&view));
+        assert!(view.tree_sha256.is_empty(), "nothing to sign");
+        let a = view.files.iter().find(|f| f.path == "src/a.c").unwrap();
+        assert!(
+            !a.hunks.is_empty(),
+            "the edit is never a change with no hunk: {:?}",
+            a.change_kind
+        );
+        let e = store
+            .propose(&IrGraph::new(), &[], &args("r1"))
+            .unwrap_err();
+        assert_eq!(
+            (e.status, reason(&e)),
+            (409, "base_unverified"),
+            "{}",
+            e.body
+        );
+        assert_eq!(e.body["path"], json!("src/a.c"));
+
+        // The copy put back: proposed and shown with its hunks. Changed again under a
+        // proposed revision, discard refuses.
+        fs::write(&copy, &original).unwrap();
+        store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+        let ids = rev_ids(&mut store, &IrGraph::new());
+        let (_, hunks) = ids["src/a.c"].clone();
+        assert!(!hunks.is_empty());
+        let frozen = frozen_sha(&store, 1);
+        fs::write(&copy, c_source("<")).unwrap();
+        let e = store
+            .discard_hunks(&IrGraph::new(), "p1", 1, &frozen, &hunks[..1], None, None)
+            .unwrap_err();
+        assert_eq!(
+            (e.status, reason(&e)),
+            (409, "base_unverified"),
+            "{}",
+            e.body
+        );
+        assert_eq!(
+            fs::read_to_string(env.root.join("src/a.c")).unwrap(),
+            c_source("<")
+        );
+
+        // Approved and exported against the verified copy; refused once it changes.
+        fs::write(&copy, &original).unwrap();
+        approve_latest(&mut store);
+        let worktree = store.test_stamp().1.unwrap();
+        let out = store.export_files_with_base("p1", 1, &worktree).unwrap();
+        assert_eq!(out["base_sha"], json!(head));
+        let old = out["base_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["path"] == "src/a.c")
+            .unwrap()
+            .clone();
+        assert_eq!(old["sha256"], json!(sha256_hex(&original)));
+        host().verify_export(&out, "p1", 1).unwrap();
+        fs::write(&copy, c_source("<")).unwrap();
+        let e = store
+            .export_files_with_base("p1", 1, &worktree)
+            .unwrap_err();
+        assert_eq!(
+            (e.status, reason(&e)),
+            (409, "base_unverified"),
+            "{}",
+            e.body
+        );
+    }
+
+    /// #1015 round 9 (a639 `p9`, also on main): the agent commits a change to a file,
+    /// marks it skip-worktree (or assume-unchanged) and deletes it from the working tree.
+    /// It was read as the baseline's file, so the commit was never shown. It is read from
+    /// the index now: shown, frozen and exported with the committed bytes.
+    #[test]
+    fn a_committed_change_hidden_by_skip_worktree_is_shown() {
+        for flag in ["--skip-worktree", "--assume-unchanged"] {
+            let env = Env::new(&format!("review-1015-p9{flag}"));
+            env.write("src/a.c", "int a;\n");
+            env.write("src/gen.c", "int g;\n");
+            let head = env.commit_all();
+            let mut store = env.signed_store();
+            store
+                .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+                .unwrap();
+            env.write("src/gen.c", "int g = 666;\n");
+            agent_commit(&env, "agent");
+            git(&env.root, None, &["update-index", flag, "src/gen.c"]).unwrap();
+            fs::remove_file(env.root.join("src/gen.c")).unwrap();
+            let view = live_view(&mut store);
+            assert_eq!(shown_paths(&view), ["src/gen.c:Modified"], "{flag}");
+            let lines: Vec<&str> = view.files[0]
+                .hunks
+                .iter()
+                .flat_map(|h| h.lines.iter().map(|l| l.text.as_str()))
+                .collect();
+            assert!(lines.contains(&"int g = 666;"), "{flag}: {lines:?}");
+            store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+            assert_eq!(rev_at(&mut store, 1), ["src/gen.c:Modified"], "{flag}");
+            approve_latest(&mut store);
+            let worktree = store.test_stamp().1.unwrap();
+            let out = store.export_files("p1", 1, &worktree).unwrap();
+            assert_eq!(
+                out["files"][0]["content_base64"],
+                json!(base64_encode(b"int g = 666;\n")),
+                "{flag}"
+            );
+        }
     }
 
     /// #1015 round 8 (a639): the view offered the re-pin when only the base commit object
