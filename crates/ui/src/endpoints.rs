@@ -6,9 +6,10 @@
 //! effect on their next call; the WS bus and status poller also watch `generation()` and
 //! reconnect at once when it moves.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, RwLock};
+use std::sync::{Condvar, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_SURFACE: &str = "http://127.0.0.1:7410";
@@ -142,6 +143,56 @@ pub fn configure(next: Endpoints) -> bool {
     changed
 }
 
+/// Requests that may still connect to the endpoints they read: the current epoch, and how
+/// many [`Held`] guards each epoch has open. See [`hold`].
+static IN_FLIGHT: Mutex<(u64, BTreeMap<u64, usize>)> = Mutex::new((0, BTreeMap::new()));
+static IN_FLIGHT_DONE: Condvar = Condvar::new();
+
+/// Marks one request, from reading the endpoints until the request has finished (its
+/// response read, or the request failed). Take it before reading [`current`] (or
+/// [`surface`]) and keep it in scope for the whole request: after
+/// [`configure`], [`wait_for_earlier_requests`] can then wait for every request that may
+/// still use the old endpoints. Long-lived connections (the WS bus) hold it only while they
+/// connect.
+#[must_use]
+pub fn hold() -> Held {
+    let mut g = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    let epoch = g.0;
+    *g.1.entry(epoch).or_default() += 1;
+    Held(epoch)
+}
+
+/// One request in flight (see [`hold`]); dropping it ends the request.
+pub struct Held(u64);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut g = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = g.1.get_mut(&self.0) {
+            *n -= 1;
+            if *n == 0 {
+                g.1.remove(&self.0);
+            }
+        }
+        IN_FLIGHT_DONE.notify_all();
+    }
+}
+
+/// Waits, up to `timeout`, until every request [`hold`] marked before this call has ended,
+/// so none of them can still connect to endpoints replaced before the call. Requests started
+/// after the call are not waited for. Returns `false` on timeout. The e2e harness calls this
+/// before it releases a port the app's pollers used.
+#[doc(hidden)]
+pub fn wait_for_earlier_requests(timeout: Duration) -> bool {
+    let mut g = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    g.0 += 1;
+    let epoch = g.0;
+    let (g, _) = IN_FLIGHT_DONE
+        .wait_timeout_while(g, timeout, |g| g.1.range(..epoch).next().is_some())
+        .unwrap_or_else(|e| e.into_inner());
+    g.1.range(..epoch).next().is_none()
+}
+
 /// "Reconnect now": the bus drops its socket and the status poller re-polls immediately.
 pub fn bump() -> u64 {
     GENERATION.fetch_add(1, Ordering::AcqRel) + 1
@@ -261,6 +312,32 @@ pub fn validate(raw: &str) -> Result<Validated, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A park waits for the requests that may have read the old endpoints, and only those:
+    /// a request marked after the wait began does not hold it up.
+    #[test]
+    fn waiting_covers_requests_started_before_the_wait_and_no_later_ones() {
+        let before = hold();
+        assert!(
+            !wait_for_earlier_requests(Duration::from_millis(30)),
+            "a request still running must hold the wait"
+        );
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            wait_for_earlier_requests(Duration::from_secs(10))
+        });
+        started_rx.recv().unwrap();
+        // Give the waiter time to take the lock and start a new epoch.
+        std::thread::sleep(Duration::from_millis(50));
+        let after = hold();
+        drop(before);
+        assert!(
+            waiter.join().unwrap(),
+            "the wait ends once the earlier request ends"
+        );
+        drop(after);
+    }
 
     #[test]
     fn validate_accepts_loopback_ipv4_and_ipv6() {

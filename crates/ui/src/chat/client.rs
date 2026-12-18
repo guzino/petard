@@ -801,6 +801,7 @@ fn apply_chat_get(state: &mut ChatState, value: Value) -> Result<(), String> {
 }
 
 fn get_json(path_surface: &str, path_host: &str) -> Result<Value, String> {
+    let _held = crate::endpoints::hold();
     let mut last = "unreachable".to_string();
     for (_src, url) in endpoints::current().candidates(path_surface, path_host) {
         match ureq::get(&url).timeout(GET_TIMEOUT).call() {
@@ -845,6 +846,7 @@ fn post_once(
     path_host: &str,
     body: Option<Value>,
 ) -> Result<(u16, Value), String> {
+    let _held = crate::endpoints::hold();
     let url = post_target(endpoints::current().candidates(path_surface, path_host))
         .ok_or_else(|| "no endpoint configured".to_string())?;
     // Signed: some of these (`/chat/clear`) are human-only, and a signature costs a route
@@ -1065,6 +1067,7 @@ pub fn rename_project_blocking(project_id: &str, name: &str) -> Result<(), Strin
 /// `DELETE /api/projects/<id>` (#291). Blocking; call it from a worker thread.
 pub fn delete_project_blocking(project_id: &str) -> Result<(), String> {
     let path = format!("/projects/{}", percent_encode(project_id));
+    let _held = crate::endpoints::hold();
     let url = post_target(endpoints::current().candidates(&format!("/api{path}"), &path))
         .ok_or_else(|| "no endpoint configured".to_string())?;
     match crate::human_key::call(ureq::delete(&url).timeout(POST_TIMEOUT)) {
@@ -1283,6 +1286,7 @@ fn post_secret_json(
     let bytes = serde_json::to_vec(&*body).map_err(|e| e.to_string());
     wipe_body_token(body);
     let bytes = TransientToken::from_bytes(bytes?);
+    let _held = crate::endpoints::hold();
     let url = post_target(endpoints::current().candidates(path_surface, path_host))
         .ok_or_else(|| "no endpoint configured".to_string())?;
     // The GitHub read token and clone credentials are sent by the person only (#778).
@@ -1360,6 +1364,7 @@ fn clone_blocking(
 }
 
 fn post_zip(path_surface: &str, path_host: &str, zip: &[u8]) -> Result<(u16, Value), String> {
+    let _held = crate::endpoints::hold();
     let url = post_target(endpoints::current().candidates(path_surface, path_host))
         .ok_or_else(|| "no endpoint configured".to_string())?;
     let result = ureq::post(&url)
