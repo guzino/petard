@@ -11783,7 +11783,10 @@ mod tests {
         let hook_fired = fired.clone();
         crate::beneath::TEST_BEFORE_OPEN.with(|h| {
             *h.borrow_mut() = Some(Box::new(move |rel: &str| {
-                if rel == "src/t.h" && !hook_fired.get() {
+                // Once the file is written: the scans before the writes open it too.
+                let written =
+                    fs::read_to_string(root.join("src/a.c")).ok() != Some(three_hunk_text(true));
+                if rel == "src/t.h" && written && !hook_fired.get() {
                     hook_fired.set(true);
                     fs::remove_file(root.join("src/t.h")).unwrap();
                     symlink("evil.c", root.join("src/t.h")).unwrap();
