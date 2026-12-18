@@ -213,6 +213,8 @@ const KNOWN_SECRETS: &[&str] = &[
     "GITHUB_TOKEN",
     "GH_TOKEN",
     "PETARD_GITHUB_TOKEN",
+    // No longer read since the GitHub App went (#979); still scrubbed, in case an old
+    // config sets it.
     "PETARD_GITHUB_APP_PRIVATE_KEY",
     "PETARD_GIT_PASS",
     "NPM_CONFIG__AUTH",
@@ -442,6 +444,7 @@ pub(crate) mod tests {
             "GITHUB_TOKEN",
             "GH_TOKEN",
             "PETARD_GITHUB_TOKEN",
+            // An old config's key, still scrubbed (#979).
             "PETARD_GITHUB_APP_PRIVATE_KEY",
             "CARGO_REGISTRY_TOKEN",
             "AWS_SECRET_ACCESS_KEY",

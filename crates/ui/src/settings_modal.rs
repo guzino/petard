@@ -77,68 +77,6 @@ pub enum HostOpState {
     Error(String),
 }
 
-/// Testable state machine for the Host `Step mode` row: posts once per change with a fresh
-/// `request_id`, shows `Applying...` / `Applied` / error, and reverts to the host's value on 4xx.
-#[derive(Debug, Clone, Default)]
-#[allow(dead_code)]
-pub struct HostModeController {
-    pub displayed_mode: StepMode,
-    pub op: HostOpState,
-    pub last_request_id: Option<String>,
-}
-
-#[allow(dead_code)]
-impl HostModeController {
-    pub fn sync_from_host(&mut self, host_mode: StepMode) {
-        if self.op != HostOpState::Applying {
-            self.displayed_mode = host_mode;
-        }
-    }
-
-    /// Dispatches a mode change using `poster(payload) -> Result<(status_code, body), String>`.
-    /// Returns `true` if a request was sent; no-ops if `next == self.displayed_mode`.
-    pub fn select_mode_with<F>(
-        &mut self,
-        next: StepMode,
-        host_fallback: StepMode,
-        request_id: String,
-        mut poster: F,
-    ) -> bool
-    where
-        F: FnMut(Value) -> Result<(u16, Value), String>,
-    {
-        if next == self.displayed_mode && self.op != HostOpState::Applying {
-            return false;
-        }
-        self.displayed_mode = next;
-        self.op = HostOpState::Applying;
-        self.last_request_id = Some(request_id.clone());
-
-        let body = json!({
-            "mode": next.wire_name(),
-            "request_id": request_id,
-        });
-        match poster(body) {
-            Ok((code, _val)) if (200..300).contains(&code) => {
-                self.op = HostOpState::Applied;
-            }
-            Ok((code, val)) => {
-                let err = val
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("request rejected");
-                self.displayed_mode = host_fallback;
-                self.op = HostOpState::Error(format!("HTTP {code}: {err}"));
-            }
-            Err(e) => {
-                self.displayed_mode = host_fallback;
-                self.op = HostOpState::Error(e);
-            }
-        }
-        true
-    }
-}
-
 pub struct SettingsModalState {
     pub open: bool,
     pub category: SettingsCategory,
@@ -2621,61 +2559,6 @@ mod tests {
                 "shared header title at {width}"
             );
         }
-    }
-
-    #[test]
-    fn host_mode_controller_posts_once_per_change_and_reverts_on_4xx() {
-        let mut ctrl = HostModeController {
-            displayed_mode: StepMode::SemanticStep,
-            ..Default::default()
-        };
-        let mut calls: Vec<Value> = Vec::new();
-
-        // Selecting the already-active mode posts nothing.
-        let sent_same = ctrl.select_mode_with(
-            StepMode::SemanticStep,
-            StepMode::SemanticStep,
-            "req-0".into(),
-            |body| {
-                calls.push(body);
-                Ok((200, json!({"ok": true})))
-            },
-        );
-        assert!(!sent_same);
-        assert!(calls.is_empty());
-
-        // Selecting a new mode posts once with fresh request_id.
-        let sent_ok = ctrl.select_mode_with(
-            StepMode::MutationGate,
-            StepMode::SemanticStep,
-            "req-1".into(),
-            |body| {
-                calls.push(body);
-                Ok((200, json!({"ok": true})))
-            },
-        );
-        assert!(sent_ok);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0]["mode"], "mutation_gate");
-        assert_eq!(calls[0]["request_id"], "req-1");
-        assert_eq!(ctrl.displayed_mode, StepMode::MutationGate);
-        assert_eq!(ctrl.op, HostOpState::Applied);
-
-        // On 4xx, controller reverts to host's value and records the error.
-        let sent_err = ctrl.select_mode_with(
-            StepMode::ToolStep,
-            StepMode::MutationGate,
-            "req-2".into(),
-            |body| {
-                calls.push(body);
-                Ok((409, json!({"error": "run busy"})))
-            },
-        );
-        assert!(sent_err);
-        assert_eq!(calls.len(), 2);
-        assert_ne!(calls[0]["request_id"], calls[1]["request_id"]);
-        assert_eq!(ctrl.displayed_mode, StepMode::MutationGate);
-        assert_eq!(ctrl.op, HostOpState::Error("HTTP 409: run busy".into()));
     }
 
     #[test]

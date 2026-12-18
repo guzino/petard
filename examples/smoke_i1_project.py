@@ -79,7 +79,6 @@ def main() -> int:
         [e for e in (before.get("events") or []) if e.get("type") == "op_started"]
     )
 
-    # Create chat project.
     code, created = post_json(
         "/api/project",
         {"name": "dogfood-chat", "kind": "chat"},

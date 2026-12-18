@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Guzino (https://github.com/guzino)
 # SPDX-License-Identifier: Apache-2.0
-"""Advantage E6 Arm B: fair Cursor/file agent (no debugger oracle)."""
+"""Advantage E6 Arm B: a file-only agent (no debugger oracle)."""
 
 from __future__ import annotations
 

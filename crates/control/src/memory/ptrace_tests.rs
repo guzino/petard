@@ -901,7 +901,7 @@ async fn ledger_captures_before_after_patch_uniqueness_guards_and_post_exit_ops_
     assert_eq!(guards_out["count"], 1);
     assert_eq!(guards_out["guards"][0]["rule"], "no_agent_write");
 
-    // Lock-free check: hold AppState lock and verify GET /api/memory/ops still answers immediately!
+    // The ops route takes no AppState lock: it answers at once while the lock is held.
     let _held_app_lock = state.lock().await;
     let (status, ops, took) = get(&http, &format!("/api/memory/ops?target={target}")).await;
     drop(_held_app_lock);
@@ -922,7 +922,7 @@ async fn ledger_captures_before_after_patch_uniqueness_guards_and_post_exit_ops_
     assert_eq!(list[2]["after_b64"], "AgAAAA==");
     assert_eq!(list[2]["turn_id"], "turn-m13");
 
-    // Verify WS memory_op events were broadcast without raw bytes.
+    // The memory_op events on the event socket carry no raw bytes.
     let ws_events: Vec<Value> = std::iter::from_fn(|| rx.try_recv().ok())
         .filter_map(|s| serde_json::from_str::<Value>(&s).ok())
         .filter(|e| e["type"] == "memory_op")
@@ -932,7 +932,7 @@ async fn ledger_captures_before_after_patch_uniqueness_guards_and_post_exit_ops_
         && e.get("before_b64").is_none()
         && e.get("after_b64").is_none()));
 
-    // Kill/reset target and verify post-mortem /api/memory/ops still returns the ledger.
+    // After a reset kills the target, /api/memory/ops still returns the ledger.
     call_tool("reset", json!({}), &state).await.unwrap();
     let (status_after, ops_after, _) =
         get(&http, &format!("/api/memory/ops?target={target}")).await;

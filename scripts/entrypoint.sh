@@ -1,7 +1,7 @@
 #!/bin/bash
 # Copyright 2026 Guzino (https://github.com/guzino)
 # SPDX-License-Identifier: Apache-2.0
-# Start control (:7400/:7410) and petard-host attach API (:7420).
+# Start petard-control (MCP :7400, surface :7410) and petard-host (:7420).
 #
 # Secrets (#772): the container's environment carries the host token, the model keys and
 # maybe GitHub credentials. The daemons read them, drop them from their own environment

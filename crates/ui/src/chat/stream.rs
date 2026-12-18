@@ -480,7 +480,6 @@ impl StreamState {
 #[derive(Debug, Clone, Copy)]
 pub struct StreamGeom {
     pub col_w: f32,
-    #[allow(dead_code)]
     pub side_pad: f32,
 }
 
@@ -3130,7 +3129,7 @@ pub fn assistant_footer_parts(msg: &ChatMessage) -> Vec<String> {
 }
 
 /// Formats optional assistant footer metadata (`rounds`, `duration_ms`, token `usage`).
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn assistant_footer_meta(msg: &ChatMessage) -> Option<String> {
     let parts = assistant_footer_parts(msg);
     (!parts.is_empty()).then(|| parts.join(" | "))

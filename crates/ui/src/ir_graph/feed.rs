@@ -81,10 +81,8 @@ pub struct IrGraphDto {
     #[allow(dead_code)]
     pub updated_at_unix_ms: u64,
     #[serde(default)]
-    #[allow(dead_code)]
     pub active_process_id: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub sandbox_backend: String,
     #[serde(default)]
     pub source: String,

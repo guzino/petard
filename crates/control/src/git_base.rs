@@ -1235,7 +1235,7 @@ mod tests {
         }
     }
 
-    /// #1015 round 7 / #1029 (a8502648): a chain of 40 trees, each listing the next as
+    /// #1015 round 7 / #1029: a chain of 40 trees, each listing the next as
     /// both `a` and `b` and holding no file, is 2^40 directories in 40 objects. Counting
     /// only files never stopped it (depth 22: 15.8 s; 40: never). Every walker refuses it
     /// at once, from the per-object sizes.
@@ -1439,7 +1439,7 @@ mod tests {
         TEST_MAX_TREE_ENTRIES.with(|m| m.set(None));
     }
 
-    /// #1015 round 5 (tester a639, d1): the agent hand-writes a tree listing `c.c` twice.
+    /// #1015 round 5 (re-test probe d1): the agent hand-writes a tree listing `c.c` twice.
     /// `tree_files` and the baseline copy kept the last entry and the diff's old side
     /// the first, so two readers saw two trees. Every reader refuses it.
     #[cfg(unix)]

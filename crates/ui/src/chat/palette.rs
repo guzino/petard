@@ -14,7 +14,7 @@ use eframe::egui::{Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, St
 // ── Tonal background ramp ─────────────────────────────────────────────────────
 
 /// Outer Petard shell backdrop / gutters behind the recessed chat island.
-#[allow(dead_code)]
+#[cfg(test)]
 pub const SHELL_BG: Color32 = Color32::from_rgb(0x14, 0x15, 0x1E);
 /// Deep recessed chat island canvas.
 pub const WELL_BG: Color32 = Color32::from_rgb(0x08, 0x09, 0x0D);
@@ -129,9 +129,6 @@ pub enum GlyphIcon {
     Close,
     /// Downward scroll arrow (`↓ Live`).
     ScrollDown,
-    /// Return/Enter key arrow (`⏎`).
-    #[allow(dead_code)]
-    ReturnKey,
     /// Crisp checkmark (`✓ Copied`).
     Check,
     /// Two offset rounded sheets (`Copy`).
@@ -258,26 +255,6 @@ pub fn paint_glyph_icon(p: &Painter, c: Pos2, icon: GlyphIcon, color: Color32) {
         }
         GlyphIcon::ScrollDown => {
             crate::icons::paint_scroll_down(p, c, color);
-        }
-        GlyphIcon::ReturnKey => {
-            // Down-from-right then left arrowhead (`⏎`).
-            let thin = Stroke::new(1.25_f32, color);
-            p.add(Shape::line(
-                vec![
-                    c + Vec2::new(3.4, -3.2),
-                    c + Vec2::new(3.4, 1.2),
-                    c + Vec2::new(-3.2, 1.2),
-                ],
-                thin,
-            ));
-            p.add(Shape::line(
-                vec![
-                    c + Vec2::new(-1.0, -1.0),
-                    c + Vec2::new(-3.4, 1.2),
-                    c + Vec2::new(-1.0, 3.4),
-                ],
-                thin,
-            ));
         }
         GlyphIcon::Check => {
             crate::icons::paint_check_icon(p, c, color);

@@ -15,7 +15,7 @@ use crate::ir::{
 };
 use crate::memory::{MemOpKind, OpMeta, RecordOpInput};
 use crate::project::Projector;
-use crate::review::{self, ProposeArgs, ReviewError, ReviewStore};
+use crate::review::{self, ProposeArgs, ReviewStore};
 use crate::siginfo::SignalAction;
 use crate::snapshot::SnapshotStore;
 use anyhow::{bail, Context, Result};
@@ -377,15 +377,18 @@ fn write_stdin_running(
     let name = "write_stdin";
     let op_id = ctx.events.next_op_id();
     let t0 = now_ms();
-    ctx.events.emit_started(OpStarted {
-        op_id: op_id.clone(),
-        tool: name.into(),
-        args_summary: summarize_args(name, args),
-        target_pid: Some(pid),
-        press: press_on_start(name),
-        agent_id: meta.agent_id.clone(),
-        t0_unix_ms: t0,
-    });
+    ctx.events.emit_started_with_focus(
+        OpStarted {
+            op_id: op_id.clone(),
+            tool: name.into(),
+            args_summary: summarize_args(name, args),
+            target_pid: Some(pid),
+            press: press_on_start(name),
+            agent_id: meta.agent_id.clone(),
+            t0_unix_ms: t0,
+        },
+        None,
+    );
     let result = (|| {
         let _lease = take_lease(&ctx.debugger_lease, name, meta.agent_id.as_deref())?;
         let (bytes, eof) = write_stdin_args(args)?;
@@ -520,10 +523,6 @@ fn return_value_arg(session: &mut DebugSession, v: &Value) -> Result<u64> {
         }
         _ => bail!("value must be an integer, a string or {{rax, rdx}}"),
     }
-}
-
-fn review_err(e: ReviewError) -> anyhow::Error {
-    anyhow::anyhow!("{}", e.body)
 }
 
 pub fn tool_schemas() -> Value {
@@ -1473,7 +1472,6 @@ where
                 continue;
             }
         };
-        // Notifications have no id response required for some methods; still reply for simplicity when id present.
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or(json!({}));
@@ -1483,6 +1481,7 @@ where
         }
 
         let result = dispatch(method, params, &ctx).await;
+        // A request without an `id` is a notification: it runs, and gets no reply.
         if id.is_none() {
             continue;
         }
@@ -2627,7 +2626,7 @@ pub(crate) async fn call_tool_with_meta(
                 } = &mut *app;
                 let proposed = review
                     .propose_with_ledger(&session.ir, &recent, &propose, Some(&ledger))
-                    .map_err(review_err)?;
+                    .map_err(|e| anyhow::anyhow!("{}", e.body))?;
                 if let Some(obj) = out.as_object_mut() {
                     obj.insert("review".into(), proposed);
                 }
