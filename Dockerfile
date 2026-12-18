@@ -48,7 +48,8 @@ COPY crates/common crates/common
 COPY crates/control crates/control
 COPY crates/host crates/host
 COPY crates/ui crates/ui
-# petard-control embeds the container's seccomp profile (`sandbox_profile.rs`, #847).
+# The container's seccomp profile; petard-control embeds its own copy of it
+# (`crates/control/seccomp/ptrace.json`, `sandbox_profile.rs`, #847).
 COPY seccomp seccomp
 RUN touch crates/common/src/lib.rs crates/control/src/main.rs crates/host/src/main.rs \
     && cargo build --release -p petard-control -p petard-host \

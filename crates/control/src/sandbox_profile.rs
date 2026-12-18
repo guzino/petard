@@ -24,7 +24,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 /// The profile the container is started with (`docker run --security-opt seccomp=...`).
-const PROFILE_JSON: &str = include_str!("../../../seccomp/ptrace.json");
+/// `seccomp/ptrace.json` at the repository root is the file Docker loads; this crate keeps
+/// a byte-for-byte copy so the published crate builds on its own, and
+/// `embedded_profile_is_the_repository_profile` fails when the two differ.
+const PROFILE_JSON: &str = include_str!("../seccomp/ptrace.json");
 
 /// One argument comparison of a rule (`SCMP_CMP_*`), on the full 64-bit register.
 #[derive(Debug, Clone, PartialEq)]
@@ -190,6 +193,21 @@ mod tests {
 
     fn args0(a: u64) -> [u64; 6] {
         [a, 0, 0, 0, 0, 0]
+    }
+
+    /// The embedded copy is the profile Docker loads. Skipped when the crate is built
+    /// outside the repository (from its package), where the root file does not exist.
+    #[test]
+    fn embedded_profile_is_the_repository_profile() {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../seccomp/ptrace.json");
+        let Ok(docker) = std::fs::read_to_string(&root) else {
+            return;
+        };
+        assert!(
+            docker == PROFILE_JSON,
+            "crates/control/seccomp/ptrace.json differs from seccomp/ptrace.json: copy the root file over it"
+        );
     }
 
     // #492: the allow check agrees with seccomp/ptrace.json: every name it allows
