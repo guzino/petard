@@ -838,7 +838,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
 
     #[test]
     fn strip_ansi_never_joins_lines() {
-        // A lone ESC before a newline keeps the line break (it used to eat the `\n`).
+        // A lone ESC before a newline keeps the line break.
         let out = "test it::two ... FAILED\x1b\ntest result: FAILED. 0 passed; 1 failed; \
                    0 ignored\n";
         let stripped = strip_ansi(out);

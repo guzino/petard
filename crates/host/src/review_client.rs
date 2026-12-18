@@ -423,7 +423,7 @@ fn parse_addr_value(v: Option<&Value>) -> Option<u64> {
     }
 }
 
-/// Fault-safe structured preview for a gated `write_memory` call (M1.4).
+/// Fault-safe structured preview for a gated `write_memory` call.
 /// Never errors: on timeout, 409/404, unmapped holes, or malformed args, returns a
 /// preview with `proposed_hex` and `before_error` populated so the Mutation Gate always pauses.
 pub async fn fetch_memory_preview(
@@ -484,7 +484,7 @@ pub async fn fetch_memory_preview(
         return preview;
     }
 
-    // 1. Lock-free before-bytes read.
+    // The bytes before the write, read lock-free.
     let read_path = format!("/api/memory/read?target={target}&addr=0x{addr:x}&len={read_len}");
     match request_json(base, "GET", &read_path, None, PREVIEW_TIMEOUT, None).await {
         Ok((200, body)) => {
@@ -530,7 +530,7 @@ pub async fn fetch_memory_preview(
         }
     }
 
-    // 2. Best-effort containing region + perms from lock-free /api/memory/maps.
+    // Best effort: the containing region and its permissions.
     let maps_path = format!("/api/memory/maps?target={target}&q=0x{addr:x}&limit=1");
     if let Ok((200, body)) =
         request_json(base, "GET", &maps_path, None, PREVIEW_TIMEOUT, None).await
@@ -552,7 +552,7 @@ pub async fn fetch_memory_preview(
         }
     }
 
-    // 3. Best-effort guard overlap check from /api/constraints.
+    // Best effort: guards the write overlaps.
     if let Ok((200, body)) =
         request_json(base, "GET", "/api/constraints", None, PREVIEW_TIMEOUT, None).await
     {

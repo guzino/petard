@@ -1,7 +1,7 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! B4: list/read/write files under the active project workspace path.
+//! List, read and write files under the active project's workspace.
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -18,7 +18,6 @@ fn safe_rel(path: &str) -> Result<PathBuf> {
     if path.contains('\0') {
         bail!("path must not contain NUL");
     }
-    // Allow "" or "." for project root.
     let trimmed = path.trim().trim_start_matches("./");
     if trimmed.is_empty() || trimmed == "." {
         return Ok(PathBuf::new());
@@ -469,7 +468,6 @@ mod tests {
             + "\n";
         fs::write(root.join("sample.rs"), &body).unwrap();
 
-        // Backward-compatible default read returns full content and metadata.
         let full = read_file(&root, "sample.rs").unwrap();
         assert_eq!(full["ok"], true);
         assert_eq!(full["content"], body);
@@ -501,7 +499,6 @@ mod tests {
         assert_eq!(past["end_line"], 0);
         assert_eq!(past["truncated"], false);
 
-        // Zero start_line / max_lines are rejected.
         assert!(read_file_range(&root, "sample.rs", Some(0), Some(5)).is_err());
         assert!(read_file_range(&root, "sample.rs", Some(1), Some(0)).is_err());
 
@@ -517,7 +514,6 @@ mod tests {
         )
         .unwrap();
 
-        // Unique match succeeds.
         let ok = patch_file(&root, "lib.rs", "let c = bar();", "let c = baz();", false).unwrap();
         assert_eq!(ok["ok"], true);
         assert_eq!(ok["replacements"], 1);
@@ -525,7 +521,6 @@ mod tests {
             .unwrap()
             .contains("let c = baz();"));
 
-        // 0-match fails clearly.
         let missing = patch_file(&root, "lib.rs", "does_not_exist", "x", false)
             .unwrap_err()
             .to_string();
@@ -537,7 +532,6 @@ mod tests {
             .to_string();
         assert!(ambig.contains("matched 2 times"), "{ambig}");
 
-        // replace_all=true replaces every occurrence.
         let all = patch_file(&root, "lib.rs", "foo()", "qux()", true).unwrap();
         assert_eq!(all["replacements"], 2);
         let text = fs::read_to_string(root.join("lib.rs")).unwrap();
@@ -547,7 +541,6 @@ mod tests {
         assert!(patch_file(&root, "lib.rs", "", "x", false).is_err());
         assert!(patch_file(&root, "lib.rs", "qux()", "qux()", false).is_err());
 
-        // Path traversal is rejected.
         assert!(patch_file(&root, "../escape.rs", "a", "b", false).is_err());
 
         let _ = fs::remove_dir_all(&root);

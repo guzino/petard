@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_OVERRIDES_BYTES: u64 = 256 * 1024;
 pub const FORMAT_VERSION: u32 = 1;
-/// D3: keeps Petard state out of `git status` without touching a tracked `.gitignore`.
+/// Keeps Petard state out of `git status` without touching a tracked `.gitignore`.
 pub const GIT_EXCLUDE_LINE: &str = "/.petard/";
 const MAX_EXCLUDE_BYTES: u64 = 1024 * 1024;
 
@@ -340,7 +340,7 @@ pub fn ensure_git_exclude(root: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-/// D2: local, chat and upload projects are trusted by default; clone / GitHub (and any
+/// Local, chat and upload projects are trusted by default; clone / GitHub (and any
 /// unknown kind) only after an explicit `trust_repo: true`.
 pub fn is_trusted(project_kind: &str, overrides: &FactsOverrides) -> bool {
     let default = matches!(project_kind, "chat" | "local" | "upload");

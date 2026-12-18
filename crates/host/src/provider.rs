@@ -1,7 +1,7 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Pluggable model provider for host chat turns (H2).
+//! Pluggable model provider for host chat turns.
 //! Default is stub (offline). `openai` / `xai` / `openrouter` / `gemini` use OpenAI-compatible chat completions.
 
 use crate::review_client::{Constraint, ConstraintSet, Decision, ReviewFeedback};
@@ -18,7 +18,7 @@ const DEFAULT_XAI_BASE_URL: &str = "https://api.x.ai/v1";
 const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
-/// Strong default for xAI diagnose + first live proof (P2).
+/// Strong default for xAI diagnose and first live proof.
 const DEFAULT_XAI_MODEL: &str = "grok-4.7";
 const DEFAULT_XAI_FAST_MODEL: &str = "grok-4-fast-non-reasoning";
 /// Sent on xAI chat completions unless the selected model is non-reasoning.
@@ -879,7 +879,6 @@ impl ModelConfig {
         !self.fast_model.is_empty() && self.fast_model != self.model
     }
 
-    /// Whether this config targets Gemini's OpenAI-compatible chat completions endpoint.
     /// Whether the configured model takes images. `PETARD_MODEL_VISION=1|0` overrides the
     /// guess from the model id; the stub never does, the scripted test provider always does.
     pub fn supports_vision(&self) -> bool {
@@ -897,6 +896,7 @@ impl ModelConfig {
         }
     }
 
+    /// Whether this config targets Gemini's OpenAI-compatible chat completions endpoint.
     pub fn uses_gemini_thinking_config(&self) -> bool {
         self.label == "gemini"
             || self
@@ -1253,8 +1253,6 @@ pub fn parse_completion_response(parsed: &Value) -> Result<CompletionOutcome> {
     })
 }
 
-/// Chat completions request body. `tools` and `tool_choice` are left out when there are
-/// no tools: OpenAI-compatible APIs reject `tool_choice` without `tools`.
 /// Known image-capable model families (OpenAI, Anthropic via OpenRouter, Gemini, Grok 4,
 /// open VL models). Unknown models are treated as text-only.
 pub fn model_has_vision(model: &str) -> bool {
@@ -1290,6 +1288,8 @@ pub fn wire_messages(messages: &[ChatMsg]) -> Vec<Value> {
         .collect()
 }
 
+/// Chat completions request body. `tools` and `tool_choice` are left out when there are
+/// no tools: OpenAI-compatible APIs reject `tool_choice` without `tools`.
 pub fn completion_request_body(
     model: &str,
     messages: &[ChatMsg],
@@ -1639,8 +1639,6 @@ fn completion_client(timeout: Duration) -> Result<reqwest::Client> {
         .context("build HTTP client")
 }
 
-/// POST one completion. A call that ends with no HTTP status is tried `attempts` times.
-/// The error names the URL and the timeout. It does not include the key or the request body.
 /// A scripted step's tool calls as a provider sends them.
 fn script_calls(step: &ScriptStep, round_len: usize) -> Vec<Value> {
     step.tool_calls
@@ -1724,6 +1722,8 @@ fn completion_from_http(status: u16, text: &str, url: &str) -> Result<Completion
     parse_completion_response(&parsed)
 }
 
+/// POST one completion. A call that ends with no HTTP status is tried `attempts` times.
+/// The error names the URL and the timeout. It does not include the key or the request body.
 async fn post_chat_completion(
     url: &str,
     key: &str,
@@ -2497,7 +2497,7 @@ pub fn live_proof_nudge_due(tools: &[String]) -> bool {
 /// host nudge. Prefer product pressure over eval coaching.
 ///
 /// `run_binary_ok_after_write`: when Some(false), a run_binary after workspace_write
-/// still failed — promote is incomplete for acceptance.
+/// still failed, so the promote is incomplete.
 pub fn close_loop_gap(
     tools: &[String],
     run_binary_ok_after_write: Option<bool>,
@@ -2549,8 +2549,8 @@ pub fn close_loop_gap(
              Do not stop.",
         );
     }
-    // Launched and promoted with no live memory proof — push invasive path when relevant,
-    // unless the turn is verifying a logic fix with experiments (#315).
+    // Launched and promoted with no live memory proof: push the invasive path, unless the
+    // turn is verifying a logic fix with experiments (#315).
     if live_proof_nudge_due(tools) {
         return Some(
             "Host check: launch/attach and workspace_write without write_memory. If \
@@ -2594,7 +2594,7 @@ pub struct DebuggerBrief {
     pub binary: Option<String>,
 }
 
-/// Inputs for the deterministic host context pack (P2 MVP).
+/// Inputs for the deterministic host context pack.
 #[derive(Debug, Clone, Default)]
 pub struct ContextPackInput {
     pub project_id: Option<String>,
@@ -2610,10 +2610,6 @@ pub struct ContextPackInput {
     pub recent_ops: Vec<BoardOpBrief>,
 }
 
-fn approx_tokens(chars: usize) -> usize {
-    chars.saturating_add(3) / 4
-}
-
 fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
@@ -2623,7 +2619,7 @@ fn truncate_chars(s: &str, max: usize) -> String {
     out
 }
 
-/// Shallow workspace outline line (kept for tests / callers).
+/// Shallow workspace outline line.
 pub fn pack_workspace_outline(entries: &[(String, bool)]) -> String {
     if entries.is_empty() {
         return String::from("Workspace outline: (empty or unavailable).");
@@ -2752,12 +2748,11 @@ pub fn build_context_pack(input: &ContextPackInput) -> String {
          Batch launch+inspect when not already live. After write_memory, promote \
          with workspace_write; host closes rebuild/golden/project.\n",
     );
-    // Final hard trim if somehow over (should be rare).
+    // Hard trim if still over.
     if pack.len() > CONTEXT_PACK_MAX_CHARS {
         pack = truncate_chars(&pack, CONTEXT_PACK_MAX_CHARS);
         pack.push('\n');
     }
-    let _ = approx_tokens(pack.len());
     pack
 }
 
@@ -2857,8 +2852,8 @@ pub fn host_local_mechanical_action(
             _ => None,
         };
     }
-    // Secondary (E6/E8-style): debugger engaged + promote already golden — board only.
-    // Avoid host rebuild without write_memory (run args / live-proof order).
+    // Debugger engaged and the promote already golden: board only, with no host rebuild
+    // without write_memory.
     if has_dbg && run_binary_ok_after_write == Some(true) {
         return Some(HostLocalAction::ProjectOnly);
     }
@@ -4418,7 +4413,7 @@ mod tests {
             "project".into(),
         ];
         assert!(host_local_mechanical_action(&done, Some(true), true, true).is_none());
-        // E6-style: debugger + promote golden → project only (no write_memory).
+        // Debugger and a golden promote: project only (no write_memory).
         let e6 = vec![
             "launch".into(),
             "workspace_write".into(),
@@ -5409,7 +5404,7 @@ mod tests {
 
     /// Cut text of `page` in `cap` bytes that shows its leading `shown` rows whole shows as
     /// many as fit: for every larger count, the rows up to it and the marker with its own
-    /// resume line are over `cap` (#708, mutation M10).
+    /// resume line are over `cap` (#708).
     fn assert_cut_shows_most_rows(page: &serde_json::Value, shown: usize, cap: usize) {
         let ends = row_ends(page);
         for more in shown + 1..=ends.len() {
