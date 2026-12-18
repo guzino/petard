@@ -16,6 +16,7 @@ services:
     environment:
       PETARD_SANDBOX: strong-docker
       RUST_LOG: petard_control=info
+      # Unset or empty: the entrypoint makes a random one for this container (#1015).
       PETARD_HOST_TOKEN: ${PETARD_HOST_TOKEN:-}
       PETARD_HUMAN_PUBKEY: ${PETARD_HUMAN_PUBKEY:-}
       # Go builds stay offline: vendored or already-cached modules only.

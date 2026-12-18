@@ -572,7 +572,7 @@ impl GitBase {
         dir: &str,
         depth: usize,
         max_entries: usize,
-        out: &mut std::collections::BTreeMap<String, (String, String)>,
+        out: &mut TreeFiles,
     ) -> Option<()> {
         if depth > 256 {
             return None;
@@ -743,6 +743,25 @@ pub fn base_rules_in(root: &Path, git_dir: &Path, commit: &str) -> Option<BaseRu
     rules
 }
 
+/// Every entry of a commit's tree that is not a directory: path to (git mode, object id).
+pub type TreeFiles = std::collections::BTreeMap<String, (String, String)>;
+
+/// [`TreeFiles`] of commit `commit`, every tree object on the way verified (#1011: the
+/// base moves only to a commit whose tree is, object id for object id, a tree the person
+/// approved). No blob is read. `None` when an object cannot be read or verified. Like
+/// [`base_rules`] it has no overall limit and does not count against the view's budget.
+pub fn tree_files(root: &Path, commit: &str) -> Option<TreeFiles> {
+    let started = Instant::now();
+    let files = GitBase::open_with(root, commit, None).and_then(|mut base| {
+        let mut out = TreeFiles::new();
+        let tree = base.root_tree.clone();
+        base.collect_entries(&tree, "", 0, usize::MAX, &mut out)
+            .map(|()| out)
+    });
+    extend_budget(started.elapsed());
+    files
+}
+
 /// Every entry of commit `commit`'s tree but its directories (#1016): path to (mode,
 /// object id), every tree verified. For a submodule's checkout: `root` is its directory,
 /// whose `.git` git reads. `None` when an object cannot be read or verified, or the tree
@@ -752,10 +771,10 @@ pub fn base_entries(
     git_dir: &Path,
     commit: &str,
     max_entries: usize,
-) -> Option<std::collections::BTreeMap<String, (String, String)>> {
+) -> Option<TreeFiles> {
     let started = Instant::now();
     let entries = GitBase::open_in(root, git_dir, commit, None).and_then(|mut base| {
-        let mut out = std::collections::BTreeMap::new();
+        let mut out = TreeFiles::new();
         let tree = base.root_tree.clone();
         base.collect_entries(&tree, "", 0, max_entries, &mut out)
             .map(|()| out)

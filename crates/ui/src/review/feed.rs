@@ -38,6 +38,11 @@ pub enum ProjectionStatus {
     #[serde(alias = "exported")]
     Approved,
     NeedsRevision,
+    /// The person discarded some of its hunks, which froze the next revision (#986).
+    /// Any status this build does not know reads as this neutral one too, so a newer
+    /// control never breaks the whole view or files a revision under the wrong status.
+    #[serde(other)]
+    Superseded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1832,6 +1837,44 @@ mod tests {
         assert_ne!(first, second);
         assert_ne!(second, hunk_content_id_nth("a.c", &lines, 2));
         assert_eq!(second.len(), 12);
+    }
+
+    /// #986: a revision the person discarded hunks of is `superseded`, and a status this
+    /// build does not know reads as that neutral one, so the view still loads and every
+    /// other revision keeps its own status.
+    #[test]
+    fn superseded_and_unknown_statuses_load_as_a_neutral_pill() {
+        for raw in ["\"superseded\"", "\"archived_by_a_newer_control\""] {
+            let s: ProjectionStatus = serde_json::from_str(raw).unwrap();
+            assert_eq!(s, ProjectionStatus::Superseded, "{raw}");
+        }
+        let view: ProjectionViewDto = serde_json::from_value(serde_json::json!({
+            "project_id": "p1",
+            "revision": 3,
+            "status": "proposed",
+            "history": [
+                { "rev": 1, "status": "needs_revision" },
+                { "rev": 2, "status": "superseded" },
+                { "rev": 3, "status": "proposed" },
+                { "rev": 4, "status": "some_future_status" },
+            ],
+        }))
+        .expect("a view with an unknown status still loads");
+        let statuses: Vec<ProjectionStatus> = view.history.iter().map(|h| h.status).collect();
+        assert_eq!(
+            statuses,
+            [
+                ProjectionStatus::NeedsRevision,
+                ProjectionStatus::Superseded,
+                ProjectionStatus::Proposed,
+                ProjectionStatus::Superseded,
+            ]
+        );
+        assert_eq!(view.status, ProjectionStatus::Proposed);
+        assert_eq!(
+            serde_json::to_string(&ProjectionStatus::Superseded).unwrap(),
+            "\"superseded\""
+        );
     }
 
     #[test]

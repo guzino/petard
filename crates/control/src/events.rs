@@ -5,7 +5,7 @@
 
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -278,6 +278,25 @@ impl EventBus {
             "revision": revision,
             "decision": decision,
             "note": note,
+        }));
+    }
+
+    /// Audit record of a person's Discard (#986): which hunks of which revision went, the
+    /// revision it froze, and their note. The durable record is the new revision's
+    /// `origin`, with the signed request.
+    pub fn emit_review_discarded(&self, feedback: &Value) {
+        let paths: BTreeSet<&str> = feedback["hunks"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|h| h["path"].as_str()).collect())
+            .unwrap_or_default();
+        self.push_and_broadcast(json!({
+            "type": "review_discarded",
+            "actor": "human",
+            "from_rev": feedback["from_rev"],
+            "revision": feedback["revision"],
+            "hunk_ids": feedback["hunk_ids"],
+            "paths": paths,
+            "note": feedback["note"],
         }));
     }
 

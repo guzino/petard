@@ -736,6 +736,8 @@ impl HostState {
             match last_decision {
                 Some("approve") => Some("approved"),
                 Some("reject") => Some("needs_revision"),
+                // A discard froze the next revision, which waits for the person (#986).
+                Some("discard") => Some("proposed"),
                 _ => None,
             }
         };
@@ -2183,6 +2185,7 @@ fn review_action(decision: Decision, status: HostStatus, can_revise: bool) -> Re
         Decision::Reject if status == HostStatus::Stopping => ReviewAction::RecordWhileStopping,
         Decision::Reject if can_revise => ReviewAction::StartRevisionTurn,
         Decision::Approve if running => ReviewAction::EndTurn,
+        // A discard is the person's edit (#986); it owes the agent no revision turn.
         _ => ReviewAction::Record,
     }
 }
@@ -2769,18 +2772,22 @@ async fn handle_review_feedback(state: &Arc<Mutex<HostState>>, body: &Value) -> 
         "revision": fb.revision,
         "note": fb.note(),
         "hunk_ids": fb.hunk_ids,
+        "from_rev": fb.from_rev,
         "constraint_id": fb.constraint_id,
         "action": action.as_str(),
     }));
     let role = match decision {
         Decision::Reject => "user",
-        Decision::Approve => "system",
+        Decision::Approve | Decision::Discard => "system",
     };
     let active_turn_id = st.run.turn_id.clone();
     let fb_msg_id = st.push_chat_msg(role, message.clone(), Some("review"), active_turn_id);
-    st.run.proposed = false;
-    if st.run.state == RunState::AwaitingReview {
-        st.run.state = RunState::Idle;
+    // After a discard the next revision is proposed and still waits for the person.
+    if decision != Decision::Discard {
+        st.run.proposed = false;
+        if st.run.state == RunState::AwaitingReview {
+            st.run.state = RunState::Idle;
+        }
     }
     let mut gate = None;
     match action {
