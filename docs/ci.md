@@ -1,19 +1,53 @@
 # CI
 
-GitHub Actions runs [.github/workflows/ci.yml](../.github/workflows/ci.yml) on every pull request, every push to `main`, and a manual run (`workflow_dispatch`, "Run workflow" in the Actions tab). It has two jobs: the sandbox job (tests, fmt, clippy) and a gitleaks secret scan. A second workflow, [.github/workflows/desktop.yml](../.github/workflows/desktop.yml), builds and tests the desktop app and the host natively on Windows, Linux and macOS, and builds release archives (see [Desktop app and host on three OSes](#desktop-app-and-host-on-three-oses)).
+GitHub Actions runs [.github/workflows/ci.yml](../.github/workflows/ci.yml) on every pull request, every push to `main`, and a manual run (`workflow_dispatch`, "Run workflow" in the Actions tab). It is the PR gate. A pull request runs only the suites its paths can affect; a push to `main` or a manual run runs all of them. A second workflow, [.github/workflows/desktop.yml](../.github/workflows/desktop.yml), builds and tests the desktop app and the host natively on Windows, Linux and macOS, and builds release archives (see [Desktop app and host on three OSes](#desktop-app-and-host-on-three-oses)).
 
-## What runs
+## Jobs
 
-1. Build the sandbox image from the `Dockerfile` target `ci`: the runtime base plus clang 14, without the release build. The image layers are cached with the buildx `gha` cache.
-2. Restore the cargo cache (see below).
+| Job | Runs | What it does |
+|---|---|---|
+| `changes` | always | Lists the paths the PR changes (`git diff --name-only` against the merge commit's first parent) and sets the `control`, `host` and `ui` outputs. |
+| `lint` | always | `cargo fmt --all --check`, the relative-link check over every Markdown file ([check-links.py](../.github/scripts/check-links.py)), and the product-name rule. |
+| `gitleaks` | always | The secret scan (see [below](#secret-scan-gitleaks)). |
+| `control` | `control` | `cargo clippy -p petard-control --all-targets -- -D warnings` and `cargo test -p petard-control`, in the sandbox image. |
+| `host` | `host` | The same for `petard-host`, in the sandbox image. |
+| `ui` | `ui` | `cargo clippy -p petard-ui --all-targets -- -D warnings` and `cargo test -p petard-ui` (lib tests and the headless e2e scenarios), natively on Linux. |
+| `ci-ok` | always | Passes when every job above passed or was skipped, and fails when any failed or was cancelled. This is the one check to make required. |
+
+**Which paths select which suites** (a PR; the first matching rule wins for each path, and the suites of all paths add up):
+
+| Path | Suites |
+|---|---|
+| `crates/control/src/mcp.rs` | control, host (host's tests read control's MCP tool list) |
+| `crates/*/Cargo.toml` | all |
+| `crates/ui/fixtures/**` | control, ui (control's contract tests read the ui's memory fixtures) |
+| `crates/control/**` | control |
+| `crates/host/**` | host |
+| `crates/ui/**` | ui |
+| `README.md` | ui (the ui tests include it) |
+| `docs/**`, other `*.md`, `LICENSE` | none: only `lint` and `gitleaks` |
+| anything else: `Cargo.toml`, `Cargo.lock`, `Dockerfile`, compose files, `seccomp/`, `sandbox/`, `scripts/`, `fixtures/`, `targets/`, `examples/`, `.github/` | all |
+
+control's `agent_rules` test scans every text file for the old product name. A docs-only PR does not run control's suite, so `lint` runs the same check with `git grep`. If the rule changes, change both.
+
+## Sandbox jobs (control, host)
+
+1. Build the sandbox image from the `Dockerfile` target `ci`: the runtime base plus clang 14, without the release build. The image layers are cached with the buildx `gha` cache, shared by both jobs.
+2. Restore the job's cargo cache (see below).
 3. Log the runner CPU, core count and kernel, then check the toolchains in the image: Go 1.27.4, clang 14, gcc 12.2, and the Rust version in `RUST_VERSION`. If one is missing the step fails, so Go or clang tests cannot be skipped without anyone noticing.
-4. Inside the image: `cargo fmt --all --check`, `cargo clippy -p petard-control -p petard-host --all-targets -- -D warnings`, `cargo test -p petard-control`, then `cargo test -p petard-host`. The host tests run even when the control tests fail.
+4. Inside the image: clippy, then the suite.
 
 Every command runs through [.github/scripts/sandbox-run.sh](../.github/scripts/sandbox-run.sh). It uses the isolation from `docker-compose.yml`: only SYS_PTRACE and KILL, the ptrace seccomp profile, no-new-privileges, and a read-only root with tmpfs `/tmp` and `/home/petard`. The source is mounted read-only. Tests run as the image user `petard` with the image's `TMPDIR` (`/workspace/.petard/tmp`).
 
+The ptrace tests (the debugger, memory reads and writes, hardware breakpoints) run here as in the sandbox: GitHub's runners allow `SYS_PTRACE` under the seccomp profile, and the control suite runs them there in full. Load and soak runs (many parallel suites, long stress loops) are not part of CI; they run on the project's test VM.
+
+## ui job
+
+The sandbox image has no GUI libraries, so the ui job runs on the runner itself, with the X11, Wayland and xkbcommon development packages eframe needs. The runner has no GPU, so each snapshot step prints `[e2e] SNAPSHOT SKIPPED` and the rest of the scenario runs. The snapshots are checked on Windows by desktop.yml (see [UI scenarios (e2e)](#ui-scenarios-e2e)).
+
 ## Secret scan (gitleaks)
 
-The `gitleaks` job runs in parallel with the sandbox job. It downloads the official [gitleaks](https://github.com/gitleaks/gitleaks) release binary for linux_x64, pinned by version (`GITLEAKS_VERSION`), and checks it against the sha256 from the release's checksums file (`GITLEAKS_SHA256`). If the checksum does not match, the job stops before running anything. It does not use `gitleaks-action`, which has its own non-OSI licence and wants a token.
+The `gitleaks` job runs in parallel with the other jobs. It downloads the official [gitleaks](https://github.com/gitleaks/gitleaks) release binary for linux_x64, pinned by version (`GITLEAKS_VERSION`), and checks it against the sha256 from the release's checksums file (`GITLEAKS_SHA256`). If the checksum does not match, the job stops before running anything. It does not use `gitleaks-action`, which has its own non-OSI licence and wants a token.
 
 - **Pull request:** only the PR's own commits, `base.sha..head.sha`.
 - **Push to `main` or manual run:** the full history of all fetched branches and tags (`--all`).
@@ -35,15 +69,15 @@ Each allowance needs the rule, the file path and the exact matched text, anchore
 
 ## Runners
 
-The job uses GitHub-hosted `ubuntu-latest` runners. These can be AMD EPYC or Intel Xeon, and you can't choose which. The CPU matters for the hardware breakpoint and watchpoint tests, which read DR6, and the vendors differ there (#607, #643). The first lines of the "Check toolchains" step show which CPU a run had. When a debugger test fails on only some runs, compare the CPU models first.
+The jobs use GitHub-hosted `ubuntu-latest` runners. These can be AMD EPYC or Intel Xeon, and you can't choose which. The CPU matters for the hardware breakpoint and watchpoint tests, which read DR6, and the vendors differ there (#607, #643). The first lines of the "Check toolchains" step show which CPU a run had. When a debugger test fails on only some runs, compare the CPU models first.
 
 ## Test counts
 
-The "Test counts" step adds up every `test result:` line in each suite's log. It writes one line per suite to the job summary, for example `test-control: 417 passed, 0 failed, 0 ignored`. If a suite shows fewer passed tests than usual and no failures, some test binaries did not run. Look at that suite's step log. A suite with no line at all did not start, for example after a compile error.
+The "Test counts" step of the control and host jobs adds up every `test result:` line in the suite's log. It writes one line to the job summary, for example `test-control: 417 passed, 0 failed, 0 ignored`. If a suite shows fewer passed tests than usual and no failures, some test binaries did not run. Look at the suite's step log. No line at all means the suite did not start, for example after a compile error.
 
 ## Cargo cache
 
-The cargo registry and the dependency artifacts in the target dir are kept as one cache entry. Its key is the Rust version plus a hash of `Cargo.lock` and the `Cargo.toml` files. There is no fallback key. After a dependency change, the first run builds all dependencies from scratch, which adds a few minutes. It does not restore an older target dir and add to it, so the entry cannot keep growing. Workspace crates are pruned before the save, so the entry holds only dependency artifacts. A run saves the entry only when the key was missing and both test suites compiled. GitHub evicts entries that are not used for 7 days.
+Each of the control, host and ui jobs keeps its cargo registry and dependency artifacts as one cache entry. Its key is the job, the Rust version and a hash of `Cargo.lock` and the `Cargo.toml` files. There is no fallback key. After a dependency change, the first run builds all dependencies from scratch, which adds a few minutes. It does not restore an older target dir and add to it, so the entry cannot keep growing. Workspace crates are pruned before the save, so the entry holds only dependency artifacts. A job saves its entry only when the key was missing and its suite compiled (the ui job: when its tests passed). GitHub evicts entries that are not used for 7 days.
 
 ## Sandbox image release
 
@@ -69,8 +103,10 @@ The Rust version is the same `RUST_VERSION` as in `ci.yml` and the `Dockerfile`,
 - **Push to `main`:** all three OSes, with the same path filter.
 - **`v*` tag or manual run** (`workflow_dispatch`): all three OSes.
 - **Limits:** each job times out after 60 minutes. A newer push to a PR cancels the older run.
+- **Overlap with ci.yml:** on Linux it repeats the ui and host suites natively. Its Windows run is the one that checks the e2e snapshots.
+- **Billing:** while the repository was private, every run from the evening of 2026-12-17 failed in a few seconds with "The job was not started because recent account payments have failed or your spending limit needs to be increased". That was the account's Actions billing, not the build. Public repositories run on standard runners at no cost.
 
-**Cache.** Each OS has its own cargo cache entry, keyed like the sandbox job's: the OS, the Rust version and a hash of `Cargo.lock` and the `Cargo.toml` files. It has no fallback key. Workspace crates are pruned before the save, and the entry is saved only when it was missing and both test steps passed.
+**Cache.** Each OS has its own cargo cache entry, keyed like ci.yml's: the OS, the Rust version and a hash of `Cargo.lock` and the `Cargo.toml` files. It has no fallback key. Workspace crates are pruned before the save, and the entry is saved only when it was missing and both test steps passed.
 
 ## UI scenarios (e2e)
 
