@@ -26,6 +26,7 @@ mod human_sig;
 mod mcp_ext;
 mod mount;
 mod multiagent;
+mod project_fetch;
 mod project_store;
 mod provider;
 mod review_client;
@@ -3257,6 +3258,7 @@ fn route_project_delete<'a>(method: &str, path: &'a str) -> Option<&'a str> {
 /// - model settings: `POST /model` (can point `base_url` anywhere the stored key is then
 ///   sent), `/model/key`, `/model/test` (sends the key to the configured endpoint);
 /// - Export of an approved revision: `POST /projects/:id/export` (#978);
+/// - Fetch with the person's read token: `POST /projects/:id/fetch` (#1031);
 /// - the GitHub read token hand-off (#979; any method but `GET`);
 /// - deleting a project: `DELETE /projects/:id` and its `/api` alias (#970);
 /// - starting or stopping an external MCP server: `POST /facts/mcp/servers/{name}`.
@@ -3282,6 +3284,7 @@ fn human_route(method: &str, path: &str) -> bool {
         ))
         || route_project_delete(method, path).is_some()
         || review_export::route_export(method, path).is_some()
+        || project_fetch::route_fetch(method, path).is_some()
         || (method != "GET" && github_human_route(path).is_some())
         || (method == "POST" && path.starts_with("/facts/mcp/servers/"))
 }
@@ -4629,6 +4632,92 @@ async fn handle_project_close(state: &Arc<Mutex<HostState>>, body_json: &Value) 
 
 /// `POST /projects/:id/export {revision, worktree_hash}` (human-only, #978): what the
 /// desktop app writes into the folder the person picks. Nothing is written here.
+/// `POST /projects/:id/fetch` (#1031), signed by the person: fetches the https URL in the
+/// body (the one the app showed them) into the project's `origin/*`, with the read token
+/// for a GitHub URL. One Fetch per project at a time.
+async fn handle_project_fetch(
+    state: &Arc<Mutex<HostState>>,
+    project_id: &str,
+    body: &Value,
+) -> (u16, Value) {
+    let bad = |msg: String| {
+        (
+            400,
+            json!({ "ok": false, "reason": "bad_request", "error": msg }),
+        )
+    };
+    let project_id = match project_store::validate_project_id(project_id) {
+        Ok(id) => id,
+        Err(err) => return bad(err.to_string()),
+    };
+    let (workspace, read_token) = {
+        let st = state.lock().await;
+        (st.workspace.clone(), Arc::clone(&st.github_read_token))
+    };
+    let root = match project_store::find_project(&workspace, &project_id) {
+        Ok(Some((meta, true))) => PathBuf::from(meta.workspace_path),
+        Ok(_) => {
+            return (
+                404,
+                json!({ "ok": false, "reason": "not_found", "error": "project not found" }),
+            )
+        }
+        Err(err) => return bad(err.to_string()),
+    };
+    let Some(url) = body.get("url").and_then(Value::as_str) else {
+        return bad("url is required: the repository the person fetches".into());
+    };
+    let parsed = match mount::validate_clone_url(url) {
+        Ok(parsed) => parsed,
+        Err(err) => return bad(format!("{err:#}")),
+    };
+    if parsed.inline_auth.is_some() {
+        return bad("the URL must not carry a credential".into());
+    }
+    let auth = match clone_credential(&parsed.clean_url, None, &read_token) {
+        Ok(auth) => auth,
+        Err(err) => return bad(err),
+    };
+
+    static RUNNING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        if running.contains(&project_id) {
+            return (
+                409,
+                json!({ "ok": false, "reason": "busy", "error": "a Fetch of this project is already running" }),
+            );
+        }
+        running.push(project_id.clone());
+    }
+    struct Done(String);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            RUNNING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|id| id != &self.0);
+        }
+    }
+    let _done = Done(project_id.clone());
+
+    tracing::info!(project = %project_id, url = %parsed.clean_url, "person-started fetch");
+    match project_fetch::fetch(
+        &parsed.clean_url,
+        auth.as_ref(),
+        &root,
+        project_fetch::Limits::default(),
+    )
+    .await
+    {
+        Ok(value) => (200, value),
+        Err(err) => {
+            tracing::warn!(project = %project_id, reason = err.reason, "fetch failed: {}", err.message);
+            (err.status, err.to_json())
+        }
+    }
+}
+
 async fn handle_review_export(
     state: &Arc<Mutex<HostState>>,
     project_id: &str,
@@ -5199,6 +5288,10 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 Ok(()) => script::get_inputs(&st.model, &query),
                 Err((code, err)) => (code, json!({ "ok": false, "error": err })),
             }
+        }
+        (method, path) if project_fetch::route_fetch(method, path).is_some() => {
+            let id = project_fetch::route_fetch(method, path).expect("fetch route");
+            handle_project_fetch(&state, &id, &body_json).await
         }
         (method, path) if review_export::route_export(method, path).is_some() => {
             let id = review_export::route_export(method, path).expect("export route");

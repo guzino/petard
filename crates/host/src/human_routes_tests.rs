@@ -35,6 +35,17 @@ const ROUTES: &[(&str, &str, &str)] = &[
         "/api/projects/p-778/export",
         r#"{"revision":1,"worktree_hash":"x"}"#,
     ),
+    // Fetch with the person's read token (#1031): only the person fetches.
+    (
+        "POST",
+        "/projects/p-778/fetch",
+        r#"{"url":"https://petard-probe.invalid/o/r"}"#,
+    ),
+    (
+        "POST",
+        "/api/projects/p-778/fetch",
+        r#"{"url":"https://petard-probe.invalid/o/r"}"#,
+    ),
     ("POST", "/github/session", "{}"),
     ("DELETE", "/github/session", ""),
     ("POST", "/api/github/session", "{}"),

@@ -214,7 +214,7 @@ The GitHub read token: a fine-grained personal access token with *Contents: read
 
 Whether a fine-grained token also has a write permission cannot be read from the token, so the person is told to give it none; petard-host cannot enforce that. petard-host does not read `GITHUB_TOKEN`, `GH_TOKEN` or `PETARD_GITHUB_TOKEN`, or the desktop GitHub sign-in token (`gh auth token`).
 
-Where the token is used: a GitHub clone (below), which petard-host runs for the person in a clean git environment ([isolation.md](isolation.md#no-vcs-write-credential-979)), and `github_read` (no token for public repositories). The sandbox holds no git credential (#1000): no `terminal` command gets the token or any other, by helper, askpass, file, environment variable or argument. Terminal commands run with `GIT_TERMINAL_PROMPT=0` and `GCM_INTERACTIVE=never`, so a git that needs a credential fails at once, and its result's `stderr` ends with the note "this repository needs credentials; Petard's terminal has none. Fetch from the Petard app." A direct `terminal` `git push` (`git -C x push` included) is refused before it runs with `{ "error": "push_not_available", "note": "..." }`; any other spelling gets no credential, and a failed result carries the same note. The sandbox environment never carries a GitHub token (#772).
+Where the token is used: a GitHub clone (below) and the person's Fetch (below), which petard-host runs for the person in a clean git environment ([isolation.md](isolation.md#no-vcs-write-credential-979)), and `github_read` (no token for public repositories). The sandbox holds no git credential (#1000): no `terminal` command gets the token or any other, by helper, askpass, file, environment variable or argument. Terminal commands run with `GIT_TERMINAL_PROMPT=0` and `GCM_INTERACTIVE=never`, so a git that needs a credential fails at once, and its result's `stderr` ends with the note "this repository needs credentials; Petard's terminal has none. The person can update origin/* with Fetch in the Petard app's Terminal tab, then use the fetched refs here." (`POST /projects/:id/fetch`, below) A direct `terminal` `git push` (`git -C x push` included) is refused before it runs with `{ "error": "push_not_available", "note": "..." }`; any other spelling gets no credential, and a failed result carries the same note. The sandbox environment never carries a GitHub token (#772).
 
 #### `POST /project`
 
@@ -232,6 +232,15 @@ Body:
 Response includes `project` with `id`, `workspace_path` (`/workspace/projects/<id>`), `mount_status`.
 
 **Clone credentials (#979).** A GitHub clone (`kind` `clone` or `github`) with no token in the request uses the stored [GitHub read token](#post-githubsession-and-get-githubstatus-979), or none. A token given in the body (`auth`) or in the URL for a github.com repository must be `github_pat_…`, or the clone is refused with `400 read_token_refused`. Clones of other hosts are unchanged.
+
+#### `POST /projects/:id/fetch`
+
+Human-only (signed; also `/api/projects/:id/fetch` through petard-control's proxy), with no MCP tool (#1031). The app's Terminal tab sends it from its Fetch button, with the project's source URL shown on the button: `{ "url": "https://github.com/owner/repo" }`. petard-host fetches the remote's branches into a fresh private mirror with the read token (a GitHub URL only; any other https host gets none), then copies the objects and sets the project's `refs/remotes/origin/*` to them, removing branches the remote no longer has. No `HEAD`, branch, tag, index or working-tree file is written, and no git runs in the project ([isolation.md](isolation.md#no-vcs-write-credential-979)).
+
+- `200 { ok: true, url, branches, updated: [{ ref, old, new }], removed: [branch], unchanged }`
+- `400 bad_request` (no `url`, not https, a credential in the URL, a write-capable token), `401` unsigned, `404 not_found`
+- `409` `busy` (a Fetch of the project is running, or a git ref lock is held), `not_a_repository`, `not_a_plain_repository` (a link under `.git`, or a `.git` file), `unsupported_repository` (reftable or SHA-256)
+- `413 too_large` (over 4 GiB), `502 fetch_failed` (the remote refused, a redirect, an `fsck` failure), `504 timed_out` (15 min); in each, nothing was written to the project
 
 #### `GET /project`
 

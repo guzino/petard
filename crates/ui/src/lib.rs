@@ -2575,6 +2575,21 @@ impl PetardApp {
         self.review_view
             .terminal
             .set_project(host_project.as_deref(), stored);
+        // Fetch (#1031) updates origin/* from the project's https source.
+        let source = self.status.lock().ok().and_then(|s| {
+            s.host
+                .as_ref()?
+                .project
+                .as_ref()
+                .filter(|p| host_project.as_deref() == Some(p.id.as_str()))?
+                .source
+                .clone()
+        });
+        if host_project.is_some() {
+            self.review_view
+                .terminal
+                .set_fetch_source(source.as_deref());
+        }
         self.review_view.terminal.poll(ctx, terminal_visible);
         if let Some((id, policy)) = self.review_view.terminal.take_saved_policy() {
             self.settings.update(|s| {

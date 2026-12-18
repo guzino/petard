@@ -413,7 +413,8 @@ pub(crate) fn kill_process_group(_group: Option<u32>) {}
 
 /// Told with a command whose git wanted a credential (#1000): there is none here.
 pub(crate) const NO_CREDENTIAL_NOTE: &str = "this repository needs credentials; Petard's \
-    terminal has none. Fetch from the Petard app.";
+    terminal has none. The person can update origin/* with Fetch in the Petard app's \
+    Terminal tab, then use the fetched refs here.";
 
 /// Whether `output` holds git's refusal to ask for a credential (`GIT_TERMINAL_PROMPT=0`)
 /// or a server's refusal of the request without one.

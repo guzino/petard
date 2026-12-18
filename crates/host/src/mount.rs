@@ -635,14 +635,18 @@ fn clean_git_env(
 }
 
 /// A git run the person starts on the host with their credential (the clone, #1000 F3),
-/// in an environment the agent cannot reach: a fresh private, empty directory is its
-/// `HOME`, XDG config home, hooks path and working directory; no global or system config
+/// and the person's Fetch (#1031), in an environment no agent file or variable steers: a
+/// fresh private, empty directory is its `HOME`, XDG config home and working directory;
+/// the hooks path is the null device (#1031: the home sits under `TMPDIR`, which the
+/// agent's uid can write, so a hook planted there would run); no global or system config
 /// is read (`GIT_CONFIG_GLOBAL` is the null device, `GIT_CONFIG_NOSYSTEM`); the inherited
 /// environment is reduced to [`CLEAN_GIT_KEEP`] plus the proxy; and only `https` may be
 /// used as a transport (`ext`, `file` and every other are refused). So no file the agent
-/// can write (`/tmp/.gitconfig`, a home or XDG config, a hooks or exec dir) and no
-/// variable it could leave behind changes what git runs or where it connects. The
-/// directory is removed on drop.
+/// left before the run (`/tmp/.gitconfig`, a home or XDG config, a hooks or exec dir) and
+/// no variable changes what git runs or where it connects. This is not isolation from a
+/// process running *during* the run: the agent shares the daemons' uid, so it can write
+/// into the home and read the token file meanwhile (a known gap, `docs/isolation.md`).
+/// The directory is removed on drop.
 pub(crate) struct CleanGit {
     home: PathBuf,
 }
@@ -666,7 +670,7 @@ impl CleanGit {
         Ok(Self { home })
     }
 
-    #[cfg(test)]
+    /// The private directory: git's `HOME` and working directory.
     pub(crate) fn home(&self) -> &Path {
         &self.home
     }
@@ -694,10 +698,10 @@ impl CleanGit {
     }
 
     /// The `-c` pairs that go first on the command line: https is the only transport, no
-    /// fsmonitor, and the empty home as the hooks path. `local` also allows a local path,
+    /// fsmonitor, and no hooks (the null device as the hooks path). `local` also allows a local path,
     /// which only tests clone from (a person's clone URL is always https).
     pub(crate) fn config_args(&self, local: bool) -> Vec<String> {
-        let hooks = self.home.to_string_lossy().replace('\\', "/");
+        let hooks = if cfg!(windows) { "NUL" } else { "/dev/null" };
         [
             "protocol.allow=never".to_string(),
             "protocol.https.allow=always".to_string(),
@@ -1806,7 +1810,8 @@ mod tests {
         ] {
             assert!(args.contains(want), "{args}");
         }
-        assert!(args.contains("core.hooksPath="), "{args}");
+        let hooks = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        assert!(args.contains(&format!("core.hooksPath={hooks}")), "{args}");
         let cmd = clean.command();
         let envs: std::collections::HashMap<String, Option<String>> = cmd
             .as_std()
@@ -1909,6 +1914,86 @@ mod tests {
             })
             .collect();
         assert!(left.is_empty(), "the token stayed on disk: {left:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// a551's #1000 round 3: the clean home sits under `TMPDIR`, which the agent's uid can
+    /// write, and it used to be the hooks path, so a watcher's `post-checkout` there ran in
+    /// the person's clone. With the null device as the hooks path no hook in it runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hook_planted_in_the_clean_home_never_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output();
+            assert!(
+                out.as_ref().is_ok_and(|o| o.status.success()),
+                "{args:?}: {out:?}"
+            );
+        };
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let base = scratch_dir("planted-hook");
+        let src = base.join("src");
+        fs::create_dir_all(&src).unwrap();
+        git(&src, &["init", "-q", "-b", "main"]);
+        fs::write(src.join("f"), "x").unwrap();
+        git(&src, &["add", "f"]);
+        git(
+            &src,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "x",
+            ],
+        );
+        let clean = CleanGit::new().unwrap();
+        let ran = base.join("ran");
+        for hook in [
+            "post-checkout",
+            "reference-transaction",
+            "post-index-change",
+        ] {
+            let path = clean.home().join(hook);
+            fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh
+echo {hook} >> {}
+",
+                    ran.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut args = clean.config_args(true);
+        args.extend(["clone".into(), "-q".into(), "--".into()]);
+        args.push(src.to_string_lossy().to_string());
+        args.push(base.join("dest").to_string_lossy().to_string());
+        let out = clean.command().args(&args).output().await.unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(base.join("dest/f").exists(), "the clone checked out");
+        assert!(
+            !ran.exists(),
+            "a planted hook ran: {}",
+            fs::read_to_string(&ran).unwrap_or_default()
+        );
+        drop(clean);
         let _ = fs::remove_dir_all(&base);
     }
 }
