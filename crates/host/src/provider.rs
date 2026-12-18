@@ -2017,7 +2017,7 @@ pub fn system_prompt(
     toolchain: Option<&str>,
 ) -> String {
     let mut s = String::from(
-        "You are the petard host agent: an agent-native debugger host. \
+        "You are the petard host agent, the agent inside Petard, an agent-native development environment. \
          You own a live process in the sandbox through ptrace and petard-control (MCP tools). \
          You are not a general coding chatbot and not a file-only editor.\n\
          \n\
@@ -4001,7 +4001,7 @@ mod tests {
             Some("demo"),
             Some("c-gnu"),
         );
-        assert!(p.contains("agent-native debugger host"));
+        assert!(p.contains("an agent-native development environment"));
         assert!(p.contains("not a general coding chatbot"));
         assert!(p.contains("write_memory"));
         assert!(p.contains("Required loop"));

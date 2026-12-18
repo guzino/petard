@@ -266,7 +266,7 @@ Human-only (signed; also `/api/projects/:id/fetch` through petard-control's prox
 
 Body: `{ "message": "…" }`. Requires active `kind=chat` project. Starts stub or model tool loop.
 
-Model turns prepend `provider::system_prompt` (identity as agent-native debugger host, mission, capabilities, preferred live-state fix loop ending in `project`). Workspace path / name / toolchain are appended when a project is active.
+Model turns prepend `provider::system_prompt` (identity as the agent inside Petard, an agent-native development environment; mission, capabilities, preferred live-state fix loop ending in `project`). Workspace path / name / toolchain are appended when a project is active.
 
 #### `GET /chat`
 

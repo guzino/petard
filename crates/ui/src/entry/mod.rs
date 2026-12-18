@@ -1413,7 +1413,7 @@ mod tests {
         assert!(
             !f.texts
                 .iter()
-                .any(|(s, _)| s.contains("Agent-native debugging")),
+                .any(|(s, _)| s.contains("Agent-native development")),
             "hero tagline should be removed from Entry"
         );
         assert!(
