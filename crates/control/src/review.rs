@@ -6170,10 +6170,14 @@ const MAX_SUBMODULE_VISITS: usize = 4 * MAX_SUBMODULE_ENTRIES;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmoduleTooLarge {
     pub path: String,
-    /// With `scope` `submodule`: its entries (files, links and submodules); or, for a
-    /// tree naming few of those in more directories than 50 times the cap, every entry a
-    /// walk would visit. With `scope` `all_submodules`: the entries of the submodules
-    /// compared before it plus its own.
+    /// With `scope` `submodule`: its entries (files, links and submodules), or, for a
+    /// tree under the cap in those whose walk would visit more than
+    /// [`MAX_SUBMODULE_VISITS`] entries (directories included), the entries visited. Either
+    /// is counted only until it passes its limit, so it is a lower bound over the limit,
+    /// not the commit's whole size. With `scope` `all_submodules`: for the submodule that
+    /// would take the total over the budget, the entries of the submodules compared before
+    /// it plus its own; for every submodule after it, which is not sized at all, the
+    /// entries of those compared before.
     pub entries: usize,
     pub max_entries: usize,
     /// `submodule`: this submodule alone is over the cap. `all_submodules`: the cap is
@@ -6312,7 +6316,14 @@ fn submodule_size(
     if let Some(size) = cached {
         return Some(size);
     }
-    let size = crate::git_base::tree_size_in(sub_root, git_dir, oid)?;
+    // Sizing stops at the per-submodule caps: a larger commit is refused at whatever
+    // count passed them, never read whole.
+    let size = crate::git_base::tree_size_in(
+        sub_root,
+        git_dir,
+        oid,
+        (MAX_SUBMODULE_ENTRIES, MAX_SUBMODULE_VISITS),
+    )?;
     rules
         .submodule_sizes
         .lock()
@@ -14882,10 +14893,22 @@ mod tests {
         eprintln!("SUBMODULE CHAIN register and view in {elapsed:?}");
         assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
         let json = serde_json::to_value(&view).unwrap();
+        // Sized only until it passed the walk limit: a lower bound, not 2^41 - 2.
+        let large = &json["submodules_too_large"];
+        assert_eq!(large.as_array().map(Vec::len), Some(1), "{json}");
         assert_eq!(
-            json["submodules_too_large"],
-            json!([{ "path": "vendor/chain", "entries": (1u64 << 41) - 2, "max_entries": 20_000, "scope": "submodule" }]),
+            (
+                &large[0]["path"],
+                &large[0]["scope"],
+                &large[0]["max_entries"]
+            ),
+            (&json!("vendor/chain"), &json!("submodule"), &json!(20_000)),
             "{json}"
+        );
+        let entries = large[0]["entries"].as_u64().unwrap() as usize;
+        assert!(
+            entries > MAX_SUBMODULE_VISITS && entries < 2 * MAX_SUBMODULE_VISITS,
+            "{entries}"
         );
         assert!(view.skipped.unreviewed_changes);
         let (why, path) = export_refusal(&mut store);
