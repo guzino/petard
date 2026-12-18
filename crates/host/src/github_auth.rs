@@ -12,10 +12,10 @@
 //! tokens that cannot be limited to reading are refused by their prefix. Nothing here
 //! reads a token from the environment or the desktop sign-in, and no write scope exists.
 //!
-//! The token is used for the signed clone, a single terminal `git fetch`, `pull`,
-//! `clone`, `ls-remote` or `submodule` (through a credential helper git asks for
-//! `https://github.com` and `https://www.github.com` only, #1014; scrubbed from the
-//! output), and the agent's `github_read` tool. A terminal `git push` gets no credential.
+//! The token is used for the person's clone (on the host, in a clean git environment the
+//! agent cannot write: [`crate::mount::CleanGit`]) and the agent's `github_read` tool,
+//! which petard-host runs itself. The sandbox holds no git credential (#1000): no
+//! `terminal` command, git or otherwise, gets this token or any other.
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -24,8 +24,8 @@ use std::sync::atomic::{compiler_fence, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-/// What a token is asked for. Only reads exist: there is no write scope (#979). Git reads
-/// (clone, fetch) take the read token directly ([`ReadTokenStore::current`]).
+/// What a token is asked for. Only reads exist: there is no write scope (#979).
+/// The person's clone takes the read token directly ([`ReadTokenStore::current`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenScope {
     /// Issues, pull requests, comments and repository metadata for `github_read`.
