@@ -3518,6 +3518,74 @@ fn chat_archives_are_written_scrubbed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #1032 (a551's re-test, failing first): a secret in JSON-escaped text, glued to `\"`,
+/// doubly escaped or beside an escaped `\n`, in an old chat's previews and gate summary
+/// (whole JSON, or cut so it no longer parses), is scrubbed on load and on save; a
+/// preview that is JSON stays JSON.
+#[test]
+fn escaped_secrets_in_old_previews_are_scrubbed() {
+    let pat = format!("gh{}{}", "p_", "Zq7Lm2Rx9Tb4Kd8Wf3Hs6Jn1Pv5Yc0Ga2Ue7");
+    let escaped = json!({ "stdout": format!("say \"{pat}\" now") }).to_string();
+    let doubly = json!({
+        "body": json!({ "cmd": format!("say \"{pat}\" now") }).to_string()
+    })
+    .to_string();
+    let newline = json!({ "stdout": format!("one\n{pat}\ntwo") }).to_string();
+    let cut = |s: &str| format!("{}...", &s[..s.len() - 3]);
+    let previews = [
+        escaped.clone(),
+        doubly.clone(),
+        newline.clone(),
+        cut(&escaped),
+        cut(&doubly),
+    ];
+    for p in &previews {
+        assert!(p.contains(&pat), "the fixture holds the token: {p}");
+        let text = crate::tool_output::scrub(p);
+        assert!(!text.contains(&pat), "scrub: {p} -> {text}");
+    }
+    let steps: Vec<Value> = previews
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            json!({
+                "id": format!("c{i}"), "round": 1, "name": "exec", "status": "ok",
+                "args_preview": p, "output_preview": p,
+            })
+        })
+        .collect();
+    let gates: Vec<Value> = previews
+        .iter()
+        .enumerate()
+        .map(
+            |(i, p)| json!({ "pause_id": i, "tool": "exec", "decision": "approved", "summary": p }),
+        )
+        .collect();
+    let chat = json!([{
+        "role": "assistant", "text": "done",
+        "tool_steps": steps, "gate_resolutions": gates,
+    }]);
+    let dir =
+        std::env::temp_dir().join(format!("petard-1032b-esc-{}-{}", std::process::id(), rid()));
+    let path = crate::project_store::chat_path(&dir);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, chat.to_string()).unwrap();
+    let loaded = crate::project_store::load_project_chat(&dir);
+    let shown = serde_json::to_string(&loaded).unwrap();
+    assert!(!shown.contains(&pat), "loaded: {shown}");
+    let steps = &loaded[0].tool_steps;
+    for i in 0..3 {
+        let p = steps[i].args_preview.as_deref().unwrap();
+        assert!(serde_json::from_str::<Value>(p).is_ok(), "still JSON: {p}");
+        assert!(p.contains("[redacted]"), "{p}");
+    }
+    let raw: Vec<ChatMessage> = serde_json::from_value(chat).unwrap();
+    crate::project_store::save_project_chat(&dir, &raw).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains(&pat), "saved: {saved}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn empty_reply(reasoning_tokens: u32) -> Value {
     json!({
         "choices": [{

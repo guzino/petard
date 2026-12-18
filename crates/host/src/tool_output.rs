@@ -51,7 +51,54 @@ fn scrub_line(line: &str) -> String {
         .chars()
         .map(|c| if c == '\t' { c } else { ' ' })
         .collect();
-    format!("{lead}{}", text_guard::redact_text(rest, usize::MAX / 8))
+    let redacted = text_guard::redact_text(rest, usize::MAX / 8);
+    format!("{lead}{}", scrub_between_escapes(&redacted))
+}
+
+/// `s` with each run between JSON escape sequences (`\"`, `\\`, `\n`, `\u0041`, ...)
+/// checked again on its own (#1032). `redact_text` splits words at quotes and spaces, not
+/// at a backslash, so a token in JSON-escaped text (`say \"ghp_...\" now`, or doubly
+/// escaped, `\\\"ghp_...\\\"`) is one word with the backslash in it and not token-shaped
+/// there. The escapes are kept as they are, so JSON text stays JSON.
+fn scrub_between_escapes(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.to_string();
+    }
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let (mut start, mut i) = (0, 0);
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() && b[i + 1].is_ascii() {
+            let unicode = b[i + 1] == b'u'
+                && i + 6 <= b.len()
+                && b[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit);
+            let len = if unicode { 6 } else { 2 };
+            out.push_str(&rescrub_run(&s[start..i]));
+            out.push_str(&s[i..i + len]);
+            i += len;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&rescrub_run(&s[start..]));
+    out
+}
+
+/// One run between escapes, redacted on its own; kept byte for byte unless that redacts
+/// more than it already shows.
+fn rescrub_run(run: &str) -> String {
+    let core = run.trim();
+    if core.is_empty() {
+        return run.to_string();
+    }
+    let redacted = text_guard::redact_text(core, usize::MAX / 8);
+    if redacted.matches(REDACTED).count() <= core.matches(REDACTED).count() {
+        return run.to_string();
+    }
+    let lead = &run[..run.len() - run.trim_start().len()];
+    let trail = &run[run.trim_end().len()..];
+    format!("{lead}{redacted}{trail}")
 }
 
 /// Whether `line` ends with a key that names a secret and no value: `password:`,
@@ -185,15 +232,28 @@ pub(crate) fn chat_message_for_disk(m: &crate::ChatMessage) -> crate::ChatMessag
             .into_iter()
             .flatten()
         {
-            scrub_in_place(p);
+            scrub_json_text(p);
         }
     }
     for g in &mut m.gate_resolutions {
         if let Some(s) = g.summary.as_mut() {
-            scrub_in_place(s);
+            scrub_json_text(s);
         }
     }
     m
+}
+
+/// A preview or a summary, which is JSON unless it was cut: parsed and scrubbed value by
+/// value ([`scrub_json`]) when it parses, so a secret inside an escaped string is seen
+/// unescaped; otherwise scrubbed as text ([`scrub`]).
+fn scrub_json_text(s: &mut String) {
+    let out = match serde_json::from_str::<Value>(s) {
+        Ok(v) => serde_json::to_string(&scrub_json(&v)).unwrap_or_else(|_| scrub(s)),
+        Err(_) => scrub(s),
+    };
+    if out != *s {
+        *s = out;
+    }
 }
 
 fn scalar(v: &Value) -> String {
@@ -802,6 +862,26 @@ mod tests {
         assert_eq!(ids.len(), 3);
         let other = Store::default().insert("p", "t", "x".into());
         assert!(!ids.contains(&other), "each store numbers its own ids");
+    }
+
+    /// Escaped JSON text with no secret in it comes back byte for byte, escapes included;
+    /// a token glued to an escape is redacted and the escapes around it are kept (#1032).
+    #[test]
+    fn escaped_text_keeps_its_escapes() {
+        for plain in [
+            r#"{"stdout":"say \"hello world\" now\\path\ttab \u00e9 \\\"x\\\""}"#,
+            r#"{"path":"C:\\Users\\build\\out\\main.o","n":3}"#,
+            r#"{"cmd":"grep -n \"fn main\" src/lib.rs\nok"}"#,
+        ] {
+            assert_eq!(scrub(plain), plain);
+        }
+        let pat = format!("gh{}{}", "p_", "Zq7Lm2Rx9Tb4Kd8Wf3Hs6Jn1Pv5Yc0Ga2Ue7");
+        let text = format!(r#"{{"a":"x \"{pat}\" y","b":"\\\"{pat}\\\"","c":"1\n{pat}\n2"}}"#);
+        let out = scrub(&text);
+        assert!(!out.contains(&pat), "{out}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["a"], format!("x \"{REDACTED}\" y"));
+        assert_eq!(v["c"], format!("1\n{REDACTED}\n2"));
     }
 
     /// #1032: what a chat message keeps from tool calls is scrubbed for disk: the step
