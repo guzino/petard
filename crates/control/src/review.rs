@@ -10486,6 +10486,31 @@ mod tests {
         );
     }
 
+    /// Tester probe R5 (#1021 test): after revision N, the agent rewrites a file N does
+    /// not change to the FNV-64 twin of its base bytes. Which files count as changed was
+    /// decided by FNV against the baseline, so the file stayed hidden from the live view
+    /// and from the next revision. Baseline entries hash by SHA-256: it is shown.
+    #[test]
+    fn an_fnv_twin_of_a_base_file_is_a_change() {
+        let env = Env::new("review-1015-fnv-base");
+        env.write("src/c.c", FNV_TWIN_ON);
+        env.write("src/a.c", &c_source("<="));
+        let head = env.commit_all();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", &c_source("<"));
+        store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+        env.write("src/c.c", FNV_TWIN_OFF);
+        let paths = shown_paths(&live_view(&mut store));
+        assert!(paths.contains(&"src/c.c:Modified".to_string()), "{paths:?}");
+        env.write("src/d.c", "int d;\n");
+        store.propose(&IrGraph::new(), &[], &args("r2")).unwrap();
+        let paths = rev_at(&mut store, 2);
+        assert!(paths.contains(&"src/c.c:Modified".to_string()), "{paths:?}");
+    }
+
     /// #1015 round 4: the person's commit of the approved revision with one more change
     /// (an executable bit, or a file the revision never had) is not the approved tree.
     #[cfg(unix)]

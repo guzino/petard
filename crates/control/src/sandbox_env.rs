@@ -419,7 +419,7 @@ pub fn deny_same_uid_inspection() -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn os(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
@@ -824,9 +824,8 @@ mod tests {
     }
 
     /// #1015: with no `PETARD_HOST_TOKEN` set (the compose default), the entrypoint makes
-    /// one: both daemons get the same random 64-hex token, the supervisor keeps none, and
-    /// control's host routes, `/api/review/session` among them, refuse a caller without
-    /// it, as an agent command is (it runs under the sealed daemons and never sees it).
+    /// one: both daemons get the same random 64-hex token and the supervisor keeps none.
+    /// (control's routes refusing a caller without it: `host_routes` tests.)
     #[cfg(target_os = "linux")]
     #[test]
     fn entrypoint_makes_a_host_token_when_none_is_set() {
@@ -854,31 +853,6 @@ mod tests {
             );
             assert!(!own.contains("PETARD_HOST_TOKEN"), "{own}");
             assert!(status.expect("stops on SIGTERM").success());
-            // control builds its guard from the token it got (main.rs reads the env).
-            let routes = crate::host_routes::HostRoutes::new(
-                std::sync::Arc::new(crate::debug::InterruptGate::default()),
-                Some(token.clone()),
-            );
-            assert_eq!(routes.guard_label(), "on");
-            let base = crate::review::test_support::scratch("entrypoint-token");
-            let state = std::sync::Arc::new(tokio::sync::Mutex::new(crate::mcp::AppState::new(
-                base.join("workspace"),
-                base.join("review"),
-            )));
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(async {
-                let bus = state.lock().await.events.clone();
-                let body = br#"{"project_id":"p1","root":"/workspace/p1"}"#;
-                for presented in [None, Some("")] {
-                    let reply = routes
-                        .handle("/api/review/session", presented, body, &bus, &state)
-                        .await;
-                    assert_eq!(reply.status, 401, "{presented:?}");
-                }
-            });
             seen.push(token);
         }
         assert_ne!(seen[0], seen[1], "a token is made per start, not fixed");
@@ -889,7 +863,7 @@ mod tests {
     /// supervisor runs, stops it and returns the supervisor's environment, each daemon's,
     /// and the exit status.
     #[cfg(target_os = "linux")]
-    fn run_entrypoint(
+    pub(crate) fn run_entrypoint(
         token: Option<&str>,
         tag: &str,
     ) -> (String, Vec<String>, Option<std::process::ExitStatus>) {
