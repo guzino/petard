@@ -808,6 +808,9 @@ struct LiveTree {
     /// read the whole tree, gitignored files included, so nothing is offered for signing
     /// and nothing can be proposed from it.
     git_unavailable: bool,
+    /// The SHA-256 digest of the links that differ from the base, as `tree_hash`
+    /// folds it in (#1035); `None` when no link does.
+    link_digest: Option<String>,
     /// What the scan left out under build-output names (#987).
     skipped: SkippedPaths,
     /// Untracked links the review does not show (#1011): ones that leave the project or
@@ -1481,12 +1484,7 @@ impl ReviewStore {
         } else {
             walked_link_digest(session)
         };
-        let hash = match link_digest.as_deref() {
-            Some(digest) => {
-                sha256_hex(format!("{}\0links\0{digest}", tree_hash(&manifest)).as_bytes())
-            }
-            None => tree_hash(&manifest),
-        };
+        let hash = live_tree_hash(&manifest, link_digest.as_deref());
         let changed_at_ms = match &self.live {
             Some(prev) if prev.tree_hash == hash => prev.changed_at_ms,
             _ => now_ms(),
@@ -1514,6 +1512,7 @@ impl ReviewStore {
             scan_cost,
             changed_at_ms,
             git_unavailable,
+            link_digest,
             skipped,
             unreviewed_links,
         });
@@ -2626,6 +2625,7 @@ impl ReviewStore {
         // The links as they are now, against the base (#1035): the discard leaves them,
         // and links that moved since the revision was frozen make the tree stale.
         let links = live_link_changes(session);
+        let link_digest = live.link_digest.clone();
         let frozen =
             frozen_fingerprint(session, latest).filter(|f| Some(f) == rec.tree_sha256.as_ref());
         let Some(frozen) = frozen else {
@@ -2863,8 +2863,15 @@ impl ReviewStore {
         }
         drop(held);
         self.refresh_live(true)?;
-        let live_hash = self.live.as_ref().map(|l| l.tree_hash.clone());
-        if live_hash.as_deref() != Some(tree_hash(&expected).as_str()) {
+        // The whole tree must be what was planned: the files as written and the link
+        // changes as they were, both by SHA-256 as the freeze takes them (#1035). A
+        // revision that changes a link keeps that change in N+1.
+        let live = self.live.as_ref().expect("refreshed");
+        let session = self.session.as_ref().expect("session");
+        let still = live.link_digest == link_digest
+            && live.tree_hash == live_tree_hash(&expected, link_digest.as_deref())
+            && live_link_changes(session) == links;
+        if !still {
             let session = self.session.as_ref().expect("session");
             let held = beneath::hold(session.root_base())?;
             let base = session.root_base().through(&held);
@@ -3475,6 +3482,15 @@ fn link_changes(session: &Session, t: TreeRef) -> Vec<ExportLink> {
             .and_then(|r| r.links.clone())
             .unwrap_or_else(|| live_link_changes(session)),
         TreeRef::Live => live_link_changes(session),
+    }
+}
+
+/// The live tree's hash: the files' [`tree_hash`], with the digest of the link changes
+/// folded in when there are any (#1035).
+fn live_tree_hash(manifest: &Manifest, link_digest: Option<&str>) -> String {
+    match link_digest {
+        Some(digest) => sha256_hex(format!("{}\0links\0{digest}", tree_hash(manifest)).as_bytes()),
+        None => tree_hash(manifest),
     }
 }
 
@@ -10419,6 +10435,64 @@ mod tests {
         assert_eq!(rec["origin"]["from_rev"], 1);
         // The next revision is the person's to approve like any other.
         assert_eq!(store.approve(2, None, None).unwrap()["decision"], "approve");
+    }
+
+    /// #1035: a discard on a revision that also retargets a link is checked against the
+    /// whole planned tree, files and link changes, so it succeeds and N+1 keeps the link
+    /// change; before, the files-only check called it drifted and rolled it back.
+    #[cfg(unix)]
+    #[test]
+    fn a_discard_keeps_the_revisions_link_change() {
+        let env = Env::new("review-1035-discard-link");
+        env.write("src/a.c", &three_hunk_text(false));
+        env.write("src/other.c", "int other;\n");
+        std::os::unix::fs::symlink("a.c", env.root.join("src/t.h")).unwrap();
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &ir)
+            .unwrap();
+        env.write("src/a.c", &three_hunk_text(true));
+        retarget(&env, "src/t.h", "other.c");
+        store.propose(&ir, &[], &args("hunks and a link")).unwrap();
+        let link = |store: &ReviewStore, rev: u32| {
+            store
+                .session
+                .as_ref()
+                .and_then(|s| s.revs.get(&rev))
+                .and_then(|r| r.links.clone())
+        };
+        let retargeted = Some(vec![ExportLink {
+            rel: "src/t.h".into(),
+            target: Some("other.c".into()),
+        }]);
+        assert_eq!(link(&store, 1), retargeted);
+        let ids = rev_ids(&mut store, &ir);
+        let middle = ids["src/a.c"].1[1].clone();
+        let fb = store
+            .discard_hunks(&ir, "p1", 1, &frozen_sha(&store, 1), &[middle], None, None)
+            .unwrap_or_else(|e| panic!("{}", e.body));
+        assert_eq!(fb["revision"].as_u64(), Some(2));
+        let mut want: Vec<String> = three_hunk_text(true).lines().map(String::from).collect();
+        want[29] = "line 30".into();
+        assert_eq!(
+            fs::read_to_string(env.root.join("src/a.c")).unwrap(),
+            want.join("\n") + "\n"
+        );
+        assert_eq!(
+            fs::read_link(env.root.join("src/t.h")).unwrap(),
+            Path::new("other.c")
+        );
+        assert_eq!(link(&store, 2), retargeted, "N+1 keeps the link change");
+        let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        assert_eq!(
+            (view.revision, view.status),
+            (2, ProjectionStatus::Proposed)
+        );
+        assert_eq!(
+            fb["tree_sha256"].as_str(),
+            Some(frozen_sha(&store, 2).as_str())
+        );
     }
 
     /// #986: what a discard refuses, and that a refused discard leaves the tree alone.
