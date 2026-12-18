@@ -902,14 +902,31 @@ impl ReviewStore {
             validate_git_rev(head)?;
         }
         let dir = self.projects.join(&project_id);
-        let existing_same_root = dir.join("state.json").is_file()
-            && dir.join("baseline.json").is_file()
-            && self
-                .load_session(&project_id)
-                .ok()
-                .is_some_and(|s| s.state.root == root);
+        let open_same_root = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.state.project_id == project_id && s.state.root == root);
+        let existing_same_root = open_same_root
+            || (dir.join("state.json").is_file()
+                && dir.join("baseline.json").is_file()
+                && self
+                    .load_session(&project_id)
+                    .ok()
+                    .is_some_and(|s| s.state.root == root));
         let session = if existing_same_root {
-            let mut s = self.load_session(&project_id)?;
+            // The session already open for this project and root is the record, not the
+            // copy on disk the agent can write (#1015).
+            let open = self
+                .session
+                .take_if(|s| s.state.project_id == project_id && s.state.root == root);
+            let from_disk = open.is_none();
+            let mut s = match open {
+                Some(s) => {
+                    write_json(&s.dir.join("baseline.json"), &s.baseline)?;
+                    s
+                }
+                None => self.load_session(&project_id)?,
+            };
             // Stages a crashed propose left behind go now (#825). A stage that cannot be
             // removed is logged and left: it never fails the registration.
             let named =
@@ -919,30 +936,27 @@ impl ReviewStore {
                 tracing::info!(?swept, "review store: stale stage directories");
             }
             s.state.root_id = Some(root_id);
-            // Opening the project again is the person's: it takes `.git` as it is now.
-            s.state.git_dir_id = git_dir_id(&root);
-            if s.state.git_head.is_none() {
-                s.state.git_head = git_head.map(str::to_string);
+            // Registering again never moves the pinned base and never adopts another
+            // `.git` (#1015): anything on :7410 can ask for it, the agent included, after
+            // committing or swapping `.git`. The base moves only to a tree the person
+            // approved and signed (`sync_baseline_to_git_head`). A state written before
+            // `.git` was recorded records it once, when it is loaded.
+            if from_disk && s.state.git_dir_id.is_none() && s.state.git_head.is_some() {
+                s.state.git_dir_id = git_dir_id(&root);
             }
-            if s.state.latest_rev == 0 {
-                if let Some(head) = git_head
-                    .map(str::to_string)
-                    .or_else(|| read_git_head(&root))
-                {
-                    if s.state.git_head.as_deref() != Some(head.as_str())
-                        || s.state.baseline_version < BASELINE_VERSION
-                    {
-                        let (baseline, source) =
-                            capture_baseline(&dir, "baseline", root_base, Some(&head))?;
-                        write_json(&dir.join("baseline.json"), &baseline)?;
-                        s.baseline_hash = tree_hash(&baseline);
-                        s.baseline = baseline;
-                        s.state.git_head = Some(head);
-                        s.state.baseline_at_ms = now_ms();
-                        s.state.baseline_source = source;
-                        s.state.baseline_version = BASELINE_VERSION;
-                        s.state.git_dir_id = git_dir_id(&root);
-                    }
+            // A baseline made under older rules is captured again, at the same commit.
+            if s.state.baseline_version < BASELINE_VERSION
+                && git_dir_id(&root) == s.state.git_dir_id
+            {
+                if let Some(head) = s.state.git_head.clone() {
+                    let (baseline, source) =
+                        capture_baseline(&dir, "baseline", root_base, Some(&head))?;
+                    write_json(&dir.join("baseline.json"), &baseline)?;
+                    s.baseline_hash = tree_hash(&baseline);
+                    s.baseline = baseline;
+                    s.state.baseline_at_ms = now_ms();
+                    s.state.baseline_source = source;
+                    s.state.baseline_version = BASELINE_VERSION;
                 }
             }
             s
@@ -1074,18 +1088,52 @@ impl ReviewStore {
         ))
     }
 
+    /// The tree hashes of the revisions the person approved whose stored approval still
+    /// verifies (as `history[].signed` is derived) and whose manifest is the tree that
+    /// signature covers: every changed entry's hash is that of the frozen bytes.
+    fn signed_approved_trees(&self) -> Vec<String> {
+        let Some(session) = self.session.as_ref() else {
+            return Vec::new();
+        };
+        session
+            .state
+            .history
+            .iter()
+            .filter(|h| h.status == ProjectionStatus::Approved)
+            .filter(|h| self.approval_signed(h.rev))
+            .filter_map(|h| {
+                let rec = session.revs.get(&h.rev)?;
+                let bound = changed_paths(&session.baseline, &rec.manifest)
+                    .iter()
+                    .all(|path| match rec.manifest.get(path) {
+                        None => true,
+                        Some(entry) => read_tree_file(session, TreeRef::Rev(h.rev), path)
+                            .is_some_and(|b| {
+                                b.len() as u64 == entry.size
+                                    && diff_engine::fnv_hex16(&b) == entry.hash
+                            }),
+                    });
+                bound.then(|| tree_hash(&rec.manifest))
+            })
+            .collect()
+    }
+
     /// The base commit is pinned when the baseline is captured (#1011): `HEAD` moving
     /// (an agent's commit, reset, checkout or rebase) does not move it, so whatever the
     /// agent committed is diffed against the pinned base and shown. It moves only:
-    /// - when the person opens the project again ([`Self::register_session`]);
-    /// - to a `HEAD` whose tree is exactly a revision the person approved (their
-    ///   commit of it, pulled), so the next revision shows only what came after;
+    /// - to a `HEAD` whose tree is exactly a revision the person approved with a stored
+    ///   signature that still verifies (their commit of it, pulled), so the next
+    ///   revision shows only what came after;
     /// - to the same commit, to capture a baseline made under older rules again.
     fn sync_baseline_to_git_head(&mut self) -> ReviewResult<bool> {
-        let Some(session) = self.session.as_mut() else {
+        let Some(session) = self.session.as_ref() else {
             return Ok(false);
         };
         if session.state.git_head.is_some() && !crate::git_base::is_git_dir(&session.state.root) {
+            return Ok(false);
+        }
+        // Never through a `.git` other than the one recorded with the base.
+        if git_dir_id(&session.state.root) != session.state.git_dir_id {
             return Ok(false);
         }
         let Some(live_head) = read_git_head(&session.state.root) else {
@@ -1095,17 +1143,19 @@ impl ReviewStore {
         if same && session.state.baseline_version >= BASELINE_VERSION {
             return Ok(false);
         }
+        if !same && session.rebase_refused.as_deref() == Some(live_head.as_str()) {
+            return Ok(false);
+        }
+        // Only trees the person approved and signed: `state.json` and `rev.json` are
+        // files the agent can write, so a status or a manifest alone proves nothing.
+        let approved = if same {
+            Vec::new()
+        } else {
+            self.signed_approved_trees()
+        };
+        let session = self.session.as_mut().expect("session");
         if !same {
-            let approved: Vec<String> = session
-                .state
-                .history
-                .iter()
-                .filter(|h| h.status == ProjectionStatus::Approved)
-                .filter_map(|h| session.revs.get(&h.rev))
-                .map(|rec| tree_hash(&rec.manifest))
-                .collect();
-            if approved.is_empty() || session.rebase_refused.as_deref() == Some(live_head.as_str())
-            {
+            if approved.is_empty() {
                 return Ok(false);
             }
             // Captured aside; it replaces the baseline only if it is an approved tree.
@@ -1145,7 +1195,6 @@ impl ReviewStore {
         }
         write_json(&session.dir.join("baseline.json"), &session.baseline)?;
         session.state.git_head = Some(live_head);
-        session.state.git_dir_id = git_dir_id(&session.state.root);
         session.state.baseline_at_ms = now_ms();
         session.state.baseline_version = BASELINE_VERSION;
         write_json(&session.dir.join("state.json"), &session.state)?;
@@ -10015,5 +10064,211 @@ mod tests {
         let view = live_view(&mut store);
         assert_eq!(shown_paths(&view), Vec::<String>::new());
         assert_eq!(view.status, ProjectionStatus::Idle);
+    }
+
+    // ---- #1011 round 3: registering again and the store's files never move the base
+
+    fn rev_at(store: &mut ReviewStore, rev: u32) -> Vec<String> {
+        let q = ViewQuery {
+            rev: Some(rev),
+            ..ViewQuery::default()
+        };
+        shown_paths(&store.view(&IrGraph::new(), Vec::new(), q).unwrap())
+    }
+
+    fn edit_json(path: &Path, edit: impl FnOnce(&mut Value)) {
+        let mut v: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        edit(&mut v);
+        fs::write(path, v.to_string()).unwrap();
+    }
+
+    /// Tester probe p19 (#1011): `POST /api/review/session` was open to the agent, and
+    /// registering again at rev 0 re-captured the base at `HEAD`: the agent committed
+    /// `evil.c`, registered again, and `evil.c` was in the base. The base stays pinned,
+    /// whatever head the request names.
+    #[test]
+    fn registering_again_after_an_agent_commit_keeps_the_base() {
+        let (env, mut store, head) = pinned_project("review-1011-p19");
+        env.write("src/evil.c", "int evil;\n");
+        agent_commit(&env, "agent");
+        env.write("src/a.c", &c_source("<"));
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+        assert_eq!(base_of(&store), Some(head.clone()));
+        let moved = env.head();
+        store
+            .register_session("p1", &env.root, Some(&moved), &IrGraph::new())
+            .unwrap();
+        assert_eq!(base_of(&store), Some(head.clone()));
+        let paths = shown_paths(&live_view(&mut store));
+        assert!(paths.contains(&"src/evil.c:Added".to_string()), "{paths:?}");
+        store.propose(&IrGraph::new(), &[], &args("p19")).unwrap();
+        assert!(rev_at(&mut store, 1).contains(&"src/evil.c:Added".to_string()));
+        assert_eq!(base_of(&store), Some(head));
+    }
+
+    /// Tester probe p20 (#1011): `.git` swapped for a repository the agent made (its index
+    /// hides `evil.c` as skip-worktree), then registered again: the new `.git` was
+    /// recorded and read. Registering again never records another `.git`.
+    #[test]
+    fn registering_again_never_adopts_a_swapped_git_dir() {
+        let (env, mut store, head) = pinned_project("review-1011-p20");
+        env.write("src/a.c", &c_source("<"));
+        store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+        approve_latest(&mut store);
+        let crafted = env.workspace.join("crafted");
+        git(
+            &env.workspace,
+            None,
+            &[
+                "clone",
+                "-q",
+                env.root.to_str().unwrap(),
+                crafted.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        fs::write(crafted.join("src/evil.c"), "int evil;\n").unwrap();
+        git(&crafted, None, &["add", "-A"]).unwrap();
+        git(&crafted, None, &["commit", "-q", "-m", "crafted"]).unwrap();
+        git(
+            &crafted,
+            None,
+            &["update-index", "--skip-worktree", "src/evil.c"],
+        )
+        .unwrap();
+        env.write("src/evil.c", "int evil;\n");
+        fs::rename(env.root.join(".git"), env.workspace.join("realgit")).unwrap();
+        fs::rename(crafted.join(".git"), env.root.join(".git")).unwrap();
+        assert!(live_view(&mut store).git_unavailable);
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+        assert!(live_view(&mut store).git_unavailable);
+        let e = store
+            .propose(&IrGraph::new(), &[], &args("p20"))
+            .unwrap_err();
+        assert_eq!(reason(&e), "git_unavailable", "{}", e.body);
+        assert_eq!(base_of(&store), Some(head));
+    }
+
+    /// Tester probe p27 (#1011): `state.json` forged to say rev 1 (unsigned, with
+    /// `evil.c`) is approved; after a restart, the agent commits that tree and the base
+    /// moved to it. Only a revision whose stored approval verifies moves the base.
+    #[test]
+    fn a_forged_approval_in_state_json_never_moves_the_base() {
+        let (env, mut store, head) = pinned_project("review-1011-p27");
+        env.write("src/evil.c", "int evil;\n");
+        store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+        drop(store);
+        env.forge_approved(1);
+        let mut store = env.reload();
+        agent_commit(&env, "agent");
+        env.write("src/decoy.c", "int decoy;\n");
+        store.propose(&IrGraph::new(), &[], &args("r2")).unwrap();
+        assert_eq!(base_of(&store), Some(head));
+        let paths = rev_at(&mut store, 2);
+        assert!(paths.contains(&"src/evil.c:Added".to_string()), "{paths:?}");
+    }
+
+    /// Self-attack (#1011): the person's signed approval of rev 1 copied next to rev 2
+    /// (with rev 2 forged approved) does not make rev 2's tree one the base may move to.
+    #[test]
+    fn a_replayed_approval_never_moves_the_base() {
+        let (env, mut store, head) = pinned_project("review-1011-replay");
+        env.write("src/a.c", &c_source("<"));
+        store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+        approve_latest(&mut store);
+        env.write("src/evil.c", "int evil;\n");
+        store.propose(&IrGraph::new(), &[], &args("r2")).unwrap();
+        drop(store);
+        fs::copy(
+            env.rev_file(1, APPROVAL_FILE),
+            env.rev_file(2, APPROVAL_FILE),
+        )
+        .unwrap();
+        env.forge_approved(2);
+        let mut store = env.reload();
+        agent_commit(&env, "agent");
+        env.write("src/decoy.c", "int decoy;\n");
+        store.propose(&IrGraph::new(), &[], &args("r3")).unwrap();
+        assert_eq!(base_of(&store), Some(head));
+        let paths = rev_at(&mut store, 3);
+        assert!(paths.contains(&"src/evil.c:Added".to_string()), "{paths:?}");
+    }
+
+    /// Self-attack (#1011): rev 1 is approved and signed; the agent rewrites rev 1's
+    /// manifest in `rev.json` (another revision's manifest, or one entry's hash and size
+    /// set to the agent's file) so it names the tree the agent commits. The signature
+    /// still verifies the frozen bytes, but the manifest is not theirs: the base stays.
+    #[test]
+    fn a_rewritten_manifest_of_a_signed_revision_never_moves_the_base() {
+        for swap in ["other revision", "one entry"] {
+            let (env, mut store, head) =
+                pinned_project(&format!("review-1011-manifest-{}", swap.replace(' ', "-")));
+            env.write("src/a.c", &c_source("<"));
+            store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+            approve_latest(&mut store);
+            let evil = c_source("!=");
+            if swap == "other revision" {
+                env.write("src/evil.c", "int evil;\n");
+                store.propose(&IrGraph::new(), &[], &args("r2")).unwrap();
+            } else {
+                env.write("src/a.c", &evil);
+            }
+            drop(store);
+            let manifest_2 = (swap == "other revision").then(|| {
+                let raw = fs::read_to_string(env.rev_file(2, "rev.json")).unwrap();
+                serde_json::from_str::<Value>(&raw).unwrap()["manifest"].clone()
+            });
+            edit_json(&env.rev_file(1, "rev.json"), |rec| match manifest_2 {
+                Some(m) => rec["manifest"] = m,
+                None => {
+                    rec["manifest"]["src/a.c"] = json!({
+                        "hash": diff_engine::fnv_hex16(evil.as_bytes()),
+                        "size": evil.len(),
+                        "exec": false,
+                    })
+                }
+            });
+            let mut store = env.reload();
+            agent_commit(&env, "agent");
+            env.write("src/decoy.c", "int decoy;\n");
+            let next = if swap == "other revision" { 3 } else { 2 };
+            store.propose(&IrGraph::new(), &[], &args("next")).unwrap();
+            assert_eq!(base_of(&store), Some(head), "{swap}");
+            let paths = rev_at(&mut store, next);
+            let want = if swap == "other revision" {
+                "src/evil.c:Added"
+            } else {
+                "src/a.c:Modified"
+            };
+            assert!(paths.contains(&want.to_string()), "{swap}: {paths:?}");
+        }
+    }
+
+    /// Self-attack (#1011): while control has the session open, `state.json` edited to
+    /// name the agent's commit as the base, then registering again, changes nothing: the
+    /// open session is the record and is written back over the edit.
+    #[test]
+    fn an_edited_state_json_while_open_never_moves_the_base() {
+        let (env, mut store, head) = pinned_project("review-1011-edit-open");
+        env.write("src/evil.c", "int evil;\n");
+        agent_commit(&env, "agent");
+        let moved = env.head();
+        let state = env.review.join("projects/p1/state.json");
+        edit_json(&state, |s| {
+            s["git_head"] = json!(moved);
+            s["git_dir_id"] = Value::Null;
+        });
+        store
+            .register_session("p1", &env.root, Some(&moved), &IrGraph::new())
+            .unwrap();
+        assert_eq!(base_of(&store), Some(head.clone()));
+        let on_disk: Value = serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
+        assert_eq!(on_disk["git_head"], json!(head));
+        let paths = shown_paths(&live_view(&mut store));
+        assert!(paths.contains(&"src/evil.c:Added".to_string()), "{paths:?}");
     }
 }

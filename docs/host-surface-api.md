@@ -106,7 +106,7 @@ The desktop app and agents should prefer **surface** proxies (`/api/host/*`, `/a
 | GET | `/api/review/patch` | — | Clean `text/plain` `git apply`-compatible patch (`a/<path>`, `b/<path>`) |
 | POST | `/api/review/approve` | — | Human-only, signed: approve (`409 Conflict` if stale); forwards to host `/review/feedback` |
 | POST | `/api/review/reject` | — | Human-only, signed: reject with note (+ optional constraint); forwards to host `/review/feedback` |
-| POST | `/api/review/session` | — | Host-only: register active project root & capture per-project baseline |
+| POST | `/api/review/session` | — | Host route (`PETARD_HOST_TOKEN`): register active project root & capture per-project baseline; registering again never moves the pinned base |
 | POST | `/api/review/touch` | — | Host-only: notify `workspace_write` for 400 ms debounced live diff |
 | GET/POST | `/api/constraints` | — | List active constraints (+ `hash`) / add human-authored `contract` or `intent` (POST is human-only, signed) |
 | DELETE | `/api/constraints/:id` | — | Human-only, signed: retire constraint (`active: false` in IR, audit trail kept) |
@@ -688,6 +688,8 @@ Every path is checked again in the app; a path that would leave the folder (`..`
 ### `POST /api/review/session` and `POST /api/review/touch` (surface, host-only)
 
 - `POST /api/review/session`: `{ "project_id": "…", "root": "/workspace/projects/…", "git_head": "optional-sha" }` — scopes control's projector to the active project root and captures `/review/projects/<project_id>/baseline/` (ignoring `.git`, `.petard`, `target`, `build`, `*.o`, `*.so`, toolchain outputs).
+  - A host route (#1015): with `PETARD_HOST_TOKEN` set it needs `X-Petard-Host-Token` (`401 {"error": "host_token"}` otherwise), as the routes under [Bottom bar run control](#bottom-bar-run-control-surface-7410) do; petard-host sends it.
+  - The base commit is captured once, when the project is first registered, and stays pinned. Registering the same project and root again keeps the open session as it is: it never moves the base, never takes `git_head` from the request, and never records another `.git`. The base moves only to a `HEAD` whose tree is a revision the person approved with a signature that still verifies; see [isolation.md](isolation.md#approvals-are-signed-commit-checks-the-signature-against-the-tree-it-exports-782). A baseline captured under older rules is captured again at the same commit.
 - `POST /api/review/touch`: `{ "path": "src/bugsum.c", "op_id": "op-15" }` — marks working tree dirty and schedules a 400 ms debounced live working diff (`status = "evolving"`) + `projection_updated` WS event.
 
 ### Constraints & Snapshots (surface `:7410`)

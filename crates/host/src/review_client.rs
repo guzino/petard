@@ -294,7 +294,9 @@ pub fn record_exec_test_args(args: &Value, result: &Value) -> Value {
     })
 }
 
-pub async fn register_session(base: &str, payload: &Value) -> Result<Value> {
+/// `POST /api/review/session`, a host route of control's (#1015): it carries the host
+/// token, so with `PETARD_HOST_TOKEN` set an agent command cannot re-register.
+pub async fn register_session(base: &str, payload: &Value, token: Option<&str>) -> Result<Value> {
     expect_ok(
         request_json(
             base,
@@ -302,7 +304,7 @@ pub async fn register_session(base: &str, payload: &Value) -> Result<Value> {
             "/api/review/session",
             Some(payload),
             SESSION_TIMEOUT,
-            None,
+            token,
         )
         .await?,
     )
@@ -953,6 +955,48 @@ mod tests {
         assert_eq!(timed_out["detail"], "timed out after 900s");
     }
 
+    /// #1015: registering the review session is a host route of control's; the host's
+    /// call carries its token.
+    #[tokio::test]
+    async fn register_session_sends_the_host_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !String::from_utf8_lossy(&raw).contains("\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let body = r#"{"ok":true}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(reply.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&raw).into_owned()
+        });
+        register_session(
+            &base,
+            &session_payload("p1", "/workspace/projects/p1", "chat", None),
+            Some("tok-1015"),
+        )
+        .await
+        .unwrap();
+        let head = server.await.unwrap();
+        assert!(head.starts_with("POST /api/review/session "), "{head}");
+        assert!(
+            head.lines()
+                .any(|l| l.eq_ignore_ascii_case(&format!("{HOST_TOKEN_HEADER}: tok-1015"))),
+            "{head}"
+        );
+    }
+
     #[tokio::test]
     async fn session_touch_and_constraints_hit_control_routes() {
         let (base, mut seen) = fake_surface(|method, path| match (method, path) {
@@ -968,6 +1012,7 @@ mod tests {
         let out = register_session(
             &base,
             &session_payload("p1", "/workspace/projects/p1", "chat", None),
+            None,
         )
         .await
         .unwrap();
