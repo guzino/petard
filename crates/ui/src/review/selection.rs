@@ -22,6 +22,10 @@ pub struct HunkSelection {
     key: Option<(String, u32)>,
 }
 
+/// Why the checks, All, None, Discard selected and Accept selected are disabled while a
+/// Discard or Accept confirmation is open (#986).
+pub const FROZEN_TIP: &str = "Confirm or cancel the open confirmation first";
+
 /// The checks as the diff and the change story draw them (#986): the checked ids, and
 /// whether they can change now. A Discard or Accept confirmation freezes them, so they
 /// are drawn disabled.

@@ -1056,7 +1056,7 @@ fn paint_hunk_header(
         Vec2::new(16.0, 16.0),
     );
     let enabled = reviewed_hunks.enabled;
-    let chk_resp = ui.interact(
+    let mut chk_resp = ui.interact(
         chk_rect,
         ui.id().with(("hunk_hdr_chk", &hunk.id)),
         if enabled {
@@ -1065,6 +1065,9 @@ fn paint_hunk_header(
             Sense::hover()
         },
     );
+    if !enabled {
+        chk_resp = chk_resp.on_hover_text(crate::review::selection::FROZEN_TIP);
+    }
     chk_resp.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::Checkbox,

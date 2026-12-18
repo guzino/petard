@@ -12,7 +12,7 @@ use crate::review::feed::{
     ReviewFeedState, StaleApproveErrorDto,
 };
 use crate::review::layout::{build_change_units, ChangeUnit};
-use crate::review::selection::{files_line, selectable, SelectionPlan};
+use crate::review::selection::{files_line, selectable, SelectionPlan, FROZEN_TIP};
 use crate::review::{
     DiffLayoutPref, NewConstraintRequest, ReviewAction, ReviewMode, ReviewViewState,
 };
@@ -309,7 +309,9 @@ pub fn draw_steer_upper_chrome(
                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
                     ui.label(RichText::new("Constraints:").size(10.5).color(t.muted));
                     for c in active_constraints {
-                        draw_constraint_chip(ui, t, c, &mut state.pending_retire);
+                        if let Some((id, text)) = draw_constraint_chip(ui, t, c) {
+                            state.open_retire_confirm(id, text);
+                        }
                     }
                 });
             });
@@ -613,8 +615,6 @@ fn accept_label(plan: &SelectionPlan) -> String {
     format!("Accept selected ({})", plan.selected.len())
 }
 
-const CONFIRM_OPEN_TIP: &str = "Confirm or cancel the open confirmation first";
-
 const TURN_RUNNING_TIP: &str =
     "An agent turn is running: stop the agent or wait for its turn to end";
 
@@ -633,7 +633,7 @@ pub fn selection_gate(
         return Err("Action in flight");
     }
     if state.selection_frozen() {
-        return Err(CONFIRM_OPEN_TIP);
+        return Err(FROZEN_TIP);
     }
     if state.turn_running {
         return Err(TURN_RUNNING_TIP);
@@ -1345,8 +1345,8 @@ fn draw_constraint_chip(
     ui: &mut Ui,
     t: &Tokens,
     c: &crate::review::feed::ConstraintItemDto,
-    pending_retire: &mut Option<(String, String)>,
-) {
+) -> Option<(String, String)> {
+    let mut retire_asked = None;
     // The fill and the kind label tell Contract from Intent; islands carry no border.
     let (fill, kind_label) = match c.kind {
         ConstraintKind::Contract => (CONTROL_SELECTED_BG, "Contract"),
@@ -1378,10 +1378,11 @@ fn draw_constraint_chip(
                 // Retiring asks first (#985 m9): the rule stops reaching the agent.
                 let retire = close_icon_button(ui, t, "Retire constraint");
                 if retire.clicked() {
-                    *pending_retire = Some((c.id.clone(), c.text.clone()));
+                    retire_asked = Some((c.id.clone(), c.text.clone()));
                 }
             });
         });
+    retire_asked
 }
 
 fn draw_stale_banner(
@@ -3041,7 +3042,7 @@ mod tests {
             for which in [false, true] {
                 assert_eq!(
                     selection_gate(&view, &state, &plan_now, which),
-                    Err(CONFIRM_OPEN_TIP)
+                    Err(FROZEN_TIP)
                 );
             }
             state.active_unit_id = Some("a2".into());
@@ -3105,6 +3106,78 @@ mod tests {
                 assert_eq!(state.selection, now, "the checks stay as they are");
             }
         }
+    }
+
+    /// #986 polish 2: retiring a constraint while a Discard or Accept confirmation is open
+    /// closes the confirmation, as every other inline form does, so the retire question
+    /// is the one on screen.
+    #[test]
+    fn retiring_a_constraint_closes_an_open_confirmation() {
+        use crate::review::feed::{ConstraintAuthor, ConstraintItemDto, ConstraintKind};
+        let mut view = five_hunk_view(2);
+        view.constraints = vec![ConstraintItemDto {
+            id: "c1".into(),
+            kind: ConstraintKind::Contract,
+            text: "slots stay bounded".into(),
+            author: ConstraintAuthor::Human,
+            active: true,
+            ..Default::default()
+        }];
+        let mut state = ReviewViewState::default();
+        state.follow_revision("p1", 2);
+        state.toggle_selected("a2");
+        let plan = selection_plan(&view, &state);
+        state.open_discard_confirm(&view, &plan, false);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let t = Tokens::default();
+        let feed = Arc::new(Mutex::new(ReviewFeedState::default()));
+        let mut actions = Vec::new();
+        let mut frame = |state: &mut ReviewViewState, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        draw_steer_upper_chrome(ui, &t, &view, state, &feed, &mut actions);
+                    });
+                },
+            )
+        };
+        let out = frame(&mut state, Vec::new());
+        let update = out.platform_output.accesskit_update.expect("accesskit");
+        let retire = update
+            .nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.label() == Some("Retire constraint"))
+            .and_then(|n| n.bounds())
+            .expect("the chip's retire button");
+        let at = Pos2::new(
+            ((retire.x0 + retire.x1) / 2.0) as f32,
+            ((retire.y0 + retire.y1) / 2.0) as f32,
+        );
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut state, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut state, vec![press(true), press(false)]);
+        assert_eq!(
+            state.pending_retire,
+            Some(("c1".to_string(), "slots stay bounded".to_string()))
+        );
+        assert!(
+            state.pending_discard.is_none(),
+            "the confirmation closes for the retire question"
+        );
+        assert!(actions.is_empty(), "nothing is sent: {actions:?}");
+        assert!(state.selection.ids.contains("a2"), "the checks stay");
     }
 
     /// #1038: at submit the revision must still be the latest proposed one, and no agent
