@@ -11623,8 +11623,11 @@ mod tests {
         assert_ne!(forged, raw, "the revision records the link's target: {raw}");
         fs::write(&path, forged).unwrap();
         let mut store = env.reload();
-        let err = commit_check(&mut store, 1).unwrap_err();
-        assert!(!err.is_empty());
+        // Control refuses it before petard-host's signature check would: the frozen link
+        // changes are not the working tree's (#1035).
+        let worktree = store.test_stamp().1.unwrap();
+        let err = store.export_files("p1", 1, &worktree).unwrap_err();
+        assert_eq!(reason(&err), "link_mismatch", "{}", err.body);
     }
 
     fn retarget(env: &Env, rel: &str, target: &str) {
