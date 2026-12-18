@@ -438,6 +438,7 @@ impl GitBase {
     /// and submodules are left out, as the review scan leaves them out), each object
     /// verified. `None` when an object cannot be read or verified or a name is unsafe.
     pub fn write_all(&mut self, dest: &Path) -> Option<()> {
+        self.check_walk_size()?;
         let root = self.root_tree.clone();
         self.write_tree(&root, dest, 0)
     }
@@ -564,6 +565,47 @@ impl GitBase {
         Some(())
     }
 
+    /// `(files, entries)` under tree `oid`: entries not trees, and every entry a walk
+    /// would visit, directories included, each saturating. Every tree object is read
+    /// and counted once (memoised by id), so a tree that lists one subtree many times,
+    /// nested (a chain of 40 trees each naming the next twice is 2^40 directories in
+    /// 40 objects), is sized in time linear in its objects, not its paths.
+    pub(crate) fn tree_size(
+        &mut self,
+        oid: &str,
+        depth: usize,
+        memo: &mut HashMap<String, (usize, usize)>,
+    ) -> Option<(usize, usize)> {
+        if depth > 256 {
+            return None;
+        }
+        if let Some(size) = memo.get(oid) {
+            return Some(*size);
+        }
+        let (mut files, mut entries) = (0usize, 0usize);
+        for entry in self.tree(oid)? {
+            entries = entries.saturating_add(1);
+            if entry.mode == "40000" {
+                let (f, n) = self.tree_size(&entry.oid, depth + 1, memo)?;
+                files = files.saturating_add(f);
+                entries = entries.saturating_add(n);
+            } else {
+                files = files.saturating_add(1);
+            }
+        }
+        memo.insert(oid.to_string(), (files, entries));
+        Some((files, entries))
+    }
+
+    /// `None` when a walk of the whole base tree would visit more than
+    /// [`MAX_TREE_ENTRIES`] entries: checked before any walk starts, from
+    /// [`Self::tree_size`], so the refusal costs one read of each tree object.
+    fn check_walk_size(&mut self) -> Option<()> {
+        let root = self.root_tree.clone();
+        let (_, entries) = self.tree_size(&root, 0, &mut HashMap::new())?;
+        (entries <= max_tree_entries()).then_some(())
+    }
+
     /// Counts one entry of a walk; `None` past [`MAX_TREE_ENTRIES`].
     fn visit(&mut self) -> Option<()> {
         self.walked += 1;
@@ -677,6 +719,7 @@ pub fn base_rules(root: &Path, commit: &str) -> Option<BaseRules> {
     let rules = GitBase::open_with(root, commit, None).and_then(|mut base| {
         let mut out = BaseRules::default();
         let tree = base.root_tree.clone();
+        base.check_walk_size()?;
         base.collect_rules(&tree, "", 0, &mut out).map(|()| out)
     });
     extend_budget(started.elapsed());
@@ -695,6 +738,7 @@ pub fn tree_files(root: &Path, commit: &str) -> Option<TreeFiles> {
     let files = GitBase::open_with(root, commit, None).and_then(|mut base| {
         let mut out = TreeFiles::new();
         let tree = base.root_tree.clone();
+        base.check_walk_size()?;
         base.collect_entries(&tree, "", 0, &mut out).map(|()| out)
     });
     extend_budget(started.elapsed());
@@ -1004,6 +1048,55 @@ mod tests {
         }
     }
 
+    /// #1015 round 7 / #1029 (a8502648): a chain of 40 trees, each listing the next as
+    /// both `a` and `b` and holding no file, is 2^40 directories in 40 objects. Counting
+    /// only files never stopped it (depth 22: 15.8 s; 40: never). Every walker refuses it
+    /// at once, from the per-object sizes.
+    #[cfg(unix)]
+    #[test]
+    fn a_chain_of_trees_naming_2_pow_40_directories_is_refused_at_once() {
+        use std::process::Command;
+        let dir = crate::review::test_support::scratch("git-base-chain");
+        let run = |args: &[&str], input: Option<&[u8]>| -> String {
+            let mut cmd = Command::new("git");
+            cmd.args(args)
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "a")
+                .env("GIT_AUTHOR_EMAIL", "a@b.invalid")
+                .env("GIT_COMMITTER_NAME", "a")
+                .env("GIT_COMMITTER_EMAIL", "a@b.invalid")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped());
+            let mut child = cmd.spawn().unwrap();
+            if let Some(input) = input {
+                use std::io::Write as _;
+                child.stdin.take().unwrap().write_all(input).unwrap();
+            }
+            drop(child.stdin.take());
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        run(&["init", "-q"], None);
+        let mut tree = run(&["mktree"], Some(b""));
+        for _ in 0..40 {
+            let listing = format!("040000 tree {tree}\ta\n040000 tree {tree}\tb\n");
+            tree = run(&["mktree"], Some(listing.as_bytes()));
+        }
+        let commit = run(&["commit-tree", &tree, "-m", "chain"], None);
+        let started = std::time::Instant::now();
+        assert!(tree_files(&dir, &commit).is_none());
+        assert!(base_rules(&dir, &commit).is_none());
+        assert!(write_base_tree(&dir, &commit, &dir.join("copy")).is_none());
+        let elapsed = started.elapsed();
+        eprintln!("CHAIN 2^40: refused by three walkers in {elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+        let mut base = GitBase::open(&dir, &commit).unwrap();
+        let root = base.root_tree.clone();
+        let (files, entries) = base.tree_size(&root, 0, &mut HashMap::new()).unwrap();
+        assert_eq!((files, entries), (0, (1usize << 41) - 2));
+    }
+
     /// #1015 round 7: a tree listing one subtree many times, nested, names millions of
     /// paths in a few objects (2.1M walked in 8.6 s under the state lock). Every walker
     /// stops at the entry cap and refuses the tree; one just under it still reads.
@@ -1035,7 +1128,7 @@ mod tests {
         run(&["init", "-q"], None);
         let blob = run(&["hash-object", "-w", "--stdin"], Some(b"x\n"));
         // 16 directories, each the previous tree, 5 deep: 16^5 = 1,048,576 files and
-        // 69,904 directories from 6 tree objects.
+        // 1,118,480 directory entries (2,167,056 entries walked) from 6 tree objects.
         let names: Vec<String> = (0..16).map(|i| format!("{i:x}")).collect();
         let mut tree = run(
             &["mktree"],
@@ -1065,7 +1158,7 @@ mod tests {
         assert!(base_rules(&dir, &huge).is_none());
         let elapsed = started.elapsed();
         eprintln!("FANOUT {huge_entries} entries: both refused in {elapsed:?}");
-        // One just under the cap (69,905 entries) reads, every path of it.
+        // One 4 deep (65,536 files, 135,440 entries) reads, every path of it.
         let (small, small_paths, small_entries) = commits[3].clone();
         let files = tree_files(&dir, &small).expect("a tree under the cap reads");
         assert_eq!(files.len(), small_paths);

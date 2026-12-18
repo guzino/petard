@@ -11562,6 +11562,54 @@ mod tests {
         env.reload()
     }
 
+    /// #1015 round 7 / #1029 (a8502648): a base commit whose tree is a chain of 40 trees,
+    /// each naming the next as `a` and `b` (2^40 directories, no file), stalled all of
+    /// control in `register_session`. It is refused at once: the base is unverified,
+    /// nothing is proposed, and the person can re-pin.
+    #[cfg(unix)]
+    #[test]
+    fn a_base_tree_naming_2_pow_40_directories_is_refused_at_once() {
+        let env = Env::new("review-1015-chain");
+        env.write("src/a.c", "int a;\n");
+        env.commit_all();
+        let mktree = |listing: String| {
+            let path = env.workspace.join("chain-listing");
+            fs::write(&path, listing).unwrap();
+            let out = std::process::Command::new("git")
+                .arg("mktree")
+                .current_dir(&env.root)
+                .stdin(fs::File::open(&path).unwrap())
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let mut tree = mktree(String::new());
+        for _ in 0..40 {
+            tree = mktree(format!("040000 tree {tree}\ta\n040000 tree {tree}\tb\n"));
+        }
+        let parent = env.head();
+        let chain = git(
+            &env.root,
+            None,
+            &["commit-tree", &tree, "-p", &parent, "-m", "chain"],
+        )
+        .unwrap();
+        git(&env.root, None, &["reset", "-q", "--soft", &chain]).unwrap();
+        let started = Instant::now();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&chain), &IrGraph::new())
+            .unwrap();
+        let view = live_view(&mut store);
+        let elapsed = started.elapsed();
+        eprintln!("CHAIN register and view in {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert!(view.base_unverified);
+        let e = store.propose(&IrGraph::new(), &[], &args("x")).unwrap_err();
+        assert_eq!(reason(&e), "base_commit_unavailable");
+    }
+
     /// #1015 round 7 (aebb, from #1039): `force_approve` decided "the working tree is the
     /// revision" from `rev.json`'s own `tree_hash`. The agent forges revision 1 (an entry
     /// and its frozen file added, `tree_sha256` recomputed, `tree_hash` set to the live
