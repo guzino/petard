@@ -1502,7 +1502,7 @@ fn write_remote_refs_with(
 /// How many more descriptors this process may open: its soft open-file limit less those
 /// open now. `None` where that cannot be told.
 fn spare_descriptors() -> Option<u64> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use nix::libc;
         let mut lim = libc::rlimit {
@@ -1515,12 +1515,17 @@ fn spare_descriptors() -> Option<u64> {
         {
             return None;
         }
-        let open = fs::read_dir("/proc/self/fd").ok()?.count() as u64;
+        let fds = if cfg!(target_os = "linux") {
+            "/proc/self/fd"
+        } else {
+            "/dev/fd"
+        };
+        let open = fs::read_dir(fds).ok()?.count() as u64;
         #[allow(clippy::unnecessary_cast)] // `rlim_t` is not 64-bit on every target
         let cur = lim.rlim_cur as u64;
         Some(cur.saturating_sub(open))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     {
         None
     }
