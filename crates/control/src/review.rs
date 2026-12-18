@@ -2436,6 +2436,36 @@ impl ReviewStore {
                 "path": path,
             })));
         }
+        // No target has a NUL or a line break in it (the non-UTF-8 form, which starts with
+        // a NUL, is refused above), and no path is changed twice (#1035).
+        if let Some(path) = links
+            .iter()
+            .chain(changes.iter())
+            .find(|l| {
+                l.target
+                    .as_deref()
+                    .is_some_and(|t| t.contains(['\0', '\n', '\r']))
+            })
+            .map(|l| l.rel.clone())
+        {
+            return Err(ReviewError::conflict(json!({
+                "reason": "symlink_bad_target",
+                "error": "a link whose target has a NUL or a line break is not exported",
+                "path": path,
+            })));
+        }
+        let mut seen = BTreeSet::new();
+        if let Some(path) = changes
+            .iter()
+            .find(|l| !seen.insert(&l.rel))
+            .map(|l| l.rel.clone())
+        {
+            return Err(ReviewError::conflict(json!({
+                "reason": "link_mismatch",
+                "error": "the revision changes this link twice; nothing is exported",
+                "path": path,
+            })));
+        }
         // The frozen changes are `rev.json`'s, which the agent can write: each passes the
         // live links' policy, read from its text, and the set must be exactly the live
         // tree's link changes, by SHA-256 (#1035). A link forged into `rev.json` (with its
@@ -5272,25 +5302,74 @@ fn safe_symlinks(root: &Path) -> Vec<ExportLink> {
 }
 
 /// Whether `name` is git's directory name as some checkout would read it (#1035): `.git`
-/// in any case; with the code points HFS+ ignores (`.g\u{200c}it`); on NTFS with the
-/// trailing dots or spaces Windows drops, an alternate stream (`.git::$INDEX_ALLOCATION`)
-/// or its 8.3 short name. One helper, so git's own `is_hfs_dotgit`/`is_ntfs_dotgit`
-/// check can replace it whole once `git_base` has one (#1015).
+/// in any case; with the code points HFS+ ignores (`.g\u{200c}it`), other invisible
+/// ones, spaces or combining marks anywhere in it, or in full-width form (`．ｇｉｔ`); on
+/// NTFS with the trailing dots or spaces Windows drops, an alternate stream
+/// (`.git::$INDEX_ALLOCATION`), or an 8.3 short name (`GIT~1`..`GIT~9`, `GI7EBA~1`).
+/// It folds more than any one file system does, failing closed. One helper, so git's
+/// own `is_hfs_dotgit`/`is_ntfs_dotgit` check can replace or join it once `git_base`
+/// has one (#1015).
 fn names_git_dir(name: &str) -> bool {
-    // HFS+ ignores these when it compares names (git's `is_hfs_dotgit`).
-    let hfs: String = name
+    let folded: String = name
         .chars()
-        .filter(|c| {
-            !matches!(
-                *c,
-                '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
-            )
+        .filter_map(|c| {
+            let u = c as u32;
+            // Full-width ASCII (NFKC folds it) and the ideographic space.
+            let c = match u {
+                0xff01..=0xff5e => char::from_u32(u - 0xfee0)?,
+                0x3000 => ' ',
+                _ => c,
+            };
+            let invisible = c.is_whitespace()
+                || c.is_control()
+                || matches!(
+                    c as u32,
+                    0x00ad
+                        | 0x034f
+                        | 0x061c
+                        | 0x115f..=0x1160
+                        | 0x17b4..=0x17b5
+                        | 0x180b..=0x180f
+                        | 0x200b..=0x200f
+                        | 0x202a..=0x202e
+                        | 0x2060..=0x206f
+                        | 0x3164
+                        | 0xfe00..=0xfe0f
+                        | 0xfeff
+                        | 0xffa0
+                        | 0xfff0..=0xfff8
+                        | 0x1d173..=0x1d17a
+                        | 0xe0000..=0xe0fff
+                );
+            // Combining marks: a letter with one is read as the letter by some.
+            let combining = matches!(
+                c as u32,
+                0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe20..=0xfe2f
+            );
+            (!invisible && !combining).then_some(c)
         })
         .collect();
-    // NTFS: a stream (`:...`) names the file before it; trailing dots and spaces go.
-    let ntfs = hfs.split(':').next().unwrap_or_default();
-    let n = ntfs.trim_end_matches(['.', ' ']);
-    n.eq_ignore_ascii_case(".git") || n.eq_ignore_ascii_case("git~1")
+    // NTFS: a stream (`:...`) names the file before it; trailing dots go (spaces are
+    // already gone).
+    let n = folded
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if n == ".git" {
+        return true;
+    }
+    // An 8.3 short name: `git~N`, or the hashed `gi` + up to four characters + `~N`.
+    match n.split_once('~') {
+        Some((stem, num)) => {
+            stem.starts_with("gi")
+                && stem.len() <= 6
+                && !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => false,
+    }
 }
 
 /// Whether directory `dir` holds a git directory under any name [`names_git_dir`] reads as
@@ -5408,12 +5487,15 @@ fn target_leaves(rel: &str, target: &str) -> bool {
 /// The SHA-256 of a set of link changes, in path order, as the live tree's are compared
 /// with a revision's frozen ones (#1035).
 fn link_set_digest(links: &[ExportLink]) -> String {
-    let mut lines: Vec<String> = links
-        .iter()
-        .map(|l| format!("{}\0{}", l.rel, l.target.as_deref().unwrap_or("\0deleted")))
-        .collect();
-    lines.sort();
-    sha256_hex(lines.join("\n").as_bytes())
+    // As JSON, which no path or target can be confused across: each entry is one array
+    // element and every string is quoted and escaped.
+    let mut sorted: Vec<&ExportLink> = links.iter().collect();
+    sorted.sort_by(|a, b| (&a.rel, &a.target).cmp(&(&b.rel, &b.target)));
+    sha256_hex(
+        serde_json::to_string(&sorted)
+            .unwrap_or_default()
+            .as_bytes(),
+    )
 }
 
 fn link_escapes(root: &Path, link: &Path) -> bool {
@@ -11386,10 +11468,6 @@ mod tests {
         assert_eq!(human_sig::export_tree_hash(&export).unwrap(), tree);
     }
 
-    /// #1035 follow-up: a link that reaches `.git`, or a directory holding it, is never
-    /// exported, added or unchanged, alone or at the end of a chain: written through in
-    /// a checkout, it edits `.git/config` or a hook. A normal link is still exported.
-    #[cfg(unix)]
     /// Writes `links` into revision `rev`'s `rev.json` and makes its recorded fingerprint
     /// (`rev.json` and `state.json`) the one those links give, as an agent shell can (#1035).
     fn forge_rev_links(env: &Env, rev: u32, links: Value) -> String {
@@ -11535,6 +11613,129 @@ mod tests {
         }
     }
 
+    fn link(rel: &str, target: Option<&str>) -> ExportLink {
+        ExportLink {
+            rel: rel.into(),
+            target: target.map(String::from),
+        }
+    }
+
+    /// aebb round 2 (#1035): the set of link changes is compared by an encoding no path or
+    /// target can be confused across. Each forged frozen set beside the live set it was
+    /// built to collide with.
+    #[test]
+    fn the_link_set_digest_has_no_collisions() {
+        let cases = [
+            // aebb's forgery: one entry standing for an add and a delete.
+            (
+                vec![link("tools/a", Some("other\ntools/gone\0\0deleted"))],
+                vec![link("tools/a", Some("other")), link("tools/gone", None)],
+            ),
+            // Two adds as one.
+            (
+                vec![link("a", Some("x\nb\0y"))],
+                vec![link("a", Some("x")), link("b", Some("y"))],
+            ),
+            // A delete hidden in a path.
+            (
+                vec![link("a\0\0deleted\nb", Some("y"))],
+                vec![link("a", None), link("b", Some("y"))],
+            ),
+            // A delete standing for a target.
+            (vec![link("a", Some("\0deleted"))], vec![link("a", None)]),
+            // The same path twice.
+            (
+                vec![link("a", Some("x")), link("a", Some("x"))],
+                vec![link("a", Some("x"))],
+            ),
+        ];
+        for (forged, live) in cases {
+            assert_ne!(
+                link_set_digest(&forged),
+                link_set_digest(&live),
+                "{forged:?} vs {live:?}"
+            );
+        }
+        // The order the entries come in does not matter.
+        assert_eq!(
+            link_set_digest(&[link("b", Some("y")), link("a", None)]),
+            link_set_digest(&[link("a", None), link("b", Some("y"))])
+        );
+    }
+
+    /// aebb round 2 (#1035): the forged frozen entry `tools/a -> "other\ntools/gone\0\0deleted"`
+    /// for a live add and delete, force-approved, is not exported; nor is a frozen set that
+    /// changes one path twice.
+    #[cfg(unix)]
+    #[test]
+    fn a_frozen_link_set_forged_to_collide_is_never_exported() {
+        use std::os::unix::fs::symlink;
+        for forged in [
+            json!([{ "rel": "tools/a", "target": "other\ntools/gone\u{0}\u{0}deleted" }]),
+            json!([
+                { "rel": "tools/a", "target": "other" },
+                { "rel": "tools/a", "target": "other" },
+                { "rel": "tools/gone", "target": null }
+            ]),
+        ] {
+            let (env, mut store) = tool_links("review-1035-link-collision", true);
+            symlink("other", env.root.join("tools/a")).unwrap();
+            fs::remove_file(env.root.join("tools/gone")).unwrap();
+            store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+            drop(store);
+            let tree = forge_rev_links(&env, 1, forged.clone());
+            let mut store = env.reload();
+            let force = signed(&test_keys::human(), FORCE_APPROVE_TARGET, "p1", 1, &tree);
+            if store
+                .force_approve(&IrGraph::new(), Some(1), None, Some(&force))
+                .is_err()
+            {
+                continue;
+            }
+            let worktree = store.test_stamp().1.unwrap();
+            let err = store.export_files("p1", 1, &worktree).unwrap_err();
+            assert!(
+                ["symlink_bad_target", "link_mismatch"].contains(&reason(&err)),
+                "{forged}: {}",
+                err.body
+            );
+        }
+    }
+
+    /// aebb round 2 (#1035): more names a checkout reads as `.git`: other 8.3 short names,
+    /// invisible and space code points, combining marks and full-width forms.
+    #[cfg(unix)]
+    #[test]
+    fn folded_names_that_reach_git_are_never_exported() {
+        use std::os::unix::fs::symlink;
+        for target in [
+            "../GIT~2/config",
+            "../git~9/hooks",
+            "../GI7EBA~1/config",
+            "../.g\u{200b}it/config",
+            "../.g\u{00a0}it/config",
+            "../.gi\u{0301}t/config",
+            "../\u{ff0e}\u{ff47}\u{ff49}\u{ff54}/config",
+            "../.G\u{feff}IT/config",
+        ] {
+            let (env, mut store) = tool_links("review-1035-git-folded", true);
+            symlink(target, env.root.join("tools/f")).unwrap();
+            store.propose(&IrGraph::new(), &[], &args("f")).unwrap();
+            approve_latest(&mut store);
+            let worktree = store.test_stamp().1.unwrap();
+            let err = store.export_files("p1", 1, &worktree).unwrap_err();
+            assert_eq!(reason(&err), "symlink_git", "{target:?}: {}", err.body);
+        }
+        // Ordinary names are not git's.
+        for name in ["git", "gitignore", ".github", "digit~", "src", ".gitkeep"] {
+            assert!(!names_git_dir(name), "{name}");
+        }
+    }
+
+    /// #1035 follow-up: a link that reaches `.git`, or a directory holding it, is never
+    /// exported, added or unchanged, alone or at the end of a chain: written through in
+    /// a checkout, it edits `.git/config` or a hook. A normal link is still exported.
+    #[cfg(unix)]
     #[test]
     fn a_link_that_reaches_git_is_never_exported() {
         use std::os::unix::fs::symlink;
