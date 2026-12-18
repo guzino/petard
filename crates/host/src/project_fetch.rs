@@ -341,15 +341,44 @@ impl Dir {
 
     /// The names in this directory (the one opened, wherever it is now).
     fn names(&self) -> io::Result<Vec<String>> {
-        let list = if cfg!(target_os = "linux") {
-            format!("/proc/self/fd/{}", self.raw())
-        } else {
-            format!("/dev/fd/{}", self.raw())
+        use nix::libc;
+        // A fresh open of "." so the listing has its own offset. `/dev/fd/N` is no
+        // directory on macOS, so the names are read with `fdopendir`, not by path.
+        // SAFETY: a valid descriptor and a NUL-terminated name.
+        let fd = unsafe {
+            libc::openat(
+                self.raw(),
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
         };
-        let mut out = Vec::new();
-        for entry in fs::read_dir(list)? {
-            out.push(entry?.file_name().to_string_lossy().into_owned());
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
         }
+        // SAFETY: `fd` is an open directory descriptor; on success the stream owns it.
+        let dir = unsafe { libc::fdopendir(fd) };
+        if dir.is_null() {
+            let e = io::Error::last_os_error();
+            // SAFETY: `fd` is still ours when `fdopendir` fails.
+            unsafe { libc::close(fd) };
+            return Err(e);
+        }
+        let mut out = Vec::new();
+        loop {
+            // SAFETY: `dir` is a valid stream until `closedir` below.
+            let entry = unsafe { libc::readdir(dir) };
+            if entry.is_null() {
+                break;
+            }
+            // SAFETY: `d_name` is NUL-terminated within the entry `readdir` returned.
+            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+            let name = name.to_string_lossy();
+            if name != "." && name != ".." {
+                out.push(name.into_owned());
+            }
+        }
+        // SAFETY: `dir` came from `fdopendir` and is closed once.
+        unsafe { libc::closedir(dir) };
         Ok(out)
     }
 }
@@ -1473,7 +1502,7 @@ fn write_remote_refs_with(
 /// How many more descriptors this process may open: its soft open-file limit less those
 /// open now. `None` where that cannot be told.
 fn spare_descriptors() -> Option<u64> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use nix::libc;
         let mut lim = libc::rlimit {
@@ -1486,12 +1515,17 @@ fn spare_descriptors() -> Option<u64> {
         {
             return None;
         }
-        let open = fs::read_dir("/proc/self/fd").ok()?.count() as u64;
+        let fds = if cfg!(target_os = "linux") {
+            "/proc/self/fd"
+        } else {
+            "/dev/fd"
+        };
+        let open = fs::read_dir(fds).ok()?.count() as u64;
         #[allow(clippy::unnecessary_cast)] // `rlim_t` is not 64-bit on every target
         let cur = lim.rlim_cur as u64;
         Some(cur.saturating_sub(open))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     {
         None
     }
@@ -2685,6 +2719,17 @@ mod fetch_tests {
 
     /// Processes whose command line names `needle`.
     fn processes_with(needle: &str) -> Vec<String> {
+        if !cfg!(target_os = "linux") {
+            let out = std::process::Command::new("ps")
+                .args(["-axww", "-o", "pid=,command="])
+                .output()
+                .expect("ps");
+            return String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|l| l.contains(needle) && !l.contains("ps -axww"))
+                .map(|l| l.trim().to_string())
+                .collect();
+        }
         let mut found = Vec::new();
         for e in fs::read_dir("/proc").into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().to_string();
