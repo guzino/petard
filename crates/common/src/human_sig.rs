@@ -18,8 +18,8 @@
 //! With no public key configured every human-only request is refused: the check never falls
 //! open.
 //!
-//! This file is compiled into petard-control, petard-host (verifier) and petard-ui (signer)
-//! through `#[path]`, so all three agree on the canonical string byte for byte.
+//! petard-control, petard-host (verifiers) and petard-ui (signer) all use this module from
+//! petard-common, so all three agree on the canonical string byte for byte.
 
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use std::collections::HashMap;
@@ -174,7 +174,6 @@ impl Verifier {
 
     /// Reads [`PUBKEY_ENV`] once, at startup. The sandbox cannot change a running daemon's
     /// environment, so the agent cannot swap in a key of its own.
-    #[allow(dead_code)] // petard-host; petard-control passes the key to `HostRoutes` in main
     pub fn from_env() -> Self {
         Self::new(std::env::var(PUBKEY_ENV).ok().as_deref())
     }
@@ -828,8 +827,9 @@ pub fn from_hex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// Fixed keys for the tests of all three crates; not compiled into release binaries.
-#[cfg(test)]
+/// Fixed keys for the tests of all three crates (their dev-dependency turns on the
+/// `test-support` feature); not compiled into release binaries.
+#[cfg(any(test, feature = "test-support"))]
 pub mod test_keys {
     use ring::signature::Ed25519KeyPair;
 

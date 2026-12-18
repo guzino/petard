@@ -19,10 +19,6 @@ mod github_repo;
 mod host_ops;
 #[cfg(test)]
 mod human_routes_tests;
-// Shared with petard-control and petard-ui so all three build the same signed string (#778).
-#[path = "../../control/src/human_sig.rs"]
-#[allow(dead_code)]
-mod human_sig;
 mod mcp_ext;
 mod mount;
 mod multiagent;
@@ -35,16 +31,9 @@ mod run_control;
 #[cfg(test)]
 mod run_control_tests;
 mod script;
-// One environment policy for sandbox commands, shared with petard-control (#772).
-#[path = "../../control/src/sandbox_env.rs"]
-mod sandbox_env;
 mod sweep;
 mod terminal;
 mod terminal_session;
-// Shared with petard-control (`#[path]`): op event text redaction (#855).
-#[path = "../../control/src/text_guard.rs"]
-#[allow(dead_code)]
-mod text_guard;
 mod todos;
 mod tool_output;
 mod toolchain;
@@ -55,6 +44,8 @@ mod workspace_fs;
 
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
+// Shared with petard-control (and human_sig with petard-ui) through petard-common.
+use petard_common::{human_sig, sandbox_env, text_guard};
 use provider::ModelConfig;
 use review_client::{Decision, ReviewFeedback};
 use run_control::{Action, Mode, Rejection, Request, RunControl, RunState};

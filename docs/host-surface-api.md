@@ -22,7 +22,7 @@ The agent's `terminal` commands and `continue` triggers run in the same containe
   METHOD\nPATH?QUERY\nhex(sha256(body))\nTS\nNONCE
   ```
 
-  where `PATH?QUERY` is the request target exactly as sent (`PATH` alone without a query). The same code (`crates/control/src/human_sig.rs`) builds the string in the app and checks it in both daemons.
+  where `PATH?QUERY` is the request target exactly as sent (`PATH` alone without a query). The same code (`crates/common/src/human_sig.rs`, in petard-common) builds the string in the app and checks it in both daemons.
 - **Checks.** The service that performs the action verifies it before routing: the signature against the configured key, the timestamp within 60 s of its own clock, and the nonce not seen in that window (a bounded cache that only signed requests enter). petard-control passes the three headers through its host proxy unchanged; petard-host verifies them and accepts the prefixed target the app signed (`/api/host/model`, `/api/projects/:id/...`, `/api/github/...`, `/api/facts/...`), which names the same action.
 - **Refusals** are `401 {"ok": false, "error": "...", "detail": "..."}`: `human_signature_required` (a header is missing), `human_signature_invalid` (wrong key, or the method, target or body differ from what was signed), `human_signature_stale` (timestamp outside the window), `human_signature_replayed` (nonce already used), `human_key_not_configured` / `human_key_invalid` (no usable `PETARD_HUMAN_PUBKEY`: every human-only request is refused, never let through; a key that is not 64 hex chars, a small-order point such as the identity, or a non-canonical encoding is `human_key_invalid`). A signature whose scalar half is not canonical (`S >= L`) is `human_signature_invalid`.
 - **Tests** sign with a fixed test key (`human_sig::test_keys`, test builds only). There is no bypass switch.
@@ -515,7 +515,7 @@ Query params:
 - `base`: optional base revision `K` (used when `scope=since_rev`)
 - `etag`: optional previously seen `"<rev>:<status>:<tree_hash>"`: the response is `304 Not Modified` on match.
 
-Returns `ProjectionView` (checked-in fixtures: `fixtures/review/projection-rev3.json` and `fixtures/review/projection-rev3-delta.json`):
+Returns `ProjectionView` (checked-in fixtures: `crates/ui/fixtures/review/projection-rev3.json` and `crates/ui/fixtures/review/projection-rev3-delta.json`):
 
 ```json
 {

@@ -153,15 +153,16 @@ jobs:
       - name: cargo fmt --check
         run: .github/scripts/sandbox-run.sh 'cargo fmt --all --check'
 
-      - name: cargo clippy (petard-control, petard-host)
+      - name: cargo clippy (petard-common, petard-control, petard-host)
         run: >-
           .github/scripts/sandbox-run.sh
-          'cargo clippy -q --locked -p petard-control -p petard-host --all-targets -- -D warnings'
+          'cargo clippy -q --locked -p petard-common -p petard-control -p petard-host --all-targets -- -D warnings'
 
-      - name: cargo test -p petard-control
+      # petard-common's tests (signing, sandbox environment, redaction) run with control's.
+      - name: cargo test -p petard-control -p petard-common
         id: test-control
         run: |
-          .github/scripts/sandbox-run.sh 'cargo test --locked -p petard-control' 2>&1 \
+          .github/scripts/sandbox-run.sh 'cargo test --locked -p petard-control -p petard-common' 2>&1 \
             | tee "$RUNNER_TEMP/test-control.log"
 
       # Runs even when the control tests fail, so one run reports both suites. Uses the

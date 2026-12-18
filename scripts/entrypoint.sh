@@ -14,7 +14,7 @@ set -uo pipefail
 
 BIN="${PETARD_BIN_DIR:-/usr/local/bin}"
 
-# Same rule as crates/control/src/sandbox_env.rs `is_secret` (secret names and the
+# Same rule as crates/common/src/sandbox_env.rs `is_secret` (secret names and the
 # credential carriers) and `carries_userinfo` (a `//` authority with userinfo at the start
 # of the value or after `:`, `,`, `;`, `|`, `=` or a separator space; and, for a *_PROXY
 # variable or Go's GOPROXY, GONOPROXY, GOPRIVATE, GONOSUMDB and GOSUMDB, an `@` in any

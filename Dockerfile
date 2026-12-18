@@ -30,24 +30,28 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
 FROM rust-toolchain AS build
 WORKDIR /src
 COPY Cargo.toml ./
+COPY crates/common/Cargo.toml crates/common/Cargo.toml
 COPY crates/control/Cargo.toml crates/control/Cargo.toml
 COPY crates/host/Cargo.toml crates/host/Cargo.toml
 COPY crates/ui/Cargo.toml crates/ui/Cargo.toml
 # Cache deps with stub mains before copying sources.
 # petard-ui is a desktop client; sandbox image only builds control+host.
-RUN mkdir -p crates/control/src crates/host/src crates/ui/src \
+RUN mkdir -p crates/common/src crates/control/src crates/host/src crates/ui/src \
+    && : > crates/common/src/lib.rs \
     && printf 'fn main() {}\n' > crates/control/src/main.rs \
     && printf 'fn main() {}\n' > crates/host/src/main.rs \
     && printf 'fn main() {}\n' > crates/ui/src/main.rs \
     && cargo build --release -p petard-control -p petard-host \
-    && rm -rf crates/control/src crates/host/src crates/ui/src
+    && rm -rf crates/common/src crates/control/src crates/host/src crates/ui/src
 
+COPY crates/common crates/common
 COPY crates/control crates/control
 COPY crates/host crates/host
 COPY crates/ui crates/ui
-# petard-control embeds the container's seccomp profile (`sandbox_profile.rs`, #847).
+# The container's seccomp profile; petard-control embeds its own copy of it
+# (`crates/control/seccomp/ptrace.json`, `sandbox_profile.rs`, #847).
 COPY seccomp seccomp
-RUN touch crates/control/src/main.rs crates/host/src/main.rs \
+RUN touch crates/common/src/lib.rs crates/control/src/main.rs crates/host/src/main.rs \
     && cargo build --release -p petard-control -p petard-host \
     && cp target/release/petard-control /usr/local/bin/petard-control \
     && cp target/release/petard-host /usr/local/bin/petard-host
