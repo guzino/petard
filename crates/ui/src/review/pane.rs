@@ -98,6 +98,9 @@ pub fn show_review_panel(
 
     let projection = feed_slot.lock().ok().and_then(|g| g.projection.clone());
     state.sync_projection_pulse(projection.as_ref());
+    if let Some(p) = projection.as_ref() {
+        state.follow_revision(&p.project_id, p.revision);
+    }
     if let Some(entry) = state.announce_proposal(projection.as_ref()) {
         crate::activity::post(ctx, entry);
     }
@@ -741,7 +744,10 @@ fn draw_open_review_body(
                                         t,
                                         &units,
                                         state.active_unit_id.as_deref(),
-                                        &state.reviewed_hunks,
+                                        crate::review::selection::Checks::new(
+                                            &state.selection.ids,
+                                            !state.selection_frozen(),
+                                        ),
                                         false,
                                         &mut state.docked_story_open,
                                     );
@@ -750,6 +756,9 @@ fn draw_open_review_body(
                                         nav.jump_to_unit,
                                         nav.toggle_reviewed,
                                     );
+                                    if let Some(on) = nav.select_all {
+                                        state.set_all_selected(&units, on);
+                                    }
                                     actions.extend(nav.actions);
                                 });
                             },
@@ -785,7 +794,10 @@ fn draw_open_review_body(
                                         &units,
                                         state.resolved_split,
                                         state.active_unit_id.as_deref(),
-                                        &state.reviewed_hunks,
+                                        crate::review::selection::Checks::new(
+                                            &state.selection.ids,
+                                            !state.selection_frozen(),
+                                        ),
                                         &state.expanded_gaps,
                                         state.expanded_rev,
                                         &mut state.pending_scroll_to_unit,
@@ -823,11 +835,17 @@ fn draw_open_review_body(
                         t,
                         &units,
                         state.active_unit_id.as_deref(),
-                        &state.reviewed_hunks,
+                        crate::review::selection::Checks::new(
+                            &state.selection.ids,
+                            !state.selection_frozen(),
+                        ),
                         true,
                         &mut state.docked_story_open,
                     );
                     apply_nav_response(state, nav.jump_to_unit, nav.toggle_reviewed);
+                    if let Some(on) = nav.select_all {
+                        state.set_all_selected(&units, on);
+                    }
                     actions.extend(nav.actions);
                     ui.add_space(4.0);
 
@@ -838,7 +856,10 @@ fn draw_open_review_body(
                         &units,
                         state.resolved_split,
                         state.active_unit_id.as_deref(),
-                        &state.reviewed_hunks,
+                        crate::review::selection::Checks::new(
+                            &state.selection.ids,
+                            !state.selection_frozen(),
+                        ),
                         &state.expanded_gaps,
                         state.expanded_rev,
                         &mut state.pending_scroll_to_unit,
@@ -939,9 +960,7 @@ fn apply_nav_response(
     toggle_reviewed: Option<String>,
 ) {
     if let Some(id) = toggle_reviewed {
-        if !state.reviewed_hunks.remove(&id) {
-            state.reviewed_hunks.insert(id);
-        }
+        state.toggle_selected(&id);
     }
     if let Some(id) = jump_to_unit {
         state.active_unit_id = Some(id.clone());
@@ -1007,6 +1026,8 @@ fn draw_header(
         if let Some(view) = projection.filter(|v| !v.history.is_empty()) {
             if status == ProjectionStatus::Approved && !unsigned {
                 approved_check(ui, t, view.revision);
+            } else if status == ProjectionStatus::Superseded {
+                superseded_pill(ui, t, view);
             } else {
                 icons::status_dot(ui, badge_color);
             }
@@ -1436,6 +1457,44 @@ fn draw_feed_error_banner(
         });
 }
 
+/// What a superseded revision is (#986), for the pill's tooltip: the revision that
+/// followed it when the history lists one.
+pub fn superseded_tip(view: &ProjectionViewDto) -> String {
+    let next = view
+        .history
+        .iter()
+        .map(|h| h.rev)
+        .filter(|r| *r > view.revision)
+        .min();
+    let after = match next {
+        Some(n) => format!("rev {n} holds the rest"),
+        None => "the next revision holds the rest".to_string(),
+    };
+    format!(
+        "Rev {} was superseded: changes were discarded from it and {after}. It can no longer \
+         be approved or rejected; review the latest revision.",
+        view.revision
+    )
+}
+
+/// A muted `SUPERSEDED` pill in place of the status dot (#986).
+fn superseded_pill(ui: &mut Ui, t: &Tokens, view: &ProjectionViewDto) {
+    egui::Frame::NONE
+        .fill(crate::shell::CONTROL_BG)
+        .corner_radius(crate::chat::palette::R_CHIP)
+        .inner_margin(egui::Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("SUPERSEDED")
+                    .monospace()
+                    .size(9.5)
+                    .color(t.muted),
+            );
+        })
+        .response
+        .on_hover_text(superseded_tip(view));
+}
+
 fn status_label(status: ProjectionStatus) -> &'static str {
     match status {
         ProjectionStatus::Idle => "IDLE",
@@ -1444,6 +1503,7 @@ fn status_label(status: ProjectionStatus) -> &'static str {
         ProjectionStatus::Approved => "APPROVED",
         ProjectionStatus::NeedsRevision => "NEEDS REV",
         ProjectionStatus::Superseded => "SUPERSEDED",
+        ProjectionStatus::Unknown => "UNKNOWN STATUS",
     }
 }
 
@@ -1454,7 +1514,7 @@ fn status_color(t: &Tokens, status: ProjectionStatus) -> Color32 {
         ProjectionStatus::Proposed => t.purple,
         ProjectionStatus::Approved => t.ok,
         ProjectionStatus::NeedsRevision => t.danger,
-        ProjectionStatus::Superseded => t.muted,
+        ProjectionStatus::Superseded | ProjectionStatus::Unknown => t.muted,
     }
 }
 

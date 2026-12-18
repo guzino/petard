@@ -27,6 +27,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -149,6 +150,64 @@ struct Shared {
     /// Bytes the trigger wrote, those the log dropped included.
     output_bytes: AtomicU64,
     log_capped: AtomicBool,
+    /// The output pipe and the log, `None` once the copier saw the pipe's end. Locked to
+    /// move output from one to the other, by the copier and by [`Trigger::report`].
+    copy: Mutex<Option<Copy>>,
+}
+
+/// The trigger's output on its way to the log.
+#[derive(Debug)]
+struct Copy {
+    reader: std::io::PipeReader,
+    log: File,
+    /// Bytes the log holds, the cap marker aside.
+    kept: u64,
+}
+
+impl Copy {
+    /// Bytes waiting in the pipe (`FIONREAD`).
+    fn waiting(&self) -> usize {
+        let mut n: libc::c_int = 0;
+        // SAFETY: FIONREAD writes one int; the fd is the pipe this `Copy` owns.
+        let rc = unsafe { libc::ioctl(self.reader.as_raw_fd(), libc::FIONREAD, &mut n) };
+        if rc == 0 {
+            n.max(0) as usize
+        } else {
+            0
+        }
+    }
+
+    /// Move what waits in the pipe into the log, at most [`MAX_LOG_BYTES`] of it,
+    /// counting all of it. Never blocks: it reads only what `FIONREAD` reports, so a
+    /// caller holding the lock never waits on the trigger. Returns the bytes moved.
+    fn pump(&mut self, shared: &Shared) -> usize {
+        let mut buf = [0u8; 16 * 1024];
+        let mut moved = 0;
+        // Bounded: a trigger that writes without pause cannot hold `report` here.
+        while moved < 4 * MAX_OUTPUT_BYTES {
+            let want = self.waiting().min(buf.len());
+            if want == 0 {
+                break;
+            }
+            let n = match (&self.reader).read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            moved += n;
+            shared.output_bytes.fetch_add(n as u64, Ordering::Relaxed);
+            let take = (MAX_LOG_BYTES - self.kept).min(n as u64) as usize;
+            if take > 0 {
+                let _ = self.log.write_all(&buf[..take]);
+                self.kept += take as u64;
+            }
+            if take < n && !shared.log_capped.swap(true, Ordering::Relaxed) {
+                let _ = self.log.write_all(LOG_CAP_MARKER.as_bytes());
+            }
+        }
+        moved
+    }
 }
 
 impl Shared {
@@ -349,41 +408,74 @@ fn prune_logs(dir: &Path, keep: usize, live: &[PathBuf]) -> Vec<std::ffi::OsStri
 
 /// Before exec, in the forked child: every signal back to its default action. An
 /// ignored signal stays ignored across exec, and petard-control, started as a
-/// background job of the entrypoint, ignores SIGINT and SIGQUIT (#771).
-fn default_signal_actions() -> std::io::Result<()> {
+/// background job of the entrypoint, ignores SIGINT and SIGQUIT (#771). A launched
+/// target gets the same (#1012). The system call itself, not glibc's `signal`, which
+/// refuses the two real-time signals it keeps for itself (32 and 33): one ignored in
+/// petard-control's environment stayed ignored.
+pub(crate) fn default_signal_actions() -> std::io::Result<()> {
+    // The kernel's `struct sigaction`, all zero: SIG_DFL, no flags, an empty mask.
+    let dfl = [0u64; 4];
     for sig in 1..=64 {
         if sig == libc::SIGKILL || sig == libc::SIGSTOP {
             continue;
         }
-        // SAFETY: signal() is async-signal-safe; an invalid number only fails.
-        unsafe { libc::signal(sig, libc::SIG_DFL) };
+        // SAFETY: rt_sigaction is async-signal-safe; it reads `dfl` (8-byte mask) and
+        // writes nothing; an invalid number only fails.
+        unsafe {
+            libc::syscall(
+                libc::SYS_rt_sigaction,
+                sig,
+                dfl.as_ptr(),
+                std::ptr::null_mut::<u64>(),
+                8usize,
+            )
+        };
     }
     Ok(())
 }
 
-/// Copy the trigger's output into its log, at most [`MAX_LOG_BYTES`] of it, counting
-/// all of it, until every writer closed the pipe.
-fn copy_capped(mut from: impl Read, mut log: File, shared: &Shared) {
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut kept = 0u64;
+/// Move the trigger's output into its log ([`Copy::pump`]) until every writer closed the
+/// pipe. The wait for output is made without the lock, so [`Trigger::report`] can move
+/// what is waiting itself instead of reading a log this thread has not caught up with
+/// (#1012).
+fn copy_capped(fd: std::os::fd::RawFd, shared: &Shared) {
     loop {
-        let n = match from.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
         };
-        shared.output_bytes.fetch_add(n as u64, Ordering::Relaxed);
-        let take = (MAX_LOG_BYTES - kept).min(n as u64) as usize;
-        if take > 0 {
-            let _ = log.write_all(&buf[..take]);
-            kept += take as u64;
+        // SAFETY: one pollfd; the fd stays open until this thread drops the `Copy`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
         }
-        if take < n && !shared.log_capped.swap(true, Ordering::Relaxed) {
-            let _ = log.write_all(LOG_CAP_MARKER.as_bytes());
+        #[cfg(test)]
+        while COPIER_PAUSED.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut copy = shared.copy.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(c) = copy.as_mut() else {
+            return;
+        };
+        // Nothing moved, nothing waiting, no POLLIN: the hangup (or an error) woke the
+        // poll, every writer closed the pipe. With POLLIN, `report` may
+        // have taken what woke it: then it is polled again.
+        if c.pump(shared) == 0 && c.waiting() == 0 && pfd.revents & libc::POLLIN == 0 {
+            break;
         }
     }
+    // The end of the output: the pipe is closed, the log flushed by its drop.
+    *shared.copy.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
+
+/// Test hook: the copier waits before it moves output, as a copier the scheduler has
+/// not run yet (#1012).
+#[cfg(test)]
+static COPIER_PAUSED: AtomicBool = AtomicBool::new(false);
 
 /// [`start`] with the environment the trigger's is cut from given as `env`.
 fn start_with_env(
@@ -406,6 +498,7 @@ fn start_with_env(
     let status_path = dir.join(format!("{stem}.status"));
     let log = File::create(&log_path).with_context(|| format!("create {}", log_path.display()))?;
     let (reader, writer) = std::io::pipe().context("create the trigger's output pipe")?;
+    let reader_fd = reader.as_raw_fd();
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c")
         .arg(&spec.command)
@@ -437,6 +530,11 @@ fn start_with_env(
         ended: Mutex::new(None),
         output_bytes: AtomicU64::new(0),
         log_capped: AtomicBool::new(false),
+        copy: Mutex::new(Some(Copy {
+            reader,
+            log,
+            kept: 0,
+        })),
     });
     if let Ok(mut live) = LIVE.lock() {
         live.push(Arc::clone(&shared));
@@ -445,7 +543,7 @@ fn start_with_env(
     let copier = {
         let shared = Arc::clone(&shared);
         move || {
-            copy_capped(reader, log, &shared);
+            copy_capped(reader_fd, &shared);
             let _ = copied_tx.send(());
         }
     };
@@ -606,6 +704,12 @@ impl Trigger {
     pub fn report(&self) -> Value {
         let s = &self.shared;
         let ended = s.ended.lock().ok().and_then(|e| *e);
+        // What the trigger wrote before now is in the result, not only what the copier
+        // thread has moved to the log so far: under load it may not have run since
+        // (#1012: a client's first line missing at the breakpoint it drove the target to).
+        if let Some(c) = s.copy.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            c.pump(s);
+        }
         let (output, truncated, _) = read_capped(&s.log_path);
         let mut out = json!({
             "started": true,
@@ -741,6 +845,52 @@ mod tests {
         assert!(log.ends_with(LOG_CAP_MARKER.as_bytes()));
         assert!(log[..MAX_LOG_BYTES as usize].iter().all(|&b| b == b'a'));
         assert!(text_of(&report).ends_with(LOG_CAP_MARKER));
+    }
+
+    /// #1012: what the trigger wrote before a report is in it, though the copier thread
+    /// has not run since (paused here, as under load): `report` moves it to the log
+    /// itself. Then the copier, let go, moves the rest and sees the end.
+    #[test]
+    fn report_has_the_output_written_before_it_with_the_copier_behind() {
+        let _serial = crate::tracer::TEST_SERIAL.blocking_lock();
+        struct Unpause;
+        impl Drop for Unpause {
+            fn drop(&mut self) {
+                COPIER_PAUSED.store(false, Ordering::SeqCst);
+            }
+        }
+        let _unpause = Unpause;
+        COPIER_PAUSED.store(true, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("petard-1012-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mark = dir.join("written");
+        let _ = std::fs::remove_file(&mark);
+        let trigger = start(&spec(&format!(
+            "echo connecting; touch '{}'; sleep 20",
+            mark.display()
+        )))
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !mark.exists() {
+            assert!(Instant::now() < deadline, "the trigger never wrote");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let report = trigger.report();
+        assert_eq!(report["running"], true, "{report}");
+        assert_eq!(text_of(&report), "connecting\n", "{report}");
+        assert_eq!(report["output_bytes"], 11, "{report}");
+        // Nothing is moved twice, and the paused copier is not needed for a report.
+        assert_eq!(text_of(&trigger.report()), "connecting\n");
+        COPIER_PAUSED.store(false, Ordering::SeqCst);
+        trigger.shared.kill("reset");
+        let report = wait_ended(&trigger);
+        assert_eq!(text_of(&report), "connecting\n", "{report}");
+        assert_eq!(report["output_bytes"], 11, "{report}");
+        assert!(
+            trigger.shared.copy.lock().unwrap().is_none(),
+            "the copier saw no end"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn text_of(report: &Value) -> &str {
@@ -884,6 +1034,7 @@ mod tests {
             ended: Mutex::new(None),
             output_bytes: AtomicU64::new(0),
             log_capped: AtomicBool::new(false),
+            copy: Mutex::new(None),
         };
         let killed = shared.kill("reset");
         let stopped_by = shared.life.lock().unwrap().stopped_by;

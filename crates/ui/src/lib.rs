@@ -2523,6 +2523,8 @@ impl PetardApp {
 
         // Compact session is enabled only when a summarize would do something.
         if let Ok(c) = self.chat.lock() {
+            // A discard waits for the turn to end, as control would refuse it (#986).
+            self.review_view.turn_running = c.turn_busy();
             let blocked = if c.compacting {
                 Some("Summarizing the conversation")
             } else if c.turn_busy() {
