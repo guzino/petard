@@ -6,15 +6,21 @@
 //! The command string is passed to the platform shell with no allowlist. The tool can be
 //! left unassigned in Facts; this module does not add a mutation gate.
 //!
-//! A single PATH `git fetch`, `pull`, `clone`, `ls-remote`, or `submodule` invocation of a
-//! GitHub repository is exec'd directly with a fresh ephemeral askpass that hands it the
-//! person's read-only GitHub token (#979). A path to another git, `--exec-path`, a shell
-//! line that only mentions those words, or a chained command does not receive it. A
+//! The sandbox holds no git credential (#979, #1014). No command here gets the person's
+//! GitHub token, or any other, by any route: no credential helper, askpass, token file,
+//! environment variable or argument. Every child gets only the environment
+//! [`crate::sandbox_env`] allows (toolchain variables, no secret, no Petard configuration:
+//! #772), then `GIT_TERMINAL_PROMPT=0` and `GCM_INTERACTIVE=never`, so a git that needs a
+//! credential fails at once instead of waiting on a prompt, and is told to fetch from the
+//! Petard app (the person's clone is the one git run that has a credential, on the host:
+//! [`crate::mount::clone_repo_with_progress`]).
+//!
+//! A single PATH `git fetch`, `pull`, `clone`, `ls-remote`, or `submodule` invocation is
+//! exec'd directly with fsmonitor off, an empty hooks path and the credential helper list
+//! reset after every other `-c`, so no helper of the agent's own config runs either. A
 //! direct `git push` is refused before it runs (petard-host's `terminal` dispatch): Petard
-//! holds no write credential. The process clears fsmonitor
-//! and the hooks path, and ends with an empty credential helper. Every child gets
-//! only the environment [`crate::sandbox_env`] allows (toolchain variables, no secret,
-//! no Petard configuration: #772), and tool output is scrubbed.
+//! holds no write credential. Tool output is scrubbed of the tokens in the host's own
+//! environment.
 
 use crate::env_source::EnvSource;
 use crate::terminal_session::{Exit, Session, Settled, StopOnDrop, Store, Stream};
@@ -38,7 +44,7 @@ pub fn tool_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_NAME,
-            "description": "Run a shell command in the sandbox VM and return stdout, stderr, and the exit code. Working directory defaults to the project root. Use it when you need a terminal. There is no command allowlist. A single git fetch, pull, clone, ls-remote, or submodule command of a GitHub repository uses the person's read-only GitHub token, when they added one. Nothing here can push: `git push` is refused, and changes leave the sandbox only through the person's Export of an approved revision. Stdin stays open: a command that stops on an input prompt returns waiting_for_input with a session_id, and you answer it with terminal_input. Redirect stdin (`< /dev/null`) for a command that should read nothing.",
+            "description": "Run a shell command in the sandbox VM and return stdout, stderr, and the exit code. Working directory defaults to the project root. Use it when you need a terminal. There is no command allowlist. The sandbox holds no git credential: a fetch of a repository that needs one fails at once, and the person fetches it from the Petard app. Nothing here can push: `git push` is refused, and changes leave the sandbox only through the person's Export of an approved revision. Stdin stays open: a command that stops on an input prompt returns waiting_for_input with a session_id, and you answer it with terminal_input. Redirect stdin (`< /dev/null`) for a command that should read nothing.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -67,17 +73,15 @@ pub fn tool_schema() -> Value {
 pub async fn run_tool(
     project_root: &Path,
     args: &Value,
-    auth: Option<&crate::mount::CloneAuth>,
     sessions: Option<&Arc<Store>>,
 ) -> Result<Value> {
-    run_tool_with_env(project_root, args, auth, sessions, &EnvSource::process()).await
+    run_tool_with_env(project_root, args, sessions, &EnvSource::process()).await
 }
 
 /// `run_tool` with the environment it reads and the child inherits taken from `env`.
 async fn run_tool_with_env(
     project_root: &Path,
     args: &Value,
-    auth: Option<&crate::mount::CloneAuth>,
     sessions: Option<&Arc<Store>>,
     env: &EnvSource,
 ) -> Result<Value> {
@@ -92,9 +96,7 @@ async fn run_tool_with_env(
     }
     let cwd = resolve_cwd(project_root, args.get("cwd").and_then(Value::as_str))?;
     let limit = timeout_from(args)?;
-    let network = git_network_invocation(command);
-
-    let mut cmd = match network.as_ref() {
+    let mut cmd = match git_network_invocation(command) {
         Some(git) => {
             let mut cmd = Command::new(&git.argv[0]);
             cmd.args(&git.argv[1..]);
@@ -139,7 +141,11 @@ async fn run_tool_with_env(
     cmd.current_dir(&cwd).kill_on_drop(true);
     // Only what a sandbox command may see: no host token, model key or other secret (#772).
     cmd.env_clear()
-        .envs(crate::sandbox_env::for_agent_command(env.vars()));
+        .envs(crate::sandbox_env::for_agent_command(env.vars()))
+        // Set after the clear (#1000): with no credential anywhere, git and Git Credential
+        // Manager fail at once rather than ask in the terminal.
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never");
     // Cargo builds land in the project's own `target/`, as they do for the structured
     // build / test tools, so a binary built here is the one `run_binary` and the debugger
     // see. Colour and CARGO_HOME stay as inherited: a terminal is for a person to read.
@@ -155,23 +161,6 @@ async fn run_tool_with_env(
     } else {
         crate::toolchain::pin_cargo_target_dir(&mut cmd, project_root);
     }
-    let ask = if network.is_some() {
-        match auth {
-            Some(auth) => match crate::mount::GitAskPass::start(auth) {
-                Ok(ask) => {
-                    ask.apply(&mut cmd, &auth.username);
-                    Some(ask)
-                }
-                Err(err) => {
-                    tracing::warn!("git askpass script was not created");
-                    return Err(err);
-                }
-            },
-            None => None,
-        }
-    } else {
-        None
-    };
     if let Some(dir) = crate::toolchain::tool_tmpdir(project_root) {
         if std::fs::create_dir_all(&dir).is_ok() {
             cmd.env("TMPDIR", &dir);
@@ -188,7 +177,7 @@ async fn run_tool_with_env(
     // reading the terminal never ends.
     drop(cmd);
     let group = child.id();
-    let secrets = secrets_to_scrub(auth, env);
+    let secrets = secrets_to_scrub(env);
     let session = sessions.map(|store| {
         #[cfg(unix)]
         let input: Option<crate::terminal_session::Input> = match &pty_master {
@@ -250,17 +239,12 @@ async fn run_tool_with_env(
 
     let mut stopped = false;
     let (code, timed_out) = match &session {
-        None => {
-            let out = wait_child(child, limit, group).await?;
-            drop(ask);
-            out
-        }
+        None => wait_child(child, limit, group).await?,
         Some(session) => {
             // The process outlives this call when it stops on a prompt, so a task owns it.
             let waiter = Arc::clone(session);
             tokio::spawn(async move {
                 let (code, timed_out) = wait_child(child, limit, group).await.unwrap_or((1, false));
-                drop(ask);
                 waiter.finish(Exit {
                     code,
                     timed_out,
@@ -305,6 +289,9 @@ async fn run_tool_with_env(
     }
     if output_held_open {
         notes.push(OUTPUT_HELD_OPEN_NOTE.to_owned());
+    }
+    if code != 0 && (asked_for_a_credential(&stdout) || asked_for_a_credential(&stderr)) {
+        notes.push(NO_CREDENTIAL_NOTE.to_owned());
     }
     let stderr = append_notes(stderr, &notes);
 
@@ -423,6 +410,20 @@ pub(crate) fn kill_process_group(group: Option<u32>) {
 
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn kill_process_group(_group: Option<u32>) {}
+
+/// Told with a command whose git wanted a credential (#1000): there is none here.
+pub(crate) const NO_CREDENTIAL_NOTE: &str = "this repository needs credentials; Petard's \
+    terminal has none. Fetch from the Petard app.";
+
+/// Whether `output` holds git's refusal to ask for a credential (`GIT_TERMINAL_PROMPT=0`)
+/// or a server's refusal of the request without one.
+fn asked_for_a_credential(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("terminal prompts disabled")
+        || lower.contains("could not read username")
+        || lower.contains("could not read password")
+        || (lower.contains("authentication failed for") && lower.contains("fatal:"))
+}
 
 /// One PATH git network command. Credential helpers, includes, fsmonitor, and
 /// the hooks path are already overridden.
@@ -643,14 +644,8 @@ fn shell_words(command: &str) -> Option<Vec<String>> {
     Some(words)
 }
 
-fn secrets_to_scrub(auth: Option<&crate::mount::CloneAuth>, env: &EnvSource) -> Vec<String> {
+fn secrets_to_scrub(env: &EnvSource) -> Vec<String> {
     let mut secrets = Vec::new();
-    if let Some(auth) = auth {
-        let token = auth.token.trim();
-        if !token.is_empty() {
-            secrets.push(token.to_string());
-        }
-    }
     for key in ["GITHUB_TOKEN", "GH_TOKEN", "PETARD_GITHUB_TOKEN"] {
         if let Some(value) = env.var(key) {
             let value = value.trim().to_string();
@@ -977,7 +972,7 @@ mod tests {
             async move {
                 tokio::time::timeout(
                     Duration::from_secs(20),
-                    run_tool(&dir, &json!({ "command": command }), None, Some(&store)),
+                    run_tool(&dir, &json!({ "command": command }), Some(&store)),
                 )
                 .await
                 .expect("terminal tool hung on a prompt")
@@ -1059,7 +1054,7 @@ mod tests {
             async move {
                 tokio::time::timeout(
                     Duration::from_secs(20),
-                    run_tool(&dir, &json!({ "command": command }), None, Some(&store)),
+                    run_tool(&dir, &json!({ "command": command }), Some(&store)),
                 )
                 .await
                 .expect("terminal hung")
@@ -1145,7 +1140,7 @@ mod tests {
             async move {
                 tokio::time::timeout(
                     Duration::from_secs(20),
-                    run_tool(&dir, &json!({ "command": command }), None, Some(&store)),
+                    run_tool(&dir, &json!({ "command": command }), Some(&store)),
                 )
                 .await
                 .expect("terminal hung")
@@ -1221,7 +1216,7 @@ mod tests {
         let command = "printf 'Name? '; read a; sleep 30";
         let out = tokio::time::timeout(
             Duration::from_secs(20),
-            run_tool(&dir, &json!({ "command": command }), None, Some(&store)),
+            run_tool(&dir, &json!({ "command": command }), Some(&store)),
         )
         .await
         .expect("hung")
@@ -1266,22 +1261,13 @@ mod tests {
     }
 
     /// The sweep path: stdin closed, no session.
-    async fn run_plain(
-        root: &Path,
-        args: &Value,
-        auth: Option<&crate::mount::CloneAuth>,
-    ) -> Result<Value> {
-        run_tool(root, args, auth, None).await
+    async fn run_plain(root: &Path, args: &Value) -> Result<Value> {
+        run_tool(root, args, None).await
     }
 
     /// The sweep path with the env the command reads and inherits taken from `env`.
-    async fn run_env(
-        env: &EnvSource,
-        root: &Path,
-        args: &Value,
-        auth: Option<&crate::mount::CloneAuth>,
-    ) -> Result<Value> {
-        run_tool_with_env(root, args, auth, None, env).await
+    async fn run_env(env: &EnvSource, root: &Path, args: &Value) -> Result<Value> {
+        run_tool_with_env(root, args, None, env).await
     }
     use serde_json::{json, Value};
     use std::path::Path;
@@ -1316,7 +1302,7 @@ mod tests {
         let started = Instant::now();
         let out = tokio::time::timeout(
             Duration::from_secs(20),
-            run_plain(&dir, &json!({ "command": "echo before; sleep 30 &" }), None),
+            run_plain(&dir, &json!({ "command": "echo before; sleep 30 &" })),
         )
         .await
         .expect("terminal tool hung on a background job")
@@ -1344,7 +1330,6 @@ mod tests {
         let out = run_plain(
             &dir,
             &json!({ "command": "ping -n 30 127.0.0.1", "timeout_secs": 1 }),
-            None,
         )
         .await
         .unwrap();
@@ -1363,11 +1348,7 @@ mod tests {
         let started = Instant::now();
         let out = tokio::time::timeout(
             Duration::from_secs(20),
-            run_plain(
-                &dir,
-                &json!({ "command": command, "timeout_secs": 1 }),
-                None,
-            ),
+            run_plain(&dir, &json!({ "command": command, "timeout_secs": 1 })),
         )
         .await
         .expect("terminal tool hung after its timeout")
@@ -1391,7 +1372,7 @@ mod tests {
     async fn command_runs_and_stdout_comes_back() {
         let dir = std::env::temp_dir().join(format!("petard-terminal-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let out = run_plain(&dir, &json!({ "command": "echo petard-terminal-ok" }), None)
+        let out = run_plain(&dir, &json!({ "command": "echo petard-terminal-ok" }))
             .await
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1419,7 +1400,7 @@ mod tests {
         let command = "echo [%CARGO_TARGET_DIR%][%CARGO_BUILD_TARGET_DIR%][%CARGO_TERM_COLOR%]";
         #[cfg(not(windows))]
         let command = "echo \"[${CARGO_TARGET_DIR-%CARGO_TARGET_DIR%}][$CARGO_BUILD_TARGET_DIR][$CARGO_TERM_COLOR]\"";
-        let out = run_env(&env, &dir, &json!({ "command": command }), None)
+        let out = run_env(&env, &dir, &json!({ "command": command }))
             .await
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1476,7 +1457,7 @@ mod tests {
             ("PETARD_HOST_URL", Some("http://127.0.0.1:7420")),
         ]);
         let env = EnvSource::overlay(&vars);
-        let out = run_env(&env, &dir, &json!({ "command": "env" }), None)
+        let out = run_env(&env, &dir, &json!({ "command": "env" }))
             .await
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1525,7 +1506,6 @@ mod tests {
             &env,
             &dir,
             &json!({ "command": command, "cwd": "tools/foo" }),
-            None,
         )
         .await
         .unwrap();
@@ -1565,7 +1545,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_single_git_network_command_gets_auth() {
+    fn only_a_single_git_network_command_is_exec_d_locked_down() {
         let fetch = git_network_invocation("git fetch origin main").unwrap();
         assert_eq!(fetch.subcommand, "fetch");
         assert_eq!(fetch.argv, argv(&["git"], &["fetch", "origin", "main"]));
@@ -1668,7 +1648,7 @@ mod tests {
         ] {
             assert!(
                 git_network_invocation(command).is_none(),
-                "expected no git auth for a command that is not a single PATH git"
+                "expected no direct exec for a command that is not a single PATH git"
             );
         }
     }
@@ -1710,8 +1690,12 @@ mod tests {
         assert!(!out.contains("ghp_boun"), "token prefix leaked");
     }
 
+    /// #979, #1014, #1000: no terminal git gets a credential, by argument, helper, askpass
+    /// or environment, and every child runs with prompts off (set after the env is
+    /// cleared), so a git that needs one fails at once. A direct git network command still
+    /// runs locked down: fsmonitor off, no hooks, the helper list reset after every `-c`.
     #[tokio::test]
-    async fn git_auth_reaches_only_a_real_git_process_and_is_scrubbed() {
+    async fn a_terminal_git_gets_no_credential_and_never_prompts() {
         let dir = std::env::temp_dir().join(format!("petard-terminal-auth-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1720,115 +1704,111 @@ mod tests {
         // The fake git goes first on the PATH, and a GitHub token sits in the env the
         // command would inherit. Both live in an overlay: the process env is shared with
         // every other test thread and must not change (#536).
-        let secret = "ghp_terminal_must_not_leak";
-        let sentinel = "ghp_env_must_not_inherit";
+        let sentinel = format!("{}_{}", "ghp", "env_must_not_inherit");
         let env = EnvSource::overlay(&[
             ("PATH", Some(&path_with_first(&dir))),
-            ("GITHUB_TOKEN", Some(sentinel)),
+            ("GITHUB_TOKEN", Some(&sentinel)),
             ("GH_TOKEN", None),
             ("PETARD_GITHUB_TOKEN", None),
+            // A prompt the host's own env would allow is not what the child gets.
+            ("GIT_TERMINAL_PROMPT", Some("1")),
+            ("GCM_INTERACTIVE", Some("always")),
         ]);
-        let auth = crate::mount::CloneAuth {
-            username: "x-access-token".into(),
-            token: secret.into(),
-        };
-
-        clear_log(&log_path);
-        let fetched = run_env(
-            &env,
-            &dir,
-            &json!({ "command": "git fetch origin" }),
-            Some(&auth),
-        )
-        .await
-        .unwrap();
-        assert_eq!(fetched["exit_code"], 0, "fake git should exit 0");
-        assert_pass(&log_text(&log_path), secret, true);
-        assert_github_env_absent(&log_text(&log_path));
-        assert_askpass_attached(&log_text(&log_path));
-        assert_no_helper(&log_text(&log_path));
-        assert_result_clean(&fetched, secret, sentinel);
-
-        clear_log(&log_path);
-        let stored = run_env(
-            &env,
-            &dir,
-            &json!({ "command": "git -c credential.helper=store fetch origin" }),
-            Some(&auth),
-        )
-        .await
-        .unwrap();
-        assert_eq!(stored["exit_code"], 0, "fake git should exit 0");
-        assert_pass(&log_text(&log_path), secret, true);
-        assert_github_env_absent(&log_text(&log_path));
-        assert_askpass_attached(&log_text(&log_path));
-        assert_no_helper(&log_text(&log_path));
-        assert_result_clean(&stored, secret, sentinel);
-
-        for command in [
-            "echo git fetch",
-            "git status && echo pull",
-            "rg \"git fetch\" .",
-        ] {
+        let direct = [
+            "git fetch origin",
+            "git -c credential.helper=store fetch origin",
+            "git -c core.fsmonitor=/tmp/fsm.sh -c credential.https://github.com.helper=store -c include.path=/tmp/inc.gitconfig fetch origin",
+            "git ls-remote https://github.com/guzino/petard",
+            "git clone https://github.com/guzino/petard cl",
+            "git submodule update --init",
+        ];
+        for command in direct {
             clear_log(&log_path);
-            let out = run_env(&env, &dir, &json!({ "command": command }), Some(&auth))
+            let out = run_env(&env, &dir, &json!({ "command": command }))
                 .await
                 .unwrap();
-            assert_pass(&log_text(&log_path), secret, false);
+            assert_eq!(out["exit_code"], 0, "fake git should exit 0: {out}");
             let log = log_text(&log_path);
-            assert_marker_empty(&log, "GH");
-            assert_marker_empty(&log, "ASK");
-            assert_result_clean(&out, secret, sentinel);
+            assert_no_credential(&log, command);
+            assert_no_helper(&log);
+            assert_github_env_absent(&log);
+            assert_result_clean(&out, &sentinel, &sentinel);
         }
-
-        clear_log(&log_path);
         #[cfg(windows)]
-        let echo_env = "echo %GITHUB_TOKEN%";
+        let shell_git = "cmd /c git fetch origin";
         #[cfg(not(windows))]
-        let echo_env = "echo \"$GITHUB_TOKEN\"";
-        let echoed = run_env(&env, &dir, &json!({ "command": echo_env }), Some(&auth))
-            .await
-            .unwrap();
-        assert_result_clean(&echoed, secret, sentinel);
-
-        clear_log(&log_path);
-        let watched = run_env(
-            &env,
-            &dir,
-            &json!({ "command": "git -c core.fsmonitor=/tmp/fsm.sh -c credential.https://github.com.helper=store -c include.path=/tmp/inc.gitconfig fetch origin" }),
-            Some(&auth),
-        )
-        .await
-        .unwrap();
-        assert_eq!(watched["exit_code"], 0, "fake git should exit 0");
-        assert_pass(&log_text(&log_path), secret, true);
-        assert_no_helper(&log_text(&log_path));
-        assert_result_clean(&watched, secret, sentinel);
-
+        let shell_git = "sh -c 'git fetch origin'";
         let path_git = format!(
             "{} fetch origin",
             dir.join(if cfg!(windows) { "git.exe" } else { "git" })
                 .display()
         );
         for command in [
+            shell_git.to_string(),
             "git --exec-path=/tmp/evil fetch origin".to_string(),
+            "git status && echo pull".to_string(),
             path_git,
         ] {
             clear_log(&log_path);
-            let out = run_env(&env, &dir, &json!({ "command": command }), Some(&auth))
+            let out = run_env(&env, &dir, &json!({ "command": command }))
                 .await
                 .unwrap();
             let log = log_text(&log_path);
             assert!(
                 log.lines().any(|line| line.starts_with("ARGS=")),
-                "the other git did not run"
+                "{command}: git did not run"
             );
-            assert_pass(&log, secret, false);
-            assert_marker_empty(&log, "ASK");
-            assert_result_clean(&out, secret, sentinel);
+            assert_no_credential(&log, &command);
+            assert_result_clean(&out, &sentinel, &sentinel);
         }
-
+        #[cfg(windows)]
+        let echo_env = "echo %GITHUB_TOKEN%";
+        #[cfg(not(windows))]
+        let echo_env = "echo \"$GITHUB_TOKEN\"";
+        let echoed = run_env(&env, &dir, &json!({ "command": echo_env }))
+            .await
+            .unwrap();
+        assert_result_clean(&echoed, &sentinel, &sentinel);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A credential-less git's refusal gets the note that says where to fetch from; other
+    /// failures do not.
+    #[test]
+    fn a_git_that_wanted_a_credential_is_told_to_fetch_from_the_app() {
+        for said in [
+            "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+            "fatal: could not read Password for 'https://x@example.com': No such device or address",
+            "remote: Invalid username or password.\nfatal: Authentication failed for 'https://example.com/o/r/'",
+        ] {
+            assert!(asked_for_a_credential(said), "{said}");
+        }
+        for said in [
+            "fatal: repository 'https://example.com/o/r/' not found",
+            "error: pathspec 'x' did not match",
+            "",
+        ] {
+            assert!(!asked_for_a_credential(said), "{said}");
+        }
+        assert!(NO_CREDENTIAL_NOTE.contains("Petard's terminal has none"));
+    }
+
+    /// The git child got no askpass, no credential helper of Petard's and no token, and
+    /// prompts were off.
+    fn assert_no_credential(log: &str, command: &str) {
+        assert_marker_empty(log, "ASK");
+        assert_marker_empty(log, "PASS");
+        assert!(
+            !log.contains("credential.https://") && !log.contains("petard-cred-"),
+            "{command}: a credential helper reached git: {log}"
+        );
+        for line in log.lines().filter(|l| l.starts_with("PROMPT=")) {
+            assert_eq!(line, "PROMPT=0", "{command}: {log}");
+        }
+        for line in log.lines().filter(|l| l.starts_with("GCM=")) {
+            assert_eq!(line, "GCM=never", "{command}: {log}");
+        }
+        assert!(log.contains("PROMPT=0"), "{command}: {log}");
     }
 
     /// The process PATH with `dir` in front, for a child's environment only.
@@ -1876,10 +1856,14 @@ fn main() {
     let pass = std::env::var("PETARD_GIT_PASS").unwrap_or_default();
     let gh = std::env::var("GITHUB_TOKEN").unwrap_or_default();
     let ask = std::env::var("GIT_ASKPASS").unwrap_or_default();
+    let prompt = std::env::var("GIT_TERMINAL_PROMPT").unwrap_or_default();
+    let gcm = std::env::var("GCM_INTERACTIVE").unwrap_or_default();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let _ = writeln!(file, "PASS={pass}");
     let _ = writeln!(file, "GH={gh}");
     let _ = writeln!(file, "ASK={ask}");
+    let _ = writeln!(file, "PROMPT={prompt}");
+    let _ = writeln!(file, "GCM={gcm}");
     let _ = writeln!(file, "ARGS={}", args.join(" "));
 }
 "#;
@@ -1892,27 +1876,11 @@ fn main() {
         std::fs::read_to_string(path).unwrap_or_default()
     }
 
-    fn assert_pass(log: &str, secret: &str, expect_present: bool) {
-        let expected = format!("PASS={secret}");
-        let present = log.lines().any(|line| line == expected);
-        assert_eq!(
-            present, expect_present,
-            "askpass attachment did not match the git invocation"
-        );
-    }
-
     fn assert_github_env_absent(log: &str) {
         assert!(
             log.lines().any(|line| line == "GH="),
             "git child should see an empty GitHub token"
         );
-    }
-
-    fn assert_askpass_attached(log: &str) {
-        let attached = log
-            .lines()
-            .any(|line| line.starts_with("ASK=") && line.len() > "ASK=".len());
-        assert!(attached, "git child did not receive GIT_ASKPASS");
     }
 
     fn assert_marker_empty(log: &str, key: &str) {

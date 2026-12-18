@@ -117,6 +117,13 @@ pub struct ChatToolStep {
     pub duration_ms: Option<u64>,
     #[serde(default)]
     pub links: Vec<Value>,
+    /// `workspace_patch` / `workspace_write`: `{path, old, new, write, replace_all,
+    /// truncated}`, capped and scrubbed by the host (#982).
+    #[serde(default)]
+    pub edit: Option<Value>,
+    /// Id of the full output, for `GET /chat/tool_output?id=` (#982).
+    #[serde(default)]
+    pub output_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -802,10 +809,28 @@ fn get_json(path_surface: &str, path_host: &str) -> Result<Value, String> {
                     .into_json::<Value>()
                     .map_err(|e| format!("bad json: {e}"));
             }
+            Err(ureq::Error::Status(code, resp)) => {
+                let body = resp.into_json::<Value>().unwrap_or(Value::Null);
+                let why = body
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("request rejected");
+                last = format!("HTTP {code}: {why}");
+            }
             Err(e) => last = e.to_string(),
         }
     }
     Err(last)
+}
+
+/// A failed chat poll: unreachable is the offline banner's; a refusal from a host that
+/// answered (`HTTP 4xx`) is an error the person sees, not a silent stale chat (#982).
+pub(crate) fn note_refresh_error(g: &mut ChatState, e: String) {
+    if e.starts_with("HTTP 4") {
+        g.action_error = Some(format!("Chat not refreshed: {e}"));
+    } else if !g.reachable {
+        g.offline_error = Some(e);
+    }
 }
 
 /// The one URL a non-idempotent POST may go to: the first (active) endpoint candidate.
@@ -870,9 +895,7 @@ pub fn refresh_chat(slot: &Arc<Mutex<ChatState>>) {
         }
         Err(e) => {
             if let Ok(mut g) = slot.lock() {
-                if !g.reachable {
-                    g.offline_error = Some(e);
-                }
+                note_refresh_error(&mut g, e);
             }
         }
     }
@@ -1727,6 +1750,41 @@ pub fn answer_question(slot: Arc<Mutex<ChatState>>, call_id: String, answers: Va
         .ok();
 }
 
+/// Starts a fetch for each full tool output the chat asked for (#982); each lands in the
+/// timeline's store and repaints.
+pub fn fetch_full_outputs(ctx: &eframe::egui::Context) {
+    use super::timeline::{full_outputs, valid_output_id, FullOutput};
+    let store = full_outputs(ctx);
+    let pending = store
+        .lock()
+        .map(|mut g| std::mem::take(&mut g.pending))
+        .unwrap_or_default();
+    for id in pending.into_iter().filter(|id| valid_output_id(id)) {
+        let (store, ctx) = (store.clone(), ctx.clone());
+        std::thread::Builder::new()
+            .name("petard-tool-output".into())
+            .spawn(move || {
+                let q = format!("/chat/tool_output?id={id}");
+                let got = get_json(&format!("/api/host{q}"), &q);
+                let entry = match got {
+                    Ok(v) => match v.get("text").and_then(Value::as_str) {
+                        Some(text) => FullOutput::Text(text.to_string()),
+                        None => FullOutput::Failed("no text in the reply".into()),
+                    },
+                    Err(e) if e.contains("404") => {
+                        FullOutput::Failed("no longer kept by the host".into())
+                    }
+                    Err(e) => FullOutput::Failed(e),
+                };
+                if let Ok(mut g) = store.lock() {
+                    g.entries.insert(id, entry);
+                }
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+}
+
 /// What became of an `ask_user` answer: a failure unlatches that card and says why.
 pub(crate) fn record_answer_outcome(g: &mut ChatState, call_id: String, error: Option<String>) {
     if error.is_some() && !g.failed_answers.contains(&call_id) {
@@ -1835,6 +1893,25 @@ pub fn export_markdown(messages: &[ChatMessage]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #982: a chat poll the host refuses (4xx) is shown, not swallowed; unreachable stays
+    /// the offline banner's.
+    #[test]
+    fn a_refused_chat_poll_is_an_action_error() {
+        let mut g = ChatState {
+            reachable: true,
+            ..Default::default()
+        };
+        note_refresh_error(&mut g, "HTTP 409: no_active_project".into());
+        assert_eq!(
+            g.action_error.as_deref(),
+            Some("Chat not refreshed: HTTP 409: no_active_project")
+        );
+        let mut g = ChatState::default();
+        note_refresh_error(&mut g, "connection refused".into());
+        assert_eq!(g.action_error, None);
+        assert_eq!(g.offline_error.as_deref(), Some("connection refused"));
+    }
 
     /// #982 (tester): two answers failing before the page takes them unlatch both cards.
     #[test]

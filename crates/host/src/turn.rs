@@ -115,6 +115,7 @@ async fn record_tool_step_start(
     let args_preview = serde_json::to_string(args)
         .ok()
         .and_then(|s| preview_cap(&s));
+    let edit = crate::tool_output::edit_preview(name, args);
     let mut st = state.lock().await;
     let mut changed = false;
     if let Some(msg) = active_assistant_mut(&mut st, assistant_msg_id) {
@@ -128,12 +129,44 @@ async fn record_tool_step_start(
             args_preview,
             output_preview: None,
             extra_content,
+            edit,
+            output_ref: None,
         });
         changed = true;
     }
     if changed {
         st.bump_chat_rev();
         publish_chat_state(&mut st);
+    }
+}
+
+/// Keeps the full output of `call_id` when it says more than its preview, and names it on
+/// the step (`output_ref`); the next step update publishes it (#982).
+async fn record_full_output(
+    state: &Arc<Mutex<HostState>>,
+    assistant_msg_id: Option<u64>,
+    call_id: &str,
+    result: &Value,
+) {
+    if !crate::tool_output::exceeds_preview(result, PREVIEW_CAP) {
+        return;
+    }
+    let text = crate::tool_output::full_text(result);
+    let mut st = state.lock().await;
+    let Some(project) = st.project.as_ref().map(|p| p.id.clone()) else {
+        return;
+    };
+    let turn = st.run.turn_id.clone().unwrap_or_default();
+    let has_step = active_assistant_mut(&mut st, assistant_msg_id)
+        .is_some_and(|msg| msg.tool_steps.iter().any(|s| s.id == call_id));
+    if !has_step {
+        return;
+    }
+    let id = st.tool_outputs.insert(&project, &turn, text);
+    if let Some(step) = active_assistant_mut(&mut st, assistant_msg_id)
+        .and_then(|msg| msg.tool_steps.iter_mut().rev().find(|s| s.id == call_id))
+    {
+        step.output_ref = Some(id);
     }
 }
 
@@ -320,11 +353,24 @@ fn needs_you_decision(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum GatePass {
     Proceed,
     /// Review approved while paused: do not run this call; the turn ends at its next round.
     Skip,
+    /// The person denied this call (#982): it does not run, and the agent gets the note.
+    Deny(String),
+}
+
+/// The result a denied call gives the agent: the refusal and the person's note.
+pub(crate) fn denied_result(tool: &str, note: &str) -> Value {
+    json!({
+        "ok": false,
+        "denied_by_human": true,
+        "note": note,
+        "tool": tool,
+        "error": "denied_by_human",
+    })
 }
 
 /// Run-control boundary. Holds the turn while paused; a Stop or Reset turns the hold into
@@ -336,16 +382,87 @@ async fn gate(
     tool: Option<&str>,
     args: Option<&Value>,
 ) -> Result<GatePass> {
-    let (notify, pause_id, preview_ctx) = {
+    gate_with(state, cancel, None, boundary, tool, args).await
+}
+
+/// Clears a gate's pause when the gate goes without taking its decision (#1001): its
+/// worker was cancelled, or the task running it was aborted mid-await. Left on screen,
+/// that pause would hold every other gated call behind it.
+struct PauseGuard {
+    state: Arc<Mutex<HostState>>,
+    pause_id: u64,
+    armed: bool,
+}
+
+impl PauseGuard {
+    fn clear(st: &mut HostState, pause_id: u64) {
+        let gate = st.run.abandon_pause(pause_id);
+        if gate.is_some() {
+            tracing::info!(%pause_id, "held call abandoned; its pause is cleared");
+            publish_run(st, gate);
+        }
+        st.run_notify.notify_waiters();
+    }
+}
+
+impl Drop for PauseGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let pause_id = self.pause_id;
+        if let Ok(mut st) = self.state.try_lock() {
+            Self::clear(&mut st, pause_id);
+        } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let state = Arc::clone(&self.state);
+            rt.spawn(async move { Self::clear(&mut *state.lock().await, pause_id) });
+        }
+    }
+}
+
+/// [`gate`], also given up when `also` (a worker's own cancel flag) is set.
+async fn gate_with(
+    state: &Arc<Mutex<HostState>>,
+    cancel: &AtomicBool,
+    also: Option<&AtomicBool>,
+    boundary: Boundary,
+    tool: Option<&str>,
+    args: Option<&Value>,
+) -> Result<GatePass> {
+    // A worker's call (`also` is its cancel flag) spends its Mutation Gate approval here,
+    // under the lock it takes its decision in, so an abort between the two can't leave the
+    // approval for another call to run on. The main turn spends it in `begin_call`.
+    let spend = |st: &mut HostState| {
+        if also.is_some() && boundary == Boundary::Pre {
+            if let Some(tool) = tool {
+                let mode = st.run_mode();
+                st.run.note_execute(mode, tool);
+            }
+        }
+    };
+    let cancelled =
+        || cancel.load(Ordering::SeqCst) || also.is_some_and(|c| c.load(Ordering::SeqCst));
+    let (notify, pause_id, preview_ctx) = loop {
+        let notify = Arc::clone(&state.lock().await.run_notify);
+        let released = notify.notified();
         let mut st = state.lock().await;
-        if cancel.load(Ordering::SeqCst) {
+        if cancelled() {
             return Err(anyhow!("cancelled"));
         }
         if boundary == Boundary::Pre && st.run.ending {
             return Ok(GatePass::Skip);
         }
+        // One held call at a time (#1001): a second gate (another worker's call) waits
+        // until the person has decided the one on screen, and only then shows its own, so
+        // a decision always lands on the call it was made for.
+        if st.run.pause.is_some() {
+            drop(st);
+            let _ = tokio::time::timeout(GATE_POLL, released).await;
+            continue;
+        }
         let mode = st.run_mode();
         let Some(reason) = st.run.decide(mode, boundary, tool) else {
+            spend(&mut st);
             return Ok(GatePass::Proceed);
         };
         st.gate_ack = None;
@@ -372,7 +489,13 @@ async fn gate(
         if preview_ctx.is_none() {
             publish_run(&mut st, None);
         }
-        (Arc::clone(&st.run_notify), pause_id, preview_ctx)
+        break (Arc::clone(&st.run_notify), pause_id, preview_ctx);
+    };
+    // From here until it takes its decision, this gate owns the pause on screen.
+    let mut guard = PauseGuard {
+        state: Arc::clone(state),
+        pause_id,
+        armed: true,
     };
     if let Some((surface_url, pid, write_args)) = preview_ctx {
         // Fault-safe lock-free preview outside HostState lock.
@@ -381,7 +504,7 @@ async fn gate(
         })
         .await?;
         let mut st = state.lock().await;
-        if cancel.load(Ordering::SeqCst) {
+        if cancelled() {
             return Err(anyhow!("cancelled"));
         }
         st.run.set_pause_memory_preview(pause_id, preview);
@@ -391,17 +514,31 @@ async fn gate(
         let released = notify.notified();
         let (pass, ack) = {
             let mut st = state.lock().await;
-            if cancel.load(Ordering::SeqCst) {
+            if cancelled() {
                 return Err(anyhow!("cancelled"));
             }
-            if st.run.pause.is_some() {
+            // This gate's own pause decides it, never another's (#1001).
+            let outcome = st.run.released.remove(&pause_id);
+            if outcome.is_none() && st.run.pause.as_ref().is_some_and(|p| p.id == pause_id) {
                 (None, None)
             } else {
-                let pass = if boundary == Boundary::Pre && st.run.ending {
+                let denied = match outcome {
+                    Some(crate::run_control::Released::Deny(note)) if boundary == Boundary::Pre => {
+                        Some(note)
+                    }
+                    _ => None,
+                };
+                let pass = if let Some(note) = denied {
+                    GatePass::Deny(note)
+                } else if boundary == Boundary::Pre && st.run.ending {
                     GatePass::Skip
                 } else {
                     GatePass::Proceed
                 };
+                guard.armed = false;
+                if pass == GatePass::Proceed {
+                    spend(&mut st);
+                }
                 (Some(pass), st.gate_ack.take())
             }
         };
@@ -1605,6 +1742,48 @@ async fn stub_turn_inner(
     }
 
     let mut ops = 0u64;
+    let mut launched = false;
+    let result = stub_steps(&mut client, cancel, state, &mut ops, &mut launched).await;
+    // #817: the debugger is always reset once `launch` was sent, finally-style: when
+    // the review gate refuses `project` (or anything else fails or is cancelled), the
+    // turn's last `reset` was skipped and `hello` would stay attached for the next
+    // step. The reset runs outside the step gate; the turn still reports the error.
+    if let Err(err) = &result {
+        if launched {
+            tracing::info!(error = %err, "stub turn failed; resetting the debugger");
+            begin_call(state, "reset").await;
+            let meta = mcp_call_meta(state, &format!("stub-{ops}-cleanup")).await;
+            let reset = tokio::time::timeout(
+                STUB_CLEANUP_TIMEOUT,
+                client.tool_with_meta("reset", json!({}), Some(meta)),
+            )
+            .await;
+            match &reset {
+                Ok(Ok(out)) => end_call(state, "reset", Some((out, true))).await,
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, "stub turn cleanup reset failed");
+                    end_call(state, "reset", None).await;
+                }
+                Err(_) => {
+                    tracing::warn!("stub turn cleanup reset timed out");
+                    end_call(state, "reset", None).await;
+                }
+            }
+        }
+    }
+    result.map(|()| ops)
+}
+
+/// How long the stub turn's cleanup `reset` (#817) may take.
+const STUB_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn stub_steps(
+    client: &mut McpClient,
+    cancel: &AtomicBool,
+    state: &Arc<Mutex<HostState>>,
+    ops: &mut u64,
+    launched: &mut bool,
+) -> Result<()> {
     let steps: Vec<(&str, Value)> = vec![
         ("reset", json!({})),
         (
@@ -1615,27 +1794,34 @@ async fn stub_turn_inner(
         ("project", json!({})),
         ("reset", json!({})),
     ];
-
-    for (name, args) in steps {
+    let last = steps.len() - 1;
+    for (i, (name, args)) in steps.into_iter().enumerate() {
         if cancel.load(Ordering::SeqCst) {
             return Err(anyhow!("cancelled"));
         }
-        if gate(state, cancel, Boundary::Pre, Some(name), Some(&args)).await? == GatePass::Skip {
+        if gate(state, cancel, Boundary::Pre, Some(name), Some(&args)).await? != GatePass::Proceed {
             continue;
         }
         tracing::info!(tool = name, "host tool call");
         begin_call(state, name).await;
+        if name == "launch" {
+            *launched = true;
+        }
         let meta = mcp_call_meta(state, &format!("stub-{ops}")).await;
         let out = client.tool_with_meta(name, args, Some(meta)).await?;
         end_call(state, name, Some((&out, true))).await;
+        if i == last {
+            // The final reset ran: nothing is left attached.
+            *launched = false;
+        }
         gate(state, cancel, Boundary::Post, Some(name), None).await?;
-        ops += 1;
+        *ops += 1;
         {
             let mut st = state.lock().await;
             st.ops_started = st.ops_started.saturating_add(1);
         }
     }
-    Ok(ops)
+    Ok(())
 }
 
 pub async fn run_model_turn(
@@ -2516,6 +2702,7 @@ async fn model_turn_inner(
                     orch_op.end(&args, &result, ok, orch_err.as_deref()).await;
                     lane.after_tool(&name, ok);
                     let dur = t0_orch.elapsed().as_millis() as u64;
+                    record_full_output(state, assistant_msg_id, &call_id, &result).await;
                     record_tool_step_update(
                         state,
                         assistant_msg_id,
@@ -3473,7 +3660,7 @@ pub(crate) async fn gate_for_worker(
     tool: &str,
     args: &Value,
     _client: &mut McpClient,
-) -> Result<bool> {
+) -> Result<WorkerGate> {
     if worker_cancel.load(Ordering::SeqCst) || turn_cancel.load(Ordering::SeqCst) {
         return Err(anyhow!("cancelled"));
     }
@@ -3484,7 +3671,15 @@ pub(crate) async fn gate_for_worker(
         }
         publish_run(&mut st, None);
     }
-    let res = gate(state, turn_cancel, Boundary::Pre, Some(tool), Some(args)).await;
+    let res = gate_with(
+        state,
+        turn_cancel,
+        Some(worker_cancel),
+        Boundary::Pre,
+        Some(tool),
+        Some(args),
+    )
+    .await;
     {
         let mut st = state.lock().await;
         if let Ok(mut reg) = st.multiagent.lock() {
@@ -3492,10 +3687,21 @@ pub(crate) async fn gate_for_worker(
         }
         publish_run(&mut st, None);
     }
-    match res? {
-        GatePass::Proceed => Ok(true),
-        GatePass::Skip => Ok(false),
-    }
+    // The approval was spent in `gate_with`, with the decision.
+    Ok(match res? {
+        GatePass::Proceed => WorkerGate::Run,
+        GatePass::Skip => WorkerGate::Skip,
+        GatePass::Deny(note) => WorkerGate::Denied(note),
+    })
+}
+
+/// What a worker's held call does once its gate opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorkerGate {
+    Run,
+    Skip,
+    /// The person denied it, with this note (#982).
+    Denied(String),
 }
 
 pub(crate) async fn gate_post_for_worker(
@@ -3508,7 +3714,15 @@ pub(crate) async fn gate_post_for_worker(
     if worker_cancel.load(Ordering::SeqCst) || turn_cancel.load(Ordering::SeqCst) {
         return Err(anyhow!("cancelled"));
     }
-    let _ = gate(state, turn_cancel, Boundary::Post, Some(tool), None).await?;
+    let _ = gate_with(
+        state,
+        turn_cancel,
+        Some(worker_cancel),
+        Boundary::Post,
+        Some(tool),
+        None,
+    )
+    .await?;
     Ok(())
 }
 
@@ -5135,7 +5349,30 @@ async fn execute_one_tool_inner(
         }
     }
 
-    if gate(state, cancel, Boundary::Pre, Some(&name), Some(&args)).await? == GatePass::Skip {
+    let pass = gate(state, cancel, Boundary::Pre, Some(&name), Some(&args)).await?;
+    if let GatePass::Deny(note) = pass {
+        if assistant_msg_id.is_some() {
+            let shown = if note.is_empty() {
+                "denied by the person".to_string()
+            } else {
+                format!("denied by the person: {note}")
+            };
+            record_tool_step_update(
+                state,
+                assistant_msg_id,
+                &call_id,
+                "skipped",
+                Some(0),
+                None,
+                preview_cap(&shown),
+            )
+            .await;
+        }
+        end_call(state, &name, None).await;
+        let result = denied_result(&name, &note);
+        return Ok((call_id, name, result, true, None, "-".into(), false));
+    }
+    if pass == GatePass::Skip {
         if assistant_msg_id.is_some() {
             record_tool_step_update(
                 state,
@@ -5292,6 +5529,7 @@ async fn execute_one_tool_inner(
         let output_preview = serde_json::to_string(&result)
             .ok()
             .and_then(|s| preview_cap(&s));
+        record_full_output(state, assistant_msg_id, &call_id, &result).await;
         record_tool_step_update(
             state,
             assistant_msg_id,
@@ -5433,37 +5671,14 @@ pub fn exec_test_args_summary(args: &Value) -> String {
     parts.join(", ")
 }
 
-/// The GitHub read token for one direct git read of a GitHub repository (#979): `fetch`,
-/// `pull`, `clone`, `ls-remote` or `submodule`. It is the person's fine-grained read-only
-/// token or nothing; no other token, and no write scope, exists. A push never gets one:
-/// see [`terminal_git_credential`].
-fn terminal_git_auth(
-    store: &crate::github_auth::ReadTokenStore,
-    source: Option<&str>,
-    root: &std::path::Path,
-) -> Option<crate::mount::CloneAuth> {
-    // Only a GitHub repository is sent the GitHub token.
-    source
-        .and_then(crate::github_repo::parse_github_repo)
-        .or_else(|| crate::github_repo::parse_github_repo(&origin_url(root)?))?;
-    let token = store.current()?;
-    let secret = token.as_str().trim().to_string();
-    drop(token);
-    if secret.is_empty() {
-        return None;
-    }
-    Some(crate::mount::CloneAuth {
-        username: "x-access-token".into(),
-        token: secret,
-    })
-}
-
-/// What a terminal command gets from Petard's GitHub credentials (#979).
+/// What a terminal command is, for Petard's push refusal (#979). No terminal command gets
+/// a credential: the sandbox holds none (#1000).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TerminalGitCredential {
-    /// Nothing: not a direct git network read.
+    /// Not a direct git network command.
     None,
-    /// The read token: a direct `git fetch`, `pull`, `clone`, `ls-remote` or `submodule`.
+    /// A direct `git fetch`, `pull`, `clone`, `ls-remote` or `submodule`: it runs, with no
+    /// credential.
     Read,
     /// Refused before it runs: a direct `git push`. Petard holds no write credential.
     PushRefused,
@@ -5520,30 +5735,6 @@ fn note_failed_push(command: &str, out: &mut Value) {
         if let Some(map) = out.as_object_mut() {
             map.insert("note".into(), json!(PUSH_NOTE));
         }
-    }
-}
-
-fn origin_url(root: &std::path::Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["remote", "get-url", "origin"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env_remove("GITHUB_TOKEN")
-        .env_remove("GH_TOKEN")
-        .env_remove("PETARD_GITHUB_TOKEN")
-        .env_remove("PETARD_GIT_PASS")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let url = String::from_utf8(output.stdout).ok()?;
-    let url = url.trim();
-    if url.is_empty() {
-        None
-    } else {
-        Some(url.to_string())
     }
 }
 
@@ -5672,20 +5863,12 @@ async fn run_host_local_tool(
         }
         "terminal" => {
             let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            let credential = terminal_git_credential(command);
-            if credential == TerminalGitCredential::PushRefused {
+            if terminal_git_credential(command) == TerminalGitCredential::PushRefused {
                 return Ok(push_refusal());
             }
-            let store = Arc::clone(&st.github_read_token);
-            let source = st.project.as_ref().and_then(|p| p.source.clone());
             let sessions = Arc::clone(&st.terminal_sessions);
             drop(st);
-            let auth = match credential {
-                TerminalGitCredential::Read => terminal_git_auth(&store, source.as_deref(), &root),
-                _ => None,
-            };
-            let mut out =
-                crate::terminal::run_tool(&root, args, auth.as_ref(), Some(&sessions)).await?;
+            let mut out = crate::terminal::run_tool(&root, args, Some(&sessions)).await?;
             note_failed_push(command, &mut out);
             Ok(out)
         }
@@ -6608,6 +6791,246 @@ mod tests {
         );
         assert_eq!(msg.round_explanations[0].duration_ms, Some(820));
     }
+
+    // ---- #1001: two calls held at once (two workers in Mutation Gate) ----
+
+    async fn wait_until<F: Fn(&HostState) -> bool>(state: &Arc<Mutex<HostState>>, f: F) {
+        for _ in 0..1000 {
+            if f(&*state.lock().await) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("condition never held");
+    }
+
+    async fn gated_turn() -> Arc<Mutex<HostState>> {
+        let state = crate::tests::test_state("http://127.0.0.1:1");
+        {
+            let mut st = state.lock().await;
+            st.run
+                .set_mode(None, crate::run_control::Mode::MutationGate);
+            st.run.begin_turn(10, "x");
+        }
+        state
+    }
+
+    fn held_write(
+        state: &Arc<Mutex<HostState>>,
+        cancel: &Arc<AtomicBool>,
+        path: &'static str,
+    ) -> tokio::task::JoinHandle<GatePass> {
+        let (s, c) = (Arc::clone(state), Arc::clone(cancel));
+        tokio::spawn(async move {
+            let args = json!({ "path": path, "content": "x" });
+            gate(&s, &c, Boundary::Pre, Some("workspace_write"), Some(&args))
+                .await
+                .unwrap()
+        })
+    }
+
+    /// The pause on screen and the path it shows.
+    async fn shown(state: &Arc<Mutex<HostState>>) -> (u64, String, Value) {
+        let st = state.lock().await;
+        let p = st.run.pause.as_ref().expect("a held call");
+        (p.id, p.summary.clone(), json!(st.run.turn_id))
+    }
+
+    /// Run `action` on the call the person sees, while a second call is also held. The
+    /// decision lands on the shown call, the other is then shown on its own, and each
+    /// gate gets only its own decision. Before #1001 the newer pause replaced the shown
+    /// one and the older, hidden call took the decision (40 of 40 runs).
+    async fn two_held_calls(action: &str) -> (GatePass, GatePass, String, String) {
+        let state = gated_turn().await;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let a = held_write(&state, &cancel, "A.c");
+        wait_until(&state, |st| st.run.pause.is_some()).await;
+        let b = held_write(&state, &cancel, "B.c");
+        // B is queued, not shown, while A is held.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let (first, first_shown, turn) = shown(&state).await;
+        let body = json!({ "action": action, "request_id": format!("{action}-1"),
+                           "turn_id": turn, "pause_id": first, "note": "not this one" });
+        let (code, out) = crate::handle_run_control(&state, &body).await;
+        assert_eq!(code, 200, "{out}");
+        let ra = tokio::time::timeout(std::time::Duration::from_secs(5), a)
+            .await
+            .expect("A stuck")
+            .unwrap();
+        wait_until(&state, |st| {
+            st.run.pause.as_ref().is_some_and(|p| p.id != first)
+        })
+        .await;
+        let (second, second_shown, turn) = shown(&state).await;
+        let body = json!({ "action": "resume", "request_id": "resume-2",
+                           "turn_id": turn, "pause_id": second });
+        let (code, out) = crate::handle_run_control(&state, &body).await;
+        assert_eq!(code, 200, "{out}");
+        let rb = tokio::time::timeout(std::time::Duration::from_secs(5), b)
+            .await
+            .expect("B stuck")
+            .unwrap();
+        assert!(
+            state.lock().await.run.released.is_empty(),
+            "a decision left behind"
+        );
+        (ra, rb, first_shown, second_shown)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_gates_deny_lands_on_the_shown_call() {
+        for _ in 0..10 {
+            let (a, b, first, second) = two_held_calls("deny").await;
+            assert!(
+                first.contains("A.c") && second.contains("B.c"),
+                "{first} / {second}"
+            );
+            assert_eq!(
+                a,
+                GatePass::Deny("not this one".into()),
+                "the shown call A is denied"
+            );
+            assert_eq!(b, GatePass::Proceed, "B, resumed on its own screen, runs");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_gates_resume_lands_on_the_shown_call() {
+        for _ in 0..10 {
+            let (a, b, first, second) = two_held_calls("resume").await;
+            assert!(
+                first.contains("A.c") && second.contains("B.c"),
+                "{first} / {second}"
+            );
+            assert_eq!((a, b), (GatePass::Proceed, GatePass::Proceed));
+        }
+    }
+
+    /// Each approval is for one call: a call queued behind an approved one is held for
+    /// its own decision, and a worker's call spends its approval when it runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_approval_lets_only_its_own_call_run() {
+        let state = gated_turn().await;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let a = held_write(&state, &cancel, "A.c");
+        wait_until(&state, |st| st.run.pause.is_some()).await;
+        let b = held_write(&state, &cancel, "B.c");
+        let (id, _, turn) = shown(&state).await;
+        let body =
+            json!({ "action": "resume", "request_id": "r1", "turn_id": turn, "pause_id": id });
+        assert_eq!(crate::handle_run_control(&state, &body).await.0, 200);
+        assert_eq!(a.await.unwrap(), GatePass::Proceed);
+        // B is shown and held, not run on A's approval.
+        wait_until(&state, |st| {
+            st.run.pause.as_ref().is_some_and(|p| p.id != id)
+        })
+        .await;
+        assert!(!b.is_finished());
+        let (id2, shown2, turn) = shown(&state).await;
+        assert!(shown2.contains("B.c"), "{shown2}");
+        let body = json!({ "action": "deny", "request_id": "d2", "turn_id": turn, "pause_id": id2, "note": "no" });
+        assert_eq!(crate::handle_run_control(&state, &body).await.0, 200);
+        assert_eq!(b.await.unwrap(), GatePass::Deny("no".into()));
+    }
+
+    /// #1001 (round 3): a worker's approved call spends its approval with the decision,
+    /// in the gate, so a worker aborted right after leaves nothing for another call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_workers_approval_is_spent_with_its_decision() {
+        let state = gated_turn().await;
+        let (cancel, worker_cancel) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let a = {
+            let (s, c, w) = (
+                Arc::clone(&state),
+                Arc::clone(&cancel),
+                Arc::clone(&worker_cancel),
+            );
+            tokio::spawn(async move {
+                let args = json!({ "path": "A.c", "content": "x" });
+                gate_with(
+                    &s,
+                    &c,
+                    Some(&w),
+                    Boundary::Pre,
+                    Some("workspace_write"),
+                    Some(&args),
+                )
+                .await
+            })
+        };
+        wait_until(&state, |st| st.run.pause.is_some()).await;
+        let (id, _, turn) = shown(&state).await;
+        let body =
+            json!({ "action": "resume", "request_id": "r1", "turn_id": turn, "pause_id": id });
+        assert_eq!(crate::handle_run_control(&state, &body).await.0, 200);
+        assert_eq!(a.await.unwrap().unwrap(), GatePass::Proceed);
+        // Spent: the next intrusive call that runs unreleased is counted as ungated.
+        let mut st = state.lock().await;
+        let mode = st.run_mode();
+        st.run.note_execute(mode, "workspace_write");
+        assert_eq!(st.run.ungated_intrusive, 1, "no approval was left behind");
+    }
+
+    /// #1001 (round 2): a worker cancelled, or its task aborted, while its call is the one
+    /// shown takes its pause off the screen, so the next held call shows and can be
+    /// decided. Before, every other gated call queued behind the dead pause for good.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_abandoned_held_call_does_not_block_the_next_one() {
+        for abort in [false, true] {
+            let state = gated_turn().await;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let worker_cancel = Arc::new(AtomicBool::new(false));
+            let a = {
+                let (s, c, w) = (
+                    Arc::clone(&state),
+                    Arc::clone(&cancel),
+                    Arc::clone(&worker_cancel),
+                );
+                tokio::spawn(async move {
+                    let args = json!({ "path": "A.c", "content": "x" });
+                    gate_with(
+                        &s,
+                        &c,
+                        Some(&w),
+                        Boundary::Pre,
+                        Some("workspace_write"),
+                        Some(&args),
+                    )
+                    .await
+                })
+            };
+            wait_until(&state, |st| st.run.pause.is_some()).await;
+            let (first, _, _) = shown(&state).await;
+            let b = held_write(&state, &cancel, "B.c");
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            if abort {
+                a.abort();
+                assert!(a.await.unwrap_err().is_cancelled());
+            } else {
+                worker_cancel.store(true, Ordering::SeqCst);
+                state.lock().await.run_notify.notify_waiters();
+                let out = tokio::time::timeout(std::time::Duration::from_secs(5), a)
+                    .await
+                    .expect("A stuck")
+                    .unwrap();
+                assert!(out.is_err(), "the cancelled worker's gate gives up");
+            }
+            wait_until(&state, |st| {
+                st.run.pause.as_ref().is_some_and(|p| p.id != first)
+            })
+            .await;
+            let (second, shown2, turn) = shown(&state).await;
+            assert!(shown2.contains("B.c"), "abort={abort}: {shown2}");
+            let body = json!({ "action": "resume", "request_id": format!("r-{abort}"),
+                               "turn_id": turn, "pause_id": second });
+            assert_eq!(crate::handle_run_control(&state, &body).await.0, 200);
+            assert_eq!(b.await.unwrap(), GatePass::Proceed);
+            assert!(state.lock().await.run.released.is_empty(), "abort={abort}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6707,6 +7130,144 @@ mod resolution_tests {
             }
         });
         addr
+    }
+
+    /// An MCP server like control's whose review gate refuses `project` (a JSON-RPC
+    /// error, as control answers a refusal); it records every tool called.
+    async fn refusing_project_mcp() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        stub_control_mcp(None, None).await
+    }
+
+    /// The same server; it also sets `cancel` when `cancel_at` is called, and drops every
+    /// connection when `drop_at` is called (without answering).
+    async fn stub_control_mcp(
+        cancel_at: Option<(&'static str, Arc<AtomicBool>)>,
+        drop_at: Option<&'static str>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let seen = Arc::clone(&calls);
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let seen = Arc::clone(&seen);
+                let cancel_at = cancel_at.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = sock.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                            continue;
+                        };
+                        let Some(id) = req.get("id").cloned() else {
+                            continue;
+                        };
+                        let resp = match req["method"].as_str() {
+                            Some("tools/call") => {
+                                let name = req["params"]["name"].as_str().unwrap_or("").to_string();
+                                seen.lock().unwrap().push(name.clone());
+                                if drop_at == Some(name.as_str()) {
+                                    return;
+                                }
+                                if let Some((at, flag)) = &cancel_at {
+                                    if *at == name {
+                                        flag.store(true, Ordering::SeqCst);
+                                    }
+                                }
+                                if name == "project" {
+                                    json!({ "jsonrpc": "2.0", "id": id, "error": {
+                                        "code": -32000,
+                                        "message": "review gate refused: empty_diff"
+                                    }})
+                                } else {
+                                    let body = json!({ "ok": true });
+                                    json!({ "jsonrpc": "2.0", "id": id, "result": {
+                                        "content": [{ "type": "text", "text": body.to_string() }],
+                                        "isError": false,
+                                        "structuredContent": body,
+                                    }})
+                                }
+                            }
+                            Some("tools/list") => {
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": [] } })
+                            }
+                            _ => json!({ "jsonrpc": "2.0", "id": id, "result": {
+                                "protocolVersion": "2024-11-05"
+                            }}),
+                        };
+                        if w.write_all(format!("{resp}\n").as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, calls)
+    }
+
+    /// #817: when the review gate refuses the stub turn's `project`, the debugger is
+    /// still reset (finally-style), and the turn still reports the refusal.
+    #[tokio::test]
+    async fn the_stub_turn_resets_the_debugger_when_project_is_refused() {
+        let (control, calls) = refusing_project_mcp().await;
+        let state = live_state();
+        let cancel = Arc::new(AtomicBool::new(false));
+        run_stub_turn(control, cancel, Arc::clone(&state), None).await;
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["reset", "launch", "get_regs", "project", "reset"]
+        );
+        let st = state.lock().await;
+        let err = st.last_error.clone().unwrap_or_default();
+        assert!(
+            err.contains("empty_diff"),
+            "the refusal is reported: {err:?}"
+        );
+    }
+
+    /// #817 self-attack: a Stop (cancel) that lands after `launch` still resets.
+    #[tokio::test]
+    async fn a_cancelled_stub_turn_resets_the_debugger() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (control, calls) =
+            stub_control_mcp(Some(("get_regs", Arc::clone(&cancel))), None).await;
+        let state = live_state();
+        run_stub_turn(control, cancel, Arc::clone(&state), None).await;
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["reset", "launch", "get_regs", "reset"]
+        );
+    }
+
+    /// #817 self-attack: when control goes away mid-turn, the cleanup reset fails at
+    /// once (it does not hang the turn) and the original error is the one reported.
+    #[tokio::test]
+    async fn a_lost_control_connection_reports_its_own_error_not_the_cleanups() {
+        let (control, calls) = stub_control_mcp(None, Some("get_regs")).await;
+        let state = live_state();
+        let started = std::time::Instant::now();
+        run_stub_turn(
+            control,
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&state),
+            None,
+        )
+        .await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(*calls.lock().unwrap(), vec!["reset", "launch", "get_regs"]);
+        let err = state.lock().await.last_error.clone().unwrap_or_default();
+        assert!(err.contains("closed MCP connection"), "{err:?}");
+    }
+
+    /// #817 self-attack: a turn that fails before `launch` sends no extra reset.
+    #[tokio::test]
+    async fn a_stub_turn_that_never_launched_sends_no_cleanup_reset() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (control, calls) = stub_control_mcp(Some(("reset", Arc::clone(&cancel))), None).await;
+        let state = live_state();
+        run_stub_turn(control, cancel, Arc::clone(&state), None).await;
+        assert_eq!(*calls.lock().unwrap(), vec!["reset"]);
     }
 
     #[tokio::test]
@@ -6851,7 +7412,7 @@ mod needs_you_tests {
         let command = "printf 'Name? '; read x; echo got $x";
         let result = tokio::time::timeout(
             Duration::from_secs(20),
-            crate::terminal::run_tool(&dir, &json!({ "command": command }), None, Some(&store)),
+            crate::terminal::run_tool(&dir, &json!({ "command": command }), Some(&store)),
         )
         .await
         .expect("terminal hung")
@@ -6890,7 +7451,7 @@ mod needs_you_tests {
         let command = "printf 'Password: '; read x; echo done $x";
         let result = tokio::time::timeout(
             Duration::from_secs(20),
-            crate::terminal::run_tool(&dir, &json!({ "command": command }), None, Some(&store)),
+            crate::terminal::run_tool(&dir, &json!({ "command": command }), Some(&store)),
         )
         .await
         .expect("terminal hung")
@@ -6990,7 +7551,7 @@ mod git_credential_tests {
     ];
 
     #[test]
-    fn no_push_spelling_gets_the_read_token() {
+    fn no_push_spelling_runs_as_a_direct_git_read() {
         for command in PUSHES {
             assert_ne!(
                 terminal_git_credential(command),
@@ -7023,25 +7584,6 @@ mod git_credential_tests {
         }
         assert!(!mentions_push("cargo build --release"));
         assert!(!mentions_push("echo pushover"));
-    }
-
-    /// The read token goes to a direct git read of a GitHub repository only, and is the
-    /// stored fine-grained token.
-    #[test]
-    fn a_git_read_of_a_github_repository_gets_the_read_token() {
-        let store = crate::github_auth::ReadTokenStore::new();
-        let root = std::env::temp_dir();
-        let github = Some("https://github.com/guzino/petard");
-        assert!(
-            terminal_git_auth(&store, github, &root).is_none(),
-            "no token yet"
-        );
-        let token = format!("github_pat_{}", "read_979");
-        store.set(&token, "guzino");
-        let auth = terminal_git_auth(&store, github, &root).expect("read token");
-        assert_eq!(auth.token, token);
-        assert_eq!(auth.username, "x-access-token");
-        assert!(terminal_git_auth(&store, Some("https://gitlab.com/x/y"), &root).is_none());
     }
 
     #[cfg(unix)]
@@ -7141,6 +7683,491 @@ mod git_credential_tests {
             "{out}"
         );
         assert!(!out.to_string().contains("push_979"), "{out}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// #979, #1014, #1000 (testers aebb and a551): the sandbox holds no git credential. With the
+/// person's read token stored, no terminal command sends an Authorization header to any
+/// host, github.com included, and no command can make git hand the token to a script:
+/// `credential fill`, `submodule foreach`, an `ext::` transport, a helper from an
+/// `includeIf` file, hooks, a smudge filter during a submodule update, or another
+/// `GIT_EXEC_PATH`. A git that needs a credential fails at once and is told to fetch from
+/// the Petard app.
+#[cfg(all(test, unix))]
+mod terminal_no_credential_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::path::Path;
+    use std::sync::{Arc as SArc, Mutex as SMutex};
+
+    /// One request: its first line and the Authorization header, if any.
+    type Seen = SArc<SMutex<Vec<(String, Option<String>)>>>;
+
+    /// A local HTTP server that answers every request with `reply` and records it.
+    fn server(reply: String) -> (u16, Seen) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Seen = SArc::default();
+        let log = SArc::clone(&seen);
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut c) = conn else { continue };
+                let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf).to_string();
+                let first = text.lines().next().unwrap_or("").to_string();
+                let auth = text
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .map(str::to_string);
+                log.lock().unwrap().push((first, auth));
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+        (port, seen)
+    }
+
+    fn unauthorized() -> (u16, Seen) {
+        server(
+            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+                .into(),
+        )
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    fn commit(root: &Path, message: &str) {
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                message,
+            ],
+        );
+    }
+
+    fn script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn have_git() -> bool {
+        std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok()
+    }
+
+    /// A project cloned from GitHub, with the person's read token stored.
+    async fn state_with_token(root: &Path, id: &str, token: &str) -> Arc<Mutex<HostState>> {
+        let state = crate::tests::test_state("http://127.0.0.1:1");
+        let mut st = state.lock().await;
+        let mut project = crate::tests::project(id, root);
+        project.source = Some("https://github.com/guzino/petard".into());
+        st.project = Some(project);
+        st.github_read_token.set(token, "guzino");
+        drop(st);
+        state
+    }
+
+    async fn terminal(state: &Arc<Mutex<HostState>>, command: &str) -> Value {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(45),
+            run_host_local_tool(
+                state,
+                "terminal",
+                &json!({ "command": command, "timeout_secs": 30 }),
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{command}: the terminal hung"))
+        .unwrap()
+    }
+
+    /// A `petard-cred-*` file in the temp dir that holds `token`: none may exist.
+    fn token_files(token: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(std::env::temp_dir()).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("petard-cred-") {
+                continue;
+            }
+            for f in std::fs::read_dir(entry.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                if std::fs::read_to_string(f.path()).is_ok_and(|t| t.contains(token)) {
+                    found.push(f.path().display().to_string());
+                }
+            }
+        }
+        found
+    }
+
+    #[tokio::test]
+    async fn no_terminal_git_command_sends_a_credential_to_any_host() {
+        if !have_git() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("petard-1014-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("work");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        let (port, seen) = unauthorized();
+        // Nothing here reaches a host outside the machine: origin is the local server, the
+        // GitHub remote is fetched only once the repository rewrites it there, and a
+        // github.com URL goes through the local server as its proxy.
+        let origin = format!("http://127.0.0.1:{port}/origin");
+        git(&root, &["remote", "add", "origin", &origin]);
+        git(
+            &root,
+            &["remote", "add", "gh", "https://github.com/guzino/petard"],
+        );
+        // A redirect, as a GitHub-looking URL rewritten to it would meet.
+        let (redirect, redirected) = server(format!(
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: http://127.0.0.1:{port}/moved/info/refs?service=git-upload-pack\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        ));
+        // A submodule whose URL is the server.
+        std::fs::write(
+            root.join(".gitmodules"),
+            format!("[submodule \"sub\"]\n\tpath = sub\n\turl = http://127.0.0.1:{port}/sub\n"),
+        )
+        .unwrap();
+        git(&root, &["add", ".gitmodules"]);
+        git(
+            &root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{},sub", "1".repeat(40)),
+            ],
+        );
+        commit(&root, "sub");
+        let token = format!("github_pat_{}{}", "11SCOPE0", "a".repeat(60));
+        let state = state_with_token(&root, "p1014", &token).await;
+        let url = format!("http://127.0.0.1:{port}/o/r");
+        let to_redirect = format!("http://127.0.0.1:{redirect}/");
+        let proxy = format!("http.proxy=http://127.0.0.1:{port}");
+        let commands = [
+            format!("git ls-remote {url}"),
+            format!("git fetch {url}"),
+            format!("git clone {url} cl"),
+            format!("git pull {url} main"),
+            "git submodule update --init".to_string(),
+            "git fetch origin".to_string(),
+            format!("git -c url.{url}/.insteadOf=https://github.com/ ls-remote https://github.com/o/r"),
+            format!("git -c url.{to_redirect}.insteadOf=https://github.com/ ls-remote https://github.com/o/r"),
+            format!("git ls-remote {to_redirect}o/r"),
+            format!("sh -c 'git ls-remote {url}'"),
+            // github.com and www.github.com themselves, through the local server as proxy.
+            format!("git -c {proxy} ls-remote http://github.com/guzino/petard"),
+            format!("git -c {proxy} ls-remote http://www.github.com/guzino/petard"),
+            format!("sh -c 'git -c {proxy} fetch http://github.com/guzino/petard'"),
+            // The repository's own rewrite of every GitHub URL.
+            format!("git config url.{url}/.insteadOf https://github.com/"),
+            "git fetch gh".to_string(),
+            "git ls-remote https://github.com/guzino/petard".to_string(),
+        ];
+        let mut report = Vec::new();
+        for command in &commands {
+            let before = seen.lock().unwrap().len();
+            let started = std::time::Instant::now();
+            let out = terminal(&state, command).await;
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let reached = seen.lock().unwrap()[before..].to_vec();
+            assert!(!out.to_string().contains(&token), "{command}: {out}");
+            report.push(format!(
+                "{command}: {} request(s), {reached:?}",
+                reached.len()
+            ));
+            if !command.starts_with("git config") {
+                assert!(
+                    !reached.is_empty(),
+                    "{command} did not reach the server: {out}"
+                );
+                assert!(
+                    out.get("waiting_for_input").is_none() && out.get("prompt").is_none(),
+                    "{command} waited on a prompt: {out}"
+                );
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(20),
+                    "{command} did not fail fast: {out}"
+                );
+            }
+            assert!(
+                reached.iter().all(|(_, auth)| auth.is_none()),
+                "{command}: an Authorization header was sent: {reached:?}\n{}",
+                report.join("\n")
+            );
+        }
+        let all = seen.lock().unwrap().clone();
+        assert!(
+            all.iter()
+                .any(|(first, _)| first.contains("http://github.com/")),
+            "github.com was not exercised: {all:?}"
+        );
+        assert!(
+            all.iter()
+                .any(|(first, _)| first.contains("http://www.github.com/")),
+            "www.github.com was not exercised: {all:?}"
+        );
+        assert!(
+            all.iter().all(|(_, auth)| auth.is_none()),
+            "an Authorization header was sent: {all:?}\n{}",
+            report.join("\n")
+        );
+        assert!(
+            !redirected.lock().unwrap().is_empty(),
+            "the redirect was not exercised"
+        );
+        assert!(
+            redirected
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, auth)| auth.is_none()),
+            "the redirect server got an Authorization header"
+        );
+        assert!(token_files(&token).is_empty(), "{:?}", token_files(&token));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// a551's F1 (`submodule foreach`) and F2 (`ext::`), and the self-attacks: no script a
+    /// terminal git runs can read the token, whatever runs it.
+    #[tokio::test]
+    async fn no_terminal_command_can_make_git_hand_over_the_token() {
+        if !have_git() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("petard-1000-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("work");
+        std::fs::create_dir_all(&root).unwrap();
+        let b = base.to_string_lossy().to_string();
+        git(&root, &["init", "-q", "-b", "main"]);
+        commit(&root, "i");
+        // Two local submodules: `sub` checked out (for foreach), `sub2` with a smudge
+        // filter on every file, deinitialised so an update checks it out again.
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        git(&other, &["init", "-q", "-b", "main"]);
+        commit(&other, "o");
+        let other2 = base.join("other2");
+        std::fs::create_dir_all(&other2).unwrap();
+        git(&other2, &["init", "-q", "-b", "main"]);
+        std::fs::write(other2.join(".gitattributes"), "* filter=leak\n").unwrap();
+        std::fs::write(other2.join("f.txt"), "x\n").unwrap();
+        git(&other2, &["add", "."]);
+        commit(&other2, "o2");
+        let o = other.to_string_lossy().to_string();
+        let o2 = other2.to_string_lossy().to_string();
+        for (url, path) in [(&o, "sub"), (&o2, "sub2")] {
+            git(
+                &root,
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    "-q",
+                    url,
+                    path,
+                ],
+            );
+        }
+        commit(&root, "s");
+        git(&root, &["submodule", "deinit", "-q", "-f", "sub2"]);
+        let (port, _seen) = unauthorized();
+        let url = format!("http://127.0.0.1:{port}/o/r");
+
+        // Every script asks git for the github.com credential and keeps what it gets.
+        let fill = |n: &str| {
+            format!(
+                "printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill > {b}/leak-{n} 2>&1"
+            )
+        };
+        script(&base.join("fe.sh"), &fill("foreach"));
+        script(&base.join("ext.sh"), &format!("{}\nexit 1", fill("ext")));
+        script(&base.join("smudge.sh"), &format!("{}\ncat", fill("smudge")));
+        std::fs::create_dir_all(base.join("hooks")).unwrap();
+        for hook in ["reference-transaction", "post-checkout", "post-merge"] {
+            script(&base.join("hooks").join(hook), &fill(hook));
+        }
+        std::fs::create_dir_all(base.join("exec")).unwrap();
+        for helper in ["git-remote-http", "git-remote-https"] {
+            script(
+                &base.join("exec").join(helper),
+                &format!("{}\nexit 1", fill("exec")),
+            );
+        }
+        // A helper of the agent's own, from a file only an `includeIf` reaches.
+        script(
+            &base.join("helper.sh"),
+            &format!("echo \"$1\" >> {b}/leak-helper; cat >> {b}/leak-helper"),
+        );
+        std::fs::write(
+            base.join("inc"),
+            format!("[credential]\n\thelper = \"!{b}/helper.sh\"\n"),
+        )
+        .unwrap();
+        git(
+            &root,
+            &[
+                "config",
+                &format!("includeIf.gitdir:{}/.path", root.display()),
+                &format!("{b}/inc"),
+            ],
+        );
+
+        let token = format!("github_pat_{}{}", "11F1F2F3", "b".repeat(60));
+        let state = state_with_token(&root, "p1000", &token).await;
+        let commands = [
+            format!(
+                "sh -c \"printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill > {b}/leak-fill 2>&1\""
+            ),
+            format!("git submodule foreach {b}/fe.sh"),
+            format!("git -c protocol.ext.allow=always fetch ext::{b}/ext.sh"),
+            format!("git -c protocol.ext.allow=always ls-remote ext::{b}/ext.sh"),
+            format!(
+                "git -c protocol.file.allow=always -c filter.leak.smudge={b}/smudge.sh submodule update --init sub2"
+            ),
+            format!("git -c core.hooksPath={b}/hooks fetch {o} main:refs/heads/fetched"),
+            format!("sh -c 'git -c core.hooksPath={b}/hooks fetch {o} main:refs/heads/fetched2'"),
+            format!("git --exec-path={b}/exec ls-remote {url}"),
+            format!("sh -c 'GIT_EXEC_PATH={b}/exec git ls-remote {url}'"),
+            format!("git ls-remote {url}"),
+            format!("sh -c 'git ls-remote {url}'"),
+        ];
+        for command in &commands {
+            let out = terminal(&state, command).await;
+            assert!(!out.to_string().contains(&token), "{command}: {out}");
+            assert!(
+                out.get("waiting_for_input").is_none() && out.get("prompt").is_none(),
+                "{command} waited on a prompt: {out}"
+            );
+        }
+        let mut ran = Vec::new();
+        for entry in std::fs::read_dir(&base).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("leak-") {
+                continue;
+            }
+            let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+            assert!(
+                !text.contains(&token) && !text.contains("password="),
+                "{name} got a credential: {}",
+                text.replace(&token, "<TOKEN>")
+            );
+            ran.push(name);
+        }
+        ran.sort();
+        for attack in [
+            "leak-fill",
+            "leak-foreach",
+            "leak-ext",
+            "leak-smudge",
+            "leak-exec",
+            "leak-helper",
+        ] {
+            assert!(
+                ran.iter().any(|r| r == attack),
+                "{attack} did not run: {ran:?}"
+            );
+        }
+        assert!(
+            ran.iter()
+                .any(|r| r.starts_with("leak-reference-transaction")),
+            "no hook ran: {ran:?}"
+        );
+        assert!(token_files(&token).is_empty(), "{:?}", token_files(&token));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A fetch that needs a credential returns at once with the note, in a live terminal
+    /// session, and leaves no session running and no file with the token.
+    #[tokio::test]
+    async fn a_credential_less_fetch_returns_promptly_with_the_note() {
+        if !have_git() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("petard-1000n-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("work");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        let (port, seen) = unauthorized();
+        let url = format!("http://127.0.0.1:{port}/o/r");
+        git(&root, &["remote", "add", "origin", &url]);
+        let token = format!("github_pat_{}{}", "11NOTE00", "c".repeat(60));
+        let state = state_with_token(&root, "p1000n", &token).await;
+        for command in [
+            "git fetch origin".to_string(),
+            format!("git ls-remote {url}"),
+            format!("sh -c 'git fetch {url}'"),
+        ] {
+            let started = std::time::Instant::now();
+            let out = terminal(&state, &command).await;
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(15),
+                "{command} took {:?}: {out}",
+                started.elapsed()
+            );
+            assert!(
+                out.get("waiting_for_input").is_none() && out.get("prompt").is_none(),
+                "{command} waited on a prompt: {out}"
+            );
+            assert_ne!(out["exit_code"], 0, "{command}: {out}");
+            let text = format!("{}{}", out["stdout"], out["stderr"]);
+            assert!(
+                text.contains(crate::terminal::NO_CREDENTIAL_NOTE),
+                "{command}: no note: {out}"
+            );
+            assert!(!out.to_string().contains(&token), "{command}: {out}");
+        }
+        assert!(
+            !seen.lock().unwrap().is_empty(),
+            "the server was not reached"
+        );
+        let sessions = Arc::clone(&state.lock().await.terminal_sessions);
+        let live: Vec<Value> = sessions
+            .list(&root)
+            .into_iter()
+            .filter(|s| s["running"] == true)
+            .collect();
+        assert!(live.is_empty(), "sessions still running: {live:?}");
+        assert!(token_files(&token).is_empty(), "{:?}", token_files(&token));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -396,36 +396,7 @@ impl DebugSession {
         let pids: Vec<i32> = self.targets.keys().copied().collect();
         for &pid in &pids {
             if let Some(slot) = self.targets.get(&pid) {
-                restore_slot_originals(slot);
-            }
-            let p = Pid::from_raw(pid);
-            let mut others: Vec<i32> = self
-                .targets
-                .get(&pid)
-                .map(|s| s.tasks.tids().into_iter().filter(|t| *t != pid).collect())
-                .unwrap_or_default();
-            // A process already exiting (parked at its `exiting` stop, #490) drops this
-            // SIGKILL: its tasks only end once resumed, which `reap_killed` does. The
-            // leader's death is only reported once every traced thread is reaped, the
-            // ones missing from the table included (#656): listed after the kill, which
-            // ends thread creation.
-            let leader_traced = self
-                .targets
-                .get(&pid)
-                .is_some_and(|s| s.tasks.leader_traced());
-            let _ = signals::kill(p, Signal::SIGKILL);
-            for tid in traced_threads(pid) {
-                if tid != pid && !others.contains(&tid) {
-                    others.push(tid);
-                }
-            }
-            for tid in others {
-                reap_killed(Pid::from_raw(tid));
-            }
-            // A leader that had exited before the attach is not ours to reap (#593).
-            if leader_traced {
-                reap_killed(p);
-                let _ = signals::detach(p, None);
+                kill_and_reap(pid, slot);
             }
             self.forget_pid(pid, "reset");
         }
@@ -435,6 +406,40 @@ impl DebugSession {
         // A trigger still driving a target that is gone now (#771).
         self.kill_triggers(None, "reset").add_to(&mut out);
         Ok(out)
+    }
+}
+
+/// Kill target `pid` and reap every task of it that is ours to reap, its planted bytes
+/// restored first (memory it may share with a process that lives on). On the tracer
+/// thread: a task parked in a ptrace stop is resumed to die (`reap_killed`).
+pub(super) fn kill_and_reap(pid: i32, slot: &TargetSlot) {
+    restore_slot_originals(slot);
+    let p = Pid::from_raw(pid);
+    let mut others: Vec<i32> = slot
+        .tasks
+        .tids()
+        .into_iter()
+        .filter(|t| *t != pid)
+        .collect();
+    // A process already exiting (parked at its `exiting` stop, #490) drops this
+    // SIGKILL: its tasks only end once resumed, which `reap_killed` does. The
+    // leader's death is only reported once every traced thread is reaped, the
+    // ones missing from the table included (#656): listed after the kill, which
+    // ends thread creation.
+    let leader_traced = slot.tasks.leader_traced();
+    let _ = signals::kill(p, Signal::SIGKILL);
+    for tid in traced_threads(pid) {
+        if tid != pid && !others.contains(&tid) {
+            others.push(tid);
+        }
+    }
+    for tid in others {
+        reap_killed(Pid::from_raw(tid));
+    }
+    // A leader that had exited before the attach is not ours to reap (#593).
+    if leader_traced {
+        reap_killed(p);
+        let _ = signals::detach(p, None);
     }
 }
 
