@@ -26,8 +26,48 @@ use eframe::egui::{
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-const UNIFIED_GUTTER_W: f32 = 74.0; // old(32) + new(32) + bar(2) + sign(8)
-const SPLIT_GUTTER_W: f32 = 46.0; // line(34) + bar(2) + sign(10)
+/// Line-number font of the gutters.
+const LINE_NUMBER_SIZE: f32 = 10.5;
+/// Fewest digits a gutter column is sized for, so the common case never jitters.
+const MIN_LINE_DIGITS: usize = 3;
+/// Room right of the widest line when scrolled fully right.
+const H_SCROLL_END_PAD: f32 = 8.0;
+
+/// Gutter geometry sized for the widest line number in the diff (#985 m6: a fixed 32 px
+/// column let 5-6 digit numbers run into each other).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Gutter {
+    /// One line-number column, numbers right-aligned in it.
+    num_w: f32,
+}
+
+impl Gutter {
+    fn new(ui: &Ui, digits: usize) -> Self {
+        let digit_w = ui.fonts(|f| f.glyph_width(&FontId::monospace(LINE_NUMBER_SIZE), '0'));
+        let digits = digits.max(MIN_LINE_DIGITS) as f32;
+        Self {
+            num_w: (digits * digit_w + 8.0).max(32.0),
+        }
+    }
+
+    /// Unified: old number, new number, then the 2 px bar and the sign.
+    fn unified_w(self) -> f32 {
+        self.num_w * 2.0 + 10.0
+    }
+
+    fn unified_sign_x(self) -> f32 {
+        self.num_w * 2.0 + 8.0
+    }
+
+    /// Split: one number, then the bar and the sign.
+    fn split_w(self) -> f32 {
+        self.num_w + 12.0
+    }
+
+    fn split_sign_x(self) -> f32 {
+        self.num_w + 8.0
+    }
+}
 
 fn add_wash() -> Color32 {
     Color32::from_rgba_unmultiplied(0x3D, 0xDC, 0x97, 26)
@@ -74,10 +114,29 @@ pub struct DiffRenderCache {
     pub split_metrics: VirtualMetrics,
     pub rows_key: String,
     pub split_h_scroll: f32,
+    /// Sideways scroll of the unified view when lines do not wrap (#985 M2).
+    pub unified_h_scroll: f32,
     pub last_viewport_frac: (f32, f32),
     pub code: CodeMetrics,
     /// Selected code lines (#277); dropped whenever the rows are rebuilt.
     pub line_sel: Option<LineSelection>,
+    /// Width in points of the widest code line, laid out with the code font (not estimated
+    /// from a character count), for the end of the sideways scroll.
+    pub max_code_px: f32,
+    max_code_px_key: String,
+    /// Digits of the largest line number in the diff, for the gutter width.
+    pub line_digits: usize,
+    /// The wrap width the unified rows were measured at (lines are painted at it too).
+    pub unified_wrap_w: f32,
+    /// What is at the top of the diff on screen: the unit above it and how many code
+    /// lines below that unit's anchor. Switching unified / split keeps it (#980 S03).
+    pub view_anchor: Option<(String, f32)>,
+    /// The layout drawn last frame (`Some(true)` split).
+    pub last_split: Option<bool>,
+    /// The layout and parent ui the diff was drawn with last frame.
+    last_place: Option<(bool, egui::Id)>,
+    /// Viewport of the code column on screen, for the e2e seam: its clip rect.
+    pub code_clip: Option<Rect>,
 }
 
 impl DiffRenderCache {
@@ -107,24 +166,111 @@ impl DiffRenderCache {
             self.split_metrics =
                 VirtualMetrics::build_split(&view.files, &self.split_rows, self.code, key.clone());
             self.unified_metrics.cache_key.clear();
+            self.line_digits = self
+                .unified_rows
+                .iter()
+                .filter_map(|r| match r {
+                    UnifiedRow::CodeLine { line } => line.old_line.max(line.new_line),
+                    _ => None,
+                })
+                .max()
+                .map(|n| n.to_string().len())
+                .unwrap_or(1);
             self.rows_key = key;
             self.line_sel = None;
         }
     }
 
-    fn ensure_unified_metrics(&mut self, view: &ProjectionViewDto, text_col_w: f32) {
-        let bucket = (text_col_w / 4.0).round() as i32;
-        if self.unified_metrics.cache_key != self.rows_key
-            || self.unified_metrics.width_bucket != bucket
-        {
-            self.unified_metrics = VirtualMetrics::build_unified(
+    /// Unified metrics for `text_col_w`. Without wrapping every line is one row; with it each
+    /// line is laid out at the wrap width and its real height kept (#985 M2).
+    fn ensure_unified_metrics(
+        &mut self,
+        ui: &Ui,
+        t: &Tokens,
+        view: &ProjectionViewDto,
+        text_col_w: f32,
+        wrap: bool,
+    ) {
+        let key = format!("{}:{}", self.rows_key, if wrap { "wrap" } else { "nowrap" });
+        // Wrapped rows are re-measured per 16 pt of width; unwrapped rows do not depend on it.
+        let bucket = if wrap {
+            (text_col_w / 16.0).floor() as i32
+        } else {
+            0
+        };
+        if self.unified_metrics.cache_key == key && self.unified_metrics.width_bucket == bucket {
+            return;
+        }
+        let code = self.code;
+        self.unified_metrics = if wrap {
+            let wrap_w = (bucket as f32 * 16.0).max(40.0);
+            self.unified_wrap_w = wrap_w;
+            let font = FontId::monospace(code.font_size);
+            let one_row = ui.fonts(|f| f.row_height(&font));
+            let pad = (code.line_height() - one_row).max(0.0);
+            let mut m = VirtualMetrics::build_unified_wrapped(
+                &view.files,
+                &self.unified_rows,
+                wrap_w,
+                key,
+                |line| {
+                    let job = build_code_layout_job(line, t, wrap_w, code.font_size);
+                    let h = ui.fonts(|f| f.layout_job(job)).size().y;
+                    (h + pad).max(code.line_height())
+                },
+            );
+            m.width_bucket = bucket;
+            m
+        } else {
+            self.unified_wrap_w = f32::INFINITY;
+            let mut m = VirtualMetrics::build_unified(
                 &view.files,
                 &self.unified_rows,
                 text_col_w,
-                self.code,
-                self.rows_key.clone(),
+                code,
+                key,
             );
+            m.width_bucket = bucket;
+            m
+        };
+    }
+
+    /// Lays out the widest lines once per diff to find where the sideways scroll ends. The
+    /// candidates are every line at least half as many columns as the longest (a wide
+    /// character takes at most two columns), at most 256 of them.
+    fn ensure_max_code_px(&mut self, ui: &Ui) {
+        let key = format!("{}:{}", self.rows_key, self.code.font_size);
+        if self.max_code_px_key == key {
+            return;
         }
+        let mut lines: Vec<(usize, &str)> = self
+            .unified_rows
+            .iter()
+            .filter_map(|r| match r {
+                UnifiedRow::CodeLine { line } => Some((
+                    crate::review::layout::display_chars(&line.text),
+                    line.text.as_str(),
+                )),
+                _ => None,
+            })
+            .collect();
+        let longest = lines.iter().map(|l| l.0).max().unwrap_or(0);
+        lines.retain(|l| l.0 * 2 >= longest);
+        lines.sort_by_key(|l| std::cmp::Reverse(l.0));
+        lines.truncate(256);
+        let font = FontId::monospace(self.code.font_size);
+        let widest = ui.fonts(|f| {
+            lines
+                .iter()
+                .map(|(_, text)| {
+                    f.layout_no_wrap(expand_tabs(text), font.clone(), Color32::WHITE)
+                        .size()
+                        .x
+                })
+                .fold(0.0_f32, f32::max)
+        });
+        self.max_code_px = widest;
+        self.max_code_px_key = key;
     }
 }
 
@@ -216,9 +362,22 @@ pub fn draw_source_diff(
     expanded_rev: u64,
     pending_scroll_to: &mut Option<String>,
     cache: &mut DiffRenderCache,
+    wrap: bool,
 ) -> DiffViewOutput {
     let mut out = DiffViewOutput::default();
     cache.ensure_rows(view, expanded, expanded_rev);
+    cache.ensure_max_code_px(ui);
+    // Switching unified / split, or moving the diff to another place (the dock expanded or
+    // docked: a new scroll area), keeps the code at the top of the view (#980 S03: it jumped
+    // back to the top of the diff).
+    let place = (use_split, ui.id());
+    let restore = if cache.last_split.is_some() && cache.last_place != Some(place) {
+        cache.view_anchor.clone()
+    } else {
+        None
+    };
+    cache.last_split = Some(use_split);
+    cache.last_place = Some(place);
 
     let total_w = ui.available_width().max(120.0);
     let diff_w = (total_w - CHANGE_RIBBON_WIDTH - 2.0).max(100.0);
@@ -238,6 +397,7 @@ pub fn draw_source_diff(
                         reviewed_hunks,
                         expanded,
                         pending_scroll_to,
+                        restore,
                         cache,
                         &mut out,
                     );
@@ -249,7 +409,9 @@ pub fn draw_source_diff(
                         reviewed_hunks,
                         expanded,
                         pending_scroll_to,
+                        restore,
                         cache,
+                        wrap,
                         &mut out,
                     );
                 }
@@ -272,6 +434,36 @@ pub fn draw_source_diff(
     out
 }
 
+/// The scroll offset that puts `anchor` (a unit and code lines below it) at the top, in
+/// `metrics` whose code rows are `line_h` tall.
+fn restored_offset(metrics: &VirtualMetrics, anchor: &(String, f32), line_h: f32) -> Option<f32> {
+    let top = metrics.anchor_y.get(&anchor.0)?;
+    Some(
+        (top + anchor.1 * line_h)
+            .min(metrics.total_height())
+            .max(0.0),
+    )
+}
+
+/// Shift+wheel or a horizontal trackpad delta over `resp` moves `h_scroll`.
+fn take_sideways_scroll(ui: &Ui, resp: &egui::Response, h_scroll: &mut f32, max: f32) {
+    if !resp.hovered() || max <= 1.0 {
+        return;
+    }
+    let delta = ui.input(|i| {
+        let dx = i.smooth_scroll_delta.x;
+        let dy = if i.modifiers.shift {
+            i.smooth_scroll_delta.y
+        } else {
+            0.0
+        };
+        dx + dy
+    });
+    if delta.abs() > 0.1 {
+        *h_scroll = (*h_scroll - delta).clamp(0.0, max);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_unified_diff(
     ui: &mut Ui,
@@ -280,27 +472,52 @@ fn draw_unified_diff(
     reviewed_hunks: &HashSet<String>,
     expanded: &HashMap<FoldKey, ExpandedGapState>,
     pending_scroll_to: &mut Option<String>,
+    restore: Option<(String, f32)>,
     cache: &mut DiffRenderCache,
+    wrap: bool,
     out: &mut DiffViewOutput,
 ) {
-    let content_w = ui.available_width().max(140.0);
-    let text_col_w = (content_w - UNIFIED_GUTTER_W - 14.0).max(80.0);
-    cache.ensure_unified_metrics(view, text_col_w);
+    let content_w = ui.available_width().max(1.0);
+    let gutter = Gutter::new(ui, cache.line_digits);
+    // The code clip runs from `gutter + 6` to 4 pt short of the right edge.
+    let code_col_w = (content_w - gutter.unified_w() - 10.0).max(1.0);
+    cache.ensure_unified_metrics(ui, t, view, code_col_w, wrap);
+    let wrap_w = cache.unified_wrap_w;
+
+    let max_h_scroll = if wrap {
+        0.0
+    } else {
+        (cache.max_code_px + H_SCROLL_END_PAD - code_col_w).max(0.0)
+    };
+    cache.unified_h_scroll = cache.unified_h_scroll.clamp(0.0, max_h_scroll);
+    let show_hbar = max_h_scroll > 1.0;
+    let scroll_h = (ui.available_height() - if show_hbar { 14.0 } else { 0.0 }).max(40.0);
 
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt(("review_diff_unified", view.revision, view.scope as u8))
+        .max_height(scroll_h)
         .auto_shrink([false, false]);
 
+    let line_h = cache.code.line_height();
     if let Some(target_id) = pending_scroll_to.take() {
         if let Some(&y) = cache.unified_metrics.anchor_y.get(&target_id) {
             scroll = scroll.vertical_scroll_offset(y);
         }
+    } else if let Some(y) = restore
+        .as_ref()
+        .and_then(|a| restored_offset(&cache.unified_metrics, a, line_h))
+    {
+        scroll = scroll.vertical_scroll_offset(y);
     }
 
     let total_h = cache.unified_metrics.total_height().max(1.0);
     let metrics = &cache.unified_metrics;
     let rows = &cache.unified_rows;
+    let code = cache.code;
+    let mut h_scroll = cache.unified_h_scroll;
     let mut frac = (0.0_f32, 1.0_f32);
+    let mut top_y = 0.0_f32;
+    let mut code_clip = None;
     let mut sel = cache.line_sel.filter(|s| !s.split);
     let mut menu = None;
 
@@ -309,6 +526,7 @@ fn draw_unified_diff(
             (viewport.min.y / total_h).clamp(0.0, 1.0),
             (viewport.max.y / total_h).clamp(0.0, 1.0),
         );
+        top_y = viewport.min.y;
         let (canvas_rect, canvas_resp) =
             ui.allocate_exact_size(Vec2::new(content_w, total_h), Sense::click());
         let info = |i| line_select::unified_info(rows, i);
@@ -316,6 +534,17 @@ fn draw_unified_diff(
             sel = apply_row_click(ui, &canvas_resp, sel, info, idx, false, true);
         }
         ui.painter().rect_filled(canvas_rect, 0.0, t.bg_elevated);
+        take_sideways_scroll(ui, &canvas_resp, &mut h_scroll, max_h_scroll);
+        code_clip = Some(Rect::from_min_max(
+            Pos2::new(
+                canvas_rect.left() + gutter.unified_w() + 6.0,
+                canvas_rect.top() + viewport.min.y,
+            ),
+            Pos2::new(
+                canvas_rect.right() - 4.0,
+                canvas_rect.top() + viewport.max.y,
+            ),
+        ));
 
         let vis = metrics.visible_range(viewport.min.y, viewport.max.y, 2);
         for idx in vis {
@@ -343,7 +572,7 @@ fn draw_unified_diff(
                     paint_fold_gap(ui, t, row_rect, gap, *remaining, st, out);
                 }
                 UnifiedRow::CodeLine { line } => {
-                    paint_unified_code_line(ui, t, row_rect, line, text_col_w, cache.code);
+                    paint_unified_code_line(ui, t, row_rect, line, wrap_w, h_scroll, code, gutter);
                     if sel.is_some_and(|s| s.contains(idx)) {
                         paint_line_selected(ui, row_rect);
                     }
@@ -354,12 +583,23 @@ fn draw_unified_diff(
     });
     crate::shell::middle_autoscroll(ui, &scroll_out);
     cache.last_viewport_frac = frac;
+    cache.code_clip = code_clip;
+    cache.view_anchor = cache
+        .unified_metrics
+        .anchor_at(top_y)
+        .map(|(id, dy)| (id.to_string(), dy / line_h));
     if let Some(s) = sel {
         let unified_rows = &cache.unified_rows;
         let info = move |i| line_select::unified_info(unified_rows, i);
         apply_line_menu(ui, view, s, info, menu, &scroll_out, out);
     }
     cache.line_sel = sel;
+
+    if show_hbar {
+        let visible = code_col_w / (cache.max_code_px + H_SCROLL_END_PAD).max(1.0);
+        draw_sync_hbar(ui, t, content_w, max_h_scroll, visible, &mut h_scroll);
+    }
+    cache.unified_h_scroll = h_scroll;
 }
 
 /// The row under a primary or secondary click on the diff canvas.
@@ -495,13 +735,20 @@ fn draw_split_diff(
     reviewed_hunks: &HashSet<String>,
     expanded: &HashMap<FoldKey, ExpandedGapState>,
     pending_scroll_to: &mut Option<String>,
+    restore: Option<(String, f32)>,
     cache: &mut DiffRenderCache,
     out: &mut DiffViewOutput,
 ) {
-    let content_w = ui.available_width().max(240.0);
-    let side_w = ((content_w - 1.0) * 0.5).floor();
-    let code_col_w = (side_w - SPLIT_GUTTER_W - 8.0).max(40.0);
-    let max_code_w = (cache.split_metrics.max_line_chars as f32 * cache.code.char_width()) + 24.0;
+    // The canvas is never wider than the island (#985 m6: a forced Split in a narrow dock
+    // drew 240 pt and clipped its right column).
+    let content_w = ui.available_width().max(1.0);
+    let side_w = ((content_w - 1.0) * 0.5).floor().max(1.0);
+    let gutter = Gutter::new(ui, cache.line_digits);
+    // The code clip runs from `split_w + 4` to 2 pt short of the side's right edge.
+    let code_col_w = (side_w - gutter.split_w() - 6.0).max(1.0);
+    // Scrolled fully right, the widest line ends just inside its column (#980 S03: the end
+    // was estimated from a character count and overshot by about a column).
+    let max_code_w = cache.max_code_px + H_SCROLL_END_PAD;
     let max_h_scroll = (max_code_w - code_col_w).max(0.0);
     cache.split_h_scroll = cache.split_h_scroll.clamp(0.0, max_h_scroll);
 
@@ -514,19 +761,26 @@ fn draw_split_diff(
         .max_height(scroll_h)
         .auto_shrink([false, false]);
 
+    let split_h = cache.code.split_line_height();
     if let Some(target_id) = pending_scroll_to.take() {
         if let Some(&y) = cache.split_metrics.anchor_y.get(&target_id) {
             scroll = scroll.vertical_scroll_offset(y);
         }
+    } else if let Some(y) = restore
+        .as_ref()
+        .and_then(|a| restored_offset(&cache.split_metrics, a, split_h))
+    {
+        scroll = scroll.vertical_scroll_offset(y);
     }
 
     let total_h = cache.split_metrics.total_height().max(1.0);
     let metrics = &cache.split_metrics;
     let rows = &cache.split_rows;
     let code = cache.code;
-    let split_h = code.split_line_height();
     let mut h_scroll = cache.split_h_scroll;
     let mut frac = (0.0_f32, 1.0_f32);
+    let mut top_y = 0.0_f32;
+    let mut code_clip = None;
     let mut sel = cache.line_sel.filter(|s| s.split);
     let mut menu = None;
 
@@ -535,6 +789,7 @@ fn draw_split_diff(
             (viewport.min.y / total_h).clamp(0.0, 1.0),
             (viewport.max.y / total_h).clamp(0.0, 1.0),
         );
+        top_y = viewport.min.y;
         let (canvas_rect, resp) =
             ui.allocate_exact_size(Vec2::new(content_w, total_h), Sense::click());
         if let Some(idx) = clicked_row(&resp, canvas_rect, metrics) {
@@ -548,21 +803,18 @@ fn draw_split_diff(
         ui.painter().rect_filled(canvas_rect, 0.0, t.bg_elevated);
 
         // Synchronized horizontal scroll via trackpad horizontal delta or Shift+wheel.
-        if resp.hovered() && show_hbar {
-            let (raw_x, shift_y) = ui.input(|i| {
-                let dx = i.smooth_scroll_delta.x;
-                let dy = if i.modifiers.shift {
-                    i.smooth_scroll_delta.y
-                } else {
-                    0.0
-                };
-                (dx, dy)
-            });
-            let delta = raw_x + shift_y;
-            if delta.abs() > 0.1 {
-                h_scroll = (h_scroll - delta).clamp(0.0, max_h_scroll);
-            }
-        }
+        take_sideways_scroll(ui, &resp, &mut h_scroll, max_h_scroll);
+        // The new (right) side's code column, for the e2e seam.
+        code_clip = Some(Rect::from_min_max(
+            Pos2::new(
+                canvas_rect.left() + side_w + 1.0 + gutter.split_w() + 4.0,
+                canvas_rect.top() + viewport.min.y,
+            ),
+            Pos2::new(
+                canvas_rect.left() + side_w * 2.0 + 1.0 - 2.0,
+                canvas_rect.top() + viewport.max.y,
+            ),
+        ));
 
         // Center 1 px divider between old and new columns.
         let mid_x = canvas_rect.left() + side_w + 0.5;
@@ -605,8 +857,26 @@ fn draw_split_diff(
                         Pos2::new(row_rect.left() + side_w + 1.0, row_rect.top()),
                         Vec2::new(side_w, split_h),
                     );
-                    paint_split_cell(ui, t, left_rect, left.as_ref(), true, h_scroll, code);
-                    paint_split_cell(ui, t, right_rect, right.as_ref(), false, h_scroll, code);
+                    paint_split_cell(
+                        ui,
+                        t,
+                        left_rect,
+                        left.as_ref(),
+                        true,
+                        h_scroll,
+                        code,
+                        gutter,
+                    );
+                    paint_split_cell(
+                        ui,
+                        t,
+                        right_rect,
+                        right.as_ref(),
+                        false,
+                        h_scroll,
+                        code,
+                        gutter,
+                    );
                     if let Some(s) = sel.filter(|s| s.contains(idx)) {
                         let (side, line) = if s.new_side {
                             (right_rect, right)
@@ -623,6 +893,11 @@ fn draw_split_diff(
         menu = line_menu(t, &resp, sel);
     });
     crate::shell::middle_autoscroll(ui, &scroll_out);
+    cache.code_clip = code_clip;
+    cache.view_anchor = cache
+        .split_metrics
+        .anchor_at(top_y)
+        .map(|(id, dy)| (id.to_string(), dy / split_h));
     if let Some(s) = sel {
         let split_rows = &cache.split_rows;
         let info = move |i| line_select::split_info(split_rows, i, s.new_side);
@@ -1008,13 +1283,16 @@ fn paint_fold_gap(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_unified_code_line(
     ui: &mut Ui,
     t: &Tokens,
     rect: Rect,
     line: &DiffLineDto,
-    text_col_w: f32,
+    wrap_w: f32,
+    h_scroll: f32,
     code: CodeMetrics,
+    gutter: Gutter,
 ) {
     let painter = ui.painter();
     match line.kind {
@@ -1037,11 +1315,11 @@ fn paint_unified_code_line(
         DiffLineKind::Ctx => {}
     }
 
-    let line_font = FontId::monospace(10.5);
+    let line_font = FontId::monospace(LINE_NUMBER_SIZE);
     let num_y = rect.top() + code.line_height() * 0.5;
     if let Some(old_n) = line.old_line {
         painter.text(
-            Pos2::new(rect.left() + 32.0, num_y),
+            Pos2::new(rect.left() + gutter.num_w, num_y),
             Align2::RIGHT_CENTER,
             old_n.to_string(),
             line_font.clone(),
@@ -1050,7 +1328,7 @@ fn paint_unified_code_line(
     }
     if let Some(new_n) = line.new_line {
         painter.text(
-            Pos2::new(rect.left() + 64.0, num_y),
+            Pos2::new(rect.left() + gutter.num_w * 2.0, num_y),
             Align2::RIGHT_CENTER,
             new_n.to_string(),
             line_font,
@@ -1063,27 +1341,40 @@ fn paint_unified_code_line(
         DiffLineKind::Del => ("-", t.danger),
         DiffLineKind::Ctx => (" ", t.muted),
     };
+    let sign_x = rect.left() + gutter.unified_sign_x();
     painter.text(
-        Pos2::new(rect.left() + 72.0, num_y),
+        Pos2::new(sign_x, num_y),
         Align2::CENTER_CENTER,
         sign,
         FontId::monospace(code.font_size),
         sign_color,
     );
 
-    let job = build_code_layout_job(line, t, text_col_w, code.font_size);
+    let job = build_code_layout_job(line, t, wrap_w, code.font_size);
     let galley = ui.fonts(|f| f.layout_job(job));
     let code_clip = Rect::from_min_max(
-        Pos2::new(rect.left() + UNIFIED_GUTTER_W + 6.0, rect.top()),
+        Pos2::new(rect.left() + gutter.unified_w() + 6.0, rect.top()),
         Pos2::new(rect.right() - 4.0, rect.bottom()),
     );
-    painter.with_clip_rect(code_clip).galley(
-        Pos2::new(code_clip.left(), rect.top() + 2.0),
-        galley,
-        t.ink,
-    );
+    let origin = Pos2::new(code_clip.left() - h_scroll, rect.top() + 2.0);
+    // A wrapped line marks each continuation row with a return hook in the sign column, so
+    // it never reads as a new line (#985 M2).
+    let hook = t.muted.gamma_multiply(0.6);
+    for row in galley.rows.iter().skip(1) {
+        let y = origin.y + row.rect.center().y;
+        let x = sign_x - 3.0;
+        let stroke = Stroke::new(1.0_f32, hook);
+        painter.line_segment([Pos2::new(x, y - 4.0), Pos2::new(x, y)], stroke);
+        painter.line_segment([Pos2::new(x, y), Pos2::new(x + 5.0, y)], stroke);
+        painter.line_segment([Pos2::new(x + 5.0, y), Pos2::new(x + 3.0, y - 2.0)], stroke);
+        painter.line_segment([Pos2::new(x + 5.0, y), Pos2::new(x + 3.0, y + 2.0)], stroke);
+    }
+    painter
+        .with_clip_rect(code_clip)
+        .galley(origin, galley, t.ink);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_split_cell(
     ui: &mut Ui,
     t: &Tokens,
@@ -1092,6 +1383,7 @@ fn paint_split_cell(
     is_left: bool,
     h_scroll: f32,
     code: CodeMetrics,
+    gutter: Gutter,
 ) {
     let painter = ui.painter();
     let Some(line) = line else {
@@ -1141,10 +1433,10 @@ fn paint_split_cell(
     };
     if let Some(n) = line_num {
         painter.text(
-            Pos2::new(rect.left() + 34.0, rect.center().y),
+            Pos2::new(rect.left() + gutter.num_w, rect.center().y),
             Align2::RIGHT_CENTER,
             n.to_string(),
-            FontId::monospace(10.5),
+            FontId::monospace(LINE_NUMBER_SIZE),
             t.muted.gamma_multiply(0.75),
         );
     }
@@ -1155,7 +1447,7 @@ fn paint_split_cell(
         DiffLineKind::Ctx => (" ", t.muted),
     };
     painter.text(
-        Pos2::new(rect.left() + 42.0, rect.center().y),
+        Pos2::new(rect.left() + gutter.split_sign_x(), rect.center().y),
         Align2::CENTER_CENTER,
         sign,
         FontId::monospace(code.font_size),
@@ -1163,7 +1455,7 @@ fn paint_split_cell(
     );
 
     let code_clip = Rect::from_min_max(
-        Pos2::new(rect.left() + SPLIT_GUTTER_W + 4.0, rect.top()),
+        Pos2::new(rect.left() + gutter.split_w() + 4.0, rect.top()),
         Pos2::new(rect.right() - 2.0, rect.bottom()),
     );
     let job = build_code_layout_job(line, t, f32::INFINITY, code.font_size);
@@ -1242,67 +1534,289 @@ pub fn draw_ir_diff_tab(
     .clicked()
     {
         *raw_open = !*raw_open;
-        if *raw_open {
-            let needs_fetch = feed_slot
-                .lock()
-                .map(|g| g.ir_raw_patch.is_none() && !g.ir_raw_patch_loading)
-                .unwrap_or(false);
-            if needs_fetch {
-                crate::review::feed::fetch_raw_ir_patch_async(
-                    href.to_string(),
-                    Arc::clone(feed_slot),
+    }
+
+    if !*raw_open {
+        return;
+    }
+    // Fetched for the revision on screen; another revision fetches it again (#985 m4: the
+    // first one fetched was shown forever).
+    let key = raw_patch_key(view, href);
+    let (raw, loading, err, fetched_for) = feed_slot
+        .lock()
+        .map(|g| {
+            (
+                g.ir_raw_patch.clone(),
+                g.ir_raw_patch_loading,
+                g.ir_raw_patch_error.clone(),
+                g.ir_raw_patch_for.clone(),
+            )
+        })
+        .unwrap_or((None, false, None, String::new()));
+    if fetched_for != key && !loading {
+        crate::review::feed::fetch_raw_ir_patch_async(
+            href.to_string(),
+            key.clone(),
+            Arc::clone(feed_slot),
+        );
+    }
+    let current = fetched_for == key;
+
+    ui.add_space(4.0);
+    egui::Frame::NONE
+        .fill(t.bg_elevated)
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            let note = |ui: &mut Ui, text: &str| {
+                ui.label(RichText::new(text).monospace().size(11.5).color(t.muted));
+            };
+            match (raw.filter(|_| current), err.filter(|_| current)) {
+                _ if loading || !current => note(ui, "Loading raw IR patch..."),
+                (Some(text), _) => draw_raw_patch_lines(ui, t, &text),
+                (None, Some(e)) => note(ui, &e),
+                (None, None) => note(ui, "No raw DIFF.ir.patch available yet."),
+            }
+        });
+}
+
+/// What a raw IR patch is fetched for: the diff on screen and the patch's address.
+pub fn raw_patch_key(view: &ProjectionViewDto, href: &str) -> String {
+    format!("{}:{}:{href}", view.revision, view.etag)
+}
+
+/// The raw patch one row per line, only the rows in view laid out (#985 m4: it was one
+/// label holding the whole patch).
+fn draw_raw_patch_lines(ui: &mut Ui, t: &Tokens, text: &str) {
+    let lines: Vec<&str> = text.lines().collect();
+    let font = FontId::monospace(11.5);
+    let row_h = ui.fonts(|f| f.row_height(&font));
+    egui::ScrollArea::both()
+        .id_salt("review_raw_ir_patch")
+        .auto_shrink([false, false])
+        .show_rows(ui, row_h, lines.len(), |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for line in &lines[range] {
+                ui.add(
+                    egui::Label::new(RichText::new(*line).font(font.clone()).color(t.ink)).extend(),
                 );
             }
-        }
-    }
-
-    if *raw_open {
-        let (raw, loading, err) = feed_slot
-            .lock()
-            .map(|g| {
-                (
-                    g.ir_raw_patch.clone(),
-                    g.ir_raw_patch_loading,
-                    g.ir_raw_patch_error.clone(),
-                )
-            })
-            .unwrap_or((None, false, None));
-
-        ui.add_space(4.0);
-        egui::Frame::NONE
-            .fill(t.bg_elevated)
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                egui::ScrollArea::both()
-                    .id_salt("review_raw_ir_patch")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if loading {
-                            ui.label(
-                                RichText::new("Loading raw IR patch...")
-                                    .monospace()
-                                    .color(t.muted),
-                            );
-                        } else if let Some(text) = raw {
-                            ui.label(RichText::new(text).monospace().size(11.5).color(t.ink));
-                        } else if let Some(e) = err {
-                            ui.label(RichText::new(e).monospace().size(11.5).color(t.muted));
-                        } else {
-                            ui.label(
-                                RichText::new("No raw DIFF.ir.patch available yet.")
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(t.muted),
-                            );
-                        }
-                    });
-            });
-    }
+        });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A view whose one hunk holds `n` lines, every third far wider than any dock, with line
+    /// numbers from `first`.
+    fn wide_view(n: u32, first: u32) -> ProjectionViewDto {
+        let lines = (0..n)
+            .map(|i| DiffLineDto {
+                kind: DiffLineKind::Ctx,
+                old_line: Some(first + i),
+                new_line: Some(first + i),
+                text: if i.is_multiple_of(3) {
+                    format!("    call_{i}(ctx, {});", "argument_value, ".repeat(12))
+                } else {
+                    format!("    short_{i}();")
+                },
+                spans: vec![],
+            })
+            .collect();
+        ProjectionViewDto {
+            revision: 2,
+            etag: "2:w".into(),
+            files: vec![DiffFileDto {
+                path: "src/wide.c".into(),
+                change_kind: FileChangeKind::Modified,
+                hunks: vec![DiffHunkDto {
+                    id: "0123456789ab".into(),
+                    header: "@@".into(),
+                    lines,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// Draws the unified diff of `view` in a `width` x 600 pane (a few frames), returning the
+    /// cache and the painted shapes.
+    fn draw_unified_at(
+        view: &ProjectionViewDto,
+        width: f32,
+        wrap: bool,
+        split: bool,
+    ) -> (DiffRenderCache, Vec<egui::epaint::ClippedShape>) {
+        let t = Tokens::default();
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, &t);
+        let units = crate::review::layout::build_change_units(&view.files);
+        let mut cache = DiffRenderCache::default();
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 600.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut pending = None;
+                        let _ = draw_source_diff(
+                            ui,
+                            &t,
+                            view,
+                            &units,
+                            split,
+                            None,
+                            &HashSet::new(),
+                            &HashMap::new(),
+                            0,
+                            &mut pending,
+                            &mut cache,
+                            wrap,
+                        );
+                    });
+                },
+            );
+            shapes = out.shapes;
+        }
+        (cache, shapes)
+    }
+
+    /// #985 M2: wrapped rows are as tall as their laid-out text (never a 19 px-per-row
+    /// guess), and each continuation row is marked; unwrapped, every line is one row and the
+    /// widest one ends just inside the code column when scrolled fully right.
+    #[test]
+    fn unified_rows_match_their_laid_out_text() {
+        let t = Tokens::default();
+        let view = wide_view(30, 1);
+        let (cache, _) = draw_unified_at(&view, 390.0, true, false);
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, &t);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let code = cache.code;
+        let wrap_w = cache.unified_wrap_w;
+        assert!(wrap_w.is_finite() && wrap_w > 40.0, "{wrap_w}");
+        let mut wrapped_rows = 0;
+        for (idx, row) in cache.unified_rows.iter().enumerate() {
+            let UnifiedRow::CodeLine { line } = row else {
+                continue;
+            };
+            let galley = ctx
+                .fonts(|f| f.layout_job(build_code_layout_job(line, &t, wrap_w, code.font_size)));
+            let h = cache.unified_metrics.row_height(idx);
+            assert!(
+                h + 0.01 >= galley.size().y,
+                "row {idx}: {h} < laid-out {}",
+                galley.size().y
+            );
+            if galley.rows.len() > 1 {
+                wrapped_rows += 1;
+                // Never the old estimate of a full 19 px line per wrapped row.
+                assert!(
+                    h < galley.rows.len() as f32 * code.line_height(),
+                    "row {idx}: {h} for {} rows",
+                    galley.rows.len()
+                );
+            }
+        }
+        assert!(wrapped_rows >= 5, "the long lines wrap at 390 pt");
+
+        let (nowrap, shapes) = draw_unified_at(&view, 390.0, false, false);
+        assert!(nowrap
+            .unified_metrics
+            .row_heights
+            .iter()
+            .all(|h| *h <= HUNK_ROW_MAX));
+        // Fully right: the widest line ends inside the code column, not a column past it.
+        let clip = nowrap.code_clip.expect("code clip");
+        let longest = ctx.fonts(|f| {
+            view.files[0].hunks[0]
+                .lines
+                .iter()
+                .map(|l| {
+                    f.layout_no_wrap(
+                        expand_tabs(&l.text),
+                        FontId::monospace(code.font_size),
+                        Color32::WHITE,
+                    )
+                    .size()
+                    .x
+                })
+                .fold(0.0_f32, f32::max)
+        });
+        assert!((nowrap.max_code_px - longest).abs() < 0.5);
+        let max_scroll = nowrap.max_code_px + H_SCROLL_END_PAD - clip.width();
+        assert!(max_scroll > 100.0, "{max_scroll}");
+        let end_at_full_scroll = clip.left() - max_scroll + longest;
+        assert!(
+            end_at_full_scroll <= clip.right()
+                && end_at_full_scroll >= clip.right() - H_SCROLL_END_PAD - 1.0,
+            "line end {end_at_full_scroll} vs column {clip:?}"
+        );
+        assert!(!shapes.is_empty());
+    }
+
+    /// Unwrapped unified rows are one code line, or a header / fold row, tall.
+    const HUNK_ROW_MAX: f32 = 28.0;
+
+    /// #985 m6: six-digit line numbers widen the gutter instead of running into each other,
+    /// and a forced Split in a narrow island stays inside it.
+    #[test]
+    fn wide_line_numbers_widen_the_gutter_and_split_fits_a_narrow_island() {
+        fn texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Rect)> {
+            let mut out = Vec::new();
+            for c in shapes {
+                if let egui::epaint::Shape::Text(ts) = &c.shape {
+                    out.push((
+                        ts.galley.text().to_string(),
+                        ts.galley.rect.translate(ts.pos.to_vec2()),
+                    ));
+                }
+            }
+            out
+        }
+        let view = wide_view(12, 999_995);
+        let (_, shapes) = draw_unified_at(&view, 390.0, false, false);
+        let drawn = texts(&shapes);
+        let old = drawn
+            .iter()
+            .find(|(s, _)| s == "999995")
+            .map(|(_, r)| *r)
+            .expect("old number");
+        let numbers: Vec<Rect> = drawn
+            .iter()
+            .filter(|(s, _)| s == "999995")
+            .map(|(_, r)| *r)
+            .collect();
+        assert_eq!(numbers.len(), 2, "old and new columns");
+        assert!(
+            numbers[0].right() < numbers[1].left() || numbers[1].right() < numbers[0].left(),
+            "the old and new numbers overlap: {numbers:?}"
+        );
+        assert!(old.left() >= 0.0);
+
+        let (cache, shapes) = draw_unified_at(&view, 200.0, false, true);
+        let panel_right = 200.0;
+        for c in &shapes {
+            if let egui::epaint::Shape::Text(ts) = &c.shape {
+                let r = ts
+                    .galley
+                    .rect
+                    .translate(ts.pos.to_vec2())
+                    .intersect(c.clip_rect);
+                assert!(
+                    r.width() <= 0.0 || r.right() <= panel_right + 0.5,
+                    "{:?} drawn past the island at {r:?}",
+                    ts.galley.text()
+                );
+            }
+        }
+        assert!(cache.code_clip.expect("clip").right() <= panel_right);
+    }
 
     fn menu_view() -> ProjectionViewDto {
         let line = |kind, old_line, new_line, text: &str| DiffLineDto {
@@ -1449,6 +1963,7 @@ mod tests {
                                 0,
                                 &mut pending,
                                 &mut cache.borrow_mut(),
+                                false,
                             );
                         });
                     },
@@ -1628,6 +2143,7 @@ mod tests {
                                 0,
                                 &mut pending,
                                 &mut cache,
+                                false,
                             );
                         });
                     },
