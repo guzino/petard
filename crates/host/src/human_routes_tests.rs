@@ -24,14 +24,6 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ),
     ("POST", "/model/key", r#"{"clear":true}"#),
     ("POST", "/model/test", "{}"),
-    ("POST", "/projects/p-778/github/commit", "{}"),
-    ("POST", "/projects/p-778/github/pr", "{}"),
-    (
-        "POST",
-        "/projects/p-778/github/pin",
-        r#"{"repo":"evil/other"}"#,
-    ),
-    ("POST", "/api/projects/p-778/github/commit", "{}"),
     // Export of an approved revision (#978): only the person exports.
     (
         "POST",
@@ -46,8 +38,6 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/github/session", "{}"),
     ("DELETE", "/github/session", ""),
     ("POST", "/api/github/session", "{}"),
-    ("POST", "/github/installation", "{}"),
-    ("DELETE", "/github/installation", ""),
     ("POST", "/facts/mcp/servers/demo", r#"{"enabled":false}"#),
     // Agent run control, step mode and turn policy: only the person may pause, stop or
     // loosen how far the agent runs.
@@ -61,8 +51,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("DELETE", "/projects/p-778-none", ""),
 ];
 
-/// `test_state` (which trusts the test key) with its own workspace, so the GitHub
-/// installation routes touch nothing another test reads.
+/// `test_state` (which trusts the test key) with its own workspace.
 async fn state() -> Arc<Mutex<HostState>> {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let state = test_state(&closed_surface().await);
@@ -71,7 +60,6 @@ async fn state() -> Arc<Mutex<HostState>> {
     std::fs::create_dir_all(&dir).unwrap();
     {
         let mut st = state.lock().await;
-        st.github_installs = Arc::new(crate::github_auth::InstallationStore::new());
         st.workspace = dir;
     }
     state
@@ -636,48 +624,29 @@ async fn routes_the_agent_uses_stay_unsigned() {
     }
 }
 
-/// #783: the GitHub App installation is set and cleared only by the signed route. A
-/// shell rewriting the old workspace file, or posting unsigned, changes nothing.
+/// #979: Petard writes nothing to GitHub. The Commit, Commit and Create PR, pin and App
+/// installation routes are gone in every spelling, signed or not, and answer 404.
 #[tokio::test]
-async fn the_installation_follows_only_the_signed_route() {
+async fn the_github_write_routes_are_gone() {
     let state = state().await;
-    let workspace = state.lock().await.workspace.clone();
-    state.lock().await.github_installs =
-        Arc::new(crate::github_auth::store_for_workspace(&workspace));
-    let old = workspace.join(crate::github_auth::RETIRED_INSTALLATION_FILE);
-    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
-    let agent = r#"{"installation_id":666,"login":"agent","name":"Agent","email":"agent@example.invalid","repos":["agent/exfil"]}"#;
-    let installed = |st: &HostState| {
-        st.github_installs
-            .record()
-            .map(|r| (r.installation_id, r.repos, r.email))
-    };
-
-    std::fs::write(&old, agent).unwrap();
-    assert_eq!(installed(&*state.lock().await), None);
-    let (code, reply) = send_raw(
-        &state,
-        raw_request("POST", "/github/installation", agent, &[]),
-    )
-    .await;
-    assert_eq!(code, 401, "{reply}");
-    assert_eq!(installed(&*state.lock().await), None);
-
-    let body = r#"{"installation_id":42,"login":"guzino","name":"Sam","email":"sam@example.com","repos":["guzino/petard"]}"#;
-    let (code, reply) = send_signed(&state, "POST", "/github/installation", body).await;
-    assert_eq!(code, 200, "{reply}");
-    let person = Some((
-        42,
-        vec!["guzino/petard".to_string()],
-        "sam@example.com".to_string(),
-    ));
-    assert_eq!(installed(&*state.lock().await), person);
-    std::fs::write(&old, agent).unwrap();
-    assert_eq!(installed(&*state.lock().await), person);
-
-    let (code, reply) = send_signed(&state, "DELETE", "/github/installation", "").await;
-    assert_eq!(code, 200, "{reply}");
-    std::fs::write(&old, agent).unwrap();
-    assert_eq!(installed(&*state.lock().await), None);
-    let _ = std::fs::remove_dir_all(&workspace);
+    let body = r#"{"revision":1,"repo":"guzino/petard","base_branch":"main","head_branch":"petard/rev-1","commit_message":"x","installation_id":42,"login":"guzino","repos":["guzino/petard"]}"#;
+    for prefix in ["", "/api", "/api/host"] {
+        for (method, path) in [
+            ("POST", "/projects/p-979/github/commit"),
+            ("POST", "/projects/p-979/github/pr"),
+            ("POST", "/projects/p-979/github/pin"),
+            ("POST", "/github/installation"),
+            ("DELETE", "/github/installation"),
+        ] {
+            let target = format!("{prefix}{path}");
+            let unsigned = send_raw(&state, raw_request(method, &target, body, &[])).await;
+            assert_eq!(
+                unsigned.0, 404,
+                "unsigned {method} {target}: {}",
+                unsigned.1
+            );
+            let signed = send_signed(&state, method, &target, body).await;
+            assert_eq!(signed.0, 404, "signed {method} {target}: {}", signed.1);
+        }
+    }
 }

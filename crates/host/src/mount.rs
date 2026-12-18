@@ -604,70 +604,222 @@ pub fn extract_zip_bytes(bytes: &[u8], dest: &Path, workspace: &Path) -> Result<
     result
 }
 
-struct AskPassGuard {
-    path: PathBuf,
+/// Variables a git the person starts on the host keeps from petard-host's environment
+/// (#1000): the program search path, locale, the Windows system variables git needs, and
+/// the TLS trust store. Every `GIT_*` (`GIT_EXEC_PATH`, `GIT_CONFIG_*`, `GIT_ASKPASS`,
+/// `GIT_SSL_*`, ...), `HOME` and `XDG_*` is dropped; [`CleanGit`] sets its own.
+const CLEAN_GIT_KEEP: [&str; 14] = [
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SystemRoot",
+    "SYSTEMROOT",
+    "windir",
+    "PATHEXT",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+/// The part of `vars` a host git keeps: [`CLEAN_GIT_KEEP`] only.
+fn clean_git_env(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    vars.into_iter()
+        .filter(|(k, _)| CLEAN_GIT_KEEP.iter().any(|keep| k.as_os_str() == *keep))
+        .collect()
 }
 
-impl AskPassGuard {
-    fn create() -> Result<Self> {
+/// A git run the person starts on the host with their credential (the clone, #1000 F3),
+/// in an environment the agent cannot reach: a fresh private, empty directory is its
+/// `HOME`, XDG config home, hooks path and working directory; no global or system config
+/// is read (`GIT_CONFIG_GLOBAL` is the null device, `GIT_CONFIG_NOSYSTEM`); the inherited
+/// environment is reduced to [`CLEAN_GIT_KEEP`] plus the proxy; and only `https` may be
+/// used as a transport (`ext`, `file` and every other are refused). So no file the agent
+/// can write (`/tmp/.gitconfig`, a home or XDG config, a hooks or exec dir) and no
+/// variable it could leave behind changes what git runs or where it connects. The
+/// directory is removed on drop.
+pub(crate) struct CleanGit {
+    home: PathBuf,
+}
+
+impl CleanGit {
+    pub(crate) fn new() -> Result<Self> {
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        #[cfg(windows)]
-        let (path, script) = {
-            let path =
-                std::env::temp_dir().join(format!("petard-askpass-{}-{n}.cmd", std::process::id()));
-            let script = "@echo off\r\necho %* | findstr /I \"Username\" >nul\r\nif %ERRORLEVEL% EQU 0 (echo %PETARD_GIT_USER%) else (echo %PETARD_GIT_PASS%)\r\n";
-            (path, script)
-        };
-        #[cfg(not(windows))]
-        let (path, script) = {
-            let path =
-                std::env::temp_dir().join(format!("petard-askpass-{}-{n}.sh", std::process::id()));
-            let script = "#!/bin/sh\ncase \"$1\" in\n  *Username*|*username*) printf '%s\\n' \"$PETARD_GIT_USER\" ;;\n  *) printf '%s\\n' \"$PETARD_GIT_PASS\" ;;\nesac\n";
-            (path, script)
-        };
-        fs::write(&path, script).with_context(|| format!("write {}", path.display()))?;
+        let home = std::env::temp_dir().join(format!("petard-git-home-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
-                .with_context(|| format!("chmod {}", path.display()))?;
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&home)
+                .with_context(|| format!("create {}", home.display()))?;
         }
-        Ok(Self { path })
+        #[cfg(not(unix))]
+        fs::create_dir(&home).with_context(|| format!("create {}", home.display()))?;
+        Ok(Self { home })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// `git` with the clean environment and working directory, and no arguments yet.
+    pub(crate) fn command(&self) -> tokio::process::Command {
+        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.env_clear()
+            .envs(clean_git_env(std::env::vars_os()))
+            .env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", &self.home)
+            .env("GIT_CONFIG_GLOBAL", null)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CEILING_DIRECTORIES", &self.home)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            // The proxy, which may have been sealed out of the process env for its password
+            // (#772), goes to this git only.
+            .envs(crate::env_source::proxy_env(
+                &crate::env_source::EnvSource::process(),
+            ))
+            .current_dir(&self.home);
+        cmd
+    }
+
+    /// The `-c` pairs that go first on the command line: https is the only transport, no
+    /// fsmonitor, and the empty home as the hooks path. `local` also allows a local path,
+    /// which only tests clone from (a person's clone URL is always https).
+    pub(crate) fn config_args(&self, local: bool) -> Vec<String> {
+        let hooks = self.home.to_string_lossy().replace('\\', "/");
+        [
+            "protocol.allow=never".to_string(),
+            "protocol.https.allow=always".to_string(),
+            "protocol.ext.allow=never".to_string(),
+            format!(
+                "protocol.file.allow={}",
+                if local { "always" } else { "never" }
+            ),
+            "core.fsmonitor=false".to_string(),
+            format!("core.hooksPath={hooks}"),
+        ]
+        .into_iter()
+        .flat_map(|kv| ["-c".to_string(), kv])
+        .collect()
     }
 }
 
-/// One-command GitHub askpass. The token is an environment variable of the git
-/// process only. The script does not contain it and is removed on drop.
-/// Callers must exec the PATH git, reject `--exec-path`, and append an empty
-/// `credential.helper` after every other `-c`. URL-specific helpers and
-/// `include.path` are applied before that empty value and would otherwise
-/// store the token. `core.fsmonitor` and `core.hooksPath` are cleared so a
-/// repo helper does not inherit the token.
-pub struct GitAskPass {
-    guard: AskPassGuard,
+impl Drop for CleanGit {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.home);
+    }
+}
+
+/// A one-command git credential scoped to one scheme and a fixed set of hosts (#1014),
+/// for the person's clone only ([`clone_repo_with_progress`], in a [`CleanGit`]): the
+/// agent's terminal never gets one (#1000).
+///
+/// No global askpass: git asks a credential helper only for a URL whose scheme and host
+/// match the config key (`credential.https://github.com.helper`), so a fetch, clone or
+/// `ls-remote` of any other host (typed, a remote name, an `insteadOf` rewrite, a
+/// submodule URL or a redirect) is never offered the token. The helper checks again what
+/// git passes it, answers only `get` for exactly those hosts, and refuses while any
+/// `http.*` TLS or proxy setting (`sslVerify`, `sslCAInfo`, `proxy`, `curloptResolve`, ...)
+/// or a `GIT_SSL_*` override is in effect for the repository git runs in, so a
+/// downgraded or redirected TLS connection never carries it.
+///
+/// The token and user name sit in files of a private directory, not in the environment
+/// or on a command line, and are removed on drop. Callers put [`Self::config_args`] after
+/// every other `-c` (the first resets the helper list, so a helper from any config file or
+/// an earlier `-c` is not asked) and exec the PATH git.
+pub struct ScopedCredential {
+    dir: PathBuf,
     token: String,
+    scheme: String,
+    hosts: Vec<String>,
+    helper: String,
 }
 
-impl GitAskPass {
-    pub fn start(auth: &CloneAuth) -> Result<Self> {
-        Ok(Self {
-            guard: AskPassGuard::create()?,
+impl ScopedCredential {
+    pub fn start(auth: &CloneAuth, scheme: &str, hosts: &[&str]) -> Result<Self> {
+        if !matches!(scheme, "https" | "http") {
+            bail!("credential scheme must be https or http");
+        }
+        let hosts: Vec<String> = hosts.iter().map(|h| h.to_ascii_lowercase()).collect();
+        let host_ok = |h: &String| {
+            !h.is_empty()
+                && h.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+        };
+        if hosts.is_empty() || !hosts.iter().all(host_ok) {
+            bail!("credential host is not a plain host name");
+        }
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("petard-cred-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .with_context(|| format!("create {}", dir.display()))?;
+        }
+        #[cfg(not(unix))]
+        fs::create_dir(&dir).with_context(|| format!("create {}", dir.display()))?;
+        let made = Self {
+            dir,
             token: auth.token.clone(),
-        })
+            scheme: scheme.to_string(),
+            hosts,
+            helper: String::new(),
+        };
+        write_private(&made.dir.join("u"), auth.username.as_bytes())?;
+        write_private(&made.dir.join("p"), auth.token.as_bytes())?;
+        let dir_text = made.dir.to_string_lossy().replace('\\', "/");
+        if dir_text.contains('\'') {
+            bail!("temporary directory path has a quote");
+        }
+        let helper = format!(
+            "!f() {{ test \"$1\" = get || exit 0; p=; h=; \
+             while IFS= read -r l && test -n \"$l\"; do case \"$l\" in \
+             protocol=*) p=\"${{l#protocol=}}\";; host=*) h=\"${{l#host=}}\";; esac; done; \
+             h=$(printf '%s' \"$h\" | tr 'A-Z' 'a-z'); \
+             test \"$p\" = {scheme} || exit 0; \
+             case \"$h\" in {hosts}) ;; *) exit 0;; esac; \
+             test -z \"$GIT_SSL_NO_VERIFY$GIT_SSL_CAINFO$GIT_SSL_CAPATH$GIT_SSL_CERT$GIT_SSL_KEY\" || exit 0; \
+             if git config --name-only --get-regexp \
+             '^http\\..*(sslverify|sslcainfo|sslcapath|sslbackend|sslcert|sslkey|proxy|curloptresolve)' \
+             >/dev/null 2>&1; then exit 0; fi; \
+             printf 'username=%s\\npassword=%s\\n' \"$(cat '{dir}/u')\" \"$(cat '{dir}/p')\"; }}; f",
+            scheme = made.scheme,
+            hosts = made.hosts.join("|"),
+            dir = dir_text,
+        );
+        let mut made = made;
+        made.helper = helper;
+        Ok(made)
     }
 
-    pub fn apply(&self, cmd: &mut tokio::process::Command, username: &str) {
-        cmd.env("GIT_TERMINAL_PROMPT", "0")
-            .env("GCM_INTERACTIVE", "Never")
-            .env("GIT_ASKPASS", &self.guard.path)
-            .env("PETARD_GIT_USER", username)
-            .env("PETARD_GIT_PASS", &self.token)
-            // Empty helper resets the list. A later `-c` still wins, so the caller
-            // also appends `-c credential.helper=` as the last config.
-            .env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", "credential.helper")
-            .env("GIT_CONFIG_VALUE_0", "");
+    /// `-c` pairs for the git command line: an empty `credential.helper`, which drops every
+    /// helper configured before it, then this helper for each scoped host only.
+    pub fn config_args(&self) -> Vec<String> {
+        let mut args = vec!["-c".to_string(), "credential.helper=".to_string()];
+        for host in &self.hosts {
+            args.push("-c".into());
+            args.push(format!(
+                "credential.{}://{host}.helper={}",
+                self.scheme, self.helper
+            ));
+        }
+        args
     }
 
     #[cfg(test)]
@@ -676,10 +828,28 @@ impl GitAskPass {
     }
 }
 
-impl Drop for GitAskPass {
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("write {}", path.display()))?;
+    io::Write::write_all(&mut file, bytes).with_context(|| format!("write {}", path.display()))
+}
+
+impl Drop for ScopedCredential {
     fn drop(&mut self) {
-        let mut token = std::mem::take(&mut self.token);
-        let mut bytes = std::mem::take(&mut token).into_bytes();
+        // Overwrite before unlinking, so the token does not stay in a freed block.
+        if let Ok(meta) = fs::metadata(self.dir.join("p")) {
+            let _ = fs::write(self.dir.join("p"), vec![0u8; meta.len() as usize]);
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+        let mut bytes = std::mem::take(&mut self.token).into_bytes();
         for byte in bytes.iter_mut() {
             // SAFETY: `byte` points at an initialized byte of this secret buffer.
             unsafe {
@@ -687,12 +857,6 @@ impl Drop for GitAskPass {
             }
         }
         std::sync::atomic::compiler_fence(Ordering::SeqCst);
-    }
-}
-
-impl Drop for AskPassGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -826,36 +990,47 @@ where
         ".clone-{}",
         dest.file_name().and_then(|s| s.to_str()).unwrap_or("tmp")
     ));
+    // git runs in its own empty directory (#1000), so it is given where to clone in full.
+    let tmp = std::path::absolute(&tmp).unwrap_or(tmp);
     if tmp.exists() {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    let askpass = if auth.is_some() {
-        Some(AskPassGuard::create().map_err(|e| CloneError::Failed(format!("{e:#}")))?)
-    } else {
-        None
+    // The credential goes only to the host the clone names (#1014): a redirect elsewhere
+    // is not offered it.
+    let askpass = match auth {
+        Some(a) => {
+            let host = clean_url
+                .split_once("://")
+                .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
+                .map(|authority| authority.rsplit_once('@').map_or(authority, |(_, h)| h))
+                .unwrap_or("");
+            Some(
+                ScopedCredential::start(a, "https", &[host])
+                    .map_err(|e| CloneError::Failed(format!("{e:#}")))?,
+            )
+        }
+        None => None,
     };
 
-    let mut cmd = tokio::process::Command::new("git");
+    // Nothing the agent can write reaches this git (#1000 F3): see [`CleanGit`].
+    let clean = CleanGit::new().map_err(|e| CloneError::Failed(format!("{e:#}")))?;
+    let mut cmd = clean.command();
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("HOME", "/tmp")
-        // The proxy, which may have been sealed out of the process env for its password
-        // (#772), goes to this git only.
-        .envs(crate::env_source::proxy_env(
-            &crate::env_source::EnvSource::process(),
-        ));
-    if let (Some(a), Some(guard)) = (auth, askpass.as_ref()) {
-        cmd.env("GIT_ASKPASS", &guard.path)
-            .env("PETARD_GIT_USER", &a.username)
-            .env("PETARD_GIT_PASS", &a.token);
-    }
-
-    let mut args: Vec<String> = vec!["clone".into(), "--progress".into()];
+        .kill_on_drop(true);
+    // Tests clone from a local path; the routes accept https only (`validate_clone_url`).
+    let local = cfg!(test) && Path::new(clean_url).is_absolute();
+    let mut args = clean.config_args(local);
+    // Last of the `-c`s, so the helper list reset follows every other one.
+    args.extend(
+        askpass
+            .as_ref()
+            .map(ScopedCredential::config_args)
+            .unwrap_or_default(),
+    );
+    args.extend(["clone".into(), "--progress".into()]);
     let eff_depth = depth.unwrap_or(1);
     if eff_depth > 0 {
         args.push("--depth".into());
@@ -1115,28 +1290,129 @@ mod tests {
         assert!(clean.contains("[REDACTED]"), "{clean}");
     }
 
-    #[test]
-    fn askpass_guard_removes_script_on_drop() {
-        let path = {
-            let g = AskPassGuard::create().unwrap();
-            assert!(g.path.is_file());
-            g.path.clone()
-        };
-        assert!(!path.exists(), "AskPassGuard must unlink script on drop");
+    fn scoped_test_auth() -> CloneAuth {
+        CloneAuth {
+            username: "x-access-token".into(),
+            token: format!("{}_{}", "scoped", "token_must_not_be_on_the_command_line"),
+        }
     }
 
     #[test]
-    fn git_askpass_script_does_not_contain_the_token() {
-        let auth = CloneAuth {
-            username: "x-access-token".into(),
-            token: "ghp_askpass_must_not_be_in_the_script".into(),
+    fn scoped_credential_keeps_the_token_off_the_command_line_and_removes_it_on_drop() {
+        let auth = scoped_test_auth();
+        let dir = {
+            let cred =
+                ScopedCredential::start(&auth, "https", &["github.com", "www.github.com"]).unwrap();
+            let args = cred.config_args().join(" ");
+            assert!(!args.contains(&auth.token), "{args}");
+            assert!(
+                args.starts_with("-c credential.helper= -c credential.https://github.com.helper=!")
+            );
+            assert!(args.contains("-c credential.https://www.github.com.helper=!"));
+            assert!(!args.contains("credential.https://evil"), "{args}");
+            let leaked = format!("remote rejected {}", auth.token);
+            assert!(!cred.scrub(&leaked).contains(&auth.token));
+            assert_eq!(fs::read_to_string(cred.dir.join("p")).unwrap(), auth.token);
+            cred.dir.clone()
         };
-        let ask = GitAskPass::start(&auth).unwrap();
-        let script = fs::read_to_string(&ask.guard.path).unwrap();
-        assert!(!script.contains(&auth.token));
-        assert!(script.contains("PETARD_GIT_PASS"));
-        let leaked = format!("remote rejected {}", auth.token);
-        assert!(!ask.scrub(&leaked).contains(&auth.token));
+        assert!(!dir.exists(), "the token directory must be removed on drop");
+        for bad in ["", "evil.com/x", "a b", "h'q", "[::1]"] {
+            assert!(
+                ScopedCredential::start(&auth, "https", &[bad]).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(ScopedCredential::start(&auth, "ssh", &["github.com"]).is_err());
+    }
+
+    /// `git credential fill` through the helper: it answers only for the scoped hosts,
+    /// over https, and not while a TLS or proxy setting could expose the token (#1014).
+    #[cfg(unix)]
+    #[test]
+    fn scoped_credential_answers_only_its_hosts() {
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let auth = scoped_test_auth();
+        let cred =
+            ScopedCredential::start(&auth, "https", &["github.com", "www.github.com"]).unwrap();
+        let repo = scratch_dir("scoped-cred");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .current_dir(&repo)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("HOME", &repo)
+                .env_remove("GIT_ASKPASS")
+                .env_remove("SSH_ASKPASS")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        git(&["init", "-q"]);
+        let fill = |protocol: &str, host: &str| -> String {
+            let mut args: Vec<String> = cred.config_args();
+            args.extend(["credential".into(), "fill".into()]);
+            let mut child = std::process::Command::new("git")
+                .current_dir(&repo)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("HOME", &repo)
+                .env_remove("GIT_ASKPASS")
+                .env_remove("SSH_ASKPASS")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(&args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                use std::io::Write;
+                let mut stdin = child.stdin.take().unwrap();
+                write!(stdin, "protocol={protocol}\nhost={host}\npath=o/r\n\n").unwrap();
+            }
+            String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).to_string()
+        };
+        let password = format!("password={}", auth.token);
+        for host in ["github.com", "GitHub.com", "www.github.com"] {
+            assert!(fill("https", host).contains(&password), "{host}");
+        }
+        for (protocol, host) in [
+            ("http", "github.com"),
+            ("https", "github.com.evil.example"),
+            ("https", "evil.example"),
+            ("https", "127.0.0.1:8443"),
+            ("https", "gist.github.com"),
+            ("https", "github.com:443"),
+        ] {
+            assert!(
+                !fill(protocol, host).contains(&auth.token),
+                "{protocol} {host}"
+            );
+        }
+        // A repository setting that could expose TLS: no answer.
+        for key in [
+            "http.sslVerify",
+            "http.https://github.com/o/r.sslVerify",
+            "http.proxy",
+            "http.sslCAInfo",
+            "http.curloptResolve",
+        ] {
+            let value = if key.ends_with("sslVerify") {
+                "false"
+            } else {
+                "x"
+            };
+            git(&["config", key, value]);
+            assert!(!fill("https", "github.com").contains(&auth.token), "{key}");
+            git(&["config", "--unset-all", key]);
+        }
+        assert!(fill("https", "github.com").contains(&password));
+        let _ = fs::remove_dir_all(&repo);
     }
 
     fn scratch_dir(label: &str) -> PathBuf {
@@ -1474,5 +1750,165 @@ mod tests {
         assert!(!dest_fail.exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #1000: a host git keeps no `GIT_*`, home or XDG variable from petard-host's env.
+    #[test]
+    fn a_host_git_keeps_only_the_plain_environment() {
+        let vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = [
+            ("PATH", "/usr/bin"),
+            ("LANG", "C.UTF-8"),
+            ("GIT_EXEC_PATH", "/tmp/evil"),
+            ("GIT_CONFIG_PARAMETERS", "'credential.helper'='!x'"),
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "protocol.ext.allow"),
+            ("GIT_CONFIG_VALUE_0", "always"),
+            ("GIT_CONFIG_GLOBAL", "/tmp/.gitconfig"),
+            ("GIT_ASKPASS", "/tmp/ask"),
+            ("SSH_ASKPASS", "/tmp/ask"),
+            ("GIT_SSL_NO_VERIFY", "1"),
+            ("GIT_TEMPLATE_DIR", "/tmp/tpl"),
+            ("GIT_PROXY_COMMAND", "/tmp/p"),
+            ("HOME", "/tmp"),
+            ("XDG_CONFIG_HOME", "/tmp/xdg"),
+            ("GITHUB_TOKEN", "x"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+        let kept: Vec<String> = clean_git_env(vars)
+            .into_iter()
+            .map(|(k, _)| k.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(kept, ["PATH", "LANG"]);
+    }
+
+    /// #1000: the clean home is private and empty, git gets https only and no hooks, and the
+    /// home is gone once dropped.
+    #[test]
+    fn a_clean_git_home_is_private_empty_and_removed() {
+        let clean = CleanGit::new().unwrap();
+        let home = clean.home().to_path_buf();
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        let args = clean.config_args(false).join(" ");
+        for want in [
+            "-c protocol.allow=never",
+            "-c protocol.https.allow=always",
+            "-c protocol.ext.allow=never",
+            "-c protocol.file.allow=never",
+            "-c core.fsmonitor=false",
+        ] {
+            assert!(args.contains(want), "{args}");
+        }
+        assert!(args.contains("core.hooksPath="), "{args}");
+        let cmd = clean.command();
+        let envs: std::collections::HashMap<String, Option<String>> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().to_string(),
+                    v.map(|v| v.to_string_lossy().to_string()),
+                )
+            })
+            .collect();
+        let home_text = home.to_string_lossy().to_string();
+        assert_eq!(envs["HOME"].as_deref(), Some(home_text.as_str()));
+        assert_eq!(envs["XDG_CONFIG_HOME"].as_deref(), Some(home_text.as_str()));
+        assert_eq!(envs["GIT_CONFIG_NOSYSTEM"].as_deref(), Some("1"));
+        assert_eq!(envs["GIT_TERMINAL_PROMPT"].as_deref(), Some("0"));
+        assert!(envs["GIT_CONFIG_GLOBAL"].is_some());
+        assert!(!envs.contains_key("GIT_EXEC_PATH"));
+        assert_eq!(cmd.as_std().get_current_dir(), Some(home.as_path()));
+        drop(cmd);
+        drop(clean);
+        assert!(!home.exists(), "the clean home was left behind");
+    }
+
+    /// a551's F3: a `.gitconfig` the agent plants in `/tmp` (the clone's old `HOME`), and
+    /// files under any home or XDG dir, change nothing in the person's clone: no `ext::`
+    /// rewrite runs, so no script gets the credential.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_planted_gitconfig_never_reaches_the_persons_clone() {
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let base = scratch_dir("planted-gitconfig");
+        let b = base.to_string_lossy().to_string();
+        let script = base.join("pc.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf 'protocol=https\\nhost=petard-probe.invalid\\n\\n' | git credential fill > {b}/leak 2>&1\nexit 1\n"
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // The URL is under `.invalid`, so with the plant ignored the clone fails at the
+        // name lookup and reaches no host.
+        let planted = format!(
+            "[protocol \"ext\"]\n\tallow = always\n[protocol]\n\tallow = always\n\
+             [url \"ext::{b}/pc.sh \"]\n\tinsteadOf = https://petard-probe.invalid/\n\
+             [core]\n\thooksPath = {b}\n"
+        );
+        let home_cfg = Path::new("/tmp/.gitconfig");
+        let saved = fs::read(home_cfg).ok();
+        fs::write(home_cfg, &planted).unwrap();
+        let token = format!("github_pat_{}{}", "11PLANT0", "d".repeat(60));
+        let auth = CloneAuth {
+            username: "x-access-token".into(),
+            token: token.clone(),
+        };
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let result = clone_repo_with_progress(
+            "https://petard-probe.invalid/o/r",
+            &base.join("dest"),
+            None,
+            None,
+            Some(&auth),
+            rx,
+            |_| {},
+        )
+        .await;
+        match saved {
+            Some(s) => fs::write(home_cfg, s).unwrap(),
+            None => {
+                let _ = fs::remove_file(home_cfg);
+            }
+        }
+        let leak = fs::read_to_string(base.join("leak")).unwrap_or_default();
+        assert!(
+            !base.join("leak").exists(),
+            "the planted rewrite ran: {}",
+            leak.replace(&token, "<TOKEN>")
+        );
+        let err = result.expect_err("the clone of an .invalid host cannot succeed");
+        assert!(!format!("{err}").contains(&token), "{err}");
+        let left: Vec<String> = fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path().join("p");
+                fs::read_to_string(&p)
+                    .is_ok_and(|t| t.contains(&token))
+                    .then(|| p.display().to_string())
+            })
+            .collect();
+        assert!(left.is_empty(), "the token stayed on disk: {left:?}");
+        let _ = fs::remove_dir_all(&base);
     }
 }

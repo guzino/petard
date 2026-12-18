@@ -46,6 +46,8 @@ fn row_menu_rows(
     reviewed: bool,
 ) -> Vec<Option<(&'static str, RowMenuAction, bool)>> {
     let on_disk = unit.change_kind != FileChangeKind::Deleted;
+    // A whole-file unit (binary, too large, no hunks) has no reviewed check (#985 m8).
+    let checkable = unit.hunk_idx.is_some();
     vec![
         Some(("Open file", RowMenuAction::OpenFile, on_disk)),
         Some(("Show in Explorer", RowMenuAction::ShowInExplorer, on_disk)),
@@ -60,7 +62,7 @@ fn row_menu_rows(
                 "Mark reviewed"
             },
             RowMenuAction::ToggleReviewed,
-            true,
+            checkable,
         )),
         Some(("Attach to Chat", RowMenuAction::AttachToChat, true)),
     ]
@@ -101,17 +103,18 @@ pub fn draw_change_story(
     docked_open: &mut bool,
 ) -> NavResponse {
     let mut resp = NavResponse::default();
+    // n/N counts hunks only: a whole-file unit has nothing to check (#985 m8).
+    let checkable = units.iter().filter(|u| u.hunk_idx.is_some()).count();
     let reviewed_count = units
         .iter()
-        .filter(|u| reviewed_hunks.contains(&u.id))
+        .filter(|u| u.hunk_idx.is_some() && reviewed_hunks.contains(&u.id))
         .count();
 
     if compact {
         ui.horizontal(|ui| {
             let header = format!(
-                "Change story - {} units ({reviewed_count}/{})",
+                "Change story - {} units ({reviewed_count}/{checkable})",
                 units.len(),
-                units.len()
             );
             if crate::icons::disclosure_button(
                 ui,
@@ -138,7 +141,7 @@ pub fn draw_change_story(
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
-                    RichText::new(format!("{reviewed_count}/{}", units.len()))
+                    RichText::new(format!("{reviewed_count}/{checkable}"))
                         .monospace()
                         .size(10.5)
                         .color(t.muted),
@@ -150,7 +153,10 @@ pub fn draw_change_story(
 
     let row_h = if compact { 24.0 } else { 30.0 };
     let max_h = if compact {
-        (units.len().min(CHANGE_STORY_DOCKED_MAX_ROWS) as f32 * row_h).max(row_h)
+        // At most five rows, and never more than a third of the island: the diff below it
+        // keeps its room on a short pane (#985 B1).
+        let rows = units.len().min(CHANGE_STORY_DOCKED_MAX_ROWS) as f32 * row_h;
+        rows.min(ui.available_height() / 3.0).max(row_h)
     } else {
         ui.available_height().max(row_h)
     };
@@ -163,6 +169,8 @@ pub fn draw_change_story(
         })
         .auto_shrink([false, compact])
         .max_height(max_h)
+        // egui's default 64 pt floor would outgrow a short island.
+        .min_scrolled_height(max_h.min(64.0))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for unit in units {
@@ -206,10 +214,15 @@ fn draw_change_unit_row(
         Pos2::new(rect.right() - 22.0, rect.center().y - 9.0),
         Vec2::new(18.0, 18.0),
     );
+    let checkable = unit.hunk_idx.is_some();
     let check_resp = ui.interact(
         check_rect,
         ui.id().with(("review_chk", &unit.id)),
-        Sense::click(),
+        if checkable {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
 
     let painter = ui.painter();
@@ -238,7 +251,9 @@ fn draw_change_unit_row(
         }
     }
 
-    paint_reviewed_check(painter, check_rect, is_reviewed, check_resp.hovered());
+    if checkable {
+        paint_reviewed_check(painter, check_rect, is_reviewed, check_resp.hovered());
+    }
 
     // Stats `+A -D` or binary/large badge just left of checkmark.
     let stats_right = check_rect.left() - 5.0;
@@ -354,7 +369,7 @@ fn draw_change_unit_row(
     if let Some(action) = picked {
         apply_row_menu(ui, unit, action, out);
     }
-    if row_resp.hovered() || check_resp.hovered() {
+    if row_resp.hovered() || (checkable && check_resp.hovered()) {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     row_resp.on_hover_text(format!(

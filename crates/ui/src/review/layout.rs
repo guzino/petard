@@ -34,6 +34,9 @@ pub const SPLIT_LINE_HEIGHT: f32 = 20.0;
 pub const CODE_FONT_DEFAULT: f32 = 12.0;
 pub const CODE_FONT_MIN: f32 = 11.0;
 pub const CODE_FONT_MAX: f32 = 16.0;
+/// Estimated monospace advance per point of font size (the Memory layout's tests size rows
+/// with it; the diff measures its text).
+#[cfg(test)]
 const CHAR_WIDTH_PER_PT: f32 = 7.25 / CODE_FONT_DEFAULT;
 
 /// Diff monospace size and the row metrics derived from it (12 pt gives 19 / 20 px rows).
@@ -60,6 +63,7 @@ impl CodeMetrics {
         self.font_size + (SPLIT_LINE_HEIGHT - CODE_FONT_DEFAULT)
     }
 
+    #[cfg(test)]
     pub fn char_width(self) -> f32 {
         self.font_size * CHAR_WIDTH_PER_PT
     }
@@ -325,6 +329,9 @@ pub struct GapSpec {
     pub start_line: u32,
     pub end_line: u32,
     pub total_hidden: u32,
+    /// The gap sits above a hunk: it opens upwards from the hunk, so the lines next to the
+    /// change show first (#985 M4). The gap after the last hunk opens downwards.
+    pub from_end: bool,
 }
 
 impl GapSpec {
@@ -334,7 +341,7 @@ impl GapSpec {
 
     /// Computes the next inclusive 1-based `(start, end)` line range to fetch from
     /// `/api/review/context`, expanding by `CONTEXT_EXPAND_STEP` (20) lines on normal click or
-    /// the entire remaining gap on Shift+click.
+    /// the entire remaining gap on Shift+click, from the end next to the hunk.
     pub fn next_fetch_range(&self, already_loaded: usize, expand_all: bool) -> Option<(u32, u32)> {
         let rem = self.remaining(already_loaded);
         if rem == 0 {
@@ -345,6 +352,13 @@ impl GapSpec {
         } else {
             rem.min(CONTEXT_EXPAND_STEP)
         };
+        if self.from_end {
+            let fetch_end = self.end_line.saturating_sub(already_loaded as u32);
+            let fetch_start = fetch_end
+                .saturating_sub(take.saturating_sub(1))
+                .max(self.start_line);
+            return Some((fetch_start, fetch_end));
+        }
         let fetch_start = self.start_line.saturating_add(already_loaded as u32);
         let fetch_end = fetch_start.saturating_add(take).saturating_sub(1);
         Some((fetch_start, fetch_end.min(self.end_line)))
@@ -378,6 +392,7 @@ pub fn gap_before_hunk(file: &DiffFileDto, file_idx: usize, hunk_idx: usize) -> 
         start_line,
         end_line,
         total_hidden: hunk.hidden_before,
+        from_end: true,
     })
 }
 
@@ -400,6 +415,7 @@ pub fn gap_after_last_hunk(file: &DiffFileDto, file_idx: usize) -> Option<GapSpe
         start_line: start,
         end_line: end,
         total_hidden: last.hidden_after,
+        from_end: false,
     })
 }
 
@@ -517,15 +533,21 @@ fn push_unified_gap(
         .get(&gap.key)
         .map(|s| s.lines.as_slice())
         .unwrap_or(&[]);
+    let rem = gap.remaining(loaded.len());
+    // A gap above a hunk keeps its fold row on top, the loaded lines next to the hunk.
+    let fold_first = gap.from_end;
+    let fold = (rem > 0).then_some(UnifiedRow::FoldGap {
+        gap,
+        remaining: rem,
+    });
+    if fold_first {
+        rows.extend(fold.clone());
+    }
     for line in loaded {
         rows.push(UnifiedRow::CodeLine { line: line.clone() });
     }
-    let rem = gap.remaining(loaded.len());
-    if rem > 0 {
-        rows.push(UnifiedRow::FoldGap {
-            gap,
-            remaining: rem,
-        });
+    if !fold_first {
+        rows.extend(fold);
     }
 }
 
@@ -567,18 +589,23 @@ fn push_split_gap(
         .get(&gap.key)
         .map(|s| s.lines.as_slice())
         .unwrap_or(&[]);
+    let rem = gap.remaining(loaded.len());
+    let fold_first = gap.from_end;
+    let fold = (rem > 0).then_some(SplitRow::FoldGap {
+        gap,
+        remaining: rem,
+    });
+    if fold_first {
+        rows.extend(fold.clone());
+    }
     for line in loaded {
         rows.push(SplitRow::Pair {
             left: Some(line.clone()),
             right: Some(line.clone()),
         });
     }
-    let rem = gap.remaining(loaded.len());
-    if rem > 0 {
-        rows.push(SplitRow::FoldGap {
-            gap,
-            remaining: rem,
-        });
+    if !fold_first {
+        rows.extend(fold);
     }
 }
 
@@ -592,15 +619,9 @@ pub fn sorted_file_indices(files: &[DiffFileDto]) -> Vec<usize> {
     order.into_iter().map(|(_, idx)| idx).collect()
 }
 
-/// Estimates wrapped visual line count for a monospace code line given available text width.
-pub fn estimate_wrapped_lines(text: &str, text_col_width: f32, char_width: f32) -> usize {
-    let cols = (text_col_width / char_width.max(4.0)).floor().max(12.0) as usize;
-    let display_chars: usize = text.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum();
-    if display_chars == 0 {
-        1
-    } else {
-        display_chars.div_ceil(cols)
-    }
+/// Columns a code line takes once tabs are expanded (4 columns each).
+pub fn display_chars(text: &str) -> usize {
+    text.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum()
 }
 
 /// Prefix-sum vertical layout index enabling \(O(\log N)\) viewport slicing on large diffs.
@@ -612,7 +633,6 @@ pub struct VirtualMetrics {
     /// `prefix_sums.len() == row_heights.len() + 1`, with `prefix_sums[0] == 0.0`.
     pub prefix_sums: Vec<f32>,
     pub anchor_y: HashMap<String, f32>,
-    pub max_line_chars: usize,
 }
 
 impl VirtualMetrics {
@@ -659,6 +679,8 @@ impl VirtualMetrics {
         )
     }
 
+    /// Unified rows that never wrap: every code line is one `line_height` row, and long
+    /// lines scroll sideways (#985 M2).
     pub fn build_unified(
         files: &[DiffFileDto],
         rows: &[UnifiedRow],
@@ -666,7 +688,31 @@ impl VirtualMetrics {
         code: CodeMetrics,
         cache_key: String,
     ) -> Self {
-        let char_width = code.char_width();
+        Self::build_unified_with(files, rows, text_col_width, cache_key, |_| {
+            code.line_height()
+        })
+    }
+
+    /// Unified rows that wrap at `text_col_width`: `row_height` gives each code line's
+    /// height from its laid-out text, never a character-count estimate (#985 M2: rows were
+    /// guessed at 19 px per wrapped line against real 14 px rows).
+    pub fn build_unified_wrapped(
+        files: &[DiffFileDto],
+        rows: &[UnifiedRow],
+        text_col_width: f32,
+        cache_key: String,
+        row_height: impl Fn(&DiffLineDto) -> f32,
+    ) -> Self {
+        Self::build_unified_with(files, rows, text_col_width, cache_key, row_height)
+    }
+
+    fn build_unified_with(
+        files: &[DiffFileDto],
+        rows: &[UnifiedRow],
+        text_col_width: f32,
+        cache_key: String,
+        row_height: impl Fn(&DiffLineDto) -> f32,
+    ) -> Self {
         let width_bucket = (text_col_width / 4.0).round() as i32;
         let mut row_heights = Vec::with_capacity(rows.len());
         let mut prefix_sums = Vec::with_capacity(rows.len() + 1);
@@ -689,10 +735,7 @@ impl VirtualMetrics {
                     HUNK_HEADER_HEIGHT
                 }
                 UnifiedRow::FoldGap { .. } => FOLD_GAP_HEIGHT,
-                UnifiedRow::CodeLine { line } => {
-                    let wrapped = estimate_wrapped_lines(&line.text, text_col_width, char_width);
-                    (wrapped as f32) * code.line_height()
-                }
+                UnifiedRow::CodeLine { line } => row_height(line),
             };
             row_heights.push(h);
             y += h;
@@ -705,8 +748,17 @@ impl VirtualMetrics {
             row_heights,
             prefix_sums,
             anchor_y,
-            max_line_chars: 0,
         }
+    }
+
+    /// The change unit (hunk id or `file:path`) whose anchor is the last at or above `y`, and
+    /// `y`'s distance below it. Used to keep the same place on screen across layouts.
+    pub fn anchor_at(&self, y: f32) -> Option<(&str, f32)> {
+        self.anchor_y
+            .iter()
+            .filter(|(_, &top)| top <= y + 0.5)
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(id, &top)| (id.as_str(), (y - top).max(0.0)))
     }
 
     pub fn build_split(
@@ -718,7 +770,6 @@ impl VirtualMetrics {
         let mut row_heights = Vec::with_capacity(rows.len());
         let mut prefix_sums = Vec::with_capacity(rows.len() + 1);
         let mut anchor_y = HashMap::new();
-        let mut max_line_chars = 0usize;
         let mut y = 0.0_f32;
         prefix_sums.push(0.0);
 
@@ -737,17 +788,7 @@ impl VirtualMetrics {
                     HUNK_HEADER_HEIGHT
                 }
                 SplitRow::FoldGap { .. } => FOLD_GAP_HEIGHT,
-                SplitRow::Pair { left, right } => {
-                    for side in [left, right].into_iter().flatten() {
-                        let chars: usize = side
-                            .text
-                            .chars()
-                            .map(|c| if c == '\t' { 4 } else { 1 })
-                            .sum();
-                        max_line_chars = max_line_chars.max(chars);
-                    }
-                    code.split_line_height()
-                }
+                SplitRow::Pair { .. } => code.split_line_height(),
             };
             row_heights.push(h);
             y += h;
@@ -760,7 +801,6 @@ impl VirtualMetrics {
             row_heights,
             prefix_sums,
             anchor_y,
-            max_line_chars,
         }
     }
 }
@@ -1027,6 +1067,7 @@ mod tests {
             start_line: 18,
             end_line: 62,
             total_hidden: 45,
+            from_end: false,
         };
         assert_eq!(gap.next_fetch_range(0, false), Some((18, 37)));
         assert_eq!(gap.next_fetch_range(20, false), Some((38, 57)));
@@ -1035,6 +1076,53 @@ mod tests {
         // Shift+click expands entire remaining range at once.
         assert_eq!(gap.next_fetch_range(0, true), Some((18, 62)));
         assert_eq!(gap.next_fetch_range(20, true), Some((38, 62)));
+
+        // #985 M4: a gap above a hunk opens from its hunk end, upwards.
+        let above = GapSpec {
+            from_end: true,
+            ..gap
+        };
+        assert_eq!(above.next_fetch_range(0, false), Some((43, 62)));
+        assert_eq!(above.next_fetch_range(20, false), Some((23, 42)));
+        assert_eq!(above.next_fetch_range(40, false), Some((18, 22)));
+        assert_eq!(above.next_fetch_range(45, false), None);
+        assert_eq!(above.next_fetch_range(20, true), Some((18, 42)));
+    }
+
+    /// #985 M4: lines loaded into a gap above a hunk sit right above it, under the fold row.
+    #[test]
+    fn loaded_context_sits_next_to_its_hunk() {
+        let file = synthetic_large_file(4);
+        let mut file = file;
+        file.hunks[0].hidden_before = 30;
+        file.hunks[0].new_start = 31;
+        file.hunks[0].old_start = 31;
+        let gap = gap_before_hunk(&file, 0, 0).expect("gap");
+        assert!(gap.from_end);
+        assert_eq!((gap.start_line, gap.end_line), (1, 30));
+        let mut expanded = HashMap::new();
+        let ctx = |n: u32| DiffLineDto {
+            kind: DiffLineKind::Ctx,
+            old_line: Some(n),
+            new_line: Some(n),
+            text: format!("ctx {n}"),
+            spans: vec![],
+        };
+        expanded.insert(
+            gap.key.clone(),
+            ExpandedGapState {
+                lines: (11..=30).map(ctx).collect(),
+                ..Default::default()
+            },
+        );
+        let rows = build_unified_rows(std::slice::from_ref(&file), &expanded);
+        assert!(matches!(rows[0], UnifiedRow::FoldGap { remaining: 10, .. }));
+        assert!(matches!(&rows[1], UnifiedRow::CodeLine { line } if line.new_line == Some(11)));
+        assert!(matches!(&rows[20], UnifiedRow::CodeLine { line } if line.new_line == Some(30)));
+        assert!(matches!(rows[21], UnifiedRow::HunkHeader { .. }));
+        let split = build_split_rows(std::slice::from_ref(&file), &expanded);
+        assert!(matches!(split[0], SplitRow::FoldGap { remaining: 10, .. }));
+        assert!(matches!(split[21], SplitRow::HunkHeader { .. }));
     }
 
     #[test]

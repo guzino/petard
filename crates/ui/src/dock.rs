@@ -56,7 +56,7 @@ impl DockMode {
 /// A tool hosted in the side dock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum DockTab {
-    /// Human Review: projected diffs, evidence, steer and git actions.
+    /// Human Review: projected diffs, evidence and steer.
     #[default]
     Review,
     /// What fills the model's context window, and auto-summarize (#266).
@@ -79,7 +79,7 @@ impl DockTab {
 
     pub fn tooltip(self) -> &'static str {
         match self {
-            Self::Review => "Human Review: projected diffs, evidence, approve and git actions",
+            Self::Review => "Human Review: projected diffs, evidence and approve",
             Self::Context => "Context: what fills the model's context window, and auto-summarize",
             Self::Terminal => "Terminal: the agent's commands, live; answer their input prompts",
         }

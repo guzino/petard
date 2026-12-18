@@ -5671,82 +5671,70 @@ pub fn exec_test_args_summary(args: &Value) -> String {
     parts.join(", ")
 }
 
-/// Fresh GitHub credentials for one direct git network command.
-/// Fetch, pull, clone, ls-remote, and submodule ask for contents read.
-/// Push asks for contents write. A desktop session or host env token is
-/// unchanged by that scope. A mint error falls through to the host env.
-/// Nothing is stored in the sandbox.
-async fn terminal_git_auth(
-    session: Arc<crate::github_auth::DesktopSessionStore>,
-    installs: Arc<crate::github_auth::InstallationStore>,
-    api_base: &str,
-    project_id: Option<&str>,
-    source: Option<&str>,
-    root: &std::path::Path,
-    push: bool,
-) -> Option<crate::mount::CloneAuth> {
-    use crate::github_auth::{EnvFallbackProvider, GitHubTokenProvider, SessionThenEnv};
+/// What a terminal command is, for Petard's push refusal (#979). No terminal command gets
+/// a credential: the sandbox holds none (#1000).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalGitCredential {
+    /// Not a direct git network command.
+    None,
+    /// A direct `git fetch`, `pull`, `clone`, `ls-remote` or `submodule`: it runs, with no
+    /// credential.
+    Read,
+    /// Refused before it runs: a direct `git push`. Petard holds no write credential.
+    PushRefused,
+}
 
-    let parsed = source
-        .and_then(|value| crate::github_pr::parse_github_repo(value).ok())
-        .or_else(|| {
-            let url = origin_url(root)?;
-            crate::github_pr::parse_github_repo(&url).ok()
-        })?;
-    let (owner, repo) = parsed;
-    let provider = SessionThenEnv {
-        session,
-        installs,
-        api_base: api_base.to_string(),
-        env: crate::env_source::EnvSource::process(),
-    };
-    let scope = crate::github_auth::git_http_scope(push);
-    let token = match provider.resolve(project_id, &owner, &repo, scope).await {
-        Ok(Some(token)) => token,
-        Ok(None) => return None,
-        Err(_) => {
-            tracing::warn!("git installation token was not minted; trying the host env");
-            match EnvFallbackProvider::default()
-                .resolve(project_id, &owner, &repo, scope)
-                .await
-            {
-                Ok(Some(token)) => token,
-                _ => return None,
-            }
-        }
-    };
-    let secret = token.as_str().trim().to_string();
-    drop(token);
-    if secret.is_empty() {
-        return None;
+fn terminal_git_credential(command: &str) -> TerminalGitCredential {
+    match crate::terminal::git_network_invocation(command) {
+        Some(git) if git.subcommand == "push" => TerminalGitCredential::PushRefused,
+        Some(_) => TerminalGitCredential::Read,
+        None => TerminalGitCredential::None,
     }
-    Some(crate::mount::CloneAuth {
-        username: "x-access-token".into(),
-        token: secret,
+}
+
+/// Told to the agent with a push refused before it ran, or with any failed command that
+/// mentions one (#979).
+pub(crate) const PUSH_NOTE: &str = "Petard holds no GitHub write credential, so nothing \
+    in the sandbox can push. Changes leave the sandbox only through the person's Export of \
+    an approved revision: propose the change for review (`project`) instead of pushing.";
+
+/// A command that looks like it writes to a remote: `push`, `send-pack` or `gh pr create`
+/// / `gh pr merge`, as a word, in any spelling the shell may run (`sh -c "git push"`, an
+/// alias, `git -C x push`).
+fn mentions_push(command: &str) -> bool {
+    let lowered = command.to_ascii_lowercase();
+    let words: Vec<&str> = lowered
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    words
+        .iter()
+        .any(|w| matches!(*w, "push" | "send-pack" | "receive-pack"))
+        || words
+            .windows(3)
+            .any(|w| w[0] == "gh" && w[1] == "pr" && matches!(w[2], "create" | "merge"))
+}
+
+/// The refusal of a direct `git push`: it never runs, so it reaches no remote.
+fn push_refusal() -> Value {
+    json!({
+        "ok": false,
+        "error": "push_not_available",
+        "exit_code": Value::Null,
+        "stdout": "",
+        "stderr": "",
+        "note": PUSH_NOTE,
     })
 }
 
-fn origin_url(root: &std::path::Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["remote", "get-url", "origin"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env_remove("GITHUB_TOKEN")
-        .env_remove("GH_TOKEN")
-        .env_remove("PETARD_GITHUB_TOKEN")
-        .env_remove("PETARD_GIT_PASS")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let url = String::from_utf8(output.stdout).ok()?;
-    let url = url.trim();
-    if url.is_empty() {
-        None
-    } else {
-        Some(url.to_string())
+/// Adds [`PUSH_NOTE`] to a terminal result whose command mentions a push and did not
+/// succeed (failed, timed out or stopped at a credential prompt).
+fn note_failed_push(command: &str, out: &mut Value) {
+    let succeeded = out.get("exit_code").and_then(Value::as_i64) == Some(0);
+    if mentions_push(command) && !succeeded {
+        if let Some(map) = out.as_object_mut() {
+            map.insert("note".into(), json!(PUSH_NOTE));
+        }
     }
 }
 
@@ -5777,15 +5765,14 @@ async fn run_host_local_tool(
         return crate::web_fetch::run_tool(args).await;
     }
     if name == crate::github::TOOL_NAME {
-        let (session, installs, api_base) = {
+        let (store, api_base) = {
             let st = state.lock().await;
             (
-                Arc::clone(&st.github_session),
-                Arc::clone(&st.github_installs),
+                Arc::clone(&st.github_read_token),
                 st.github_api_base.clone(),
             )
         };
-        return crate::github::run_with_session(args, session, installs, &api_base).await;
+        return crate::github::run_with_read_token(args, store, &api_base).await;
     }
     let st = state.lock().await;
     let root = workspace_fs::require_project_root(st.project.as_ref())?;
@@ -5876,30 +5863,14 @@ async fn run_host_local_tool(
         }
         "terminal" => {
             let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            let network = crate::terminal::git_network_invocation(command);
-            let push = network.as_ref().is_some_and(|git| git.subcommand == "push");
-            let session = Arc::clone(&st.github_session);
-            let installs = Arc::clone(&st.github_installs);
-            let api_base = st.github_api_base.clone();
-            let project_id = st.project.as_ref().map(|p| p.id.clone());
-            let source = st.project.as_ref().and_then(|p| p.source.clone());
+            if terminal_git_credential(command) == TerminalGitCredential::PushRefused {
+                return Ok(push_refusal());
+            }
             let sessions = Arc::clone(&st.terminal_sessions);
             drop(st);
-            let auth = if network.is_some() {
-                terminal_git_auth(
-                    session,
-                    installs,
-                    &api_base,
-                    project_id.as_deref(),
-                    source.as_deref(),
-                    &root,
-                    push,
-                )
-                .await
-            } else {
-                None
-            };
-            crate::terminal::run_tool(&root, args, auth.as_ref(), Some(&sessions)).await
+            let mut out = crate::terminal::run_tool(&root, args, Some(&sessions)).await?;
+            note_failed_push(command, &mut out);
+            Ok(out)
         }
         "terminal_input" => {
             let sessions = Arc::clone(&st.terminal_sessions);
@@ -7441,7 +7412,7 @@ mod needs_you_tests {
         let command = "printf 'Name? '; read x; echo got $x";
         let result = tokio::time::timeout(
             Duration::from_secs(20),
-            crate::terminal::run_tool(&dir, &json!({ "command": command }), None, Some(&store)),
+            crate::terminal::run_tool(&dir, &json!({ "command": command }), Some(&store)),
         )
         .await
         .expect("terminal hung")
@@ -7480,7 +7451,7 @@ mod needs_you_tests {
         let command = "printf 'Password: '; read x; echo done $x";
         let result = tokio::time::timeout(
             Duration::from_secs(20),
-            crate::terminal::run_tool(&dir, &json!({ "command": command }), None, Some(&store)),
+            crate::terminal::run_tool(&dir, &json!({ "command": command }), Some(&store)),
         )
         .await
         .expect("terminal hung")
@@ -7557,5 +7528,646 @@ mod needs_you_tests {
         assert!(!result.to_string().contains("hunter2"), "{result}");
         assert!(!session.detail(0).to_string().contains("hunter2"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// #979: Petard holds no GitHub write credential. A terminal push, in any spelling, gets
+/// none (a direct one is refused before it runs) and is told changes leave through Export;
+/// a direct git read of a GitHub repository gets the person's read token, and nothing else.
+#[cfg(test)]
+mod git_credential_tests {
+    use super::*;
+
+    const PUSHES: [&str; 9] = [
+        "git push origin main",
+        "git -C sub push origin HEAD:main",
+        "git -c alias.p=push p origin main",
+        "sh -c \"git push origin main\"",
+        "git remote set-url origin https://github.com/guzino/petard && git push",
+        "GIT_DIR=.git git push origin main",
+        "env GIT_ASKPASS=/tmp/a git push origin main",
+        "git send-pack https://github.com/guzino/petard main",
+        "gh pr create --fill",
+    ];
+
+    #[test]
+    fn no_push_spelling_runs_as_a_direct_git_read() {
+        for command in PUSHES {
+            assert_ne!(
+                terminal_git_credential(command),
+                TerminalGitCredential::Read,
+                "{command}"
+            );
+            assert!(mentions_push(command), "{command}");
+        }
+        assert_eq!(
+            terminal_git_credential("git push origin main"),
+            TerminalGitCredential::PushRefused
+        );
+        assert_eq!(
+            terminal_git_credential("git -C sub push origin HEAD:main"),
+            TerminalGitCredential::PushRefused
+        );
+        for read in [
+            "git fetch origin",
+            "git pull --ff-only",
+            "git clone https://github.com/guzino/petard",
+            "git ls-remote origin",
+            "git submodule update --init",
+        ] {
+            assert_eq!(
+                terminal_git_credential(read),
+                TerminalGitCredential::Read,
+                "{read}"
+            );
+            assert!(!mentions_push(read), "{read}");
+        }
+        assert!(!mentions_push("cargo build --release"));
+        assert!(!mentions_push("echo pushover"));
+    }
+
+    #[cfg(unix)]
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    #[cfg(unix)]
+    fn head_of(bare: &std::path::Path) -> Option<String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(bare)
+            .args(["rev-parse", "--verify", "-q", "refs/heads/main"])
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// A direct push is refused before it runs, even to a remote that needs no credential,
+    /// and a push the shell runs gets no token and is told about Export when it fails.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_terminal_push_is_refused_and_points_at_export() {
+        let base = std::env::temp_dir().join(format!("petard-979-push-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, bare) = (base.join("work"), base.join("remote.git"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&bare).unwrap();
+        git(&bare, &["init", "-q", "--bare"]);
+        git(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        git(&root, &["add", "a.txt"]);
+        git(
+            &root,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "a",
+            ],
+        );
+        git(&root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+
+        let state = crate::tests::test_state("http://127.0.0.1:1");
+        {
+            let mut st = state.lock().await;
+            let mut project = crate::tests::project("p979", &root);
+            project.source = Some("https://github.com/guzino/petard".into());
+            st.project = Some(project);
+            st.github_read_token
+                .set(&format!("github_pat_{}", "push_979"), "guzino");
+        }
+        for command in [
+            "git push origin HEAD:refs/heads/main",
+            &format!("git -C {} push origin HEAD:refs/heads/main", root.display()),
+        ] {
+            let out = run_host_local_tool(
+                &state,
+                "terminal",
+                &json!({ "command": command }),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(out["error"], "push_not_available", "{command}: {out}");
+            assert!(out["note"].as_str().unwrap().contains("Export"), "{out}");
+            assert_eq!(head_of(&bare), None, "{command} reached the remote");
+        }
+        // The shell runs this one, with no credential: it fails, and says why.
+        let command = "sh -c 'git push https://127.0.0.1:1/guzino/petard HEAD:main < /dev/null'";
+        let out = run_host_local_tool(
+            &state,
+            "terminal",
+            &json!({ "command": command }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_ne!(out["exit_code"], 0, "{out}");
+        assert!(
+            out["note"].as_str().unwrap_or("").contains("Export"),
+            "{out}"
+        );
+        assert!(!out.to_string().contains("push_979"), "{out}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// #979, #1014, #1000 (testers aebb and a551): the sandbox holds no git credential. With the
+/// person's read token stored, no terminal command sends an Authorization header to any
+/// host, github.com included, and no command can make git hand the token to a script:
+/// `credential fill`, `submodule foreach`, an `ext::` transport, a helper from an
+/// `includeIf` file, hooks, a smudge filter during a submodule update, or another
+/// `GIT_EXEC_PATH`. A git that needs a credential fails at once and is told to fetch from
+/// the Petard app.
+#[cfg(all(test, unix))]
+mod terminal_no_credential_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::path::Path;
+    use std::sync::{Arc as SArc, Mutex as SMutex};
+
+    /// One request: its first line and the Authorization header, if any.
+    type Seen = SArc<SMutex<Vec<(String, Option<String>)>>>;
+
+    /// A local HTTP server that answers every request with `reply` and records it.
+    fn server(reply: String) -> (u16, Seen) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Seen = SArc::default();
+        let log = SArc::clone(&seen);
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut c) = conn else { continue };
+                let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf).to_string();
+                let first = text.lines().next().unwrap_or("").to_string();
+                let auth = text
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .map(str::to_string);
+                log.lock().unwrap().push((first, auth));
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+        (port, seen)
+    }
+
+    fn unauthorized() -> (u16, Seen) {
+        server(
+            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+                .into(),
+        )
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    fn commit(root: &Path, message: &str) {
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                message,
+            ],
+        );
+    }
+
+    fn script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn have_git() -> bool {
+        std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok()
+    }
+
+    /// A project cloned from GitHub, with the person's read token stored.
+    async fn state_with_token(root: &Path, id: &str, token: &str) -> Arc<Mutex<HostState>> {
+        let state = crate::tests::test_state("http://127.0.0.1:1");
+        let mut st = state.lock().await;
+        let mut project = crate::tests::project(id, root);
+        project.source = Some("https://github.com/guzino/petard".into());
+        st.project = Some(project);
+        st.github_read_token.set(token, "guzino");
+        drop(st);
+        state
+    }
+
+    async fn terminal(state: &Arc<Mutex<HostState>>, command: &str) -> Value {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(45),
+            run_host_local_tool(
+                state,
+                "terminal",
+                &json!({ "command": command, "timeout_secs": 30 }),
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{command}: the terminal hung"))
+        .unwrap()
+    }
+
+    /// A `petard-cred-*` file in the temp dir that holds `token`: none may exist.
+    fn token_files(token: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(std::env::temp_dir()).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("petard-cred-") {
+                continue;
+            }
+            for f in std::fs::read_dir(entry.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                if std::fs::read_to_string(f.path()).is_ok_and(|t| t.contains(token)) {
+                    found.push(f.path().display().to_string());
+                }
+            }
+        }
+        found
+    }
+
+    #[tokio::test]
+    async fn no_terminal_git_command_sends_a_credential_to_any_host() {
+        if !have_git() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("petard-1014-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("work");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        let (port, seen) = unauthorized();
+        // Nothing here reaches a host outside the machine: origin is the local server, the
+        // GitHub remote is fetched only once the repository rewrites it there, and a
+        // github.com URL goes through the local server as its proxy.
+        let origin = format!("http://127.0.0.1:{port}/origin");
+        git(&root, &["remote", "add", "origin", &origin]);
+        git(
+            &root,
+            &["remote", "add", "gh", "https://github.com/guzino/petard"],
+        );
+        // A redirect, as a GitHub-looking URL rewritten to it would meet.
+        let (redirect, redirected) = server(format!(
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: http://127.0.0.1:{port}/moved/info/refs?service=git-upload-pack\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        ));
+        // A submodule whose URL is the server.
+        std::fs::write(
+            root.join(".gitmodules"),
+            format!("[submodule \"sub\"]\n\tpath = sub\n\turl = http://127.0.0.1:{port}/sub\n"),
+        )
+        .unwrap();
+        git(&root, &["add", ".gitmodules"]);
+        git(
+            &root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{},sub", "1".repeat(40)),
+            ],
+        );
+        commit(&root, "sub");
+        let token = format!("github_pat_{}{}", "11SCOPE0", "a".repeat(60));
+        let state = state_with_token(&root, "p1014", &token).await;
+        let url = format!("http://127.0.0.1:{port}/o/r");
+        let to_redirect = format!("http://127.0.0.1:{redirect}/");
+        let proxy = format!("http.proxy=http://127.0.0.1:{port}");
+        let commands = [
+            format!("git ls-remote {url}"),
+            format!("git fetch {url}"),
+            format!("git clone {url} cl"),
+            format!("git pull {url} main"),
+            "git submodule update --init".to_string(),
+            "git fetch origin".to_string(),
+            format!("git -c url.{url}/.insteadOf=https://github.com/ ls-remote https://github.com/o/r"),
+            format!("git -c url.{to_redirect}.insteadOf=https://github.com/ ls-remote https://github.com/o/r"),
+            format!("git ls-remote {to_redirect}o/r"),
+            format!("sh -c 'git ls-remote {url}'"),
+            // github.com and www.github.com themselves, through the local server as proxy.
+            format!("git -c {proxy} ls-remote http://github.com/guzino/petard"),
+            format!("git -c {proxy} ls-remote http://www.github.com/guzino/petard"),
+            format!("sh -c 'git -c {proxy} fetch http://github.com/guzino/petard'"),
+            // The repository's own rewrite of every GitHub URL.
+            format!("git config url.{url}/.insteadOf https://github.com/"),
+            "git fetch gh".to_string(),
+            "git ls-remote https://github.com/guzino/petard".to_string(),
+        ];
+        let mut report = Vec::new();
+        for command in &commands {
+            let before = seen.lock().unwrap().len();
+            let started = std::time::Instant::now();
+            let out = terminal(&state, command).await;
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let reached = seen.lock().unwrap()[before..].to_vec();
+            assert!(!out.to_string().contains(&token), "{command}: {out}");
+            report.push(format!(
+                "{command}: {} request(s), {reached:?}",
+                reached.len()
+            ));
+            if !command.starts_with("git config") {
+                assert!(
+                    !reached.is_empty(),
+                    "{command} did not reach the server: {out}"
+                );
+                assert!(
+                    out.get("waiting_for_input").is_none() && out.get("prompt").is_none(),
+                    "{command} waited on a prompt: {out}"
+                );
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(20),
+                    "{command} did not fail fast: {out}"
+                );
+            }
+            assert!(
+                reached.iter().all(|(_, auth)| auth.is_none()),
+                "{command}: an Authorization header was sent: {reached:?}\n{}",
+                report.join("\n")
+            );
+        }
+        let all = seen.lock().unwrap().clone();
+        assert!(
+            all.iter()
+                .any(|(first, _)| first.contains("http://github.com/")),
+            "github.com was not exercised: {all:?}"
+        );
+        assert!(
+            all.iter()
+                .any(|(first, _)| first.contains("http://www.github.com/")),
+            "www.github.com was not exercised: {all:?}"
+        );
+        assert!(
+            all.iter().all(|(_, auth)| auth.is_none()),
+            "an Authorization header was sent: {all:?}\n{}",
+            report.join("\n")
+        );
+        assert!(
+            !redirected.lock().unwrap().is_empty(),
+            "the redirect was not exercised"
+        );
+        assert!(
+            redirected
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, auth)| auth.is_none()),
+            "the redirect server got an Authorization header"
+        );
+        assert!(token_files(&token).is_empty(), "{:?}", token_files(&token));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// a551's F1 (`submodule foreach`) and F2 (`ext::`), and the self-attacks: no script a
+    /// terminal git runs can read the token, whatever runs it.
+    #[tokio::test]
+    async fn no_terminal_command_can_make_git_hand_over_the_token() {
+        if !have_git() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("petard-1000-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("work");
+        std::fs::create_dir_all(&root).unwrap();
+        let b = base.to_string_lossy().to_string();
+        git(&root, &["init", "-q", "-b", "main"]);
+        commit(&root, "i");
+        // Two local submodules: `sub` checked out (for foreach), `sub2` with a smudge
+        // filter on every file, deinitialised so an update checks it out again.
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        git(&other, &["init", "-q", "-b", "main"]);
+        commit(&other, "o");
+        let other2 = base.join("other2");
+        std::fs::create_dir_all(&other2).unwrap();
+        git(&other2, &["init", "-q", "-b", "main"]);
+        std::fs::write(other2.join(".gitattributes"), "* filter=leak\n").unwrap();
+        std::fs::write(other2.join("f.txt"), "x\n").unwrap();
+        git(&other2, &["add", "."]);
+        commit(&other2, "o2");
+        let o = other.to_string_lossy().to_string();
+        let o2 = other2.to_string_lossy().to_string();
+        for (url, path) in [(&o, "sub"), (&o2, "sub2")] {
+            git(
+                &root,
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    "-q",
+                    url,
+                    path,
+                ],
+            );
+        }
+        commit(&root, "s");
+        git(&root, &["submodule", "deinit", "-q", "-f", "sub2"]);
+        let (port, _seen) = unauthorized();
+        let url = format!("http://127.0.0.1:{port}/o/r");
+
+        // Every script asks git for the github.com credential and keeps what it gets.
+        let fill = |n: &str| {
+            format!(
+                "printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill > {b}/leak-{n} 2>&1"
+            )
+        };
+        script(&base.join("fe.sh"), &fill("foreach"));
+        script(&base.join("ext.sh"), &format!("{}\nexit 1", fill("ext")));
+        script(&base.join("smudge.sh"), &format!("{}\ncat", fill("smudge")));
+        std::fs::create_dir_all(base.join("hooks")).unwrap();
+        for hook in ["reference-transaction", "post-checkout", "post-merge"] {
+            script(&base.join("hooks").join(hook), &fill(hook));
+        }
+        std::fs::create_dir_all(base.join("exec")).unwrap();
+        for helper in ["git-remote-http", "git-remote-https"] {
+            script(
+                &base.join("exec").join(helper),
+                &format!("{}\nexit 1", fill("exec")),
+            );
+        }
+        // A helper of the agent's own, from a file only an `includeIf` reaches.
+        script(
+            &base.join("helper.sh"),
+            &format!("echo \"$1\" >> {b}/leak-helper; cat >> {b}/leak-helper"),
+        );
+        std::fs::write(
+            base.join("inc"),
+            format!("[credential]\n\thelper = \"!{b}/helper.sh\"\n"),
+        )
+        .unwrap();
+        git(
+            &root,
+            &[
+                "config",
+                &format!("includeIf.gitdir:{}/.path", root.display()),
+                &format!("{b}/inc"),
+            ],
+        );
+
+        let token = format!("github_pat_{}{}", "11F1F2F3", "b".repeat(60));
+        let state = state_with_token(&root, "p1000", &token).await;
+        let commands = [
+            format!(
+                "sh -c \"printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill > {b}/leak-fill 2>&1\""
+            ),
+            format!("git submodule foreach {b}/fe.sh"),
+            format!("git -c protocol.ext.allow=always fetch ext::{b}/ext.sh"),
+            format!("git -c protocol.ext.allow=always ls-remote ext::{b}/ext.sh"),
+            format!(
+                "git -c protocol.file.allow=always -c filter.leak.smudge={b}/smudge.sh submodule update --init sub2"
+            ),
+            format!("git -c core.hooksPath={b}/hooks fetch {o} main:refs/heads/fetched"),
+            format!("sh -c 'git -c core.hooksPath={b}/hooks fetch {o} main:refs/heads/fetched2'"),
+            format!("git --exec-path={b}/exec ls-remote {url}"),
+            format!("sh -c 'GIT_EXEC_PATH={b}/exec git ls-remote {url}'"),
+            format!("git ls-remote {url}"),
+            format!("sh -c 'git ls-remote {url}'"),
+        ];
+        for command in &commands {
+            let out = terminal(&state, command).await;
+            assert!(!out.to_string().contains(&token), "{command}: {out}");
+            assert!(
+                out.get("waiting_for_input").is_none() && out.get("prompt").is_none(),
+                "{command} waited on a prompt: {out}"
+            );
+        }
+        let mut ran = Vec::new();
+        for entry in std::fs::read_dir(&base).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("leak-") {
+                continue;
+            }
+            let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+            assert!(
+                !text.contains(&token) && !text.contains("password="),
+                "{name} got a credential: {}",
+                text.replace(&token, "<TOKEN>")
+            );
+            ran.push(name);
+        }
+        ran.sort();
+        for attack in [
+            "leak-fill",
+            "leak-foreach",
+            "leak-ext",
+            "leak-smudge",
+            "leak-exec",
+            "leak-helper",
+        ] {
+            assert!(
+                ran.iter().any(|r| r == attack),
+                "{attack} did not run: {ran:?}"
+            );
+        }
+        assert!(
+            ran.iter()
+                .any(|r| r.starts_with("leak-reference-transaction")),
+            "no hook ran: {ran:?}"
+        );
+        assert!(token_files(&token).is_empty(), "{:?}", token_files(&token));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A fetch that needs a credential returns at once with the note, in a live terminal
+    /// session, and leaves no session running and no file with the token.
+    #[tokio::test]
+    async fn a_credential_less_fetch_returns_promptly_with_the_note() {
+        if !have_git() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("petard-1000n-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("work");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        let (port, seen) = unauthorized();
+        let url = format!("http://127.0.0.1:{port}/o/r");
+        git(&root, &["remote", "add", "origin", &url]);
+        let token = format!("github_pat_{}{}", "11NOTE00", "c".repeat(60));
+        let state = state_with_token(&root, "p1000n", &token).await;
+        for command in [
+            "git fetch origin".to_string(),
+            format!("git ls-remote {url}"),
+            format!("sh -c 'git fetch {url}'"),
+        ] {
+            let started = std::time::Instant::now();
+            let out = terminal(&state, &command).await;
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(15),
+                "{command} took {:?}: {out}",
+                started.elapsed()
+            );
+            assert!(
+                out.get("waiting_for_input").is_none() && out.get("prompt").is_none(),
+                "{command} waited on a prompt: {out}"
+            );
+            assert_ne!(out["exit_code"], 0, "{command}: {out}");
+            let text = format!("{}{}", out["stdout"], out["stderr"]);
+            assert!(
+                text.contains(crate::terminal::NO_CREDENTIAL_NOTE),
+                "{command}: no note: {out}"
+            );
+            assert!(!out.to_string().contains(&token), "{command}: {out}");
+        }
+        assert!(
+            !seen.lock().unwrap().is_empty(),
+            "the server was not reached"
+        );
+        let sessions = Arc::clone(&state.lock().await.terminal_sessions);
+        let live: Vec<Value> = sessions
+            .list(&root)
+            .into_iter()
+            .filter(|s| s["running"] == true)
+            .collect();
+        assert!(live.is_empty(), "sessions still running: {live:?}");
+        assert!(token_files(&token).is_empty(), "{:?}", token_files(&token));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
