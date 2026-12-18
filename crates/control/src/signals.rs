@@ -237,18 +237,6 @@ impl WaitStatus {
             return Err(Errno::EINVAL);
         })
     }
-
-    pub fn pid(&self) -> Option<Pid> {
-        match *self {
-            WaitStatus::Exited(p, _)
-            | WaitStatus::Signaled(p, _, _)
-            | WaitStatus::Stopped(p, _)
-            | WaitStatus::PtraceEvent(p, _, _)
-            | WaitStatus::PtraceSyscall(p)
-            | WaitStatus::Continued(p) => Some(p),
-            WaitStatus::StillAlive => None,
-        }
-    }
 }
 
 /// `waitpid(2)` on `pid`, decoding every signal number (`WaitStatus::from_raw`).
