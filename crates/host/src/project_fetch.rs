@@ -31,7 +31,9 @@ use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(unix))]
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
@@ -1485,7 +1487,9 @@ fn spare_descriptors() -> Option<u64> {
             return None;
         }
         let open = fs::read_dir("/proc/self/fd").ok()?.count() as u64;
-        Some((lim.rlim_cur as u64).saturating_sub(open))
+        #[allow(clippy::unnecessary_cast)] // `rlim_t` is not 64-bit on every target
+        let cur = lim.rlim_cur as u64;
+        Some(cur.saturating_sub(open))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1668,6 +1672,7 @@ mod tests {
 mod fetch_tests {
     use super::*;
     use std::io::{Read, Write};
+    use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
     /// Each request: its first line and its Authorization header.
