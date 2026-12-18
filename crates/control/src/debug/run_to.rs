@@ -6,10 +6,12 @@
 //!
 //! The internal breakpoint is a software breakpoint like the user's (same int3 site
 //! sharing, step-off and held-trap handling), with an id outside the user's range and
-//! a [`TempStop`]: only its thread's hit in its frame (`rsp` after the return) ends the
-//! operation. A hit by another thread, or by a deeper recursive call returning to the
-//! same address, is stepped past without counting (`AutoResume::Internal`). It is never
-//! listed (`breakpoint_limits`, IR) and is removed however the operation ends: a user
+//! a [`TempStop`]: only the hit in its frame (`rsp` after the return) ends `step_over` and
+//! `step_out`, on any thread while the thread that started it lives (a goroutine or fiber
+//! can come back on another one, #997), and only `tid`'s ends `run_to {tid}`. A hit in
+//! another frame (another thread's stack, or a deeper recursive call returning to the same
+//! address) is stepped past without counting (`AutoResume::Internal`). It is never listed
+//! (`breakpoint_limits`, IR) and is removed however the operation ends: a user
 //! breakpoint, a signal, the exit or the timeout end it first with their own stop.
 
 use super::*;
@@ -105,7 +107,13 @@ impl DebugSession {
         let info = serde_json::json!({ "frame": frame, "returned_from": returned_from });
         let mut out = self.run_with_temp("step_out", ret, temp, timeout, info)?;
         if out["operation"]["completed"] == true {
-            out["return_value"] = return_value(tid);
+            // The thread the frame returned on: another one than it left from when a
+            // goroutine or fiber moved meanwhile (#997).
+            let on = out["stop_reason"]["tid"]
+                .as_i64()
+                .and_then(|t| i32::try_from(t).ok())
+                .map_or(tid, Pid::from_raw);
+            out["return_value"] = return_value(on);
             out["returned_from"] = serde_json::json!(returned_from);
         }
         Ok(out)

@@ -34,12 +34,20 @@ const DIFF_LABEL_W: f32 = 76.0;
 const COMPACT_MAX: f32 = 620.0;
 
 /// What the user chose on the gate band.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum GateAction {
     Approve,
+    /// Stop the turn at this gate (the band's "Stop turn").
     Reject,
+    /// Refuse this call and let the turn go on; the agent gets the note (#982).
+    Deny(String),
     Inspect,
 }
+
+/// The Deny button's kind on the band, before a note is attached.
+const DENY_KIND: &str = "deny";
+/// Longest note the band sends with a Deny (the host keeps 2000 characters).
+pub const DENY_NOTE_MAX: usize = 2000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ByteDiff {
@@ -328,8 +336,14 @@ fn draw(ui: &mut Ui, t: &Tokens, v: &GateView) -> (Option<GateAction>, Vec<Rect>
             !v.approve_sent,
         ),
         (
+            GateAction::Deny(DENY_KIND.into()),
+            "Deny",
+            "Do not run this call; the agent goes on and gets your note",
+            !v.approve_sent,
+        ),
+        (
             GateAction::Reject,
-            "Reject",
+            "Stop turn",
             "Stop the turn at this gate (Shift+F5)",
             true,
         ),
@@ -359,7 +373,9 @@ fn draw(ui: &mut Ui, t: &Tokens, v: &GateView) -> (Option<GateAction>, Vec<Rect>
         let (fill, color) = match act {
             GateAction::Approve => (super::palette::AMBER_TINT, super::palette::AMBER_TEXT),
             GateAction::Reject => (super::palette::ROSE_TINT, super::palette::ROSE_TEXT),
-            GateAction::Inspect => (super::palette::SURFACE_2, super::palette::TEXT_PRIMARY),
+            GateAction::Deny(_) | GateAction::Inspect => {
+                (super::palette::SURFACE_2, super::palette::TEXT_PRIMARY)
+            }
         };
         let button = egui::Button::new(egui::RichText::new(label).font(small.clone()).color(color))
             .fill(fill)
@@ -367,20 +383,79 @@ fn draw(ui: &mut Ui, t: &Tokens, v: &GateView) -> (Option<GateAction>, Vec<Rect>
             .corner_radius(super::palette::R_CTRL);
         let mut child = ui.new_child(
             UiBuilder::new()
-                .id_salt(("agents_gate_btn", act))
+                .id_salt(("agents_gate_btn", &act))
                 .max_rect(r),
         );
-        if child
-            .add_enabled(enabled, button)
-            .on_hover_text(tip)
-            .clicked()
-        {
+        let resp = child.add_enabled(enabled, button).on_hover_text(tip);
+        if let GateAction::Deny(_) = act {
+            if let Some(note) = deny_popup(ui, t, &resp, v.pause_id) {
+                action = Some(GateAction::Deny(note));
+            }
+        } else if resp.clicked() {
             action = Some(act);
         }
         rects.push(r);
         x = r.right() + 8.0;
     }
     (action, rects)
+}
+
+/// The Deny button's popup: an optional note to the agent and "Deny call". Returns the
+/// note (trimmed, maybe empty) when the person confirms.
+fn deny_popup(
+    ui: &mut Ui,
+    t: &Tokens,
+    button: &egui::Response,
+    pause_id: Option<u64>,
+) -> Option<String> {
+    let popup_id = ui.id().with(("agents_gate_deny", pause_id));
+    if button.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+    let note_id = popup_id.with("note");
+    let mut out = None;
+    egui::popup_below_widget(
+        ui,
+        popup_id,
+        button,
+        egui::PopupCloseBehavior::CloseOnClickOutside,
+        |ui| {
+            ui.set_min_width(280.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.label(
+                egui::RichText::new("Deny this call. The agent goes on and reads your note.")
+                    .size(11.5)
+                    .color(super::palette::TEXT_SECONDARY),
+            );
+            let mut note: String = ui.data(|d| d.get_temp(note_id)).unwrap_or_default();
+            let field = crate::widgets::themed_text_input(
+                ui,
+                t,
+                ("agents_gate_deny_note", pause_id),
+                &mut note,
+                crate::widgets::TextInputOptions::new("Note to the agent (optional)", 280.0),
+            );
+            if button.clicked() {
+                field.text_response.request_focus();
+            }
+            if note.chars().count() > DENY_NOTE_MAX {
+                note = note.chars().take(DENY_NOTE_MAX).collect();
+            }
+            let enter =
+                field.text_response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let send = crate::widgets::themed_danger_button(ui, t, "Deny call", true)
+                .on_hover_text("Skip this call and send the note")
+                .clicked();
+            if send || enter {
+                out = Some(note.trim().to_string());
+                ui.data_mut(|d| d.remove::<String>(note_id));
+                ui.memory_mut(|m| m.close_popup());
+            } else {
+                ui.data_mut(|d| d.insert_temp(note_id, note));
+            }
+        },
+    );
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -598,7 +673,7 @@ mod tests {
             let v = gate_view(&run, None, w).expect("gate");
             let ctx = egui::Context::default();
             let (_, rects, used_h, painted) = frame(&ctx, w, &v, vec![]);
-            assert_eq!(rects.len(), 3);
+            assert_eq!(rects.len(), 4);
             assert!(
                 rects.windows(2).all(|p| p[0].right() < p[1].left()),
                 "LTR at {w}"
@@ -612,7 +687,8 @@ mod tests {
                 "height at {w}"
             );
             assert!(painted.contains("Approve (F10)"));
-            assert!(painted.contains("Reject"));
+            assert!(painted.contains("Stop turn"));
+            assert!(painted.contains("Deny"));
             assert!(
                 !painted.contains("Approve & Run"),
                 "D8: no Approve & Run in Core v1"
@@ -654,6 +730,7 @@ mod tests {
             .into_iter()
             .enumerate()
         {
+            let i = if i == 0 { 0 } else { i + 1 };
             let (act, ..) = click(&ctx, &v, rects[i].center());
             assert_eq!(act, Some(want));
         }
@@ -664,5 +741,52 @@ mod tests {
         let (act, _, _, painted) = click(&ctx, &sent, rects[0].center());
         assert_eq!(act, None, "a sent approval cannot fire twice");
         assert!(painted.contains("Approve sent"));
+    }
+
+    /// #982 M7: Deny opens a note and sends it with the refusal; an empty note is allowed.
+    #[test]
+    fn deny_asks_for_a_note_and_sends_it() {
+        let run = gate_run(Some(preview()), None);
+        let v = gate_view(&run, None, 760.0).expect("gate");
+        let ctx = egui::Context::default();
+        let (_, rects, _, _) = frame(&ctx, 760.0, &v, vec![]);
+        let (act, _, _, _) = click(&ctx, &v, rects[1].center());
+        assert_eq!(act, None, "Deny first asks for the note");
+        let (_, _, _, painted) = frame(&ctx, 760.0, &v, vec![]);
+        assert!(painted.contains("Deny call"), "the note popup is open");
+        frame(
+            &ctx,
+            760.0,
+            &v,
+            vec![egui::Event::Text("Read 0x401000 first".into())],
+        );
+        let at = deny_call_pos(&ctx, &v).expect("a Deny call button");
+        let (act, ..) = click(&ctx, &v, at);
+        assert_eq!(act, Some(GateAction::Deny("Read 0x401000 first".into())));
+        let (_, _, _, painted) = frame(&ctx, 760.0, &v, vec![]);
+        assert!(!painted.contains("Deny call"), "the popup closes");
+    }
+
+    fn deny_call_pos(ctx: &egui::Context, v: &GateView) -> Option<Pos2> {
+        let t = Tokens::default();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 500.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        draw(ui, &t, v);
+                    });
+            },
+        );
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(ts) if ts.galley.text() == "Deny call" => {
+                Some(ts.galley.rect.translate(ts.pos.to_vec2()).center())
+            }
+            _ => None,
+        })
     }
 }

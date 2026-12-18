@@ -13,7 +13,6 @@ pub mod layout;
 pub mod line_select;
 pub mod navigator;
 pub mod pane;
-pub mod pr;
 pub mod steer;
 
 pub use feed::{spawn_review_poller, ReviewFeedState};
@@ -36,6 +35,7 @@ const STORAGE_KEY_MODE: &str = "petard.review.dock.mode";
 const STORAGE_KEY_DOCKED_WIDTH: &str = "petard.review.dock.docked_width";
 const STORAGE_KEY_LAYOUT_PREF: &str = "petard.review.layout_pref";
 const STORAGE_KEY_DOCK_TAB: &str = "petard.dock.tab";
+const STORAGE_KEY_WRAP: &str = "petard.review.wrap";
 
 /// The Review tab lives in the side dock; its viewport mode is the dock's.
 pub use crate::dock::DockMode as ReviewMode;
@@ -103,6 +103,8 @@ pub enum ReviewAction {
     Approve {
         revision: u32,
         note: Option<String>,
+        /// Snapshot the workspace with the approval (`create_snapshot`, #985 m9).
+        snapshot: bool,
         /// The view the pane rendered when the person clicked: what gets signed (#782).
         shown: feed::ShownTree,
     },
@@ -128,45 +130,12 @@ pub enum ReviewAction {
         note: String,
     },
     RestoreSnapshot(String),
-    /// Human confirm of Commit. Publishes through the branch ref and does not open a pull request.
-    Commit {
-        project_id: String,
-        revision: u32,
-        worktree_hash: String,
-        /// `owner/repo` the sheet showed; signed with the request (#947).
-        repo: String,
-        base_branch: String,
-        head_branch: String,
-        commit_message: String,
-        update_existing: bool,
-    },
-    /// Human confirm of Commit and Create PR. The token is not stored here.
-    CreatePr {
-        project_id: String,
-        revision: u32,
-        worktree_hash: String,
-        /// `owner/repo` the sheet showed; signed with the request (#947).
-        repo: String,
-        base_branch: String,
-        head_branch: String,
-        commit_message: String,
-        title: String,
-        body: String,
-        draft: bool,
-        update_existing: bool,
-    },
     /// Human Export of an approved revision (#978): pick a folder, then write the patch,
     /// diff, files and signed evidence into a new folder in it. Nothing leaves the machine.
     Export {
         project_id: String,
         revision: u32,
         worktree_hash: String,
-    },
-    /// Human pin of the repository Commit and Create PR may publish this project to (#965).
-    PinRepo {
-        project_id: String,
-        repo: String,
-        base_branch: String,
     },
     Refresh,
     /// Open a changed file in the file viewer at `line` (Change Story row menu, #276).
@@ -189,7 +158,9 @@ pub enum ReviewAction {
     },
 }
 
-type PendingGapResult = (FoldKey, Result<Vec<DiffLineDto>, String>);
+/// A fetched context gap: the generation of [`ReviewViewState::expanded_gaps`] it was asked
+/// for (a result for an older diff is dropped), the gap, and its lines.
+type PendingGapResult = (u64, FoldKey, Result<Vec<DiffLineDto>, String>);
 
 /// Interactive UI state for the Human Review pane.
 #[derive(Debug)]
@@ -213,6 +184,13 @@ pub struct ReviewViewState {
     pub pending_scroll_to_unit: Option<String>,
     pub expanded_gaps: HashMap<FoldKey, ExpandedGapState>,
     pub expanded_rev: u64,
+    /// The diff (`revision:etag:scope`) the expanded gaps belong to; another diff clears
+    /// them, so context lines never land in another revision's gaps (#985 M4).
+    pub expanded_for: String,
+    /// Bumped whenever the expanded gaps are cleared; results asked for earlier are dropped.
+    pub gap_generation: u64,
+    /// Long unified lines wrap (else they scroll sideways, the default; #985 M2).
+    pub wrap_lines: bool,
     pub pending_gap_results: Arc<Mutex<Vec<PendingGapResult>>>,
     pub cache: DiffRenderCache,
     pub last_seen_proposed_rev: u32,
@@ -225,6 +203,16 @@ pub struct ReviewViewState {
     pub reject_attach_hunk: bool,
     pub reject_add_constraint: bool,
     pub reject_constraint_text: String,
+    /// Kind of the constraint added with a rejection (#985 m9).
+    pub reject_constraint_kind: ConstraintKind,
+    /// A rejection was sent; the form keeps its draft until control takes it (#985 m2).
+    pub reject_sending: bool,
+    /// Constraint the person asked to retire, `(id, text)`, waiting for their confirmation.
+    pub pending_retire: Option<(String, String)>,
+    /// Note sent with Approve, and whether to snapshot the workspace with it (#985 m9).
+    pub approve_note: String,
+    pub approve_snapshot: bool,
+    pub approve_options_open: bool,
     pub constraint_open: bool,
     pub constraint_kind: ConstraintKind,
     pub constraint_draft: String,
@@ -233,34 +221,6 @@ pub struct ReviewViewState {
     pub pending_restore_snap: Option<String>,
     /// Confirmation popup for deleting the newest stored revision.
     pub confirm_delete_last: bool,
-    /// The open project origin is a GitHub repository.
-    pub github_backed: bool,
-    /// The pinned `owner/repo` of the open project (#965): set by the person's signed clone
-    /// or pin, kept by petard-host in memory. Empty when nothing is pinned. Refreshed only
-    /// while no publish sheet is open.
-    pub github_repo: String,
-    /// `owner/repo` the project record (agent-writable) names, refreshed on every poll so
-    /// the sheet can warn when it stops matching the pin. Empty when it names none.
-    pub record_repo: String,
-    /// Default base branch from the project, used when the sheet opens.
-    pub default_base_branch: String,
-    pub commit_open: bool,
-    pub pr_open: bool,
-    /// The destination the open sheet shows, fixed when it opened: what the person sees is
-    /// what the signed request names (#947).
-    pub pr_repo: String,
-    /// What the person types to pin the repository when none is pinned (#965).
-    pub pin_repo_draft: String,
-    pub pr_base: String,
-    pub pr_head: String,
-    pub pr_message: String,
-    pub pr_title: String,
-    pub pr_body: String,
-    pub pr_draft: bool,
-    pub pr_update_existing: bool,
-    /// Last branch published via Commit or Commit and Create PR, so follow-up commits
-    /// or opening a PR after Commit default to updating that branch.
-    pub last_published_branch: Option<String>,
     // Mutation status & 409 stale banner.
     pub stale_approve_error: Option<StaleApproveErrorDto>,
     pub action_in_flight: bool,
@@ -268,6 +228,9 @@ pub struct ReviewViewState {
     /// Measured natural height of the accountability + upper steer chrome from the last frame
     /// (replaces hardcoded height guesses so the sticky Steer action row never clips).
     pub measured_upper_bottom_h: f32,
+    /// Measured height of the header island's controls (dock strip, Review header, feed
+    /// banner) last frame, without the report; the report's cap is what is left (#985 B1).
+    pub measured_header_h: f32,
     /// Evidence chip to highlight (`(revision, op_id)`), set by Memory "Cited in Rev #N".
     pub focused_evidence: Option<(u32, String)>,
     /// Scroll the focused chip into view on the next frame.
@@ -314,6 +277,9 @@ impl Default for ReviewViewState {
             pending_scroll_to_unit: None,
             expanded_gaps: HashMap::new(),
             expanded_rev: 0,
+            expanded_for: String::new(),
+            gap_generation: 0,
+            wrap_lines: false,
             pending_gap_results: Arc::new(Mutex::new(Vec::new())),
             cache: DiffRenderCache::default(),
             last_seen_proposed_rev: 0,
@@ -324,6 +290,12 @@ impl Default for ReviewViewState {
             reject_attach_hunk: false,
             reject_add_constraint: false,
             reject_constraint_text: String::new(),
+            reject_constraint_kind: ConstraintKind::Intent,
+            reject_sending: false,
+            pending_retire: None,
+            approve_note: String::new(),
+            approve_snapshot: false,
+            approve_options_open: false,
             constraint_open: false,
             constraint_kind: ConstraintKind::Contract,
             constraint_draft: String::new(),
@@ -331,26 +303,11 @@ impl Default for ReviewViewState {
             snapshot_note: String::new(),
             pending_restore_snap: None,
             confirm_delete_last: false,
-            github_backed: false,
-            github_repo: String::new(),
-            record_repo: String::new(),
-            default_base_branch: "main".to_string(),
-            commit_open: false,
-            pr_open: false,
-            pr_repo: String::new(),
-            pin_repo_draft: String::new(),
-            pr_base: String::new(),
-            pr_head: String::new(),
-            pr_message: String::new(),
-            pr_title: String::new(),
-            pr_body: String::new(),
-            pr_draft: false,
-            pr_update_existing: false,
-            last_published_branch: None,
             stale_approve_error: None,
             action_in_flight: false,
             pending_action_results: Arc::new(Mutex::new(Vec::new())),
             measured_upper_bottom_h: 96.0,
+            measured_header_h: 0.0,
             focused_evidence: None,
             scroll_to_evidence: false,
             pending_diff_focus: None,
@@ -391,6 +348,9 @@ impl ReviewViewState {
         {
             self.layout_pref = pref;
         }
+        if let Some(wrap) = storage.get_string(STORAGE_KEY_WRAP) {
+            self.wrap_lines = wrap.trim() == "wrap";
+        }
     }
 
     pub fn save_to_storage(&self, storage: &mut dyn eframe::Storage) {
@@ -406,6 +366,10 @@ impl ReviewViewState {
         storage.set_string(
             STORAGE_KEY_LAYOUT_PREF,
             self.layout_pref.as_storage_str().into(),
+        );
+        storage.set_string(
+            STORAGE_KEY_WRAP,
+            if self.wrap_lines { "wrap" } else { "scroll" }.into(),
         );
     }
 
@@ -423,6 +387,7 @@ impl ReviewViewState {
                 ..self.dock.clone()
             },
             layout_pref: self.layout_pref,
+            wrap_lines: self.wrap_lines,
             ..Self::default()
         };
         self.set_code_font_size(code_font_size);
@@ -430,12 +395,11 @@ impl ReviewViewState {
 
     pub fn has_inline_form(&self) -> bool {
         self.reject_open
+            || self.pending_retire.is_some()
             || self.constraint_open
             || self.snapshot_open
             || self.pending_restore_snap.is_some()
             || self.confirm_delete_last
-            || self.commit_open
-            || self.pr_open
     }
 
     pub fn close_inline_forms(&mut self) {
@@ -444,56 +408,14 @@ impl ReviewViewState {
         self.reject_attach_hunk = false;
         self.reject_add_constraint = false;
         self.reject_constraint_text.clear();
+        self.reject_sending = false;
+        self.pending_retire = None;
         self.constraint_open = false;
         self.constraint_draft.clear();
         self.snapshot_open = false;
         self.snapshot_note.clear();
         self.pending_restore_snap = None;
         self.confirm_delete_last = false;
-        self.commit_open = false;
-        self.pr_open = false;
-        self.pr_repo.clear();
-        self.pin_repo_draft.clear();
-        self.pr_base.clear();
-        self.pr_head.clear();
-        self.pr_message.clear();
-        self.pr_title.clear();
-        self.pr_body.clear();
-        self.pr_draft = false;
-        self.pr_update_existing = false;
-    }
-
-    pub fn open_commit_form(&mut self, view: &ProjectionViewDto) {
-        let draft = pr::pr_defaults_with_branch(
-            view,
-            &self.default_base_branch,
-            self.last_published_branch.as_deref(),
-        );
-        self.close_inline_forms();
-        self.pr_repo = self.github_repo.clone();
-        self.pr_base = draft.base_branch;
-        self.pr_head = draft.head_branch;
-        self.pr_message = draft.commit_message;
-        self.pr_update_existing = draft.update_existing;
-        self.commit_open = true;
-    }
-
-    pub fn open_pr_form(&mut self, view: &ProjectionViewDto) {
-        let draft = pr::pr_defaults_with_branch(
-            view,
-            &self.default_base_branch,
-            self.last_published_branch.as_deref(),
-        );
-        self.close_inline_forms();
-        self.pr_repo = self.github_repo.clone();
-        self.pr_base = draft.base_branch;
-        self.pr_head = draft.head_branch;
-        self.pr_message = draft.commit_message;
-        self.pr_title = draft.title;
-        self.pr_body = draft.body;
-        self.pr_draft = draft.draft;
-        self.pr_update_existing = draft.update_existing;
-        self.pr_open = true;
     }
 
     pub fn open_reject_form(&mut self) {
@@ -596,7 +518,8 @@ impl ReviewViewState {
     }
 
     /// Updates pulse state when a new `Proposed` revision arrives while `Collapsed` without
-    /// ever forcing the pane open.
+    /// ever forcing the pane open. Read from the history, so a revision the person pinned in
+    /// the selector does not hide a newer proposal (#985 M5).
     pub fn sync_projection_pulse(&mut self, view: Option<&ProjectionViewDto>) {
         let Some(v) = view else {
             return;
@@ -608,40 +531,69 @@ impl ReviewViewState {
                 }
             }
         }
-        if v.status == ProjectionStatus::Proposed && v.revision > self.last_seen_proposed_rev {
-            if self.dock.mode == ReviewMode::Collapsed {
+        let collapsed = self.dock.mode == ReviewMode::Collapsed;
+        let newest = newest_proposed(v).map(|p| p.rev);
+        if let Some(rev) = newest.filter(|r| *r > self.last_seen_proposed_rev) {
+            if collapsed {
                 self.unseen_proposed_pulse = true;
             } else {
-                self.last_seen_proposed_rev = v.revision;
+                self.last_seen_proposed_rev = rev;
                 self.unseen_proposed_pulse = false;
             }
-        } else if self.dock.mode != ReviewMode::Collapsed
-            && v.revision >= self.last_seen_proposed_rev
-        {
-            self.last_seen_proposed_rev = v.revision;
-            self.unseen_proposed_pulse = false;
+        } else if !collapsed {
+            let top = v
+                .history
+                .iter()
+                .map(|h| h.rev)
+                .max()
+                .unwrap_or(0)
+                .max(v.revision);
+            if top >= self.last_seen_proposed_rev {
+                self.last_seen_proposed_rev = top;
+                self.unseen_proposed_pulse = false;
+            }
         }
     }
 
-    /// Activity entry for a revision newly proposed for review (once per revision).
+    /// Activity entry for a revision newly proposed for review (once per revision), whichever
+    /// revision is on screen.
     pub fn announce_proposal(&mut self, view: Option<&ProjectionViewDto>) -> Option<Activity> {
-        let v = view?;
-        if v.status != ProjectionStatus::Proposed || v.revision <= self.announced_proposed_rev {
+        let newest = newest_proposed(view?)?;
+        if newest.rev <= self.announced_proposed_rev {
             return None;
         }
-        self.announced_proposed_rev = v.revision;
-        let files = v.files.len();
-        let noun = if files == 1 { "file" } else { "files" };
+        self.announced_proposed_rev = newest.rev;
+        let detail = match newest.files {
+            Some(files) => {
+                let noun = if files == 1 { "file" } else { "files" };
+                format!(
+                    "+{} -{} across {files} {noun}",
+                    newest.additions, newest.deletions
+                )
+            }
+            None => format!("+{} -{}", newest.additions, newest.deletions),
+        };
         Some(
             Activity::new(
                 ActivityKind::Info,
-                format!("Rev {} proposed for review", v.revision),
+                format!("Rev {} proposed for review", newest.rev),
             )
-            .with_detail(format!(
-                "+{} -{} across {files} {noun}",
-                v.stats.additions, v.stats.deletions
-            )),
+            .with_detail(detail),
         )
+    }
+
+    /// Clears the expanded context gaps when the diff on screen is another one (revision,
+    /// etag or scope), so a fold never shows lines fetched for another diff (#985 M4).
+    pub fn sync_expanded_gaps(&mut self, view: &ProjectionViewDto) {
+        let key = format!("{}:{}:{:?}", view.revision, view.etag, view.scope);
+        if self.expanded_for != key {
+            self.expanded_for = key;
+            if !self.expanded_gaps.is_empty() {
+                self.expanded_gaps.clear();
+                self.expanded_rev = self.expanded_rev.wrapping_add(1);
+            }
+            self.gap_generation = self.gap_generation.wrapping_add(1);
+        }
     }
 
     pub fn drain_context_results(&mut self) {
@@ -653,12 +605,20 @@ impl ReviewViewState {
         if items.is_empty() {
             return;
         }
-        for (key, res) in items {
+        for (generation, key, res) in items {
+            if generation != self.gap_generation {
+                continue;
+            }
             let entry = self.expanded_gaps.entry(key).or_default();
             entry.loading = false;
             match res {
                 Ok(lines) => {
+                    // Gaps above a hunk grow upwards from it (#985 M4): keep file order.
                     entry.lines.extend(lines);
+                    entry
+                        .lines
+                        .sort_by_key(|l| (l.new_line.unwrap_or(0), l.old_line.unwrap_or(0)));
+                    entry.lines.dedup_by_key(|l| (l.new_line, l.old_line));
                     entry.error = None;
                 }
                 Err(err) => {
@@ -681,21 +641,6 @@ impl ReviewViewState {
             ReviewMutationOutcome::ToastOk(msg) => {
                 self.stale_approve_error = None;
                 Activity::new(ActivityKind::Done, msg)
-            }
-            ReviewMutationOutcome::Published {
-                message,
-                branch,
-                link,
-            } => {
-                self.stale_approve_error = None;
-                if !branch.trim().is_empty() {
-                    self.last_published_branch = Some(branch);
-                }
-                let entry = Activity::new(ActivityKind::Done, message);
-                match link {
-                    Some(url) => entry.with_detail(url.clone()).with_link(url),
-                    None => entry,
-                }
             }
             ReviewMutationOutcome::DeletedLast { deleted, latest } => {
                 self.stale_approve_error = None;
@@ -733,7 +678,18 @@ impl ReviewViewState {
                     .with_detail("They are in the .patch and .diff, not in files/")
                 }
             }
-            ReviewMutationOutcome::ToastErr(msg) => Activity::new(ActivityKind::Error, msg),
+            ReviewMutationOutcome::ToastErr(msg) => {
+                // A rejection that did not reach control keeps its draft to send again.
+                self.reject_sending = false;
+                Activity::new(ActivityKind::Error, msg)
+            }
+            ReviewMutationOutcome::Rejected(inner) => {
+                // Control took the rejection: the draft is done with.
+                if self.reject_sending {
+                    self.close_inline_forms();
+                }
+                self.apply_mutation_outcome(*inner, feed)
+            }
             ReviewMutationOutcome::StaleApprove(err) => {
                 let files = err.changed_files.join(", ");
                 self.stale_approve_error = Some(err);
@@ -779,10 +735,14 @@ impl ReviewViewState {
             ReviewAction::Approve {
                 revision,
                 note,
+                snapshot,
                 shown,
             } => {
                 self.action_in_flight = true;
-                feed::post_approve_async(revision, shown, note, Arc::clone(dirty), inbox);
+                self.approve_note.clear();
+                self.approve_snapshot = false;
+                self.approve_options_open = false;
+                feed::post_approve_async(revision, shown, note, snapshot, Arc::clone(dirty), inbox);
             }
             ReviewAction::ForceApprove { revision, shown } => {
                 self.action_in_flight = true;
@@ -818,60 +778,6 @@ impl ReviewViewState {
                 self.action_in_flight = true;
                 feed::post_restore_snapshot_async(id, Arc::clone(dirty), inbox);
             }
-            ReviewAction::Commit {
-                project_id,
-                revision,
-                worktree_hash,
-                repo,
-                base_branch,
-                head_branch,
-                commit_message,
-                update_existing,
-            } => {
-                self.action_in_flight = true;
-                feed::post_commit_async(
-                    project_id,
-                    revision,
-                    worktree_hash,
-                    repo,
-                    base_branch,
-                    head_branch,
-                    commit_message,
-                    update_existing,
-                    Arc::clone(dirty),
-                    inbox,
-                );
-            }
-            ReviewAction::CreatePr {
-                project_id,
-                revision,
-                worktree_hash,
-                repo,
-                base_branch,
-                head_branch,
-                commit_message,
-                title,
-                body,
-                draft,
-                update_existing,
-            } => {
-                self.action_in_flight = true;
-                feed::post_create_pr_async(
-                    project_id,
-                    revision,
-                    worktree_hash,
-                    repo,
-                    base_branch,
-                    head_branch,
-                    commit_message,
-                    title,
-                    body,
-                    draft,
-                    update_existing,
-                    Arc::clone(dirty),
-                    inbox,
-                );
-            }
             ReviewAction::Export {
                 project_id,
                 revision,
@@ -885,14 +791,6 @@ impl ReviewViewState {
                     Arc::clone(dirty),
                     inbox,
                 );
-            }
-            ReviewAction::PinRepo {
-                project_id,
-                repo,
-                base_branch,
-            } => {
-                self.action_in_flight = true;
-                feed::post_pin_async(project_id, repo, base_branch, Arc::clone(dirty), inbox);
             }
             ReviewAction::Refresh => {
                 dirty.store(true, std::sync::atomic::Ordering::Release);
@@ -908,6 +806,43 @@ impl ReviewViewState {
             | ReviewAction::AttachLinesToChat { .. }
             | ReviewAction::ShowFullChangeSet(_) => {}
         }
+    }
+}
+
+/// The newest revision proposed for review in `v`: from the history, or the view itself
+/// when it shows a proposed revision the history does not list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewestProposed {
+    pub rev: u32,
+    pub additions: usize,
+    pub deletions: usize,
+    /// Files changed, known when that revision is the one on screen.
+    pub files: Option<usize>,
+}
+
+pub fn newest_proposed(v: &ProjectionViewDto) -> Option<NewestProposed> {
+    let shown =
+        (v.status == ProjectionStatus::Proposed && v.revision > 0).then_some(NewestProposed {
+            rev: v.revision,
+            additions: v.stats.additions,
+            deletions: v.stats.deletions,
+            files: Some(v.files.len()),
+        });
+    let listed = v
+        .history
+        .iter()
+        .filter(|h| h.status == ProjectionStatus::Proposed && h.rev > 0)
+        .max_by_key(|h| h.rev)
+        .map(|h| NewestProposed {
+            rev: h.rev,
+            additions: h.additions,
+            deletions: h.deletions,
+            files: None,
+        });
+    match (shown, listed) {
+        (Some(s), Some(l)) if l.rev > s.rev => Some(l),
+        (Some(s), _) => Some(s),
+        (None, l) => l,
     }
 }
 
@@ -1213,7 +1148,7 @@ mod tests {
     }
 
     #[test]
-    fn action_results_become_activity_entries_and_prs_carry_their_link() {
+    fn action_results_become_activity_entries() {
         let mut state = ReviewViewState {
             action_in_flight: true,
             ..Default::default()
@@ -1225,19 +1160,6 @@ mod tests {
         assert!(!state.action_in_flight);
         assert_eq!(approved.kind, ActivityKind::Done);
         assert_eq!(approved.text, "Approved rev 3");
-
-        let pr = state.apply_mutation_outcome(
-            ReviewMutationOutcome::Published {
-                message: "Opened pull request #12 from petard/fix".into(),
-                branch: "petard/fix".into(),
-                link: Some("https://github.com/o/r/pull/12".into()),
-            },
-            None,
-        );
-        assert_eq!(pr.kind, ActivityKind::Done);
-        assert_eq!(pr.link.as_deref(), Some("https://github.com/o/r/pull/12"));
-        assert!(pr.opens());
-        assert_eq!(state.last_published_branch.as_deref(), Some("petard/fix"));
 
         let deleted = state.apply_mutation_outcome(
             ReviewMutationOutcome::DeletedLast {
@@ -1251,7 +1173,7 @@ mod tests {
         assert_eq!(deleted.detail.as_deref(), Some("Rev 4 is now the latest"));
 
         let failed = state.apply_mutation_outcome(
-            ReviewMutationOutcome::ToastErr("Commit failed".into()),
+            ReviewMutationOutcome::ToastErr("Approve failed".into()),
             None,
         );
         assert_eq!(failed.kind, ActivityKind::Error);
@@ -1319,5 +1241,126 @@ mod tests {
         assert_eq!(review.dock.mode, mode_before);
         assert_eq!(review.active_unit_id, active_before);
         assert_eq!(review.last_seen_proposed_rev, rev_before);
+    }
+
+    fn brief(rev: u32, status: ProjectionStatus) -> feed::RevisionBriefDto {
+        feed::RevisionBriefDto {
+            rev,
+            status,
+            additions: rev as usize,
+            deletions: 1,
+            ..Default::default()
+        }
+    }
+
+    /// #985 M5: with revision 1 pinned in the selector, a newer proposal in the history is
+    /// announced and pulses the rail; the pinned view no longer hides it.
+    #[test]
+    fn a_newer_proposal_is_seen_while_an_older_revision_is_pinned() {
+        let mut pinned = ProjectionViewDto {
+            revision: 1,
+            status: ProjectionStatus::NeedsRevision,
+            history: vec![brief(1, ProjectionStatus::NeedsRevision)],
+            ..Default::default()
+        };
+        let mut state = ReviewViewState::default();
+        state.collapse();
+        state.sync_projection_pulse(Some(&pinned));
+        assert!(state.announce_proposal(Some(&pinned)).is_none());
+        assert!(!state.unseen_proposed_pulse);
+
+        pinned.history.push(brief(2, ProjectionStatus::Proposed));
+        state.sync_projection_pulse(Some(&pinned));
+        assert!(state.unseen_proposed_pulse, "the rail pulses for rev 2");
+        let entry = state
+            .announce_proposal(Some(&pinned))
+            .expect("rev 2 announced");
+        assert_eq!(entry.text, "Rev 2 proposed for review");
+        assert_eq!(entry.detail.as_deref(), Some("+2 -1"));
+        assert!(state.announce_proposal(Some(&pinned)).is_none(), "once");
+
+        // Shown itself, the files are counted too.
+        let mut shown = pinned.clone();
+        shown.revision = 3;
+        shown.status = ProjectionStatus::Proposed;
+        shown.files = vec![feed::DiffFileDto::default()];
+        shown.stats.additions = 7;
+        let entry = state.announce_proposal(Some(&shown)).expect("rev 3");
+        assert_eq!(entry.detail.as_deref(), Some("+7 -0 across 1 file"));
+    }
+
+    /// #985 M4: expanded context belongs to the diff it was fetched for. Another revision,
+    /// etag or scope clears it, and a fetch answered after the switch is dropped.
+    #[test]
+    fn expanded_context_never_crosses_to_another_diff() {
+        let key = FoldKey {
+            path: "src/a.c".into(),
+            gap_idx: 0,
+        };
+        let line = |n: u32| DiffLineDto {
+            kind: feed::DiffLineKind::Ctx,
+            old_line: Some(n),
+            new_line: Some(n),
+            text: format!("line {n}"),
+            spans: vec![],
+        };
+        let mut view = ProjectionViewDto {
+            revision: 2,
+            etag: "2:a".into(),
+            ..Default::default()
+        };
+        let mut state = ReviewViewState::default();
+        state.sync_expanded_gaps(&view);
+        let asked_at = state.gap_generation;
+        // Two answers for the same gap, the later (upper) chunk first: kept in file order.
+        state.pending_gap_results.lock().unwrap().extend([
+            (asked_at, key.clone(), Ok(vec![line(21), line(22)])),
+            (
+                asked_at,
+                key.clone(),
+                Ok(vec![line(19), line(20), line(21)]),
+            ),
+        ]);
+        state.drain_context_results();
+        let lines: Vec<u32> = state.expanded_gaps[&key]
+            .lines
+            .iter()
+            .filter_map(|l| l.new_line)
+            .collect();
+        assert_eq!(lines, vec![19, 20, 21, 22]);
+
+        // The same diff: kept.
+        state.sync_expanded_gaps(&view);
+        assert!(state.expanded_gaps.contains_key(&key));
+        // Another revision: cleared, and a late answer for the old one dropped.
+        view.revision = 3;
+        let rev_before = state.expanded_rev;
+        state.sync_expanded_gaps(&view);
+        assert!(state.expanded_gaps.is_empty());
+        assert_ne!(state.expanded_rev, rev_before, "rows rebuild");
+        state
+            .pending_gap_results
+            .lock()
+            .unwrap()
+            .push((asked_at, key.clone(), Ok(vec![line(5)])));
+        state.drain_context_results();
+        assert!(state.expanded_gaps.is_empty(), "stale answer dropped");
+        // Another scope too.
+        state.sync_expanded_gaps(&view);
+        state.expanded_gaps.insert(key.clone(), Default::default());
+        view.scope = feed::DiffScope::Delta;
+        state.sync_expanded_gaps(&view);
+        assert!(state.expanded_gaps.is_empty());
+    }
+
+    /// #985 M6: the feed's last error is shown once a poll failed, never before the first.
+    #[test]
+    fn feed_errors_are_shown_after_a_failed_poll_only() {
+        let mut feed = feed::ReviewFeedState::default();
+        assert_eq!(feed.error_to_show(), None, "not polled yet");
+        feed.last_error = Some("HTTP 404".into());
+        assert_eq!(feed.error_to_show(), Some("HTTP 404"));
+        feed.reachable = true;
+        assert_eq!(feed.error_to_show(), None);
     }
 }

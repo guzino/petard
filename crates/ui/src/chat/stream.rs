@@ -2856,7 +2856,7 @@ pub fn placeholder_fallback(text: &str) -> &str {
 
 /// Extract a JSON string value for `key` from `raw`, working even when `raw` is a truncated
 /// JSON preview (e.g. a long `workspace_patch` payload cut mid-string).
-fn extract_json_str_field(raw: &str, key: &str) -> Option<String> {
+pub(crate) fn extract_json_str_field(raw: &str, key: &str) -> Option<String> {
     let trimmed = raw.trim();
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
         if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
