@@ -899,7 +899,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, m: &HeaderModel) -> (Option<HeaderAction>, 
         }
     }
 
-    // Multi-agent lease & worker badges (compatible with existing header tests).
+    // Debugger lease and worker badges.
     if let Some(holder) = m
         .debugger_lease_holder
         .as_deref()

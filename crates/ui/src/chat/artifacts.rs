@@ -39,8 +39,6 @@ pub struct DiffPreviewLine {
 pub enum DiffLineKind {
     Add,
     Del,
-    #[allow(dead_code)]
-    Ctx,
 }
 
 /// Extracted visual/SVG/image artifact created or updated during the turn.
@@ -411,9 +409,6 @@ fn render_diff_card(ui: &mut Ui, diff: &DiffArtifact, out: &mut ArtifactOutput) 
                             }
                             DiffLineKind::Del => {
                                 (palette::DIFF_DEL_BG, palette::DIFF_DEL_TEXT, "- ")
-                            }
-                            DiffLineKind::Ctx => {
-                                (Color32::TRANSPARENT, palette::TEXT_SECONDARY, "  ")
                             }
                         };
                         let text = format!("{prefix}{}", line.text);

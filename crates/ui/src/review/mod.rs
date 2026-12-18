@@ -86,7 +86,6 @@ pub struct NewConstraintRequest {
 }
 
 /// Cross-surface and HTTP actions emitted by the Human Review panel.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewAction {
     /// From the dock's Context tab (#266).
@@ -152,7 +151,6 @@ pub enum ReviewAction {
         revision: u32,
         worktree_hash: String,
     },
-    Refresh,
     /// Open a changed file in the file viewer at `line` (Change Story row menu, #276).
     OpenFile {
         path: String,
@@ -969,9 +967,6 @@ impl ReviewViewState {
                     Arc::clone(dirty),
                     inbox,
                 );
-            }
-            ReviewAction::Refresh => {
-                dirty.store(true, std::sync::atomic::Ordering::Release);
             }
             ReviewAction::Context(_)
             | ReviewAction::JumpToIrNode(_)

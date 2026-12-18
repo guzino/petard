@@ -102,7 +102,7 @@ pub struct BusState {
 }
 
 impl BusState {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn take_chat_dirty(&mut self) -> Option<ChatStatePulse> {
         if !self.chat_dirty {
             return None;

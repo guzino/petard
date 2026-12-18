@@ -1142,7 +1142,7 @@ mod tests {
             requested_open: None,
             recents,
             now_unix: NOW,
-            home: Some("C:\\Users\\sam"),
+            home: Some("C:\\Users\\alice"),
             footer: "Petard 0.1.0 - surface http://127.0.0.1:7410",
         }
     }
@@ -1342,7 +1342,7 @@ mod tests {
                 .repeat(2),
             locator: Locator::Local {
                 path: format!(
-                    "C:\\Users\\sam\\src{}\\final-folder",
+                    "C:\\Users\\alice\\src{}\\final-folder",
                     "\\clients\\acme\\deeply\\nested\\folders".repeat(4)
                 ),
             },

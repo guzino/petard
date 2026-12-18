@@ -578,7 +578,6 @@ pub fn entry_at_y(
 }
 
 /// Step to the previous (`dir < 0`) or next (`dir > 0`) User Prompt relative to `scroll_offset`.
-#[allow(dead_code)]
 pub fn step_user_turn(entries: &[TurnRailEntry], scroll_offset: f32, dir: i32) -> Option<usize> {
     let users: Vec<&TurnRailEntry> = entries.iter().filter(|e| e.is_user).collect();
     if users.is_empty() {

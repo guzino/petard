@@ -60,13 +60,11 @@ impl<'a> TextInputOptions<'a> {
         self
     }
 
-    #[allow(dead_code)]
     pub fn clearable(mut self, clearable: bool) -> Self {
         self.clearable = clearable;
         self
     }
 
-    #[allow(dead_code)]
     pub fn monospace(mut self, monospace: bool) -> Self {
         self.monospace = monospace;
         self
@@ -76,13 +74,8 @@ impl<'a> TextInputOptions<'a> {
 /// Output from [`themed_text_input`].
 #[derive(Debug)]
 pub struct TextInputResponse {
-    #[allow(dead_code)]
     pub rect: Rect,
     pub text_response: Response,
-    #[allow(dead_code)]
-    pub clear_rect: Option<Rect>,
-    #[allow(dead_code)]
-    pub cleared: bool,
 }
 
 /// Reusable islands-themed single-line text or password input.
@@ -145,13 +138,11 @@ pub fn themed_text_input(
     name_text_edit(ui.ctx(), edit_id, opts.placeholder);
 
     let mut cleared = false;
-    let mut clear_rect = None;
     if show_clear {
         let cr = Rect::from_center_size(
             Pos2::new(rect.right() - 13.0, rect.center().y),
             Vec2::splat(18.0),
         );
-        clear_rect = Some(cr);
         let clear_resp = ui
             .interact(cr, edit_id.with("clear"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
@@ -182,7 +173,6 @@ pub fn themed_text_input(
     {
         if opts.clearable && !value.is_empty() {
             value.clear();
-            cleared = true;
         }
         ui.memory_mut(|m| m.surrender_focus(edit_id));
     }
@@ -197,8 +187,6 @@ pub fn themed_text_input(
     TextInputResponse {
         rect,
         text_response,
-        clear_rect,
-        cleared,
     }
 }
 
@@ -385,7 +373,6 @@ impl<'a, T: Copy + PartialEq> SegmentOption<'a, T> {
         self
     }
 
-    #[allow(dead_code)]
     pub const fn tooltip(mut self, tooltip: &'a str) -> Self {
         self.tooltip = Some(tooltip);
         self
@@ -395,10 +382,8 @@ impl<'a, T: Copy + PartialEq> SegmentOption<'a, T> {
 /// Output from [`themed_segmented_control`].
 #[derive(Debug)]
 pub struct SegmentedResponse {
-    #[allow(dead_code)]
     pub rect: Rect,
     pub changed: bool,
-    #[allow(dead_code)]
     pub segment_rects: Vec<Rect>,
 }
 

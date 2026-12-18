@@ -31,7 +31,6 @@ pub struct Tokens {
     pub bg_deep: Color32,
     pub bg_island: Color32,
     pub window_rim: Color32,
-    #[allow(dead_code)]
     pub bg_chrome: Color32,
     pub bg_panel: Color32,
     pub bg_elevated: Color32,
