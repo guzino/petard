@@ -8,7 +8,7 @@ use crate::review::feed::FileChangeKind;
 use crate::review::layout::{
     ChangeUnit, RibbonMark, CHANGE_RIBBON_WIDTH, CHANGE_STORY_DOCKED_MAX_ROWS,
 };
-use crate::review::selection::Checks;
+use crate::review::selection::{Checks, FROZEN_TIP};
 use crate::shell::{
     ACCENT, ACCENT_HOVER, CONTROL_BG, CONTROL_BORDER, CONTROL_BORDER_HOVER, CONTROL_SELECTED_BG,
     INPUT_BG,
@@ -222,14 +222,16 @@ fn select_all_buttons(
     enabled: bool,
     out: &mut NavResponse,
 ) {
+    // Frozen, they say why (design guidelines §10).
+    let tip = |live: &'static str| if enabled { live } else { FROZEN_TIP };
     if crate::shell::themed_ghost_button(ui, t, "None", enabled && checked > 0)
-        .on_hover_text("Uncheck every change")
+        .on_hover_text(tip("Uncheck every change"))
         .clicked()
     {
         out.select_all = Some(false);
     }
     if crate::shell::themed_ghost_button(ui, t, "All", enabled && checked < total)
-        .on_hover_text("Check every change")
+        .on_hover_text(tip("Check every change"))
         .clicked()
     {
         out.select_all = Some(true);
@@ -260,7 +262,7 @@ fn draw_change_unit_row(
         Vec2::new(18.0, 18.0),
     );
     let checkable = unit.hunk_idx.is_some();
-    let check_resp = ui.interact(
+    let mut check_resp = ui.interact(
         check_rect,
         ui.id().with(("review_chk", &unit.id)),
         if checkable && checks_enabled {
@@ -269,6 +271,9 @@ fn draw_change_unit_row(
             Sense::hover()
         },
     );
+    if checkable && !checks_enabled {
+        check_resp = check_resp.on_hover_text(FROZEN_TIP);
+    }
     if checkable {
         check_resp.widget_info(|| {
             egui::WidgetInfo::selected(
@@ -442,8 +447,8 @@ fn draw_change_unit_row(
 /// Kit checkbox look for the per-hunk "reviewed" mark: a 14 pt `INPUT_BG` box with the control
 /// border at rest, violet fill and white check when reviewed. Centered in `hit_rect`.
 /// Disabled (`enabled == false`, a confirmation is open), it takes the kit's disabled
-/// button colours: a dimmed violet with a muted check, or `CONTROL_DISABLED_BG` with a
-/// faint border.
+/// colours: a dimmed violet with a muted check, or `CONTROL_DISABLED_BG` with the full
+/// `CONTROL_BORDER` (design guidelines §4).
 pub(crate) fn paint_reviewed_check(
     painter: &Painter,
     hit_rect: Rect,
@@ -466,7 +471,7 @@ pub(crate) fn paint_reviewed_check(
             painter.rect_stroke(
                 box_rect,
                 radius,
-                Stroke::new(1.0_f32, CONTROL_BORDER.gamma_multiply(0.5)),
+                Stroke::new(1.0_f32, CONTROL_BORDER),
                 StrokeKind::Inside,
             );
         }
@@ -594,6 +599,118 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// #986 polish 2: a disabled unchecked box keeps the full `CONTROL_BORDER` (design
+    /// guidelines §4) on `CONTROL_DISABLED_BG`; only the fill says it is disabled.
+    #[test]
+    fn a_disabled_unchecked_box_keeps_the_full_control_border() {
+        let ctx = egui::Context::default();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let hit = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::splat(18.0));
+                paint_reviewed_check(ui.painter(), hit, false, false, false);
+            });
+        });
+        let rects: Vec<_> = out
+            .shapes
+            .into_iter()
+            .filter_map(|c| match c.shape {
+                egui::epaint::Shape::Rect(rs) => Some(rs),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            rects
+                .iter()
+                .any(|rs| rs.fill == crate::shell::CONTROL_DISABLED_BG),
+            "{rects:?}"
+        );
+        assert!(
+            rects
+                .iter()
+                .any(|rs| rs.stroke.color == CONTROL_BORDER && rs.stroke.width == 1.0),
+            "the border stays CONTROL_BORDER: {rects:?}"
+        );
+    }
+
+    /// #986 polish 2: frozen, All, None and the change checks say why on hover (design
+    /// guidelines §10): "Confirm or cancel the open confirmation first".
+    #[test]
+    fn frozen_checks_and_all_none_say_why() {
+        let t = Tokens::default();
+        let units = vec![
+            unit("a", "src/a.c", FileChangeKind::Modified),
+            unit("b", "src/b.c", FileChangeKind::Modified),
+        ];
+        let reviewed: HashSet<String> = ["a".to_string()].into();
+        // The text a hover at `at` shows, after a few frames with no tooltip delay.
+        let tip_at = |enabled: bool, at: Option<Pos2>| -> (Vec<String>, Vec<(String, Pos2)>) {
+            let ctx = egui::Context::default();
+            ctx.style_mut(|s| s.interaction.tooltip_delay = 0.0);
+            let mut open = true;
+            let mut texts = Vec::new();
+            let mut labels = Vec::new();
+            for frame in 0..4 {
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 400.0))),
+                        time: Some(frame as f64 * 0.5),
+                        events: at
+                            .map(|p| vec![egui::Event::PointerMoved(p)])
+                            .unwrap_or_default(),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            draw_change_story(
+                                ui,
+                                &t,
+                                &units,
+                                None,
+                                Checks::new(&reviewed, enabled),
+                                false,
+                                &mut open,
+                            );
+                        });
+                    },
+                );
+                texts.clear();
+                labels.clear();
+                for c in &out.shapes {
+                    if let egui::Shape::Text(ts) = &c.shape {
+                        texts.push(ts.galley.text().to_string());
+                        labels.push((ts.galley.text().to_string(), ts.pos));
+                    }
+                }
+            }
+            (texts, labels)
+        };
+        let (_, labels) = tip_at(false, None);
+        let all = labels
+            .iter()
+            .find(|(l, _)| l == "All")
+            .map(|(_, p)| *p + Vec2::new(4.0, 6.0))
+            .expect("All is painted");
+        let row_b = labels
+            .iter()
+            .find(|(l, _)| l == "b_fn")
+            .map(|(_, p)| *p)
+            .expect("row b is painted");
+        // The check sits at the row's right edge, 22 pt in, centred on the row.
+        let check_b = Pos2::new(400.0 - 8.0 - 22.0 + 9.0, row_b.y + 6.0);
+        for (what, at) in [("All", all), ("check", check_b)] {
+            let (frozen, _) = tip_at(false, Some(at));
+            assert!(
+                frozen.iter().any(|t| t == FROZEN_TIP),
+                "{what}: frozen says why; painted {frozen:?}"
+            );
+            let (live, _) = tip_at(true, Some(at));
+            assert!(
+                !live.iter().any(|t| t == FROZEN_TIP),
+                "{what}: live does not; painted {live:?}"
+            );
+        }
     }
 
     fn unit(id: &str, path: &str, kind: FileChangeKind) -> ChangeUnit {

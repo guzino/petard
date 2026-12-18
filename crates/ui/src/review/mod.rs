@@ -548,6 +548,13 @@ impl ReviewViewState {
         });
     }
 
+    /// Asks before retiring a constraint (#985 m9). Like every inline form it closes the
+    /// others first, a Discard or Accept confirmation included, so it is the one on screen.
+    pub fn open_retire_confirm(&mut self, id: String, text: String) {
+        self.close_inline_forms();
+        self.pending_retire = Some((id, text));
+    }
+
     pub fn open_reject_form(&mut self, revision: u32) {
         self.close_inline_forms();
         self.reject_open = true;
