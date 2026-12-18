@@ -13,6 +13,7 @@ pub mod layout;
 pub mod line_select;
 pub mod navigator;
 pub mod pane;
+pub mod selection;
 pub mod steer;
 
 pub use feed::{spawn_review_poller, ReviewFeedState};
@@ -116,6 +117,15 @@ pub enum ReviewAction {
     /// Show the whole change set to be signed (cumulative; revision N's frozen tree, or the
     /// working tree for `None`) before Approve or Force approve signs it (#782).
     ShowFullChangeSet(Option<u32>),
+    /// Discard the named changes of `revision` (#986), signed; with `approve_after`, then
+    /// approve the revision the discard froze (Accept selected).
+    DiscardHunks {
+        revision: u32,
+        shown: feed::ShownTree,
+        hunk_ids: Vec<String>,
+        note: Option<String>,
+        approve_after: bool,
+    },
     /// Delete the newest revision directory in the review store. No revision id.
     DeleteLastRevision,
     Reject {
@@ -178,8 +188,17 @@ pub struct ReviewViewState {
     pub resolution_open: bool,
     pub tests_open: bool,
     pub expanded_test_ids: HashSet<String>,
-    /// Per-hunk reviewed checkmarks keyed by content-hash `DiffHunk.id` (survives re-diffs).
-    pub reviewed_hunks: HashSet<String>,
+    /// The checked changes of the revision on screen (#986): hunk ids and whole-file `f-`
+    /// ids, for Discard selected and Accept selected. Cleared on another revision.
+    pub selection: selection::HunkSelection,
+    /// Discard selected (`false`) or Accept selected (`true`) waiting for the person's
+    /// confirmation, with what it will send.
+    pub pending_discard: Option<DiscardConfirm>,
+    /// Why control refused the last discard; shown until dismissed or another revision.
+    pub discard_error: Option<String>,
+    /// An agent turn runs in this project (set by the app each frame): a discard waits for
+    /// it, as control would refuse it.
+    pub turn_running: bool,
     pub active_unit_id: Option<String>,
     pub pending_scroll_to_unit: Option<String>,
     pub expanded_gaps: HashMap<FoldKey, ExpandedGapState>,
@@ -201,6 +220,9 @@ pub struct ReviewViewState {
     pub reject_open: bool,
     pub reject_note: String,
     pub reject_attach_hunk: bool,
+    /// The revision the Reject draft was written for. Another revision on screen keeps the
+    /// draft but does not send it: the person switches back or moves it (#1018 follow-up).
+    pub reject_for: u32,
     pub reject_add_constraint: bool,
     pub reject_constraint_text: String,
     /// Kind of the constraint added with a rejection (#985 m9).
@@ -249,6 +271,27 @@ pub struct ReviewViewState {
     pub export_result: Option<ExportResult>,
 }
 
+/// A discard the person is asked to confirm (#986): what it sends, fixed when the
+/// confirmation opened, for the revision and change set then on screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscardConfirm {
+    /// Accept selected: discard the rest, then approve the revision that follows.
+    pub accept: bool,
+    pub shown: feed::ShownTree,
+    /// The ids sent: the selected changes, or for Accept selected the unselected ones.
+    pub discard: Vec<String>,
+    /// Changes kept, and the files of each side, for the wording.
+    pub keep: usize,
+    pub discard_files: Vec<String>,
+    pub keep_files: Vec<String>,
+    /// Each discarded change as the person reads it: its file and lines, in unit order.
+    pub items: Vec<String>,
+    pub note: String,
+    /// Scrolled into view once, when it opened, so its buttons are on screen on a short
+    /// window too.
+    pub revealed: bool,
+}
+
 /// What an Export wrote, for the "Exported to …" sheet (#978).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportResult {
@@ -272,7 +315,10 @@ impl Default for ReviewViewState {
             resolution_open: false,
             tests_open: false,
             expanded_test_ids: HashSet::new(),
-            reviewed_hunks: HashSet::new(),
+            selection: Default::default(),
+            pending_discard: None,
+            discard_error: None,
+            turn_running: false,
             active_unit_id: None,
             pending_scroll_to_unit: None,
             expanded_gaps: HashMap::new(),
@@ -288,6 +334,7 @@ impl Default for ReviewViewState {
             reject_open: false,
             reject_note: String::new(),
             reject_attach_hunk: false,
+            reject_for: 0,
             reject_add_constraint: false,
             reject_constraint_text: String::new(),
             reject_constraint_kind: ConstraintKind::Intent,
@@ -393,6 +440,49 @@ impl ReviewViewState {
         self.set_code_font_size(code_font_size);
     }
 
+    /// Keeps the selection, its confirmation and a discard refusal to the revision on
+    /// screen (#986): another revision or project clears all three, so nothing checked on
+    /// one revision is ever sent for another.
+    pub fn follow_revision(&mut self, project_id: &str, revision: u32) {
+        if self.selection.follow(project_id, revision) {
+            self.discard_error = None;
+        }
+        let stale = self
+            .pending_discard
+            .as_ref()
+            .is_some_and(|c| c.shown.project_id != project_id || c.shown.revision != revision);
+        if stale {
+            self.pending_discard = None;
+        }
+    }
+
+    /// The checks are frozen while a Discard or Accept confirmation is open (#986): what it
+    /// names is what is sent, so nothing may change them under it.
+    pub fn selection_frozen(&self) -> bool {
+        self.pending_discard.is_some()
+    }
+
+    /// Checks or unchecks one change, unless a confirmation is open.
+    pub fn toggle_selected(&mut self, id: &str) {
+        if !self.selection_frozen() {
+            self.selection.toggle(id);
+        }
+    }
+
+    /// Checks or unchecks every change (All, None), unless a confirmation is open.
+    pub fn set_all_selected(&mut self, units: &[layout::ChangeUnit], on: bool) {
+        if !self.selection_frozen() {
+            self.selection.set_all(units, on);
+        }
+    }
+
+    /// Checks or unchecks every change of a file (F, Shift+F), unless a confirmation is open.
+    pub fn set_file_selected(&mut self, units: &[layout::ChangeUnit], path: &str, on: bool) {
+        if !self.selection_frozen() {
+            self.selection.set_file(units, path, on);
+        }
+    }
+
     pub fn has_inline_form(&self) -> bool {
         self.reject_open
             || self.pending_retire.is_some()
@@ -400,6 +490,7 @@ impl ReviewViewState {
             || self.snapshot_open
             || self.pending_restore_snap.is_some()
             || self.confirm_delete_last
+            || self.pending_discard.is_some()
     }
 
     pub fn close_inline_forms(&mut self) {
@@ -416,11 +507,58 @@ impl ReviewViewState {
         self.snapshot_note.clear();
         self.pending_restore_snap = None;
         self.confirm_delete_last = false;
+        self.pending_discard = None;
     }
 
-    pub fn open_reject_form(&mut self) {
+    /// Opens the confirmation for Discard selected (`accept == false`) or Accept selected
+    /// (#986), fixing what it will send: the changes and the change set on screen now.
+    pub fn open_discard_confirm(
+        &mut self,
+        view: &feed::ProjectionViewDto,
+        plan: &selection::SelectionPlan,
+        accept: bool,
+    ) {
+        self.close_inline_forms();
+        let (discard, discard_files, keep, keep_files) = if accept {
+            (
+                plan.unselected.clone(),
+                plan.unselected_files.clone(),
+                plan.selected.len(),
+                plan.selected_files.clone(),
+            )
+        } else {
+            (
+                plan.selected.clone(),
+                plan.selected_files.clone(),
+                plan.unselected.len(),
+                plan.unselected_files.clone(),
+            )
+        };
+        let items = selection::change_lines(&view.files, &discard);
+        self.pending_discard = Some(DiscardConfirm {
+            accept,
+            shown: feed::ShownTree::of(view),
+            discard,
+            keep,
+            discard_files,
+            keep_files,
+            items,
+            note: String::new(),
+            revealed: false,
+        });
+    }
+
+    /// Asks before retiring a constraint (#985 m9). Like every inline form it closes the
+    /// others first, a Discard or Accept confirmation included, so it is the one on screen.
+    pub fn open_retire_confirm(&mut self, id: String, text: String) {
+        self.close_inline_forms();
+        self.pending_retire = Some((id, text));
+    }
+
+    pub fn open_reject_form(&mut self, revision: u32) {
         self.close_inline_forms();
         self.reject_open = true;
+        self.reject_for = revision;
     }
 
     pub fn open_constraint_form(&mut self) {
@@ -640,6 +778,7 @@ impl ReviewViewState {
         match outcome {
             ReviewMutationOutcome::ToastOk(msg) => {
                 self.stale_approve_error = None;
+                self.discard_error = None;
                 Activity::new(ActivityKind::Done, msg)
             }
             ReviewMutationOutcome::DeletedLast { deleted, latest } => {
@@ -689,6 +828,11 @@ impl ReviewViewState {
                     self.close_inline_forms();
                 }
                 self.apply_mutation_outcome(*inner, feed)
+            }
+            ReviewMutationOutcome::DiscardRefused(why) => {
+                // The selection stays, so the person can try again or change it.
+                self.discard_error = Some(why.clone());
+                Activity::new(ActivityKind::Warn, why)
             }
             ReviewMutationOutcome::StaleApprove(err) => {
                 let files = err.changed_files.join(", ");
@@ -747,6 +891,25 @@ impl ReviewViewState {
             ReviewAction::ForceApprove { revision, shown } => {
                 self.action_in_flight = true;
                 feed::post_force_approve_async(revision, shown, Arc::clone(dirty), inbox);
+            }
+            ReviewAction::DiscardHunks {
+                revision,
+                shown,
+                hunk_ids,
+                note,
+                approve_after,
+            } => {
+                self.action_in_flight = true;
+                self.discard_error = None;
+                feed::post_discard_async(
+                    revision,
+                    shown,
+                    hunk_ids,
+                    note,
+                    approve_after,
+                    Arc::clone(dirty),
+                    inbox,
+                );
             }
             ReviewAction::DeleteLastRevision => {
                 self.action_in_flight = true;
@@ -939,7 +1102,7 @@ mod tests {
             last_seen_proposed_rev: 5,
             ..Default::default()
         };
-        s.reviewed_hunks.insert("h1".into());
+        s.selection.toggle("h1");
         s.reset_project_state(14.0);
         assert_eq!(s.dock.mode, ReviewMode::Expanded);
         assert_eq!(s.dock.last_open_mode, ReviewMode::Expanded);
@@ -948,7 +1111,7 @@ mod tests {
         assert_eq!(s.layout_pref, DiffLayoutPref::Split);
         assert_eq!(s.tab, ReviewTab::Source);
         assert!(!s.reject_open && s.reject_note.is_empty());
-        assert!(s.reviewed_hunks.is_empty());
+        assert!(s.selection.ids.is_empty());
         assert!(s.active_unit_id.is_none() && s.focused_evidence.is_none());
         assert_eq!(s.last_seen_proposed_rev, 0);
     }
@@ -1136,13 +1299,13 @@ mod tests {
 
         let mut state = ReviewViewState::default();
         let guard_hunk_id = cumul.files[0].hunks[1].id.clone();
-        state.reviewed_hunks.insert(guard_hunk_id.clone());
+        state.selection.toggle(&guard_hunk_id);
 
         let delta_units = layout::build_change_units(&delta.files);
         assert!(
             delta_units
                 .iter()
-                .any(|u| u.id == guard_hunk_id && state.reviewed_hunks.contains(&u.id)),
+                .any(|u| u.id == guard_hunk_id && state.selection.ids.contains(&u.id)),
             "reviewed checkmark must survive across cumulative -> delta re-diff"
         );
     }

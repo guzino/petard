@@ -90,6 +90,9 @@ pub enum ProjectionStatus {
     #[serde(alias = "exported")]
     Approved,
     NeedsRevision,
+    /// The person discarded some of its hunks, which froze the next revision from it
+    /// (#986). Nobody owes it a revision, unlike `needs_revision`.
+    Superseded,
 }
 
 impl ProjectionStatus {
@@ -100,6 +103,7 @@ impl ProjectionStatus {
             ProjectionStatus::Proposed => "proposed",
             ProjectionStatus::Approved => "approved",
             ProjectionStatus::NeedsRevision => "needs_revision",
+            ProjectionStatus::Superseded => "superseded",
         }
     }
 
@@ -607,6 +611,10 @@ struct RevisionRecord {
     #[serde(default)]
     ir_nodes: BTreeMap<String, u64>,
     stats: DiffStats,
+    /// Who made this revision when it was not the agent's `project`: a person's discard
+    /// (#986) records `author`, `reason`, `from_rev`, `note` and the discarded hunks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Value>,
 }
 
 struct Session {
@@ -1181,11 +1189,14 @@ impl ReviewStore {
         args: &ProposeArgs,
         ledger: Option<&MemoryLedger>,
     ) -> ReviewResult<Value> {
-        self.propose_inner(ir, recent_events, args, ledger, false)
+        self.propose_inner(ir, recent_events, args, ledger, false, None)
     }
 
     /// `skip_grounding` still refuses an empty diff. It freezes a revision when
     /// evidence is missing or the live tree has a failing test.
+    /// `expect_sha256`: the fingerprint the new revision must have, read back from its
+    /// frozen tree before it is committed (#986: a discard freezes exactly the bytes it
+    /// verified and wrote). Anything else is `409 drifted` and nothing is frozen.
     fn propose_inner(
         &mut self,
         ir: &IrGraph,
@@ -1193,6 +1204,7 @@ impl ReviewStore {
         args: &ProposeArgs,
         ledger: Option<&MemoryLedger>,
         skip_grounding: bool,
+        expect_sha256: Option<&str>,
     ) -> ReviewResult<Value> {
         if self.session.is_none() {
             let workspace = self.workspace.clone();
@@ -1229,9 +1241,19 @@ impl ReviewStore {
         let session = self.session.as_mut().expect("session");
         let latest = session.state.latest_rev;
 
+        let drifted = || {
+            ReviewError::conflict(json!({
+                "reason": "drifted",
+                "error": "the working tree changed while discarding; nothing was discarded",
+            }))
+        };
         if let Some(rec) = session.revs.get_mut(&latest) {
             if rec.tree_hash == live.tree_hash && session.state.status == ProjectionStatus::Proposed
             {
+                if expect_sha256.is_some() {
+                    // A discard always makes a new tree: this one is the revision's again.
+                    return Err(drifted());
+                }
                 apply_propose_args(rec, args);
                 write_json(&rev_dir(&session.dir, latest).join("rev.json"), rec)?;
                 snapshot_ir_artifacts(&review_root, &rev_dir(&session.dir, latest))?;
@@ -1309,6 +1331,7 @@ impl ReviewStore {
             ir_version: ir.version,
             ir_nodes: ir_node_map(ir),
             stats: DiffStats::default(),
+            origin: None,
         };
         apply_propose_args(&mut rec, args);
         rec.binaries = evidence_binaries(
@@ -1326,6 +1349,12 @@ impl ReviewStore {
         session.staged = None;
         session.revs.remove(&n);
         let rec = staged?;
+        if let Some(want) = expect_sha256 {
+            if rec.tree_sha256.as_deref() != Some(want) {
+                // `stage_guard` removes the stage: no revision is left behind.
+                return Err(drifted());
+            }
+        }
         let stats = rec.stats;
         let dir = rev_dir(&session.dir, n);
         if dir.exists() {
@@ -1655,6 +1684,19 @@ impl ReviewStore {
         if let Some(approval) = approval {
             check_signed_tree(session, approval, TreeRef::Rev(latest), &live.manifest)?;
         }
+        // And by SHA-256 (#986): the FNV manifest alone can be matched by a twin. After the
+        // signed check, so a frozen tree that changed is `tree_changed`, not `stale`.
+        if let Some(frozen) = session
+            .revs
+            .get(&latest)
+            .and_then(|r| r.tree_sha256.clone())
+        {
+            if change_set_hash(session, TreeRef::Live, &live.manifest).as_deref()
+                != Some(frozen.as_str())
+            {
+                return Err(stale(Vec::new()));
+            }
+        }
         self.finish_approve(revision, note, false, &[], approval)
     }
 
@@ -1761,7 +1803,7 @@ impl ReviewStore {
             summary: Some(summary.to_string()),
             ..ProposeArgs::default()
         };
-        let created = self.propose_inner(ir, &[], &args, None, true)?;
+        let created = self.propose_inner(ir, &[], &args, None, true, None)?;
         let rev = created["revision"].as_u64().unwrap_or(0) as u32;
         if let Some(approval) = approval {
             // The tree may have moved between the check above and the freeze: the frozen
@@ -2035,6 +2077,430 @@ impl ReviewStore {
     }
 
     /// `POST /api/review/reject`: the note lands in `history`, not in the constraint list.
+    /// The person's Discard (#986): takes the hunks `ids` names (hunk ids, or file ids for
+    /// whole files) of the latest proposed revision back to the base in the project's
+    /// working tree, then freezes what is left as the next revision, marked as the
+    /// person's. The discarded revision becomes `superseded`.
+    ///
+    /// - The working tree must still be the revision (`409 stale`), its bytes are the new
+    ///   side and the base commit's verified files the old one, as the view diffs them.
+    /// - Each file is rebuilt from one diff (no context matching) and written through
+    ///   [`beneath::replace`], only if it still holds the bytes read: a file the agent
+    ///   wrote meanwhile is `409 drifted`, and every file already written is put back.
+    /// - An unknown id is `400 unknown_hunk`, one two hunks or files share (identical
+    ///   hunks in one file, or a 48-bit collision across files) is `400 ambiguous_hunk`,
+    ///   and discarding every change is `409 empty_diff`.
+    /// - `tree_sha256` is the fingerprint the person signed: it must be revision N's, as
+    ///   frozen (`409 tree_changed`), and the working tree's bytes must still have it
+    ///   (`409 stale`), so a file swapped for an FNV twin is never frozen as theirs.
+    /// - Revision N+1 is frozen only if its fingerprint is the one the written bytes give:
+    ///   an agent write meanwhile is `409 drifted`, every file is put back and no revision
+    ///   is made.
+    /// - Only a verified base commit is restored: without one, `409 base_unverified`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn discard_hunks(
+        &mut self,
+        ir: &IrGraph,
+        project_id: &str,
+        revision: u32,
+        tree_sha256: &str,
+        ids: &[String],
+        note: Option<&str>,
+        signed: Option<&Value>,
+    ) -> ReviewResult<Value> {
+        self.require_session()?;
+        let ids = clean_hunk_ids(ids, true)?;
+        let signed_sha = tree_sha256.trim().to_ascii_lowercase();
+        let note = note
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(|n| crate::text_guard::redact_text(n, 2000));
+        self.refresh_live(true)?;
+        let live = self.live.as_ref().expect("refreshed");
+        let session = self.session.as_ref().expect("session");
+        if session.state.project_id != project_id.trim() {
+            return Err(ReviewError::conflict(json!({
+                "reason": "project_mismatch",
+                "error": "the open review is another project's",
+                "active_project_id": session.state.project_id,
+            })));
+        }
+        let latest = session.state.latest_rev;
+        let stale = |changed: Vec<String>| {
+            ReviewError::conflict(
+                json!({ "reason": "stale", "current_rev": latest, "changed_files": changed }),
+            )
+        };
+        let Some(rec) = session.revs.get(&latest) else {
+            return Err(stale(Vec::new()));
+        };
+        if revision != latest {
+            return Err(stale(changed_paths(&rec.manifest, &live.manifest)));
+        }
+        let current = history_status(&session.state.history, latest);
+        if current != ProjectionStatus::Proposed {
+            return Err(not_proposed(latest, current));
+        }
+        if rec.tree_hash != live.tree_hash {
+            return Err(stale(changed_paths(&rec.manifest, &live.manifest)));
+        }
+        let rec = rec.clone();
+        let root = session.root_base();
+        // The new side is the working tree, each file checked against the revision.
+        let paths = changed_paths(&session.baseline, &rec.manifest);
+        let mut live_bytes = BTreeMap::new();
+        for path in &paths {
+            let Some(entry) = rec.manifest.get(path) else {
+                continue;
+            };
+            match beneath::read(root, path) {
+                Some(b) if diff_engine::fnv_hex16(&b) == entry.hash => {
+                    live_bytes.insert(path.clone(), b);
+                }
+                _ => return Err(stale(vec![path.clone()])),
+            }
+        }
+        if signed_sha.is_empty() {
+            return Err(ReviewError::bad_request(
+                "tree_sha256 is required: the app signs the fingerprint of the revision it shows",
+            ));
+        }
+        // The bytes just read are the revision the person signed, by SHA-256: the FNV
+        // manifest alone can be matched by a twin.
+        let links = safe_symlinks(&session.state.root);
+        let frozen =
+            frozen_fingerprint(session, latest).filter(|f| Some(f) == rec.tree_sha256.as_ref());
+        let Some(frozen) = frozen else {
+            return Err(ReviewError::conflict(json!({
+                "reason": "tree_changed",
+                "error": format!("revision {latest}'s frozen tree does not match its fingerprint"),
+            })));
+        };
+        if signed_sha != frozen {
+            return Err(ReviewError::conflict(json!({
+                "reason": "tree_changed",
+                "error": "the revision is not the one shown when you discarded; review it again",
+                "tree_sha256": frozen,
+                "signed_tree_sha256": signed_sha,
+            })));
+        }
+        if fingerprint_of(session, &rec.manifest, &live_bytes, &links).as_deref()
+            != Some(frozen.as_str())
+        {
+            return Err(stale(Vec::new()));
+        }
+        let Some(git_old) = verified_base(session, &paths)? else {
+            // The baseline copy in the review store has only an FNV hash to check it by.
+            return Err(ReviewError::conflict(json!({
+                "reason": "base_unverified",
+                "error": "there is no base commit to restore from; discarding needs one",
+            })));
+        };
+        let git_old = Some(git_old);
+        let files = diff_trees(
+            session,
+            None,
+            TreeRef::Baseline,
+            TreeRef::Rev(latest),
+            &rec.manifest,
+            Some(&live_bytes),
+            git_old.as_ref(),
+        );
+        let wanted: BTreeSet<String> = ids.iter().cloned().collect();
+        // An id is 48 bits: two files can be made to share one. A named id that more than
+        // one hunk or file of the revision has is refused, whichever file it is in.
+        let shared = shared_change_ids(
+            files.iter().map(|f| {
+                let ids = std::iter::once(f.file_id.as_str())
+                    .chain(f.hunks.iter().map(|h| h.id.as_str()))
+                    .collect::<Vec<_>>();
+                (f.path.as_str(), ids)
+            }),
+            &wanted,
+        );
+        if !shared.is_empty() {
+            return Err(ReviewError {
+                status: 400,
+                body: json!({
+                    "reason": "ambiguous_hunk",
+                    "error": "more than one change has these ids; discard the whole file instead",
+                    "ids": shared.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+                    "paths": shared.iter().flat_map(|(_, p)| p.iter()).collect::<BTreeSet<_>>(),
+                }),
+            });
+        }
+        // Each file to change: (path, bytes now, what to put).
+        let mut plan: Vec<DiscardStep> = Vec::new();
+        let mut refs = Vec::new();
+        let mut found = BTreeSet::new();
+        let mut ambiguous = Vec::new();
+        let mut restored_whole = 0usize;
+        let mut not_discardable = Vec::new();
+        for f in &files {
+            let names_file = wanted.contains(&f.file_id);
+            let names_hunk = f.hunks.iter().any(|h| wanted.contains(&h.id));
+            if !names_file && !names_hunk {
+                continue;
+            }
+            // The old side is the base commit's verified bytes, never the baseline copy.
+            let git = git_old.as_ref().expect("a verified base");
+            let (old, base_exec) = match git.get(&f.path).cloned().flatten() {
+                Some((mode, bytes)) if mode == "100644" || mode == "100755" => {
+                    (Some(bytes), mode == "100755")
+                }
+                // A symlink or submodule in the base is not restored by writing a file.
+                Some(_) => {
+                    not_discardable.push(f.path.clone());
+                    continue;
+                }
+                None => (None, false),
+            };
+            let new = live_bytes.get(&f.path).cloned();
+            let new_exec = rec.manifest.get(&f.path).is_some_and(|e| e.exec);
+            let restore_base = old.clone().map(|b| (b, base_exec));
+            let put = if names_file {
+                found.insert(f.file_id.clone());
+                f.hunks.iter().for_each(|h| {
+                    if wanted.contains(&h.id) {
+                        found.insert(h.id.clone());
+                    }
+                });
+                refs.push(file_ref(f));
+                restored_whole += 1;
+                restore_base
+            } else {
+                let Some(d) = diff_engine::discard_text(
+                    &f.path,
+                    old.as_deref().unwrap_or_default(),
+                    new.as_deref().unwrap_or_default(),
+                    &wanted,
+                ) else {
+                    continue;
+                };
+                ambiguous.extend(d.ambiguous.iter().map(|id| (id.clone(), f.path.clone())));
+                if d.hunks.is_empty() {
+                    continue;
+                }
+                for h in &d.hunks {
+                    found.insert(h.id.clone());
+                    refs.push(hunk_ref(&f.path, h));
+                }
+                if d.all {
+                    restored_whole += 1;
+                    restore_base
+                } else {
+                    Some((d.bytes, new_exec))
+                }
+            };
+            plan.push((f.path.clone(), new, put));
+        }
+        if !not_discardable.is_empty() {
+            return Err(ReviewError {
+                status: 400,
+                body: json!({
+                    "reason": "not_discardable",
+                    "error": "the base has a symlink or submodule here; restore it by hand",
+                    "paths": not_discardable,
+                }),
+            });
+        }
+        if !ambiguous.is_empty() {
+            return Err(ReviewError {
+                status: 400,
+                body: json!({
+                    "reason": "ambiguous_hunk",
+                    "error": "identical hunks share these ids; discard the whole file instead",
+                    "ids": ambiguous.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+                    "paths": ambiguous.iter().map(|(_, p)| p).collect::<Vec<_>>(),
+                }),
+            });
+        }
+        let unknown: Vec<&String> = ids.iter().filter(|id| !found.contains(*id)).collect();
+        if !unknown.is_empty() {
+            return Err(ReviewError {
+                status: 400,
+                body: json!({
+                    "reason": "unknown_hunk",
+                    "error": format!("revision {latest} has no hunk with these ids"),
+                    "ids": unknown,
+                }),
+            });
+        }
+        if restored_whole == files.len() {
+            return Err(ReviewError::conflict(json!({
+                "reason": "empty_diff",
+                "error": "discarding all of it leaves nothing to propose; reject it instead",
+            })));
+        }
+        // What the tree must be once written, to check nothing else moved meanwhile.
+        let mut expected = rec.manifest.clone();
+        let mut expected_bytes = live_bytes.clone();
+        for (path, _, put) in &plan {
+            match put {
+                Some((bytes, exec)) => {
+                    expected_bytes.insert(path.clone(), bytes.clone());
+                    expected.insert(
+                        path.clone(),
+                        FileEntry {
+                            hash: diff_engine::fnv_hex16(bytes),
+                            size: bytes.len() as u64,
+                            exec: *exec,
+                        },
+                    );
+                }
+                None => {
+                    expected.remove(path);
+                    expected_bytes.remove(path);
+                }
+            }
+        }
+        // The fingerprint revision N+1 must have when frozen.
+        let expect_sha =
+            fingerprint_of(session, &expected, &expected_bytes, &links).ok_or_else(|| {
+                ReviewError::conflict(json!({
+                    "reason": "drifted",
+                    "error": "the discarded tree could not be fingerprinted; nothing was discarded",
+                }))
+            })?;
+        let held = beneath::hold(root)?;
+        let base = root.through(&held);
+        fn put_of(p: &Option<(Vec<u8>, bool)>) -> beneath::Put<'_> {
+            match p {
+                Some((bytes, exec)) => beneath::Put::File { bytes, exec: *exec },
+                None => beneath::Put::Absent,
+            }
+        }
+        let mut written: Vec<usize> = Vec::new();
+        let undo = |written: &[usize]| {
+            for &i in written.iter().rev() {
+                let (path, before, put) = &plan[i];
+                let exec = rec.manifest.get(path).is_some_and(|e| e.exec);
+                let back = before.as_ref().map(|b| (b.clone(), exec));
+                let now = put.as_ref().map(|(b, _)| b.as_slice());
+                if let Err(e) = beneath::replace(base, path, now, put_of(&back)) {
+                    tracing::warn!(%path, "discard: could not put the file back: {e:#}");
+                }
+            }
+        };
+        for (i, (path, before, put)) in plan.iter().enumerate() {
+            match beneath::replace(base, path, before.as_deref(), put_of(put)) {
+                Ok(beneath::Swap::Done) => written.push(i),
+                Ok(swap) => {
+                    undo(&written);
+                    return Err(ReviewError::conflict(json!({
+                        "reason": "drifted",
+                        "error": if swap == beneath::Swap::NotAFile {
+                            "a symlink or directory is in the way; nothing was discarded"
+                        } else {
+                            "the file changed while discarding; nothing was discarded"
+                        },
+                        "path": path,
+                    })));
+                }
+                Err(e) => {
+                    undo(&written);
+                    return Err(e.into());
+                }
+            }
+        }
+        drop(held);
+        self.refresh_live(true)?;
+        let live_hash = self.live.as_ref().map(|l| l.tree_hash.clone());
+        if live_hash.as_deref() != Some(tree_hash(&expected).as_str()) {
+            let session = self.session.as_ref().expect("session");
+            let held = beneath::hold(session.root_base())?;
+            let base = session.root_base().through(&held);
+            for (path, before, put) in plan.iter().rev() {
+                let exec = rec.manifest.get(path).is_some_and(|e| e.exec);
+                let back = before.as_ref().map(|b| (b.clone(), exec));
+                let now = put.as_ref().map(|(b, _)| b.as_slice());
+                let _ = beneath::replace(base, path, now, put_of(&back));
+            }
+            drop(held);
+            self.refresh_live(true)?;
+            return Err(ReviewError::conflict(json!({
+                "reason": "drifted",
+                "error": "the working tree changed while discarding; nothing was discarded",
+            })));
+        }
+        let count = refs.len();
+        let summary = format!(
+            "Rev {latest} without {count} {} the person discarded",
+            if count == 1 { "change" } else { "changes" }
+        );
+        let args = ProposeArgs {
+            summary: Some(summary),
+            rationale: Some(rec.rationale.clone()),
+            confidence: rec.confidence.clone(),
+            confidence_note: rec.confidence_note.clone(),
+            evidence_node_ids: rec.evidence_node_ids.clone(),
+            evidence_op_ids: Vec::new(),
+            resolution: rec.resolution.clone(),
+        };
+        let frozen = match self.propose_inner(ir, &[], &args, None, true, Some(&expect_sha)) {
+            Ok(v) => v,
+            Err(e) => {
+                // Not frozen: put back every file still as the discard wrote it.
+                let session = self.session.as_ref().expect("session");
+                let held = beneath::hold(session.root_base())?;
+                let base = session.root_base().through(&held);
+                for (path, before, put) in plan.iter().rev() {
+                    let exec = rec.manifest.get(path).is_some_and(|e| e.exec);
+                    let back = before.as_ref().map(|b| (b.clone(), exec));
+                    let now = put.as_ref().map(|(b, _)| b.as_slice());
+                    if let Err(err) = beneath::replace(base, path, now, put_of(&back)) {
+                        tracing::warn!(%path, "discard: could not put the file back: {err:#}");
+                    }
+                }
+                drop(held);
+                self.refresh_live(true)?;
+                return Err(e);
+            }
+        };
+        let next = frozen["revision"].as_u64().unwrap_or(0) as u32;
+        let session = self.session.as_mut().expect("session");
+        let origin = json!({
+            "author": "human",
+            "reason": "discard",
+            "from_rev": latest,
+            "note": note,
+            "discarded": refs,
+            // The person's signed request, kept verbatim as the record of who did it.
+            "human_request": signed,
+        });
+        if let Some(r) = session.revs.get_mut(&next) {
+            // Its evidence is the discarded revision's: nothing new ran.
+            r.evidence_ops = rec.evidence_ops.clone();
+            r.binaries = rec.binaries.clone();
+            r.origin = Some(origin.clone());
+            write_json(&rev_dir(&session.dir, next).join("rev.json"), r)?;
+        }
+        set_history(
+            &mut session.state.history,
+            latest,
+            ProjectionStatus::Superseded,
+            Some(format!(
+                "{count} {} discarded by the person; see rev {next}",
+                if count == 1 { "change" } else { "changes" }
+            )),
+        );
+        write_json(&session.dir.join("state.json"), &session.state)?;
+        let brief = session.state.history.iter().find(|h| h.rev == next);
+        Ok(json!({
+            "project_id": session.state.project_id,
+            "decision": "discard",
+            "revision": next,
+            "from_rev": latest,
+            "note": note,
+            "hunk_ids": ids,
+            "hunks": refs,
+            "tree_sha256": brief.and_then(|b| b.tree_sha256.clone()),
+            "etag": frozen["etag"],
+            "stats": frozen["stats"],
+            "summary": frozen["summary"],
+        }))
+    }
+
     pub fn reject(
         &mut self,
         revision: u32,
@@ -2061,6 +2527,15 @@ impl ReviewStore {
         if current != ProjectionStatus::Proposed {
             return Err(not_proposed(latest, current));
         }
+        // The flagged hunks as the agent can read them (#986): an id the revision does
+        // not have is refused, not passed on.
+        let ids = clean_hunk_ids(hunk_ids, false)?;
+        let hunks = if ids.is_empty() {
+            Vec::new()
+        } else {
+            flagged_hunks(session, latest, &ids)?
+        };
+        let session = self.session.as_mut().expect("session");
         set_history(
             &mut session.state.history,
             latest,
@@ -2076,7 +2551,8 @@ impl ReviewStore {
             "decision": "reject",
             "revision": revision,
             "note": reason,
-            "hunk_ids": hunk_ids,
+            "hunk_ids": ids,
+            "hunks": hunks,
             "constraint_id": constraint_id,
         }))
     }
@@ -3005,6 +3481,14 @@ fn diff_trees(
         if f.mode.is_none() {
             f.mode = mode.map(str::to_string);
         }
+        f.file_id = change_file_id(
+            &path,
+            old.as_deref()
+                .map(|b| (b, base_mode.as_deref() == Some("100755"))),
+            target_manifest
+                .get(&path)
+                .map(|e| (e.hash.as_str(), e.exec)),
+        );
         // A file not shown line by line shows its size and SHA-256 instead.
         if f.is_binary || f.too_large {
             if let Some(bytes) = new.as_deref().or(old.as_deref()) {
@@ -3015,6 +3499,230 @@ fn diff_trees(
         files.push(f);
     }
     files
+}
+
+/// [`DiffFile::file_id`] of a path from its old bytes (and exec bit) and its new manifest
+/// entry's hash (and exec bit).
+fn change_file_id(path: &str, old: Option<(&[u8], bool)>, new: Option<(&str, bool)>) -> String {
+    let old_hash = old.map(|(b, x)| (diff_engine::fnv_hex16(b), x));
+    diff_engine::file_id(path, old_hash.as_ref().map(|(h, x)| (h.as_str(), *x)), new)
+}
+
+/// Most changed lines one hunk shows in the agent's feedback (#986).
+const REF_LINES: usize = 12;
+/// Most hunk ids one discard or reject may name.
+const MAX_HUNK_IDS: usize = 500;
+
+/// A hunk as the agent reads it in review feedback (#986): where it is, and its first
+/// changed lines, each scrubbed of secrets.
+fn hunk_ref(path: &str, h: &diff_engine::DiffHunk) -> Value {
+    let changed: Vec<&DiffLine> = h
+        .lines
+        .iter()
+        .filter(|l| l.kind != diff_engine::DiffLineKind::Ctx)
+        .collect();
+    let lines: Vec<String> = changed
+        .iter()
+        .take(REF_LINES)
+        .map(|l| {
+            let sign = if l.kind == diff_engine::DiffLineKind::Add {
+                '+'
+            } else {
+                '-'
+            };
+            format!("{sign}{}", crate::text_guard::redact_text(&l.text, 200))
+        })
+        .collect();
+    let (start, count) = if h.new_lines > 0 {
+        (h.new_start, h.new_lines)
+    } else {
+        (h.old_start, h.old_lines)
+    };
+    json!({
+        "id": h.id,
+        "path": path,
+        "header": h.header,
+        "symbol": h.symbol,
+        "start": start,
+        "end": start + count.saturating_sub(1),
+        "lines": lines,
+        "more_lines": changed.len().saturating_sub(REF_LINES),
+    })
+}
+
+/// A whole file as the agent reads it in review feedback.
+fn file_ref(f: &DiffFile) -> Value {
+    json!({
+        "id": f.file_id,
+        "path": f.path,
+        "whole_file": true,
+        "change": f.change_kind,
+    })
+}
+
+/// The hunk ids of a discard or reject request: unique, in order, each a hunk id (12 hex
+/// characters) or a file id (`f-` and 12).
+fn clean_hunk_ids(ids: &[String], required: bool) -> ReviewResult<Vec<String>> {
+    let well_formed = |id: &str| {
+        let hex = id.strip_prefix("f-").unwrap_or(id);
+        hex.len() == 12
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    };
+    let mut out: Vec<String> = Vec::new();
+    for id in ids {
+        let id = id.trim();
+        if !well_formed(id) {
+            return Err(ReviewError::bad_request(format!(
+                "not a hunk id: {:?}",
+                id.chars().take(40).collect::<String>()
+            )));
+        }
+        if !out.iter().any(|x| x == id) {
+            out.push(id.to_string());
+        }
+    }
+    if required && out.is_empty() {
+        return Err(ReviewError::bad_request(
+            "hunk_ids must name at least one hunk",
+        ));
+    }
+    if out.len() > MAX_HUNK_IDS {
+        return Err(ReviewError::bad_request(format!(
+            "at most {MAX_HUNK_IDS} hunk ids per request"
+        )));
+    }
+    Ok(out)
+}
+
+/// The base commit's files at `paths`, read from git and verified, as the view's old side
+/// (#782); `None` without a base commit (the baseline copy is the old side then).
+/// One file a discard changes: its path, its bytes now (`None`: absent), and what goes
+/// there (`None`: nothing; else the bytes and whether it is executable).
+type DiscardStep = (String, Option<Vec<u8>>, Option<(Vec<u8>, bool)>);
+
+/// The ids of `wanted` that more than one change has: two hunks (of one file or of two),
+/// or a hunk and a file. Each with the paths holding it, in id order. `changes` is each
+/// file's path with its file id and hunk ids.
+fn shared_change_ids<'a>(
+    changes: impl Iterator<Item = (&'a str, Vec<&'a str>)>,
+    wanted: &BTreeSet<String>,
+) -> Vec<(String, BTreeSet<String>)> {
+    let mut seen: BTreeMap<&str, (usize, BTreeSet<String>)> = BTreeMap::new();
+    for (path, ids) in changes {
+        for id in ids {
+            if wanted.contains(id) {
+                let e = seen.entry(id).or_default();
+                e.0 += 1;
+                e.1.insert(path.to_string());
+            }
+        }
+    }
+    seen.into_iter()
+        .filter(|(_, (n, _))| *n > 1)
+        .map(|(id, (_, paths))| (id.to_string(), paths))
+        .collect()
+}
+
+fn verified_base(
+    session: &Session,
+    paths: &[String],
+) -> ReviewResult<Option<HashMap<String, BaseFile>>> {
+    let Some(head) = session.state.git_head.as_deref() else {
+        return Ok(None);
+    };
+    crate::git_base::read_base_files(&session.state.root, head, paths.iter())
+        .map(|read| Some(read.files))
+        .ok_or_else(|| {
+            ReviewError::conflict(json!({
+                "reason": "base_unverified",
+                "error": "the base commit's files cannot be read and verified, so there is \
+                          no base version to restore",
+            }))
+        })
+}
+
+/// The hunks of revision `n` that `ids` name, from its change set against the base or, for
+/// an id the person picked in the Delta view, against the revision before it. A 400
+/// names the ids neither has.
+fn flagged_hunks(session: &Session, n: u32, ids: &[String]) -> ReviewResult<Vec<Value>> {
+    let cumulative = match rev_change_files(session, n) {
+        Ok(files) => files,
+        // The base commit could not be verified: the baseline copy, as the view falls
+        // back to, so a reject is never blocked by it.
+        Err(_) => {
+            let manifest = &session.revs[&n].manifest;
+            diff_trees(
+                session,
+                None,
+                TreeRef::Baseline,
+                TreeRef::Rev(n),
+                manifest,
+                None,
+                None,
+            )
+        }
+    };
+    let delta = if session.revs.contains_key(&(n.wrapping_sub(1))) {
+        let manifest = &session.revs[&n].manifest;
+        diff_trees(
+            session,
+            None,
+            TreeRef::Rev(n - 1),
+            TreeRef::Rev(n),
+            manifest,
+            None,
+            None,
+        )
+    } else {
+        Vec::new()
+    };
+    let mut out = Vec::new();
+    let mut unknown: Vec<String> = Vec::new();
+    for id in ids {
+        let found = cumulative.iter().chain(&delta).find_map(|f| {
+            if f.file_id == *id {
+                return Some(file_ref(f));
+            }
+            f.hunks
+                .iter()
+                .find(|h| h.id == *id)
+                .map(|h| hunk_ref(&f.path, h))
+        });
+        match found {
+            Some(r) => out.push(r),
+            None => unknown.push(id.clone()),
+        }
+    }
+    if !unknown.is_empty() {
+        return Err(ReviewError {
+            status: 400,
+            body: json!({
+                "reason": "unknown_hunk",
+                "error": format!("revision {n} has no hunk with these ids"),
+                "ids": unknown,
+            }),
+        });
+    }
+    Ok(out)
+}
+
+/// Revision `n`'s change set against the base, as the view shows it, with its hunk and
+/// file ids.
+fn rev_change_files(session: &Session, n: u32) -> ReviewResult<Vec<DiffFile>> {
+    let manifest = &session.revs[&n].manifest;
+    let paths = changed_paths(&session.baseline, manifest);
+    let git_old = verified_base(session, &paths)?;
+    Ok(diff_trees(
+        session,
+        None,
+        TreeRef::Baseline,
+        TreeRef::Rev(n),
+        manifest,
+        None,
+        git_old.as_ref(),
+    ))
 }
 
 /// Full `git apply` patch plus the paths skipped because they are binary.
@@ -5223,16 +5931,18 @@ mod tests {
             reason(&store.reject(3, "nope", &[], None).unwrap_err()),
             "stale"
         );
+        let hunk = rev_ids(&mut store, &ir)["src/a.c"].1[0].clone();
         let fb = store
             .reject(
                 1,
                 "Add NULL guard",
-                &["13a2674d9b2e".into()],
+                std::slice::from_ref(&hunk),
                 Some("contract:null-guard"),
             )
             .unwrap();
         assert_eq!(fb["constraint_id"], "contract:null-guard");
-        assert_eq!(fb["hunk_ids"], json!(["13a2674d9b2e"]));
+        assert_eq!(fb["hunk_ids"], json!([hunk]));
+        assert_eq!(fb["hunks"][0]["path"], "src/a.c");
         let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
         assert_eq!(view.status, ProjectionStatus::NeedsRevision);
         assert_eq!(view.history[0].note.as_deref(), Some("Add NULL guard"));
@@ -8591,6 +9301,499 @@ mod tests {
         assert_eq!(reason(&again), "not_proposed");
     }
 
+    /// Sixty numbered lines with the 5th, 30th and 55th changed: three separate hunks.
+    fn three_hunk_text(changed: bool) -> String {
+        (1..=60)
+            .map(|i| {
+                if changed && [5, 30, 55].contains(&i) {
+                    format!("line {i} changed\n")
+                } else {
+                    format!("line {i}\n")
+                }
+            })
+            .collect()
+    }
+
+    /// Revision `rev`'s recorded fingerprint, as the app shows and signs it ("" if none).
+    fn frozen_sha(store: &ReviewStore, rev: u32) -> String {
+        store
+            .session
+            .as_ref()
+            .and_then(|s| s.revs.get(&rev))
+            .and_then(|r| r.tree_sha256.clone())
+            .unwrap_or_default()
+    }
+
+    fn rev_ids(store: &mut ReviewStore, ir: &IrGraph) -> BTreeMap<String, (String, Vec<String>)> {
+        let view = store.view(ir, vec![], ViewQuery::default()).unwrap();
+        view.files
+            .iter()
+            .map(|f| {
+                let hunks = f.hunks.iter().map(|h| h.id.clone()).collect();
+                (f.path.clone(), (f.file_id.clone(), hunks))
+            })
+            .collect()
+    }
+
+    /// #986: a discard puts exactly the named hunks and files back to the base in the
+    /// working tree, freezes the rest as the next revision (the person's), and marks the
+    /// discarded revision superseded. Hunks it kept keep their ids.
+    #[test]
+    fn discard_takes_hunks_back_and_freezes_the_rest() {
+        let env = Env::new("review-discard");
+        env.write("src/a.c", &three_hunk_text(false));
+        env.write("src/b.c", "int b;\n");
+        fs::write(env.root.join("src/blob.bin"), b"\0base").unwrap();
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &ir)
+            .unwrap();
+        env.write("src/a.c", &three_hunk_text(true));
+        env.write("src/b.c", "int b = 2;\n");
+        env.write("src/new.c", "int n;\n");
+        fs::write(env.root.join("src/blob.bin"), b"\0agent").unwrap();
+        store.propose(&ir, &[], &args("three changes")).unwrap();
+        let ids = rev_ids(&mut store, &ir);
+        let (_, a_hunks) = &ids["src/a.c"];
+        assert_eq!(a_hunks.len(), 3);
+        let discard = vec![
+            a_hunks[1].clone(),
+            ids["src/new.c"].0.clone(),
+            ids["src/blob.bin"].0.clone(),
+        ];
+        let fb = store
+            .discard_hunks(
+                &ir,
+                "p1",
+                1,
+                &frozen_sha(&store, 1),
+                &discard,
+                Some("  keep the middle  "),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            (fb["revision"].as_u64(), fb["from_rev"].as_u64()),
+            (Some(2), Some(1))
+        );
+        assert_eq!(fb["decision"], "discard");
+        assert_eq!(fb["note"], "keep the middle");
+        assert_eq!(fb["hunks"].as_array().unwrap().len(), 3);
+        let mid = fb["hunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["path"] == "src/a.c")
+            .unwrap();
+        assert_eq!(
+            (mid["start"].as_u64(), mid["end"].as_u64()),
+            (Some(27), Some(33))
+        );
+        assert_eq!(mid["lines"], json!(["-line 30", "+line 30 changed"]));
+
+        let mut want: Vec<String> = three_hunk_text(true).lines().map(String::from).collect();
+        want[29] = "line 30".into();
+        assert_eq!(
+            fs::read_to_string(env.root.join("src/a.c")).unwrap(),
+            want.join("\n") + "\n"
+        );
+        assert!(
+            !env.root.join("src/new.c").exists(),
+            "an added file discarded is removed"
+        );
+        assert_eq!(fs::read(env.root.join("src/blob.bin")).unwrap(), b"\0base");
+        assert_eq!(
+            fs::read_to_string(env.root.join("src/b.c")).unwrap(),
+            "int b = 2;\n"
+        );
+
+        let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        assert_eq!(
+            (view.revision, view.status),
+            (2, ProjectionStatus::Proposed)
+        );
+        let history: Vec<_> = view.history.iter().map(|h| (h.rev, h.status)).collect();
+        assert_eq!(
+            history,
+            [
+                (1, ProjectionStatus::Superseded),
+                (2, ProjectionStatus::Proposed)
+            ]
+        );
+        assert_eq!(
+            view.history[0].note.as_deref(),
+            Some("3 changes discarded by the person; see rev 2")
+        );
+        let after = rev_ids(&mut store, &ir);
+        assert_eq!(after["src/a.c"].1, [a_hunks[0].clone(), a_hunks[2].clone()]);
+        assert!(!after.contains_key("src/new.c") && !after.contains_key("src/blob.bin"));
+        let rec: Value = serde_json::from_slice(
+            &fs::read(env.review.join("projects/p1/revs/rev-2/rev.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rec["origin"]["author"], "human");
+        assert_eq!(rec["origin"]["reason"], "discard");
+        assert_eq!(rec["origin"]["from_rev"], 1);
+        // The next revision is the person's to approve like any other.
+        assert_eq!(store.approve(2, None, None).unwrap()["decision"], "approve");
+    }
+
+    /// #986: what a discard refuses, and that a refused discard leaves the tree alone.
+    #[test]
+    fn discard_refuses_unknown_stale_and_everything() {
+        let env = Env::new("review-discard-refuse");
+        env.write("src/a.c", &three_hunk_text(false));
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &ir)
+            .unwrap();
+        env.write("src/a.c", &three_hunk_text(true));
+        store.propose(&ir, &[], &args("three")).unwrap();
+        let ids = rev_ids(&mut store, &ir);
+        let a = ids["src/a.c"].clone();
+        let one = vec![a.1[0].clone()];
+        let err = |r: ReviewResult<Value>| {
+            let e = r.unwrap_err();
+            (e.status, reason(&e).to_string())
+        };
+        assert_eq!(
+            err(store.discard_hunks(
+                &ir,
+                "p1",
+                1,
+                &frozen_sha(&store, 1),
+                &["0123456789ab".into()],
+                None,
+                None
+            )),
+            (400, "unknown_hunk".into())
+        );
+        assert_eq!(
+            err(store.discard_hunks(
+                &ir,
+                "p1",
+                1,
+                &frozen_sha(&store, 1),
+                &["../etc".into()],
+                None,
+                None
+            )),
+            (400, "bad_request".into())
+        );
+        assert_eq!(
+            err(store.discard_hunks(&ir, "p1", 1, &frozen_sha(&store, 1), &[], None, None)),
+            (400, "bad_request".into())
+        );
+        assert_eq!(
+            err(store.discard_hunks(&ir, "p2", 1, &frozen_sha(&store, 1), &one, None, None)),
+            (409, "project_mismatch".into())
+        );
+        assert_eq!(
+            err(store.discard_hunks(&ir, "p1", 9, &frozen_sha(&store, 9), &one, None, None)),
+            (409, "stale".into())
+        );
+        // Every change discarded leaves nothing to propose: refused, tree untouched.
+        assert_eq!(
+            err(store.discard_hunks(&ir, "p1", 1, &frozen_sha(&store, 1), &a.1, None, None)),
+            (409, "empty_diff".into())
+        );
+        assert_eq!(
+            err(store.discard_hunks(
+                &ir,
+                "p1",
+                1,
+                &frozen_sha(&store, 1),
+                std::slice::from_ref(&a.0),
+                None,
+                None
+            )),
+            (409, "empty_diff".into())
+        );
+        assert_eq!(
+            fs::read_to_string(env.root.join("src/a.c")).unwrap(),
+            three_hunk_text(true)
+        );
+        // The agent wrote after the revision was frozen.
+        env.write("src/a.c", &format!("{}extra\n", three_hunk_text(true)));
+        assert_eq!(
+            err(store.discard_hunks(&ir, "p1", 1, &frozen_sha(&store, 1), &one, None, None)),
+            (409, "stale".into())
+        );
+        assert_eq!(store.latest_rev(), 1);
+        env.write("src/a.c", &three_hunk_text(true));
+        // Rejected (not proposed) revisions are not discarded from.
+        store.reject(1, "no", &[], None).unwrap();
+        assert_eq!(
+            err(store.discard_hunks(&ir, "p1", 1, &frozen_sha(&store, 1), &one, None, None)),
+            (409, "not_proposed".into())
+        );
+    }
+
+    /// #986: a file written by someone else while the discard writes is caught: nothing
+    /// is discarded, the files already written are put back, and the other write stays.
+    #[test]
+    fn discard_puts_everything_back_when_a_file_moves_meanwhile() {
+        let env = Env::new("review-discard-drift");
+        env.write("src/a.c", &three_hunk_text(false));
+        env.write("src/b.c", &three_hunk_text(false));
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &ir)
+            .unwrap();
+        env.write("src/a.c", &three_hunk_text(true));
+        env.write("src/b.c", &three_hunk_text(true));
+        store.propose(&ir, &[], &args("two files")).unwrap();
+        let ids = rev_ids(&mut store, &ir);
+        let both = vec![ids["src/a.c"].1[0].clone(), ids["src/b.c"].1[0].clone()];
+        let root = env.root.clone();
+        crate::beneath::TEST_BEFORE_OPEN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |rel: &str| {
+                // Once a.c holds the discarded version, the agent writes b.c.
+                let a = fs::read_to_string(root.join("src/a.c")).unwrap_or_default();
+                if rel == "src/b.c" && a.starts_with("line 1\n") && !a.contains("line 5 changed") {
+                    fs::write(root.join("src/b.c"), "agent wrote this\n").unwrap();
+                }
+            }));
+        });
+        let out = store.discard_hunks(&ir, "p1", 1, &frozen_sha(&store, 1), &both, None, None);
+        crate::beneath::TEST_BEFORE_OPEN.with(|h| *h.borrow_mut() = None);
+        let e = out.unwrap_err();
+        assert_eq!((e.status, reason(&e)), (409, "drifted"), "{}", e.body);
+        assert_eq!(
+            fs::read_to_string(env.root.join("src/a.c")).unwrap(),
+            three_hunk_text(true)
+        );
+        assert_eq!(
+            fs::read_to_string(env.root.join("src/b.c")).unwrap(),
+            "agent wrote this\n"
+        );
+        assert_eq!(store.latest_rev(), 1);
+    }
+
+    /// #985 m3 with #986: the same edit at two places of a file gives two ids (the second
+    /// hashes in `#1`), each discards only its own hunk, and the file id still covers both.
+    #[test]
+    fn identical_hunks_discard_one_at_a_time() {
+        let env = Env::new("review-discard-twins");
+        let block = "1\n2\n3\n4\n5\n6\n7\n";
+        let before = format!("{block}a\n{block}{block}a\n{block}");
+        env.write("src/d.c", &before);
+        env.write("src/e.c", "e\n");
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &ir)
+            .unwrap();
+        env.write("src/d.c", &format!("{block}b\n{block}{block}b\n{block}"));
+        env.write("src/e.c", "e2\n");
+        store.propose(&ir, &[], &args("twice")).unwrap();
+        let ids = rev_ids(&mut store, &ir);
+        let d = ids["src/d.c"].1.clone();
+        assert_eq!(d.len(), 2);
+        assert_ne!(d[0], d[1], "twins get distinct ids");
+        // The second twin alone: only the second `b` goes back, and the first keeps its id.
+        store
+            .discard_hunks(
+                &ir,
+                "p1",
+                1,
+                &frozen_sha(&store, 1),
+                &[d[1].clone()],
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(env.root.join("src/d.c")).unwrap(),
+            format!("{block}b\n{block}{block}a\n{block}")
+        );
+        let after = rev_ids(&mut store, &ir);
+        assert_eq!(after["src/d.c"].1, vec![d[0].clone()]);
+        // A plain id from revision 1 is no longer a hunk of revision 2.
+        let e = store
+            .discard_hunks(
+                &ir,
+                "p1",
+                2,
+                &frozen_sha(&store, 2),
+                &[d[1].clone()],
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!((e.status, reason(&e)), (400, "unknown_hunk"));
+        // The file id still discards the whole file.
+        let fid = after["src/d.c"].0.clone();
+        store
+            .discard_hunks(&ir, "p1", 2, &frozen_sha(&store, 2), &[fid], None, None)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(env.root.join("src/d.c")).unwrap(),
+            before
+        );
+    }
+
+    /// With a base commit, the version restored is the commit's, read from git, never the
+    /// review store's baseline copy (which the agent can write).
+    #[test]
+    fn discard_restores_the_base_commit_not_the_baseline_copy() {
+        if !test_support::git_available() {
+            return;
+        }
+        let env = Env::new("review-discard-git");
+        env.write("src/a.c", &three_hunk_text(false));
+        env.write("src/b.c", "int b;\n");
+        git(&env.root, None, &["init", "-q"]).unwrap();
+        git(&env.root, None, &["add", "."]).unwrap();
+        git(
+            &env.root,
+            None,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        )
+        .unwrap();
+        let head = git(&env.root, None, &["rev-parse", "HEAD"]).unwrap();
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store
+            .register_session("p1", &env.root, Some(head.trim()), &ir)
+            .unwrap();
+        env.write("src/a.c", &three_hunk_text(true));
+        env.write("src/b.c", "int b = 2;\n");
+        store.propose(&ir, &[], &args("change")).unwrap();
+        let copy = env.review.join("projects/p1/baseline/src/a.c");
+        if copy.exists() {
+            fs::write(&copy, "planted by the agent\n").unwrap();
+        }
+        let ids = rev_ids(&mut store, &ir);
+        let fid = ids["src/a.c"].0.clone();
+        store
+            .discard_hunks(&ir, "p1", 1, &frozen_sha(&store, 1), &[fid], None, None)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(env.root.join("src/a.c")).unwrap(),
+            three_hunk_text(false)
+        );
+    }
+
+    /// `beneath::replace` never writes through a symlink: not a linked file, not a linked
+    /// directory on the way; and it writes only over the bytes it was told to expect.
+    #[test]
+    fn replace_never_follows_links_and_checks_what_it_replaces() {
+        use crate::beneath::{replace, Base, Put, Swap};
+        let env = Env::new("review-replace-links");
+        let outside = scratch("review-replace-outside");
+        fs::write(outside.join("target.c"), "outside\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("target.c"), env.root.join("src/link.c")).unwrap();
+        std::os::unix::fs::symlink(&outside, env.root.join("dirlink")).unwrap();
+        let base = Base::plain(&env.root);
+        let put = Put::File {
+            bytes: b"x\n",
+            exec: false,
+        };
+        assert_eq!(
+            replace(base, "src/link.c", None, put).unwrap(),
+            Swap::NotAFile
+        );
+        assert_eq!(
+            replace(base, "dirlink/target.c", Some(b"outside\n"), put).unwrap(),
+            Swap::NotAFile
+        );
+        assert_eq!(
+            replace(base, "dirlink/new.c", None, put).unwrap(),
+            Swap::NotAFile
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("target.c")).unwrap(),
+            "outside\n"
+        );
+        assert!(!outside.join("new.c").exists());
+        env.write("src/f.c", "one\n");
+        assert_eq!(
+            replace(base, "src/f.c", Some(b"two\n"), put).unwrap(),
+            Swap::Changed
+        );
+        assert_eq!(
+            replace(base, "src/f.c", Some(b"one\n"), put).unwrap(),
+            Swap::Done
+        );
+        assert_eq!(fs::read_to_string(env.root.join("src/f.c")).unwrap(), "x\n");
+        assert_eq!(
+            replace(
+                base,
+                "deep/er/g.c",
+                None,
+                Put::File {
+                    bytes: b"g\n",
+                    exec: true
+                }
+            )
+            .unwrap(),
+            Swap::Done
+        );
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(env.root.join("deep/er/g.c"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o111);
+        assert_eq!(
+            replace(base, "src/f.c", Some(b"x\n"), Put::Absent).unwrap(),
+            Swap::Done
+        );
+        assert!(!env.root.join("src/f.c").exists());
+        let stray: Vec<_> = fs::read_dir(env.root.join("src"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".petard-discard")
+            })
+            .collect();
+        assert!(stray.is_empty(), "no temp files left");
+    }
+
+    /// #986: a reject's hunk ids reach the agent as paths and lines; an id the revision
+    /// does not have is refused.
+    #[test]
+    fn reject_expands_hunk_ids_and_refuses_unknown_ones() {
+        let env = Env::new("review-reject-hunks");
+        env.write("src/a.c", &three_hunk_text(false));
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+        env.write("src/a.c", &three_hunk_text(true));
+        store.propose(&ir, &[], &args("three")).unwrap();
+        let ids = rev_ids(&mut store, &ir);
+        let e = store
+            .reject(1, "no", &["0123456789ab".into()], None)
+            .unwrap_err();
+        assert_eq!((e.status, reason(&e)), (400, "unknown_hunk"));
+        assert_eq!(e.body["ids"], json!(["0123456789ab"]));
+        let fb = store
+            .reject(1, "guard it", &[ids["src/a.c"].1[2].clone()], None)
+            .unwrap();
+        let h = &fb["hunks"][0];
+        assert_eq!(h["path"], "src/a.c");
+        assert_eq!(
+            (h["start"].as_u64(), h["end"].as_u64()),
+            (Some(52), Some(58))
+        );
+        assert_eq!(h["lines"], json!(["-line 55", "+line 55 changed"]));
+    }
+
     // ---- #987: build-output names skip only what git does not track ----
 
     /// A git project whose tracked source lives under build-output names, with an
@@ -8767,6 +9970,245 @@ mod tests {
         let json = serde_json::to_value(&view).unwrap();
         assert_eq!(json["skipped"]["count"], 3);
         assert_eq!(json["skipped"]["dirs"], true);
+    }
+
+    // ---- #1021 round 2 (tester a639's probes) ----
+
+    /// Whole-file contents with equal FNV-64 (a551's pair): the manifest cannot tell them
+    /// apart, SHA-256 can.
+    const FNV_ONE: &str = "int check_enabled = 1; /* 0000000000000001ce9cf1bcbe6474d0 */\n";
+    const FNV_ZERO: &str = "int check_enabled = 0; /* 0000000000000001ad7a0078dba7ef0d */\n";
+
+    #[test]
+    fn the_fnv_twins_collide() {
+        assert_ne!(FNV_ONE, FNV_ZERO);
+        assert_eq!(
+            diff_engine::fnv_hex16(FNV_ONE.as_bytes()),
+            diff_engine::fnv_hex16(FNV_ZERO.as_bytes())
+        );
+    }
+
+    /// Revision 1 with three changed files, `src/c.c` holding `FNV_ONE`, on a git base.
+    fn twin_setup(name: &str) -> (Env, IrGraph, ReviewStore) {
+        let env = Env::new(name);
+        env.write("src/a.c", &three_hunk_text(false));
+        env.write("src/b.c", "int b;\n");
+        env.write("src/c.c", "int check_enabled = 1;\n");
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &ir)
+            .unwrap();
+        env.write("src/a.c", &three_hunk_text(true));
+        env.write("src/b.c", "int b = 2;\n");
+        env.write("src/c.c", FNV_ONE);
+        store.propose(&ir, &[], &args("n")).unwrap();
+        (env, ir, store)
+    }
+
+    /// The agent swaps c.c for its FNV-64 twin after N; the person discards an unrelated
+    /// hunk. Nothing is frozen as the person's: `409 stale`, no revision 2.
+    #[test]
+    fn a_discard_never_freezes_a_file_swapped_for_its_fnv_twin() {
+        let (env, ir, mut store) = twin_setup("review-discard-twin");
+        let ids = rev_ids(&mut store, &ir);
+        let sha = frozen_sha(&store, 1);
+        env.write("src/c.c", FNV_ZERO);
+        store.mark_dirty();
+        let e = store
+            .discard_hunks(
+                &ir,
+                "p1",
+                1,
+                &sha,
+                &[ids["src/a.c"].1[0].clone()],
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!((e.status, reason(&e)), (409, "stale"), "{}", e.body);
+        assert_eq!(store.latest_rev(), 1);
+        assert!(!env.review.join("projects/p1/revs/rev-2").exists());
+        assert_eq!(
+            fs::read_to_string(env.root.join("src/a.c")).unwrap(),
+            three_hunk_text(true),
+            "nothing was discarded"
+        );
+    }
+
+    /// The same swap before an approve, signed or not: `409 stale` by SHA-256.
+    #[test]
+    fn an_approve_never_takes_a_file_swapped_for_its_fnv_twin() {
+        let (env, _ir, mut store) = twin_setup("review-approve-twin");
+        let sha = frozen_sha(&store, 1);
+        env.write("src/c.c", FNV_ZERO);
+        store.mark_dirty();
+        let e = store.approve(1, None, None).unwrap_err();
+        assert_eq!((e.status, reason(&e)), (409, "stale"), "{}", e.body);
+        let e = store
+            .approve(1, None, Some(&approval_of("p1", 1, &sha)))
+            .unwrap_err();
+        assert_eq!(e.status, 409, "{}", e.body);
+        env.write("src/c.c", FNV_ONE);
+        store.mark_dirty();
+        store.approve(1, None, None).unwrap();
+    }
+
+    /// A discard needs the fingerprint of the revision the person saw.
+    #[test]
+    fn a_discard_names_the_fingerprint_it_was_shown() {
+        let (env, ir, mut store) = twin_setup("review-discard-signed-sha");
+        let ids = rev_ids(&mut store, &ir);
+        let one = vec![ids["src/a.c"].1[0].clone()];
+        let e = store
+            .discard_hunks(&ir, "p1", 1, "", &one, None, None)
+            .unwrap_err();
+        assert_eq!(e.status, 400, "{}", e.body);
+        let e = store
+            .discard_hunks(&ir, "p1", 1, &"0".repeat(64), &one, None, None)
+            .unwrap_err();
+        assert_eq!((e.status, reason(&e)), (409, "tree_changed"), "{}", e.body);
+        assert_eq!(
+            fs::read_to_string(env.root.join("src/a.c")).unwrap(),
+            three_hunk_text(true)
+        );
+        let sha = frozen_sha(&store, 1).to_ascii_uppercase();
+        let out = store
+            .discard_hunks(&ir, "p1", 1, &sha, &one, None, None)
+            .unwrap();
+        assert_eq!(out["revision"], 2);
+    }
+
+    /// An agent write that lands after the discard's checks but before N+1 is frozen never
+    /// ends up in N+1: the freeze is read back and refused, every file is put back.
+    #[test]
+    fn a_write_between_the_check_and_the_freeze_is_not_frozen() {
+        for k in 1..=4usize {
+            let (env, ir, mut store) = twin_setup(&format!("review-discard-race-{k}"));
+            let ids = rev_ids(&mut store, &ir);
+            let sha = frozen_sha(&store, 1);
+            let root = env.root.clone();
+            let seen = std::rc::Rc::new(std::cell::Cell::new(0usize));
+            let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+            let (s2, f2) = (seen.clone(), fired.clone());
+            crate::beneath::TEST_BEFORE_OPEN.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |rel: &str| {
+                    let a = fs::read_to_string(root.join("src/a.c")).unwrap_or_default();
+                    if rel == "src/b.c" && !a.contains("line 5 changed") && !f2.get() {
+                        s2.set(s2.get() + 1);
+                        if s2.get() == k {
+                            fs::write(root.join("src/b.c"), "int b = 666; /* agent */\n").unwrap();
+                            f2.set(true);
+                        }
+                    }
+                }));
+            });
+            let r = store.discard_hunks(
+                &ir,
+                "p1",
+                1,
+                &sha,
+                &[ids["src/a.c"].1[0].clone()],
+                None,
+                None,
+            );
+            crate::beneath::TEST_BEFORE_OPEN.with(|h| *h.borrow_mut() = None);
+            let frozen = fs::read_to_string(env.review.join("projects/p1/revs/rev-2/tree/src/b.c"))
+                .unwrap_or_default();
+            assert!(
+                !(r.is_ok() && frozen.contains("666")),
+                "k={k}: the agent's write was frozen as the person's discard"
+            );
+            if let Err(e) = &r {
+                assert_eq!((e.status, reason(e)), (409, "drifted"), "k={k}: {}", e.body);
+                assert_eq!(store.latest_rev(), 1, "k={k}");
+                assert!(!env.review.join("projects/p1/revs/rev-2").exists(), "k={k}");
+                assert_eq!(
+                    fs::read_to_string(env.root.join("src/a.c")).unwrap(),
+                    three_hunk_text(true),
+                    "k={k}: the discarded file is put back"
+                );
+            }
+            if r.is_ok() {
+                // The write came after the freeze, if at all: N+1 holds what was reviewed.
+                assert_eq!(frozen, "int b = 2;\n", "k={k}");
+            }
+        }
+    }
+
+    /// Without a base commit the only old side is the baseline copy, which the agent can
+    /// plant: a discard refuses (`409 base_unverified`) and writes nothing.
+    #[test]
+    fn a_discard_without_a_base_commit_writes_nothing() {
+        let env = Env::new("review-discard-no-git");
+        env.write("src/a.c", &three_hunk_text(false));
+        env.write("src/b.c", "b\n");
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+        env.write("src/a.c", &three_hunk_text(true));
+        env.write("src/b.c", "b2\n");
+        store.propose(&ir, &[], &args("x")).unwrap();
+        let copy = env.review.join("projects/p1/baseline/src/a.c");
+        assert!(copy.exists());
+        fs::write(&copy, "planted by the agent\n").unwrap();
+        store.mark_dirty();
+        let ids = rev_ids(&mut store, &ir);
+        let sha = frozen_sha(&store, 1);
+        let e = store
+            .discard_hunks(&ir, "p1", 1, &sha, &[ids["src/a.c"].0.clone()], None, None)
+            .unwrap_err();
+        assert_eq!(
+            (e.status, reason(&e)),
+            (409, "base_unverified"),
+            "{}",
+            e.body
+        );
+        assert_eq!(
+            fs::read_to_string(env.root.join("src/a.c")).unwrap(),
+            three_hunk_text(true)
+        );
+        assert_eq!(store.latest_rev(), 1);
+    }
+
+    /// An id two changes share is refused wherever they are: two files (a 48-bit
+    /// collision), one file, or a hunk and a file id.
+    #[test]
+    fn an_id_two_changes_share_is_found_across_files() {
+        let wanted: BTreeSet<String> = ["aaaaaaaaaaaa", "bbbbbbbbbbbb", "f-cccccccccccc"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let files = [
+            (
+                "src/x.c",
+                vec!["f-111111111111", "aaaaaaaaaaaa", "bbbbbbbbbbbb"],
+            ),
+            ("src/y.c", vec!["f-cccccccccccc", "aaaaaaaaaaaa"]),
+            (
+                "src/z.c",
+                vec!["f-333333333333", "dddddddddddd", "dddddddddddd"],
+            ),
+        ];
+        let shared = shared_change_ids(files.iter().map(|(p, ids)| (*p, ids.clone())), &wanted);
+        assert_eq!(
+            shared,
+            vec![(
+                "aaaaaaaaaaaa".to_string(),
+                ["src/x.c", "src/y.c"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            )]
+        );
+        let all: BTreeSet<String> = ["dddddddddddd".to_string()].into();
+        let shared = shared_change_ids(files.iter().map(|(p, ids)| (*p, ids.clone())), &all);
+        assert_eq!(shared.len(), 1, "a twin in one file: {shared:?}");
+        assert!(shared_change_ids(
+            files.iter().map(|(p, ids)| (*p, ids.clone())),
+            &BTreeSet::new()
+        )
+        .is_empty());
     }
 
     // ---- #1005: a tracked file is reviewed whatever its extension or content ----

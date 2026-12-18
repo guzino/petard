@@ -231,7 +231,12 @@ pub(crate) fn archive(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&path, serde_json::to_vec_pretty(removed)?)?;
+    // Scrubbed as `chat.json` is (#1032).
+    let removed: Vec<ChatMessage> = removed
+        .iter()
+        .map(crate::tool_output::chat_message_for_disk)
+        .collect();
+    std::fs::write(&path, serde_json::to_vec_pretty(&removed)?)?;
     Ok(rel.to_string_lossy().replace('\\', "/"))
 }
 

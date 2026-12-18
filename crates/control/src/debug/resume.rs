@@ -813,8 +813,19 @@ impl DebugSession {
         };
         let reached = match mode {
             InterruptAtTrapMode::EveryThreadTrapped => {
+                // Stopped at a breakpoint's trap, each of them: a thread stopped in a clone
+                // event, or a new one in its first SIGSTOP stop, is `t` too, and holds no
+                // trap (#1012: under load the main thread could still be in
+                // `pthread_create` at the first worker's hit).
+                let at_int3 = |t: i32| {
+                    ptrace::getsiginfo(Pid::from_raw(t)).is_ok_and(|si| {
+                        si.si_signo == libc::SIGTRAP
+                            && matches!(si.si_code, libc::SI_KERNEL | hwdebug::TRAP_BRKPT)
+                    })
+                };
                 let trapped = || {
-                    read_task_threads(pid).is_ok_and(|t| t.iter().all(|(_, state)| state == "t"))
+                    read_task_threads(pid)
+                        .is_ok_and(|t| t.iter().all(|(t, state)| state == "t" && at_int3(*t)))
                 };
                 let until = Instant::now() + Duration::from_secs(1);
                 while !trapped() && Instant::now() < until {

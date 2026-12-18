@@ -244,7 +244,13 @@ pub fn build_change_units(files: &[DiffFileDto]) -> Vec<ChangeUnit> {
                 category,
                 seq,
                 ChangeUnit {
-                    id: format!("file:{}", file.path),
+                    // The file id when control gives one: a whole-file unit is then
+                    // selected and discarded by it (#986).
+                    id: if file.file_id.starts_with("f-") {
+                        file.file_id.clone()
+                    } else {
+                        format!("file:{}", file.path)
+                    },
                     file_idx,
                     hunk_idx: None,
                     file_path: file.path.clone(),
@@ -865,6 +871,7 @@ fn synthetic_large_file(line_count: usize) -> DiffFileDto {
         deletions: line_count / 5,
         is_binary: false,
         too_large: false,
+        file_id: String::new(),
         mode: None,
         size: None,
         sha256: None,

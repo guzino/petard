@@ -23,6 +23,12 @@ path = "src/main.rs"
 name = "e2e"
 path = "tests/e2e/main.rs"
 
+# Layer 2 (#983): the app against a real stack in a sandbox container the test starts.
+# Ignored by default (needs docker and a stack image): see docs/ci.md.
+[[test]]
+name = "e2e_stack"
+path = "tests/e2e_stack/main.rs"
+
 [dependencies]
 # Rendered through wgpu (DX12 on Windows), not glow/WGL: on hybrid Intel+NVIDIA laptops the
 # Intel WGL driver could silently stop presenting frames while the app kept running.

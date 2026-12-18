@@ -1667,6 +1667,63 @@ async fn program_signals_around_a_step_bound_match_native_eintrs() {
     );
 }
 
+/// #1012: the program's next `epoll_wait(400)`, made from the same frame with the same
+/// arguments (a loop's) once the one a step's bound stopped had ended, was taken for that
+/// one restarted (#907): its timeout counted from the first call's stop. A second bound
+/// stop then found it "past its timeout" about 50 ms into its own 400 and ended it with 0,
+/// though a SIGUSR1 had come meanwhile: the handler ran and the call returned no EINTR
+/// (exit 1). Each call's timeout is its own now: the second call returns EINTR too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loops_next_call_is_not_taken_for_the_restart_of_the_last() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-step-next-call-1012", "stepintr", STEP_EINTR_FIXTURE).await;
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "stepintr", "args": ["race"] }),
+    )
+    .await;
+    let pid = launched["pid"].as_i64().unwrap() as i32;
+    tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["SIGUSR1"], "stop": false }),
+    )
+    .await;
+    let site = symbol_addr(&state, "raw_sc").await + 15;
+    let bp = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": format!("{site:#x}") }),
+    )
+    .await;
+    // Call 1: stopped by the bound, then held 300 ms; its SIGUSR1 ends it with EINTR.
+    // Call 2: stopped by the bound 100 ms in, held 50 ms more, its SIGUSR1 sent meanwhile.
+    // Counted from call 1's stop its timeout has passed (450 ms or more); from its own
+    // stop it has not (about 50 ms of 400).
+    for (call, hold) in [(1, 300), (2, 50)] {
+        let stop = cont(&state).await;
+        assert_eq!(
+            stop["stop_reason"]["breakpoint_id"], bp["id"],
+            "call {call}: {stop}"
+        );
+        let stop = tool(&state, "step", json!({ "timeout_ms": 100 })).await;
+        assert_eq!(
+            stop["stop_reason"]["kind"], "timeout",
+            "call {call}: {stop}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(hold));
+        unsafe { libc::kill(pid, libc::SIGUSR1) };
+    }
+    tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    // Calls 3 to 6 time out on their own, with no signal.
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(
+        exit["stop_reason"]["exit_code"], 72,
+        "both EINTRs with their handlers (1: one without): {exit}"
+    );
+}
 /// #901 (B2): a breakpoint (`kind`) on the `syscall` of a call a step's bound
 /// interrupted counts one hit per call: the kernel's restart onto the instruction is
 /// no hit, whether the next resume is a `continue` or a `step`.
