@@ -1,9 +1,12 @@
 # Copyright 2026 Guzino (https://github.com/guzino)
 # SPDX-License-Identifier: Apache-2.0
 #
-# petard-control and petard-host tests, fmt and clippy inside the sandbox image (Dockerfile
-# target `ci`), with the same caps / seccomp profile / no-new-privileges / read-only rootfs
-# as docker-compose.yml, plus a gitleaks secret scan. See docs/ci.md.
+# The PR gate. A first job lists the paths a PR touches; only the suites those paths can
+# affect run. petard-control and petard-host are tested inside the sandbox image (Dockerfile
+# target `ci`) with docker-compose.yml's caps, seccomp profile, no-new-privileges and
+# read-only rootfs; petard-ui natively on Linux, headless. gitleaks, fmt and the doc link
+# check always run. Pushes to main and manual runs run everything. `ci-ok` is the one check
+# to require. See docs/ci.md.
 name: CI
 
 on:
@@ -36,6 +39,99 @@ defaults:
     shell: bash
 
 jobs:
+  # Which suites the change can affect. A PR is compared with its base (the merge commit's
+  # first parent); a push to main or a manual run selects everything.
+  changes:
+    name: changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      control: ${{ steps.pick.outputs.control }}
+      host: ${{ steps.pick.outputs.host }}
+      ui: ${{ steps.pick.outputs.ui }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ github.event_name == 'pull_request' }}
+        with:
+          persist-credentials: false
+          # The PR's merge commit and its parents: HEAD^1 is the base.
+          fetch-depth: 2
+
+      - name: Pick the suites
+        id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          control=false host=false ui=false
+          if [ "$EVENT" != pull_request ]; then
+            control=true host=true ui=true
+          else
+            # A PR run checks out the PR's merge commit; anything else would diff the wrong
+            # parents. The diff is its own statement so a failure stops the step (errexit
+            # does not see a failure inside a here-string) instead of skipping every suite.
+            git rev-parse -q --verify HEAD^2 >/dev/null || { echo "::error::not a merge commit"; exit 1; }
+            files=$(git diff --name-only HEAD^1 HEAD)
+            while IFS= read -r path; do
+              [ -n "$path" ] || continue
+              echo "$path"
+              case "$path" in
+                # host's tests read control's MCP tool list.
+                crates/control/src/mcp.rs) control=true host=true ;;
+                # petard-common is built into control, host and ui.
+                crates/common/*|crates/*/Cargo.toml) control=true host=true ui=true ;;
+                # control's contract tests read the ui's memory fixtures.
+                crates/ui/fixtures/*) control=true ui=true ;;
+                crates/control/*) control=true ;;
+                crates/host/*) host=true ;;
+                crates/ui/*) ui=true ;;
+                # The ui tests include README.md.
+                README.md) ui=true ;;
+                # Prose only: gitleaks, fmt and the link check cover it. control's
+                # agent_rules test scans every text file for the product name; the
+                # lint job runs the same grep.
+                docs/*|*.md|LICENSE) ;;
+                # The workspace, the image, compose, seccomp, scripts, fixtures, targets,
+                # examples, .github and anything else: every suite.
+                *) control=true host=true ui=true ;;
+              esac
+            done <<< "$files"
+          fi
+          {
+            echo "control=$control"
+            echo "host=$host"
+            echo "ui=$ui"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  # Always: rustfmt over the workspace, the relative links in every Markdown file, and the
+  # product-name rule from crates/control/tests/agent_rules.rs (so a docs-only PR keeps it).
+  lint:
+    name: fmt, doc links, product name
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust ${{ env.RUST_VERSION }} (rustfmt)
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt
+          rustup default "$RUST_VERSION"
+
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+
+      - name: Relative links in Markdown
+        run: python3 .github/scripts/check-links.py
+
+      - name: The product is `Petard`
+        run: |
+          old="Petard"" IDE"
+          if git grep -nI -e "$old" -- . ':!AGENTS.md' ':!crates/ui/src/lib.rs'; then
+            echo "::error::write \`Petard\`, not \`$old\`"
+            exit 1
+          fi
+
   # Secret scan with the official gitleaks release binary, pinned by version and sha256.
   # A PR scans only its own commits (base..head); a push or manual run scans the full
   # history of all fetched branches and tags (--all). -m also scans merge commits' diffs
@@ -93,8 +189,10 @@ jobs:
           gitleaks git . --config .gitleaks.toml --redact --verbose --no-banner
           --exit-code 1 --log-opts="--all --full-history -m"
 
-  sandbox:
-    name: petard-control tests, fmt, clippy (sandbox)
+  control:
+    name: petard-control and petard-common clippy and tests (sandbox)
+    needs: changes
+    if: ${{ needs.changes.outputs.control == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -115,12 +213,11 @@ jobs:
           cache-from: type=gha,scope=petard-ci-image
           cache-to: type=gha,mode=max,scope=petard-ci-image
 
-      # One immutable entry per Rust version + Cargo.lock + Cargo.toml files, with no
-      # fallback restore key. After a dependency change the first run builds the deps cold
-      # instead of restoring an older target dir and piling new artifacts on top of it.
-      # The entry holds only dependency artifacts (workspace crates are pruned before the
-      # save), so it is saved once, when missing, and never re-uploaded. Entries for old
-      # lock files are no longer read, and GitHub evicts them after 7 days unused.
+      # One immutable entry per suite, Rust version, Cargo.lock and Cargo.toml files, with
+      # no fallback restore key: after a dependency change the first run builds the deps
+      # cold instead of piling new artifacts on an older target dir. The entry holds only
+      # dependency artifacts (workspace crates are pruned before the save), so it is saved
+      # once, when missing. GitHub evicts entries unused for 7 days.
       - name: Restore cargo cache
         id: cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -130,7 +227,7 @@ jobs:
             ~/ci-cache/cargo/registry/cache
             ~/ci-cache/cargo/git/db
             ~/ci-cache/target
-          key: cargo-deps-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
+          key: cargo-control-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
 
       - name: Prepare cache and workspace dirs for the sandbox user (uid 1000)
         run: |
@@ -150,52 +247,39 @@ jobs:
             rustc --version | tee /dev/stderr | grep -q "rustc ${{ env.RUST_VERSION }} "
           '
 
-      - name: cargo fmt --check
-        run: .github/scripts/sandbox-run.sh 'cargo fmt --all --check'
-
-      - name: cargo clippy (petard-common, petard-control, petard-host)
+      - name: cargo clippy -p petard-control -p petard-common
         run: >-
           .github/scripts/sandbox-run.sh
-          'cargo clippy -q --locked -p petard-common -p petard-control -p petard-host --all-targets -- -D warnings'
+          'cargo clippy -q --locked -p petard-control -p petard-common --all-targets -- -D warnings'
 
+      # Uses the image's own TMPDIR (/workspace/.petard/tmp), like the sandbox.
       # petard-common's tests (signing, sandbox environment, redaction) run with control's.
       - name: cargo test -p petard-control -p petard-common
-        id: test-control
+        id: test
         run: |
           .github/scripts/sandbox-run.sh 'cargo test --locked -p petard-control -p petard-common' 2>&1 \
             | tee "$RUNNER_TEMP/test-control.log"
-
-      # Runs even when the control tests fail, so one run reports both suites. Uses the
-      # image's own TMPDIR (/workspace/.petard/tmp), like the sandbox.
-      - name: cargo test -p petard-host
-        if: ${{ !cancelled() && steps.test-control.outcome != 'skipped' }}
-        run: |
-          .github/scripts/sandbox-run.sh 'cargo test --locked -p petard-host' 2>&1 \
-            | tee "$RUNNER_TEMP/test-host.log"
 
       - name: Test counts
         id: counts
         if: ${{ !cancelled() }}
         run: |
-          # built=true once both suites compiled and ran (a test result line each), even if
-          # tests failed: then the dependency artifacts in the target dir are complete.
-          built=true
-          for suite in control host; do
-            sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/test-$suite.log" 2>/dev/null \
-              | grep -q "^test result:" || built=false
-          done
+          # built=true once the suite compiled and ran (a test result line), even if tests
+          # failed: then the dependency artifacts in the target dir are complete.
+          log="$RUNNER_TEMP/test-control.log"
+          built=false
+          sed 's/\x1b\[[0-9;]*m//g' "$log" 2>/dev/null | grep -q "^test result:" && built=true
           echo "built=$built" >> "$GITHUB_OUTPUT"
-          for log in "$RUNNER_TEMP"/test-*.log; do
-            [ -f "$log" ] || continue
-            sed 's/\x1b\[[0-9;]*m//g' "$log" | awk -v name="$(basename "$log" .log)" '
-              /^test result:/ { for (i = 1; i <= NF; i++) {
-                if ($(i) ~ /^passed;/)  p += $(i-1)
-                if ($(i) ~ /^failed;/)  f += $(i-1)
-                if ($(i) ~ /^ignored;/) g += $(i-1) } }
-              END { printf "%s: %d passed, %d failed, %d ignored\n", name, p, f, g }'
-          done | tee -a "$GITHUB_STEP_SUMMARY"
+          [ -f "$log" ] || exit 0
+          sed 's/\x1b\[[0-9;]*m//g' "$log" | awk -v name="test-control" '
+            /^test result:/ { for (i = 1; i <= NF; i++) {
+              if ($(i) ~ /^passed;/)  p += $(i-1)
+              if ($(i) ~ /^failed;/)  f += $(i-1)
+              if ($(i) ~ /^ignored;/) g += $(i-1) } }
+            END { printf "%s: %d passed, %d failed, %d ignored\n", name, p, f, g }' \
+            | tee -a "$GITHUB_STEP_SUMMARY"
 
-      # Saved only when the key was missing and both suites built, so a partial build (a
+      # Saved only when the key was missing and the suite built, so a partial build (a
       # compile error, a cancelled run) never becomes the immutable entry for this key.
       - name: Prune workspace crates from the cargo cache
         if: ${{ !cancelled() && steps.counts.outputs.built == 'true' && steps.cargo-cache.outputs.cache-hit != 'true' }}
@@ -217,3 +301,202 @@ jobs:
             ~/ci-cache/cargo/git/db
             ~/ci-cache/target
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  host:
+    name: petard-host clippy and tests (sandbox)
+    needs: changes
+    if: ${{ needs.changes.outputs.host == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      # Every action is pinned to a full commit SHA (the tag in the comment).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build sandbox image (target ci)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: ci
+          tags: ${{ env.CI_IMAGE }}
+          load: true
+          cache-from: type=gha,scope=petard-ci-image
+          cache-to: type=gha,mode=max,scope=petard-ci-image
+
+      # One immutable entry per suite, Rust version, Cargo.lock and Cargo.toml files, with
+      # no fallback restore key: after a dependency change the first run builds the deps
+      # cold instead of piling new artifacts on an older target dir. The entry holds only
+      # dependency artifacts (workspace crates are pruned before the save), so it is saved
+      # once, when missing. GitHub evicts entries unused for 7 days.
+      - name: Restore cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/ci-cache/cargo/registry/index
+            ~/ci-cache/cargo/registry/cache
+            ~/ci-cache/cargo/git/db
+            ~/ci-cache/target
+          key: cargo-host-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
+
+      - name: Prepare cache and workspace dirs for the sandbox user (uid 1000)
+        run: |
+          mkdir -p ~/ci-cache/cargo ~/ci-cache/target \
+            ~/ci-work/workspace/.cargo ~/ci-work/workspace/.petard/tmp ~/ci-work/review
+          sudo chown -R 1000:1000 ~/ci-cache ~/ci-work
+
+      - name: Check toolchains (no Go/clang test may be skipped)
+        run: |
+          # The CPU model matters: hardware breakpoint/watchpoint tests read DR6.
+          grep -m1 "model name" /proc/cpuinfo; nproc; uname -r
+          .github/scripts/sandbox-run.sh '
+            go version | tee /dev/stderr | grep -q "go1.27.4 "
+            clang --version | head -n1 | tee /dev/stderr | grep -q "clang version 14\."
+            clang++ --version >/dev/null
+            gcc --version | head -n1 | tee /dev/stderr | grep -q " 12\.2\."
+            rustc --version | tee /dev/stderr | grep -q "rustc ${{ env.RUST_VERSION }} "
+          '
+
+      - name: cargo clippy -p petard-host
+        run: >-
+          .github/scripts/sandbox-run.sh
+          'cargo clippy -q --locked -p petard-host --all-targets -- -D warnings'
+
+      # Uses the image's own TMPDIR (/workspace/.petard/tmp), like the sandbox.
+      - name: cargo test -p petard-host
+        id: test
+        run: |
+          .github/scripts/sandbox-run.sh 'cargo test --locked -p petard-host' 2>&1 \
+            | tee "$RUNNER_TEMP/test-host.log"
+
+      - name: Test counts
+        id: counts
+        if: ${{ !cancelled() }}
+        run: |
+          # built=true once the suite compiled and ran (a test result line), even if tests
+          # failed: then the dependency artifacts in the target dir are complete.
+          log="$RUNNER_TEMP/test-host.log"
+          built=false
+          sed 's/\x1b\[[0-9;]*m//g' "$log" 2>/dev/null | grep -q "^test result:" && built=true
+          echo "built=$built" >> "$GITHUB_OUTPUT"
+          [ -f "$log" ] || exit 0
+          sed 's/\x1b\[[0-9;]*m//g' "$log" | awk -v name="test-host" '
+            /^test result:/ { for (i = 1; i <= NF; i++) {
+              if ($(i) ~ /^passed;/)  p += $(i-1)
+              if ($(i) ~ /^failed;/)  f += $(i-1)
+              if ($(i) ~ /^ignored;/) g += $(i-1) } }
+            END { printf "%s: %d passed, %d failed, %d ignored\n", name, p, f, g }' \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Saved only when the key was missing and the suite built, so a partial build (a
+      # compile error, a cancelled run) never becomes the immutable entry for this key.
+      - name: Prune workspace crates from the cargo cache
+        if: ${{ !cancelled() && steps.counts.outputs.built == 'true' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        run: |
+          .github/scripts/sandbox-run.sh '
+            cd /cache/target/debug 2>/dev/null || exit 0
+            rm -rf deps/petard_* deps/libpetard_* .fingerprint/petard-* build/petard-* \
+              incremental petard-control petard-host petard-ui
+            du -sh /cache/target /cache/cargo
+          '
+
+      - name: Save cargo cache
+        if: ${{ !cancelled() && steps.counts.outputs.built == 'true' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/ci-cache/cargo/registry/index
+            ~/ci-cache/cargo/registry/cache
+            ~/ci-cache/cargo/git/db
+            ~/ci-cache/target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  # petard-ui natively on Linux (the sandbox image has no GUI libraries): clippy, then
+  # `cargo test -p petard-ui`, which runs the lib tests and the headless e2e scenarios.
+  # There is no GPU, so snapshot steps print SNAPSHOT SKIPPED; the Windows run in
+  # desktop.yml checks the snapshots.
+  ui:
+    name: petard-ui clippy, lib and e2e (Linux, headless)
+    needs: changes
+    if: ${{ needs.changes.outputs.ui == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy
+          rustup default "$RUST_VERSION"
+          rustc --version
+
+      # eframe (winit, x11 and wayland) and its clipboard link these at build or run time.
+      - name: Install Linux GUI build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libxcb1-dev libvulkan-dev
+
+      - name: Restore cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-ui-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
+
+      - name: cargo clippy -p petard-ui
+        run: cargo clippy -q --locked -p petard-ui --all-targets -- -D warnings
+
+      - name: cargo test -p petard-ui
+        id: test
+        run: cargo test --locked -p petard-ui
+
+      - name: Prune workspace crates from the cargo cache
+        if: ${{ !cancelled() && steps.test.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        run: |
+          cd target/debug 2>/dev/null || exit 0
+          rm -rf deps/petard_* deps/libpetard_* .fingerprint/petard-* build/petard-* \
+            incremental petard-control* petard-host* petard-ui*
+
+      - name: Save cargo cache
+        if: ${{ !cancelled() && steps.test.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  # The one check to require: green when every job passed or was skipped (a suite the
+  # change cannot affect), red when any failed or was cancelled.
+  ci-ok:
+    name: ci-ok
+    if: ${{ always() }}
+    needs: [changes, lint, gitleaks, control, host, ui]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed or was skipped
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          bad=$(jq -r '[to_entries[] | select(.value.result != "success" and .value.result != "skipped") | .key] | join(", ")' <<< "$NEEDS")
+          if [ -n "$bad" ]; then
+            echo "::error::not passed: $bad"
+            exit 1
+          fi

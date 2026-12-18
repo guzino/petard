@@ -9,7 +9,7 @@ Everyone taking part follows the [Code of Conduct](CODE_OF_CONDUCT.md). Report a
 1. Read [AGENTS.md](AGENTS.md) and [docs/use-cases.md](docs/use-cases.md) for Petard's target domains and design rules.
 2. Read [docs/engineering-guidelines.md](docs/engineering-guidelines.md) for encoding, commit and PR rules, and naming. UI changes also follow [docs/design-guidelines.md](docs/design-guidelines.md).
 3. Keep one concern per pull request.
-4. Run the tests for the code you changed. `cargo test -p petard-host -p petard-ui` runs on any OS. `cargo test -p petard-control` needs Linux and ptrace; [docs/ci.md](docs/ci.md#what-runs) shows how CI runs it in the sandbox image.
+4. Run the tests for the code you changed. `cargo test -p petard-host -p petard-ui` runs on any OS. `cargo test -p petard-control` needs Linux and ptrace; [docs/ci.md](docs/ci.md#sandbox-jobs-control-host) shows how CI runs it in the sandbox image.
 5. Run the smoke scripts against a running sandbox:
 
 ```text

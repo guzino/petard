@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # petard-ui (the desktop app) and petard-host, built and tested natively on Windows, Linux and
-# macOS (#790), and unsigned release archives of petard-ui on `v*` tags. The sandbox job in
-# ci.yml is unchanged. See docs/ci.md.
+# macOS (#790), and unsigned release archives of petard-ui on `v*` tags. ci.yml is the PR
+# gate; this workflow adds Windows and macOS. See docs/ci.md.
 name: Desktop
 
 on:
