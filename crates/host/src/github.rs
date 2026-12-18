@@ -1066,7 +1066,7 @@ mod tests {
     async fn reads_repo_metadata() {
         let base = spawn_mock_api(vec![(
             "/repos/guzino/petard",
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"full_name\":\"guzino/petard\",\"description\":\"Agent-native debugger\",\"private\":true,\"default_branch\":\"main\",\"language\":\"Rust\",\"open_issues_count\":12,\"topics\":[\"debugger\",\"rust\"],\"html_url\":\"https://github.com/guzino/petard\"}",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"full_name\":\"guzino/petard\",\"description\":\"Agent-native development environment\",\"private\":true,\"default_branch\":\"main\",\"language\":\"Rust\",\"open_issues_count\":12,\"topics\":[\"debugger\",\"rust\"],\"html_url\":\"https://github.com/guzino/petard\"}",
         )])
         .await;
         let cfg = GitHubConfig {
@@ -1135,7 +1135,7 @@ mod tests {
                 .unwrap_or(0);
             let req = String::from_utf8_lossy(&buf[..n]).to_string();
             let _ = tx.send(req);
-            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"full_name\":\"guzino/petard\",\"description\":\"Agent-native debugger\",\"private\":true,\"default_branch\":\"main\",\"language\":\"Rust\",\"open_issues_count\":1,\"topics\":[],\"html_url\":\"https://github.com/guzino/petard\"}";
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"full_name\":\"guzino/petard\",\"description\":\"Agent-native development environment\",\"private\":true,\"default_branch\":\"main\",\"language\":\"Rust\",\"open_issues_count\":1,\"topics\":[],\"html_url\":\"https://github.com/guzino/petard\"}";
             let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, resp.as_bytes()).await;
             let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
         });
