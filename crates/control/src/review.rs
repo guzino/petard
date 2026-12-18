@@ -13897,6 +13897,92 @@ mod tests {
         assert_eq!(out["base_sha"], json!(head));
     }
 
+    /// a639 (#1035 with #1015): in a continued review a link the base already had and
+    /// nobody changed was exported as Added, so `git am` onto the continued-from commit
+    /// failed ("already exists in index"). It is no change now: Export does not carry it,
+    /// every old side it does carry is the continued-from commit's, and applying the
+    /// export there gives exactly its change set.
+    #[cfg(unix)]
+    #[test]
+    fn a_continued_export_applies_onto_the_commit_it_continued_from() {
+        use std::os::unix::fs::symlink;
+        let env = Env::new("review-1035-repin-am");
+        env.write("src/a.c", &c_source("<="));
+        symlink("a.c", env.root.join("src/t.h")).unwrap();
+        let head = env.commit_all();
+        // Where the person applies the export: a clone that still has the base commit.
+        let clone = env.workspace.join("clone");
+        git(
+            &env.workspace,
+            None,
+            &[
+                "clone",
+                "-q",
+                "--no-local",
+                env.root.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        env.write("src/b.c", "int b;\n");
+        agent_commit(&env, "agent");
+        let agents = env.head();
+        fs::remove_file(
+            env.root
+                .join(".git/objects")
+                .join(&head[..2])
+                .join(&head[2..]),
+        )
+        .unwrap();
+        drop(store);
+        let mut store = env.reload_at(&head);
+        store.repin_base("p1", &agents, &IrGraph::new()).unwrap();
+        assert_eq!(shown_paths(&live_view(&mut store)), vec!["src/b.c:Added"]);
+        store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+        approve_latest(&mut store);
+        let worktree = store.test_stamp().1.unwrap();
+        let out = store.export_files_with_base("p1", 1, &worktree).unwrap();
+        assert_eq!(out["base_sha"], json!(head));
+        let paths = snapshot_paths(&out);
+        assert_eq!(paths, vec!["src/b.c".to_string()], "{out}");
+        // Every old side is the continued-from commit's, as `git am` checks it.
+        for base in out["base_files"].as_array().unwrap() {
+            let path = base["path"].as_str().unwrap();
+            let spec = format!("{head}:{path}");
+            let there = git(&clone, None, &["cat-file", "-e", &spec]).is_ok();
+            if base["absent"] == true {
+                assert!(!there, "{path} is in the base, not absent");
+            } else {
+                let listed = git(&clone, None, &["ls-tree", &head, "--", path]).unwrap();
+                assert!(
+                    listed.starts_with(base["mode"].as_str().unwrap()),
+                    "{listed}"
+                );
+            }
+        }
+        // Applied onto that commit, the export's files are its whole change.
+        git(&clone, None, &["checkout", "-q", "--detach", &head]).unwrap();
+        for f in out["files"].as_array().unwrap() {
+            let full = clone.join(f["path"].as_str().unwrap());
+            let bytes =
+                human_sig::decode_base64_canonical(f["content_base64"].as_str().unwrap()).unwrap();
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            if f["mode"] == "120000" {
+                symlink(std::str::from_utf8(&bytes).unwrap(), &full).unwrap();
+            } else {
+                fs::write(&full, &bytes).unwrap();
+            }
+        }
+        git(&clone, None, &["add", "-A"]).unwrap();
+        let changed = git(&clone, None, &["diff", "--cached", "--name-status", &head]).unwrap();
+        assert_eq!(changed.trim(), "A\tsrc/b.c");
+        assert!(host().verify_export(&out, "p1", 1).is_ok());
+    }
+
     /// #1015 round 8 (a639): the view offered the re-pin when only the base commit object
     /// was gone and no restart had happened, while propose worked and the re-pin answered
     /// `base_readable`. The offer and the route use one test now: no offer, no re-pin,
