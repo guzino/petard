@@ -628,7 +628,7 @@ fn kind(v: &serde_json::Value) -> &str {
 pub(crate) const INTERRUPT_BOUND: Duration = Duration::from_secs(3);
 
 /// How long an interrupt may take on an idle machine (about 17 ms when measured):
-/// `interrupt_latency_is_tight_on_an_idle_machine`, run on the test VM.
+/// `interrupt_latency_is_tight_on_an_idle_machine`, run on a 16-core Linux machine.
 const INTERRUPT_BOUND_IDLE: Duration = Duration::from_millis(300);
 
 #[test]
@@ -637,7 +637,7 @@ fn interrupt_stops_runaway_continue_and_resume_has_no_stray_stop() {
 }
 
 /// The same with the tight latency bound (#885). Ignored: wall-clock latency is only
-/// meaningful without other tests competing for the CPUs. On the test VM:
+/// meaningful without other tests competing for the CPUs. On an idle Linux machine:
 /// `cargo test -p petard-control -- --ignored --test-threads=1 interrupt_latency`.
 #[test]
 #[ignore = "latency check: run alone on an idle machine (#885)"]

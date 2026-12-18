@@ -10485,7 +10485,7 @@ mod tests {
     }
 
     /// The same with the tight bound (#892). Ignored: wall-clock latency is only
-    /// meaningful without other tests competing for the CPUs. On the test VM:
+    /// meaningful without other tests competing for the CPUs. On an idle Linux machine:
     /// `cargo test -p petard-control -- --ignored --test-threads=1 a_hanging_git_costs_one_timeout_and_the_next_view_none_is_tight`.
     #[test]
     #[cfg(unix)]

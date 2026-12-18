@@ -2304,7 +2304,7 @@ mod tests {
     }
 
     /// The same with the tight bound (#892). Ignored: wall-clock latency is only
-    /// meaningful without other tests competing for the CPUs. On the test VM:
+    /// meaningful without other tests competing for the CPUs. On an idle Linux machine:
     /// `cargo test -p petard-control -- --ignored --test-threads=1 runaway_continue_keeps_surface_live_and_is_interrupted_over_http_is_tight`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "latency check: run alone on an idle machine (#892)"]
@@ -2607,7 +2607,7 @@ mod tests {
     }
 
     /// The same with the tight bound (#892). Ignored: wall-clock latency is only
-    /// meaningful without other tests competing for the CPUs. On the test VM:
+    /// meaningful without other tests competing for the CPUs. On an idle Linux machine:
     /// `cargo test -p petard-control -- --ignored --test-threads=1 ptrace_survives_an_idle_gap_longer_than_the_blocking_pool_keepalive_is_tight`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "latency check: run alone on an idle machine (#892)"]
