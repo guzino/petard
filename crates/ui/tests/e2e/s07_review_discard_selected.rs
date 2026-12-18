@@ -327,6 +327,29 @@ fn s07_the_checks_freeze_while_the_confirmation_is_open() {
     click(&mut h, "Discard selected (1)");
     assert!(!support::painted(&h, "Discard 1 change(s)").is_empty());
 
+    // Everything that edits the checks is drawn disabled while it is open.
+    let disabled = |h: &Harness<'_, E2eApp>| {
+        let checks: Vec<bool> = h
+            .query_all_by_role(egui::accesskit::Role::CheckBox)
+            // The change checks, not the Wrap switch beside them.
+            .filter(|n| n.label().is_some_and(|l| l.starts_with("Check ")))
+            .map(|n| n.is_disabled())
+            .collect();
+        let buttons: Vec<(&str, bool)> =
+            ["All", "None", "Discard selected (1)", "Accept selected (1)"]
+                .into_iter()
+                .map(|l| (l, h.get_by_label(l).is_disabled()))
+                .collect();
+        (checks, buttons)
+    };
+    let (checks, buttons) = disabled(&h);
+    assert!(
+        checks.len() >= 5 && checks.iter().all(|d| *d),
+        "the checks in the diff and the change story: {checks:?}"
+    );
+    assert!(buttons.iter().all(|(_, d)| *d), "{buttons:?}");
+    support::snapshot(&mut h, "s07-confirm-freezes-checks", size);
+
     // Uncheck it, check the next one in the same file, check or clear the file: nothing.
     for k in [egui::Key::Space, egui::Key::X, egui::Key::F] {
         key(&mut h, k);

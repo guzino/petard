@@ -744,7 +744,10 @@ fn draw_open_review_body(
                                         t,
                                         &units,
                                         state.active_unit_id.as_deref(),
-                                        &state.selection.ids,
+                                        crate::review::selection::Checks::new(
+                                            &state.selection.ids,
+                                            !state.selection_frozen(),
+                                        ),
                                         false,
                                         &mut state.docked_story_open,
                                     );
@@ -791,7 +794,10 @@ fn draw_open_review_body(
                                         &units,
                                         state.resolved_split,
                                         state.active_unit_id.as_deref(),
-                                        &state.selection.ids,
+                                        crate::review::selection::Checks::new(
+                                            &state.selection.ids,
+                                            !state.selection_frozen(),
+                                        ),
                                         &state.expanded_gaps,
                                         state.expanded_rev,
                                         &mut state.pending_scroll_to_unit,
@@ -829,7 +835,10 @@ fn draw_open_review_body(
                         t,
                         &units,
                         state.active_unit_id.as_deref(),
-                        &state.selection.ids,
+                        crate::review::selection::Checks::new(
+                            &state.selection.ids,
+                            !state.selection_frozen(),
+                        ),
                         true,
                         &mut state.docked_story_open,
                     );
@@ -847,7 +856,10 @@ fn draw_open_review_body(
                         &units,
                         state.resolved_split,
                         state.active_unit_id.as_deref(),
-                        &state.selection.ids,
+                        crate::review::selection::Checks::new(
+                            &state.selection.ids,
+                            !state.selection_frozen(),
+                        ),
                         &state.expanded_gaps,
                         state.expanded_rev,
                         &mut state.pending_scroll_to_unit,
