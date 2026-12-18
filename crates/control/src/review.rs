@@ -4003,7 +4003,9 @@ fn submodule_is_clean(
             return false;
         }
     }
-    let Some(listed) = git_listed_paths(&sub_root, Some(&sub.excludes)) else {
+    let listed = crate::git_base::submodule_git_dir(&sub_root)
+        .and_then(|git_dir| git_listed_paths_in(&sub_root, Some(&git_dir), Some(&sub.excludes)));
+    let Some(listed) = listed else {
         return false;
     };
     for rel in listed.keys() {
@@ -4036,8 +4038,9 @@ fn submodule_base(
     {
         return Some(Arc::clone(found));
     }
-    let entries = crate::git_base::base_entries(sub_root, oid, MAX_SUBMODULE_ENTRIES)?;
-    let read = crate::git_base::base_rules(sub_root, oid)?;
+    let git_dir = crate::git_base::submodule_git_dir(sub_root)?;
+    let entries = crate::git_base::base_entries(sub_root, &git_dir, oid, MAX_SUBMODULE_ENTRIES)?;
+    let read = crate::git_base::base_rules_in(sub_root, &git_dir, oid)?;
     let sub = Arc::new(SubmoduleBase {
         entries,
         excludes: base_excludes(&read.ignores),
@@ -4123,6 +4126,15 @@ struct Listed {
 /// [`base_excludes`]); without them, the working tree's `.gitignore` files. Never
 /// `.git/info/exclude` or `core.excludesFile` (#1011).
 fn git_listed_paths(root: &Path, excludes: Option<&[String]>) -> Option<BTreeMap<String, Listed>> {
+    git_listed_paths_in(root, None, excludes)
+}
+
+/// [`git_listed_paths`] with the repository at `git_dir` (a submodule's, #1016).
+fn git_listed_paths_in(
+    root: &Path,
+    git_dir: Option<&Path>,
+    excludes: Option<&[String]>,
+) -> Option<BTreeMap<String, Listed>> {
     // `core.ignoreCase` is agent-writable: set, an untracked `SRC/A.c` beside a tracked
     // `src/a.c` counts as tracked and is not listed (#1011).
     let mut args: Vec<String> = [
@@ -4141,7 +4153,10 @@ fn git_listed_paths(root: &Path, excludes: Option<&[String]>) -> Option<BTreeMap
         None => args.push("--exclude-per-directory=.gitignore".into()),
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let stdout = crate::git_base::run(root, &args)?;
+    let stdout = match git_dir {
+        Some(git_dir) => crate::git_base::run_in(root, git_dir, &args)?,
+        None => crate::git_base::run(root, &args)?,
+    };
     let mut paths = BTreeMap::new();
     for record in stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
         if record.len() < 3 || record[1] != b' ' {
@@ -10333,6 +10348,28 @@ mod tests {
             let (why, _) = export_refusal(&mut store);
             assert_eq!(why, "submodule_unreviewed", "{name}");
         }
+    }
+
+    /// #1016: a submodule whose `.git` is a `gitdir:` file (as `git submodule` checks
+    /// them out, under the project's `.git/modules`) is compared the same way.
+    #[cfg(unix)]
+    #[test]
+    fn a_submodule_with_a_gitdir_file_is_compared() {
+        let (env, mut store) = submodule_project("review-1016-gitfile");
+        let modules = env.root.join(".git/modules/vendor");
+        fs::create_dir_all(&modules).unwrap();
+        fs::rename(env.root.join("vendor/lib/.git"), modules.join("lib")).unwrap();
+        env.write("vendor/lib/.git", "gitdir: ../../.git/modules/vendor/lib\n");
+        env.write("src/a.c", &c_source("<"));
+        let view = live_view(&mut store);
+        assert!(
+            !view.skipped.unreviewed_changes,
+            "clean: {:?}",
+            view.skipped
+        );
+        env.write("vendor/lib/lib.c", "int lib = 3;\n");
+        let view = live_view(&mut store);
+        assert!(view.skipped.unreviewed_changes, "{:?}", view.skipped);
     }
 
     /// #1016 self-attack: a submodule the agent adds after the base (a repository with a
