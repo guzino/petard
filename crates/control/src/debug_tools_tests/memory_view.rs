@@ -417,6 +417,68 @@ async fn external_fatal_signal_without_handler_never_wedges_continue() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// #1012: a target is launched with every signal at its default action, whatever
+/// petard-control ignores. Run as a background job (the sandbox entrypoint's, or a
+/// test script's `&`), petard-control ignores SIGINT and SIGQUIT, and the target
+/// inherited that across exec: a user's `kill -INT` was reported and delivered, and the
+/// target ran on (`external_fatal_signal_without_handler_never_wedges_continue`: "run
+/// 1/SIGINT/process: never ended"). This process ignores both for the launch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launch_gives_the_target_default_signal_actions() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("launch-signal-defaults", "wl", WAIT_LOOP_FIXTURE).await;
+    struct Restore([libc::sighandler_t; 2]);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: puts back the actions `signal` returned.
+            unsafe {
+                libc::signal(libc::SIGINT, self.0[0]);
+                libc::signal(libc::SIGQUIT, self.0[1]);
+            }
+        }
+    }
+    // SAFETY: plain disposition changes, undone by `Restore` once the target is launched.
+    let ignored = Restore(unsafe {
+        [
+            libc::signal(libc::SIGINT, libc::SIG_IGN),
+            libc::signal(libc::SIGQUIT, libc::SIG_IGN),
+        ]
+    });
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "wl", "args": ["slow_hits"] }),
+    )
+    .await;
+    drop(ignored);
+    let pid = launched["pid"].as_i64().expect("pid");
+    let ign = proc_status(pid, "SigIgn:")
+        .and_then(|m| u64::from_str_radix(m.trim(), 16).ok())
+        .expect("SigIgn");
+    // None at all: also not 32, which glibc's `signal` cannot reset and the test
+    // container ignores.
+    assert_eq!(ign, 0, "the target ignores signals: SigIgn {ign:016x}");
+    tool(&state, "set_breakpoint", json!({ "addr": "hit" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    unsafe { libc::kill(pid as i32, libc::SIGINT) };
+    let mut seen = Vec::new();
+    for _ in 0..20 {
+        let stop = cont(&state).await;
+        let r = &stop["stop_reason"];
+        seen.push(format!("{}:{}", text(&r["kind"]), text(&r["signal"])));
+        if r["kind"] == "signaled" || r["kind"] == "exited" {
+            break;
+        }
+    }
+    assert_eq!(
+        seen.last().map(String::as_str),
+        Some("signaled:SIGINT"),
+        "{seen:?}"
+    );
+    assert_reaped(pid, "kill -INT");
+}
+
 /// `tid:state` of every task of `pid` in /proc.
 fn task_states(pid: i64) -> Vec<String> {
     let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/task")) else {

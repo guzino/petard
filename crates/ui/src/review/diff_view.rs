@@ -15,6 +15,7 @@ use crate::review::layout::{
 };
 use crate::review::line_select::{self, LineSelection, RowInfo};
 use crate::review::navigator::{draw_change_ribbon, paint_reviewed_check};
+use crate::review::selection::Checks;
 use crate::review::ReviewAction;
 use crate::shell::{paint_control_border, CONTROL_BG, CONTROL_HOVER_BG, CONTROL_RADIUS};
 use crate::theme::Tokens;
@@ -23,7 +24,7 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, Sense, Stroke,
     Ui, Vec2,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 /// Line-number font of the gutters.
@@ -357,7 +358,7 @@ pub fn draw_source_diff(
     units: &[ChangeUnit],
     use_split: bool,
     active_unit_id: Option<&str>,
-    reviewed_hunks: &HashSet<String>,
+    reviewed_hunks: Checks<'_>,
     expanded: &HashMap<FoldKey, ExpandedGapState>,
     expanded_rev: u64,
     pending_scroll_to: &mut Option<String>,
@@ -469,7 +470,7 @@ fn draw_unified_diff(
     ui: &mut Ui,
     t: &Tokens,
     view: &ProjectionViewDto,
-    reviewed_hunks: &HashSet<String>,
+    reviewed_hunks: Checks<'_>,
     expanded: &HashMap<FoldKey, ExpandedGapState>,
     pending_scroll_to: &mut Option<String>,
     restore: Option<(String, f32)>,
@@ -732,7 +733,7 @@ fn draw_split_diff(
     ui: &mut Ui,
     t: &Tokens,
     view: &ProjectionViewDto,
-    reviewed_hunks: &HashSet<String>,
+    reviewed_hunks: Checks<'_>,
     expanded: &HashMap<FoldKey, ExpandedGapState>,
     pending_scroll_to: &mut Option<String>,
     restore: Option<(String, f32)>,
@@ -1023,13 +1024,21 @@ fn paint_hunk_header(
     rect: Rect,
     file: &DiffFileDto,
     hunk: &DiffHunkDto,
-    reviewed_hunks: &HashSet<String>,
+    reviewed_hunks: Checks<'_>,
     out: &mut DiffViewOutput,
 ) {
     // The whole header carries the hunk menu; the checkbox and IR pill sit on top of it.
     let hdr_resp = ui.interact(rect, ui.id().with(("hunk_hdr", &hunk.id)), Sense::click());
     let is_reviewed = reviewed_hunks.contains(&hunk.id);
-    hunk_header_menu(t, &hdr_resp, file, hunk, is_reviewed, out);
+    hunk_header_menu(
+        t,
+        &hdr_resp,
+        file,
+        hunk,
+        is_reviewed,
+        reviewed_hunks.enabled,
+        out,
+    );
     let painter = ui.painter();
     painter.rect_filled(rect, 0.0, t.purple.gamma_multiply(0.10));
     painter.line_segment(
@@ -1046,16 +1055,38 @@ fn paint_hunk_header(
         Pos2::new(rect.left() + 6.0, rect.center().y - 8.0),
         Vec2::new(16.0, 16.0),
     );
-    let chk_resp = ui.interact(
+    let enabled = reviewed_hunks.enabled;
+    let mut chk_resp = ui.interact(
         chk_rect,
         ui.id().with(("hunk_hdr_chk", &hunk.id)),
-        Sense::click(),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
-    paint_reviewed_check(painter, chk_rect, is_reviewed, chk_resp.hovered());
-    if chk_resp.clicked() {
+    if !enabled {
+        chk_resp = chk_resp.on_hover_text(crate::review::selection::FROZEN_TIP);
+    }
+    chk_resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Checkbox,
+            enabled,
+            is_reviewed,
+            format!("Check hunk {}", hunk.header),
+        )
+    });
+    paint_reviewed_check(
+        painter,
+        chk_rect,
+        is_reviewed,
+        enabled && chk_resp.hovered(),
+        enabled,
+    );
+    if enabled && chk_resp.clicked() {
         out.toggle_reviewed = Some(hunk.id.clone());
     }
-    if chk_resp.hovered() {
+    if enabled && chk_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
@@ -1124,23 +1155,28 @@ fn paint_hunk_header(
     );
 }
 
-/// Right-click menu on a hunk header (#278): Mark reviewed, Copy hunk, Ask Agent, Reveal IR.
+/// Right-click menu on a hunk header (#278): Select change, Copy hunk, Ask Agent, Reveal IR.
 fn hunk_header_menu(
     t: &Tokens,
     resp: &egui::Response,
     file: &DiffFileDto,
     hunk: &DiffHunkDto,
     is_reviewed: bool,
+    checks_enabled: bool,
     out: &mut DiffViewOutput,
 ) {
     use crate::shell::{themed_menu_item as item, MenuItem};
     crate::shell::themed_context_menu(resp, |ui| {
         let mark = if is_reviewed {
-            "Mark unreviewed"
+            "Deselect change"
         } else {
-            "Mark reviewed"
+            "Select change"
         };
-        if item(ui, t, MenuItem::new(mark).shortcut("X")) {
+        if item(
+            ui,
+            t,
+            MenuItem::new(mark).shortcut("X").enabled(checks_enabled),
+        ) {
             out.toggle_reviewed = Some(hunk.id.clone());
         }
         if item(ui, t, MenuItem::new("Copy hunk")) {
@@ -1606,6 +1642,7 @@ fn draw_raw_patch_lines(ui: &mut Ui, t: &Tokens, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     /// A view whose one hunk holds `n` lines, every third far wider than any dock, with line
     /// numbers from `first`.
@@ -1671,7 +1708,7 @@ mod tests {
                             &units,
                             split,
                             None,
-                            &HashSet::new(),
+                            Checks::new(&HashSet::new(), true),
                             &HashMap::new(),
                             0,
                             &mut pending,
@@ -1958,7 +1995,7 @@ mod tests {
                                 &units,
                                 split,
                                 None,
-                                &reviewed,
+                                Checks::new(&reviewed, true),
                                 &expanded,
                                 0,
                                 &mut pending,
@@ -2105,7 +2142,7 @@ mod tests {
         }
     }
 
-    /// Right-click on a hunk header in both layouts: Mark reviewed, Copy hunk, Ask Agent and
+    /// Right-click on a hunk header in both layouts: Select change, Copy hunk, Ask Agent and
     /// Reveal IR node each do their part (#278).
     #[test]
     fn hunk_header_menu_marks_copies_asks_and_reveals() {
@@ -2138,7 +2175,7 @@ mod tests {
                                 &units,
                                 split,
                                 None,
-                                reviewed,
+                                Checks::new(reviewed, true),
                                 &expanded,
                                 0,
                                 &mut pending,
@@ -2211,10 +2248,10 @@ mod tests {
                 (got, copied)
             };
 
-            let (got, _) = pick("Mark reviewed", &reviewed);
+            let (got, _) = pick("Select change", &reviewed);
             assert_eq!(got.toggle_reviewed.as_deref(), Some("a1b2c3d4e5f6"));
             reviewed.insert("a1b2c3d4e5f6".to_string());
-            let (got, _) = pick("Mark unreviewed", &reviewed);
+            let (got, _) = pick("Deselect change", &reviewed);
             assert_eq!(got.toggle_reviewed.as_deref(), Some("a1b2c3d4e5f6"));
 
             let (_, copied) = pick("Copy hunk", &reviewed);

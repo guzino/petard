@@ -23,6 +23,7 @@ const REVIEW_FORCE_APPROVE_PATH: &str = "/api/review/force-approve";
 const REVIEW_DELETE_LAST_PATH: &str = "/api/review/revisions/last";
 const REVIEW_REPIN_PATH: &str = "/api/review/base/repin";
 const REVIEW_REJECT_PATH: &str = "/api/review/reject";
+const REVIEW_DISCARD_PATH: &str = "/api/review/hunks/discard";
 const CONSTRAINTS_PATH: &str = "/api/constraints";
 const SNAPSHOTS_PATH: &str = "/api/snapshots";
 const POLL_FALLBACK_MS: u64 = 2000;
@@ -40,10 +41,11 @@ pub enum ProjectionStatus {
     Approved,
     NeedsRevision,
     /// The person discarded some of its hunks, which froze the next revision (#986).
-    /// Any status this build does not know reads as this neutral one too, so a newer
+    Superseded,
+    /// A status this build does not know: shown as "Unknown status", neutral, so a newer
     /// control never breaks the whole view or files a revision under the wrong status.
     #[serde(other)]
-    Superseded,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -226,6 +228,10 @@ pub struct DiffFileDto {
     pub too_large: bool,
     #[serde(default)]
     pub hunks: Vec<DiffHunkDto>,
+    /// `f-` and 12 hex: names the whole file in a discard (#986), which is how a binary,
+    /// added, deleted or mode-only change is selected. Empty from an older control.
+    #[serde(default)]
+    pub file_id: String,
     /// `100755` or `120000` (a symlink; its content shown is the target) when the change
     /// set gives the path a mode other than a plain file's, or changes it (#782).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -763,6 +769,8 @@ pub enum ReviewMutationOutcome {
     /// An Export finished writing (#978).
     Exported(crate::review::export::Written),
     StaleApprove(StaleApproveErrorDto),
+    /// Control refused a discard (#986): the reason, in words. The selection stays.
+    DiscardRefused(String),
     /// The newest stored revision was deleted. `latest` is 0 when none remain.
     DeletedLast {
         deleted: u32,
@@ -864,6 +872,29 @@ impl ShownTree {
             &sha,
             extra,
         ))
+    }
+
+    /// Body of `POST /api/review/hunks/discard` (#986): only while the whole frozen change
+    /// set of `revision` is the one on screen, as for an approval, since the ids name hunks
+    /// of that change set. `None` otherwise: nothing is sent.
+    pub fn discard_body(
+        &self,
+        revision: u32,
+        hunk_ids: &[String],
+        note: Option<&str>,
+    ) -> Option<serde_json::Value> {
+        let sha = self.tree_sha256_for(revision)?;
+        if revision == 0 || hunk_ids.is_empty() {
+            return None;
+        }
+        // The fingerprint of the revision on screen: control discards only from that tree.
+        Some(serde_json::json!({
+            "project_id": self.project_id,
+            "revision": revision,
+            "tree_sha256": sha,
+            "hunk_ids": hunk_ids,
+            "note": note,
+        }))
     }
 
     /// Body of `POST /api/review/force-approve`.
@@ -1135,6 +1166,156 @@ fn undelivered_reason(body: &serde_json::Value) -> Option<String> {
     )
 }
 
+/// What a refused discard says to the person (#986). Each reason control gives gets the
+/// next step in words; one this build does not know carries control's own.
+pub fn discard_refusal(status: u16, body: &serde_json::Value) -> String {
+    let reason = body["reason"].as_str().unwrap_or("");
+    let detail = body["error"].as_str().filter(|e| !e.is_empty());
+    let why = match reason {
+        "stale" => "this revision is no longer the latest, or the working tree moved since it \
+            was proposed; nothing was discarded. Review the latest revision."
+            .to_string(),
+        "drifted" => "the working tree changed while the changes were put back, so petard-control \
+            restored every file it wrote; nothing was discarded. Try again."
+            .to_string(),
+        "agent_turn_running" => "an agent turn is running in this project; nothing was \
+            discarded. Stop the agent or wait for its turn to end, then discard again."
+            .to_string(),
+        "empty_diff" => "that would discard every change; Reject the revision instead.".to_string(),
+        "tree_changed" => "the revision is not the one on screen any more; nothing was \
+            discarded. Review it again."
+            .to_string(),
+        "base_unverified" => "there is no verified base commit to put the changes back to; \
+            nothing was discarded. Reject the revision with a note instead."
+            .to_string(),
+        "ambiguous_hunk" => {
+            let paths: Vec<&str> = body["paths"]
+                .as_array()
+                .map(|p| p.iter().filter_map(|p| p.as_str()).collect())
+                .unwrap_or_default();
+            let place = if paths.is_empty() {
+                String::new()
+            } else {
+                format!(" in {}", paths.join(", "))
+            };
+            format!(
+                "two changes{place} are identical, so petard-control cannot tell which one to \
+                 put back; nothing was discarded. Uncheck them, or Reject the revision with a \
+                 note instead."
+            )
+        }
+        "unknown_hunk" => "the revision no longer holds one of the checked changes; nothing \
+            was discarded. Review the latest revision and check the changes again."
+            .to_string(),
+        _ => match (reason.is_empty(), detail) {
+            (false, Some(e)) => format!("{reason}: {e}"),
+            (false, None) => reason.to_string(),
+            (true, Some(e)) => format!("HTTP {status}: {e}"),
+            (true, None) => format!("HTTP {status}"),
+        },
+    };
+    format!("Discard refused: {why}")
+}
+
+/// Discards `hunk_ids` of `revision` (signed `POST /api/review/hunks/discard`, #986) and,
+/// for Accept selected, then approves the revision it froze, signing the `tree_sha256`
+/// control answered. A refused discard sends no approve.
+pub fn post_discard_async(
+    revision: u32,
+    shown: ShownTree,
+    hunk_ids: Vec<String>,
+    note: Option<String>,
+    approve_after: bool,
+    dirty: Arc<AtomicBool>,
+    inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
+) {
+    std::thread::Builder::new()
+        .name("petard-review-discard".into())
+        .spawn(move || {
+            let outcome =
+                discard_outcome(revision, &shown, &hunk_ids, note.as_deref(), approve_after);
+            push_outcome(&inbox, Some(&dirty), outcome);
+        })
+        .ok();
+}
+
+fn discard_outcome(
+    revision: u32,
+    shown: &ShownTree,
+    hunk_ids: &[String],
+    note: Option<&str>,
+    approve_after: bool,
+) -> ReviewMutationOutcome {
+    let Some(body) = shown.discard_body(revision, hunk_ids, note) else {
+        return ReviewMutationOutcome::DiscardRefused(
+            "Discard refused: the whole change set of this revision is not the one on screen"
+                .into(),
+        );
+    };
+    let n = hunk_ids.len();
+    let reply =
+        match crate::human_key::send_json(
+            ureq::post(&surface(REVIEW_DISCARD_PATH)).timeout(Duration::from_secs(15)),
+            &body,
+        ) {
+            Ok(resp) => resp.into_json::<serde_json::Value>().unwrap_or_default(),
+            Err(ureq::Error::Status(code, resp)) => {
+                let body = resp.into_json::<serde_json::Value>().unwrap_or_default();
+                return ReviewMutationOutcome::DiscardRefused(discard_refusal(code, &body));
+            }
+            Err(_) => return ReviewMutationOutcome::DiscardRefused(
+                "Discard failed: petard-control did not answer; nothing is known to be discarded"
+                    .into(),
+            ),
+        };
+    let next = reply["revision"].as_u64().map(|r| r as u32);
+    let sha = reply["tree_sha256"].as_str().unwrap_or("");
+    let (Some(next), true) = (next, sha.len() == 64) else {
+        return ReviewMutationOutcome::ToastErr(format!(
+            "Discarded {n} change(s) of rev {revision}, but petard-control's reply named no \
+             new revision; nothing was approved"
+        ));
+    };
+    let discarded = format!("Discarded {n} change(s) of rev {revision}; rev {next} is proposed");
+    if !approve_after {
+        return match undelivered_reason(&reply) {
+            None => ReviewMutationOutcome::ToastOk(discarded),
+            Some(why) => ReviewMutationOutcome::ToastErr(format!(
+                "{discarded}, but the agent was not told ({why})"
+            )),
+        };
+    }
+    let approve = crate::human_sig::approval_body(
+        &shown.project_id,
+        next,
+        sha,
+        serde_json::json!({ "note": note }),
+    );
+    match crate::human_key::send_json(
+        ureq::post(&surface(REVIEW_APPROVE_PATH)).timeout(Duration::from_millis(2500)),
+        &approve,
+    ) {
+        Ok(resp) => decided(
+            resp,
+            format!("Accepted the selected changes: rev {next} approved ({n} discarded from rev {revision})"),
+        ),
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_json::<serde_json::Value>().unwrap_or_default();
+            let why = body["reason"]
+                .as_str()
+                .or(body["error"].as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("HTTP {code}"));
+            ReviewMutationOutcome::ToastErr(format!(
+                "{discarded}, but it was not approved ({why}); review it and approve"
+            ))
+        }
+        Err(_) => ReviewMutationOutcome::ToastErr(format!(
+            "{discarded}, but the approve did not reach petard-control; review it and approve"
+        )),
+    }
+}
+
 pub fn post_force_approve_async(
     revision: u32,
     shown: ShownTree,
@@ -1200,7 +1381,8 @@ pub fn post_repin_base_async(
                     let body = resp.into_json::<serde_json::Value>().unwrap_or_default();
                     let archived = body["repinned"]["archived_revisions"].as_u64().unwrap_or(0);
                     ReviewMutationOutcome::ToastOk(format!(
-                        "Base re-pinned to {short}; {archived} earlier revision(s) archived"
+                        "Review continues from the last reviewed content (HEAD {short} not \
+                         adopted); {archived} earlier revision(s) archived"
                     ))
                 }
                 Err(ureq::Error::Status(409, resp)) => conflict_outcome(
@@ -1882,15 +2064,15 @@ mod tests {
         assert_eq!(second.len(), 12);
     }
 
-    /// #986: a revision the person discarded hunks of is `superseded`, and a status this
-    /// build does not know reads as that neutral one, so the view still loads and every
+    /// #986: a revision the person discarded hunks of is `superseded`; a status this build
+    /// does not know is `Unknown` (never Superseded), so the view still loads and every
     /// other revision keeps its own status.
     #[test]
-    fn superseded_and_unknown_statuses_load_as_a_neutral_pill() {
-        for raw in ["\"superseded\"", "\"archived_by_a_newer_control\""] {
-            let s: ProjectionStatus = serde_json::from_str(raw).unwrap();
-            assert_eq!(s, ProjectionStatus::Superseded, "{raw}");
-        }
+    fn superseded_and_unknown_statuses_load_apart() {
+        let s: ProjectionStatus = serde_json::from_str("\"superseded\"").unwrap();
+        assert_eq!(s, ProjectionStatus::Superseded);
+        let s: ProjectionStatus = serde_json::from_str("\"archived_by_a_newer_control\"").unwrap();
+        assert_eq!(s, ProjectionStatus::Unknown);
         let view: ProjectionViewDto = serde_json::from_value(serde_json::json!({
             "project_id": "p1",
             "revision": 3,
@@ -1910,7 +2092,7 @@ mod tests {
                 ProjectionStatus::NeedsRevision,
                 ProjectionStatus::Superseded,
                 ProjectionStatus::Proposed,
-                ProjectionStatus::Superseded,
+                ProjectionStatus::Unknown,
             ]
         );
         assert_eq!(view.status, ProjectionStatus::Proposed);
@@ -2166,5 +2348,92 @@ mod tests {
         );
         view.history[0].signed = Some(true);
         assert!(!approval_unsigned(&view));
+    }
+
+    /// #986: a discard is signed only for the whole frozen change set on screen, and names
+    /// the project, the revision and the exact ids.
+    #[test]
+    fn a_discard_body_needs_the_whole_frozen_change_set() {
+        let shown = ShownTree {
+            project_id: "p1".into(),
+            revision: 3,
+            tree_hash: "th".into(),
+            tree_sha256: "e".repeat(64),
+            frozen: true,
+            whole: true,
+            tampered: false,
+        };
+        let ids = vec!["a1b2c3d4e5f6".to_string(), "f-0123456789ab".to_string()];
+        assert_eq!(
+            shown.discard_body(3, &ids, Some("not this")).unwrap(),
+            serde_json::json!({ "project_id": "p1", "revision": 3, "tree_sha256": "e".repeat(64),
+                                "hunk_ids": ids, "note": "not this" })
+        );
+        assert!(
+            shown.discard_body(2, &ids, None).is_none(),
+            "another revision"
+        );
+        assert!(shown.discard_body(3, &[], None).is_none(), "no ids");
+        for broken in [
+            ShownTree {
+                whole: false,
+                ..shown.clone()
+            },
+            ShownTree {
+                frozen: false,
+                ..shown.clone()
+            },
+            ShownTree {
+                tampered: true,
+                ..shown.clone()
+            },
+        ] {
+            assert!(broken.discard_body(3, &ids, None).is_none(), "{broken:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_discard_says_what_to_do_next() {
+        let r = |reason: &str| discard_refusal(409, &serde_json::json!({ "reason": reason }));
+        assert!(r("stale").contains("no longer the latest"));
+        assert!(r("drifted").contains("restored every file"));
+        assert!(r("agent_turn_running").contains("Stop the agent"));
+        assert!(r("empty_diff").contains("Reject"));
+        assert!(r("tree_changed").contains("Review it again"));
+        assert!(r("base_unverified").contains("no verified base commit"));
+        // Control's ids and wording never show raw: a sentence, naming the files it gives.
+        let unknown = discard_refusal(
+            400,
+            &serde_json::json!({ "reason": "unknown_hunk", "error": "no such hunk" }),
+        );
+        assert!(
+            unknown.contains("no longer holds one of the checked changes")
+                && !unknown.contains("unknown_hunk"),
+            "{unknown}"
+        );
+        let twins = discard_refusal(
+            400,
+            &serde_json::json!({
+                "reason": "ambiguous_hunk", "error": "identical hunks share these ids",
+                "ids": ["00e2e0000002"], "paths": ["src/a.c"],
+            }),
+        );
+        assert!(
+            twins.contains("two changes in src/a.c are identical")
+                && twins.contains("Reject the revision")
+                && !twins.contains("ambiguous_hunk"),
+            "{twins}"
+        );
+        assert_eq!(
+            discard_refusal(
+                400,
+                &serde_json::json!({ "reason": "newer_reason", "error": "no such thing" })
+            ),
+            "Discard refused: newer_reason: no such thing"
+        );
+        assert_eq!(
+            discard_refusal(500, &serde_json::json!({})),
+            "Discard refused: HTTP 500"
+        );
     }
 }

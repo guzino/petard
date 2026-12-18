@@ -276,3 +276,79 @@ pub fn long_report_review(lines: usize) -> Value {
     ]);
     v
 }
+
+/// A hunk id the way control writes one: 12 lowercase hex.
+pub fn hunk_id(n: u32) -> String {
+    format!("{:012x}", 0x00e2_e000_0000u64 + u64::from(n))
+}
+
+/// A frozen revision `rev` with `status`, its whole cumulative change set on screen (#986).
+/// `files` are `(path, file id, hunk numbers)`: each hunk adds one line `guard_slot(ctx, n)`
+/// with the id `hunk_id(n)`. `history` is `(rev, status)`.
+pub fn selectable_review(
+    rev: u32,
+    status: &str,
+    files: &[(&str, &str, &[u32])],
+    history: &[(u32, &str)],
+) -> Value {
+    let mut total = 0;
+    let files: Vec<Value> = files
+        .iter()
+        .map(|(path, file_id, hunks)| {
+            let hunks: Vec<Value> = hunks
+                .iter()
+                .map(|&n| {
+                    total += 1;
+                    let at = 10 * n;
+                    json!({
+                        "id": hunk_id(n),
+                        "header": format!("@@ -{at},2 +{at},3 @@"),
+                        "symbol": "void schedule(struct ctx *ctx)",
+                        "old_start": at, "old_lines": 2, "new_start": at, "new_lines": 3,
+                        "hidden_before": 0, "hidden_after": 0,
+                        "lines": [
+                            { "kind": "ctx", "old_line": at, "new_line": at, "text": format!("    run_slot(ctx, {n});"), "spans": [] },
+                            { "kind": "add", "old_line": null, "new_line": at + 1, "text": format!("    guard_slot(ctx, {n});"), "spans": [] },
+                            { "kind": "ctx", "old_line": at + 1, "new_line": at + 2, "text": "    next(ctx);", "spans": [] },
+                        ],
+                    })
+                })
+                .collect();
+            json!({
+                "path": path, "old_path": null, "file_id": file_id,
+                "change_kind": "modified", "language": "c",
+                "additions": hunks.len(), "deletions": 0,
+                "is_binary": false, "too_large": false, "hunks": hunks,
+            })
+        })
+        .collect();
+    let tree = format!("e2e{rev:09}");
+    json!({
+        "project_id": PROJECT_ID,
+        "revision": rev,
+        "status": status,
+        "etag": format!("{rev}:{status}:{tree}"),
+        "updated_at_unix_ms": 1_764_245_000_000u64 + u64::from(rev),
+        "ir_version": 1,
+        "tree_hash": tree,
+        "tree_sha256": format!("{rev:x}").repeat(64),
+        "frozen": true,
+        "working_tree_dirty": false,
+        "changed_since_proposed": [],
+        "scope": "cumulative",
+        "base_rev": null,
+        "stats": { "files": files.len(), "hunks": total, "additions": total, "deletions": 0 },
+        "provenance": {
+            "summary": "Guard the scheduler slots",
+            "rationale": "Fixture for the e2e discard scenario.",
+            "verification": "unverified", "verification_basis": "", "model_confidence": "",
+            "ir_node_ids": [], "evidence_ops": []
+        },
+        "files": files,
+        "tests": [], "snapshots": [], "constraints": [],
+        "history": history.iter().map(|(r, s)| json!({
+            "rev": r, "status": s, "summary": "Guard the scheduler slots",
+            "at_ms": 1_764_245_000_000u64 + u64::from(*r), "additions": total, "deletions": 0,
+        })).collect::<Vec<_>>(),
+    })
+}
