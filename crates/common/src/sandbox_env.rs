@@ -4,7 +4,7 @@
 //! Which environment variables reach a command the agent runs in the sandbox (#772).
 //!
 //! One policy for petard-control (`continue {trigger}`) and petard-host (`terminal`):
-//! petard-host includes this file with `#[path]`, so both build the same environment.
+//! both use this module from petard-common, so both build the same environment.
 //!
 //! - [`for_agent_command`]: a `terminal` command or a trigger gets only the variables a
 //!   build, test or debugging shell needs ([`is_allowed`]: `PATH`, `HOME`, locale,
@@ -420,8 +420,10 @@ pub fn deny_same_uid_inspection() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// The tests, and the entrypoint helper petard-control's tests share (`test-support`).
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
+pub mod tests {
     use super::*;
 
     fn os(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
@@ -866,7 +868,7 @@ pub(crate) mod tests {
     /// supervisor runs, stops it and returns the supervisor's environment, each daemon's,
     /// and the exit status.
     #[cfg(target_os = "linux")]
-    pub(crate) fn run_entrypoint(
+    pub fn run_entrypoint(
         token: Option<&str>,
         tag: &str,
     ) -> (String, Vec<String>, Option<std::process::ExitStatus>) {

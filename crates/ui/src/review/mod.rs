@@ -1076,9 +1076,8 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    const REV3_JSON: &str = include_str!("../../../../fixtures/review/projection-rev3.json");
-    const REV3_DELTA_JSON: &str =
-        include_str!("../../../../fixtures/review/projection-rev3-delta.json");
+    const REV3_JSON: &str = include_str!("../../fixtures/review/projection-rev3.json");
+    const REV3_DELTA_JSON: &str = include_str!("../../fixtures/review/projection-rev3-delta.json");
 
     #[derive(Default)]
     struct MemStorage(HashMap<String, String>);

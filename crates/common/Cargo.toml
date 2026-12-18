@@ -1,0 +1,22 @@
+# Copyright 2026 Guzino (https://github.com/guzino)
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "petard-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["petard", "sandbox", "ed25519", "redaction"]
+categories = ["development-tools", "cryptography"]
+description = "Code shared by petard-control, petard-host and petard-ui: signed human-only requests, the sandbox command environment and op event text redaction"
+
+[features]
+# Test helpers the other crates' tests share (fixed signing keys, the entrypoint runner).
+test-support = []
+
+[dependencies]
+ring = "=0.17.14"
+serde_json = "1"

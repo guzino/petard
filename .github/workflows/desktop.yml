@@ -13,6 +13,7 @@ on:
     paths:
       - "crates/ui/**"
       - "crates/host/**"
+      - "crates/common/**"
       - "Cargo.lock"
       - "Cargo.toml"
       - ".github/workflows/desktop.yml"
@@ -22,6 +23,7 @@ on:
     paths:
       - "crates/ui/**"
       - "crates/host/**"
+      - "crates/common/**"
       - "Cargo.lock"
       - "Cargo.toml"
       - ".github/workflows/desktop.yml"
@@ -125,10 +127,11 @@ jobs:
         id: test-ui
         run: cargo test --locked -p petard-ui
 
-      - name: cargo test -p petard-host
+      # petard-common's tests run here too, as they did inside petard-host on every OS.
+      - name: cargo test -p petard-host -p petard-common
         id: test-host
         if: ${{ !cancelled() && steps.test-ui.outcome != 'skipped' }}
-        run: cargo test --locked -p petard-host
+        run: cargo test --locked -p petard-host -p petard-common
 
       - name: Prune workspace crates from the cargo cache
         if: ${{ !cancelled() && steps.test-ui.outcome == 'success' && steps.test-host.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true' }}

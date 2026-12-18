@@ -7,7 +7,7 @@ GitHub Actions runs [.github/workflows/ci.yml](../.github/workflows/ci.yml) on e
 1. Build the sandbox image from the `Dockerfile` target `ci`: the runtime base plus clang 14, without the release build. The image layers are cached with the buildx `gha` cache.
 2. Restore the cargo cache (see below).
 3. Log the runner CPU, core count and kernel, then check the toolchains in the image: Go 1.27.4, clang 14, gcc 12.2, and the Rust version in `RUST_VERSION`. If one is missing the step fails, so Go or clang tests cannot be skipped without anyone noticing.
-4. Inside the image: `cargo fmt --all --check`, `cargo clippy -p petard-control -p petard-host --all-targets -- -D warnings`, `cargo test -p petard-control`, then `cargo test -p petard-host`. The host tests run even when the control tests fail.
+4. Inside the image: `cargo fmt --all --check`, `cargo clippy -p petard-common -p petard-control -p petard-host --all-targets -- -D warnings`, `cargo test -p petard-control -p petard-common`, then `cargo test -p petard-host`. The host tests run even when the control tests fail.
 
 Every command runs through [.github/scripts/sandbox-run.sh](../.github/scripts/sandbox-run.sh). It uses the isolation from `docker-compose.yml`: only SYS_PTRACE and KILL, the ptrace seccomp profile, no-new-privileges, and a read-only root with tmpfs `/tmp` and `/home/petard`. The source is mounted read-only. Tests run as the image user `petard` with the image's `TMPDIR` (`/workspace/.petard/tmp`).
 
@@ -59,13 +59,13 @@ Sometimes GitHub does not deliver the event for a PR's first push, and no CI run
 
 1. `cargo clippy -p petard-ui --all-targets -- -D warnings`.
 2. `cargo test -p petard-ui`.
-3. `cargo test -p petard-host`. It runs even when the UI tests fail.
+3. `cargo test -p petard-host -p petard-common`. It runs even when the UI tests fail.
 
 The Rust version is the same `RUST_VERSION` as in `ci.yml` and the `Dockerfile`, installed with the runner's `rustup`. On Linux the job first installs the X11, Wayland and xkbcommon development packages that eframe's winit backend uses.
 
 **When it runs, and what it costs.** macOS minutes cost ten times Linux minutes, and Windows minutes cost twice as much.
 
-- **Pull requests:** Linux and Windows only, and only when `crates/ui/**`, `crates/host/**`, `Cargo.lock`, `Cargo.toml` or `desktop.yml` changed. A PR that touches none of them does not start the workflow. A PR that changes `desktop.yml` itself also runs macOS, so a workflow change is proven on all three OSes before it merges. A small `plan` job on Linux picks the OSes from the PR's merge commit.
+- **Pull requests:** Linux and Windows only, and only when `crates/ui/**`, `crates/host/**`, `crates/common/**`, `Cargo.lock`, `Cargo.toml` or `desktop.yml` changed. A PR that touches none of them does not start the workflow. A PR that changes `desktop.yml` itself also runs macOS, so a workflow change is proven on all three OSes before it merges. A small `plan` job on Linux picks the OSes from the PR's merge commit.
 - **Push to `main`:** all three OSes, with the same path filter.
 - **`v*` tag or manual run** (`workflow_dispatch`): all three OSes.
 - **Limits:** each job times out after 60 minutes. A newer push to a PR cancels the older run.

@@ -2944,6 +2944,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "petard-common"
+version = "0.1.0"
+dependencies = [
+ "ring",
+ "serde_json",
+]
+
+[[package]]
 name = "petard-control"
 version = "0.1.0"
 dependencies = [
@@ -2960,6 +2968,7 @@ dependencies = [
  "memchr",
  "nix",
  "object",
+ "petard-common",
  "ring",
  "rustc-demangle",
  "ruzstd",
@@ -2981,6 +2990,7 @@ dependencies = [
  "async-trait",
  "clap",
  "nix",
+ "petard-common",
  "reqwest",
  "ring",
  "serde",
@@ -3004,6 +3014,7 @@ dependencies = [
  "image",
  "libc",
  "log",
+ "petard-common",
  "pulldown-cmark",
  "raw-window-handle",
  "resvg",

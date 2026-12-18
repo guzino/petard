@@ -8,6 +8,11 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme = "README.md"
+keywords = ["petard", "egui", "agent", "code-review", "sandbox"]
+categories = ["development-tools", "gui"]
+# The e2e snapshot PNGs (~13 MB) stay in the repository; the scenarios skip a missing image.
+exclude = ["tests/snapshots/"]
 description = "Petard desktop app (egui), the human UI over the surface API"
 
 [lib]
@@ -30,6 +35,7 @@ name = "e2e_stack"
 path = "tests/e2e_stack/main.rs"
 
 [dependencies]
+petard-common = { path = "../common", version = "0.1.0" }
 # Rendered through wgpu (DX12 on Windows), not glow/WGL: on hybrid Intel+NVIDIA laptops the
 # Intel WGL driver could silently stop presenting frames while the app kept running.
 eframe = { version = "0.31", default-features = false, features = [
@@ -76,6 +82,8 @@ wgpu = { version = "24", default-features = false, features = ["dx12"] }
 libc = "0.2"
 
 [dev-dependencies]
+# Fixed signing keys shared with the other crates' tests.
+petard-common = { path = "../common", version = "0.1.0", features = ["test-support"] }
 # End-to-end UI scenarios (#980): drives the app headless through AccessKit; the wgpu
 # renderer takes snapshots where an adapter exists. Test-only.
 egui_kittest = { version = "0.31", features = ["eframe", "snapshot", "wgpu"] }
