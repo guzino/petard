@@ -11683,6 +11683,16 @@ mod tests {
             fs::remove_file(env.root.join("tools/gone")).unwrap();
             store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
             drop(store);
+            // A path changed twice has no fingerprint at all (`approval_tree_hash` refuses
+            // a repeated path), so nothing can sign it.
+            let path = env.rev_file(1, "rev.json");
+            let mut rec: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            rec["links"] = forged.clone();
+            rec["tree_sha256"] = Value::Null;
+            fs::write(&path, rec.to_string()).unwrap();
+            if frozen_fingerprint(env.reload().session.as_ref().unwrap(), 1).is_none() {
+                continue;
+            }
             let tree = forge_rev_links(&env, 1, forged.clone());
             let mut store = env.reload();
             let force = signed(&test_keys::human(), FORCE_APPROVE_TARGET, "p1", 1, &tree);
