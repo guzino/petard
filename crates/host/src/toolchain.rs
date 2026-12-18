@@ -1391,29 +1391,48 @@ struct GoModOverlay {
 
 impl GoModOverlay {
     async fn create(project_root: &Path, limit: Duration) -> Result<Self> {
+        // Go resolves its working directory physically (getcwd), so the overlay names the
+        // project root both as given and physically. The overlay is JSON, which holds only
+        // UTF-8: a path that is not would be written altered, match nothing, and Go would
+        // look for go.mod above the project after all (#1044). Refused before go runs.
+        let mut roots = vec![std::path::absolute(project_root)?];
+        if let Ok(physical) = canonical(project_root) {
+            roots.push(physical);
+        }
+        let mut keys = Vec::new();
+        for root in &roots {
+            let key = root.join("go.mod");
+            let Some(key) = key.to_str() else {
+                bail!(
+                    "refused: the project path {} is not valid UTF-8, so Go's go.mod lookup \
+                     cannot be pinned to the project root and could reach a go.mod above it. \
+                     Give the project its own go.mod (go mod init <name>) or move it to a \
+                     UTF-8 path.",
+                    root.display()
+                );
+            };
+            keys.push(key.to_string());
+        }
         let dir = private_temp_dir("petard-go-overlay")?;
         let overlay = Self {
             json: dir.join("overlay.json"),
             dir,
         };
-        let version = go_language_version(&overlay.dir, project_root, limit).await?;
         let go_mod = overlay.dir.join("go.mod");
+        let Some(target) = go_mod.to_str().map(str::to_string) else {
+            bail!(
+                "refused: the temp dir {} is not valid UTF-8, so the Go overlay cannot name it",
+                overlay.dir.display()
+            );
+        };
+        let version = go_language_version(&overlay.dir, project_root, limit).await?;
         write_new(
             &go_mod,
             format!("module petard.invalid/single-file\n\ngo {version}\n").as_bytes(),
         )?;
-        // Go resolves its working directory physically (getcwd), so the overlay names the
-        // project root both as given and physically.
         let mut replace = serde_json::Map::new();
-        let mut roots = vec![std::path::absolute(project_root)?];
-        if let Ok(physical) = canonical(project_root) {
-            roots.push(physical);
-        }
-        for root in roots {
-            replace.insert(
-                root.join("go.mod").display().to_string(),
-                json!(go_mod.display().to_string()),
-            );
+        for key in keys {
+            replace.insert(key, json!(target));
         }
         write_new(
             &overlay.json,
@@ -4099,6 +4118,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(single["ok"], true, "{single}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// #1044: the overlay's keys are JSON strings, so a project root whose path is not
+    /// UTF-8 (as given, or physically behind a UTF-8 symlink) was written altered, matched
+    /// nothing, and Go looked for go.mod above the project after all: the race #573 closed
+    /// reopened. Such a root is refused before go runs.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_project_path_that_is_not_utf8_is_refused_for_the_overlay() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = temp_project();
+        let odd = base.join(std::ffi::OsStr::from_bytes(b"p\xffx"));
+        fs::create_dir_all(&odd).unwrap();
+        fs::write(odd.join("main.go"), "package main\n\nfunc main() {}\n").unwrap();
+        let link = base.join("plink");
+        std::os::unix::fs::symlink(&odd, &link).unwrap();
+        for (what, root) in [("as given", &odd), ("physically", &link)] {
+            let e = GoModOverlay::create(root, Duration::from_secs(60))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{what}: an overlay was made"))
+                .to_string();
+            assert!(e.contains("not valid UTF-8"), "{what}: {e}");
+            // Through the tool too, where go is installed (`build_go` needs it first).
+            if ToolchainProfile::GoStable.installed() {
+                let e = build_go(root, &json!({ "output": "app" }))
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{what}: build_go ran"))
+                    .to_string();
+                assert!(e.contains("not valid UTF-8"), "{what}: {e}");
+                assert!(!odd.join("app").exists(), "{what}");
+            }
+        }
         let _ = fs::remove_dir_all(&base);
     }
 
