@@ -167,6 +167,88 @@ pub fn key_at(h: &mut Harness<'_, E2eApp>, at: egui::Pos2, key: egui::Key) {
     settle(h, 4);
 }
 
+/// Painted text shapes whose text contains `needle`: `(text, text rect, clip rect)`, in
+/// points, from the last frame.
+pub fn painted(h: &Harness<'_, E2eApp>, needle: &str) -> Vec<(String, egui::Rect, egui::Rect)> {
+    fn walk(
+        shape: &egui::epaint::Shape,
+        clip: egui::Rect,
+        needle: &str,
+        out: &mut Vec<(String, egui::Rect, egui::Rect)>,
+    ) {
+        match shape {
+            egui::epaint::Shape::Text(ts) if ts.galley.text().contains(needle) => out.push((
+                ts.galley.text().to_string(),
+                ts.galley.rect.translate(ts.pos.to_vec2()),
+                clip,
+            )),
+            egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, needle, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for c in &h.output().shapes {
+        walk(&c.shape, c.clip_rect, needle, &mut out);
+    }
+    out
+}
+
+/// `needle` is painted whole (not cut by its clip) inside `area`.
+pub fn painted_whole_in(h: &Harness<'_, E2eApp>, needle: &str, area: egui::Rect) -> bool {
+    painted(h, needle).iter().any(|(_, r, clip)| {
+        area.expand(0.5).contains_rect(*r) && clip.expand(0.5).contains_rect(*r)
+    })
+}
+
+/// Pairs of painted text rows inside `area` whose visible ink (each row's glyphs, cut by its
+/// clip) overlaps by more than a pixel each way. Unlike [`overlaps`], text scrolled out of
+/// view inside a scroll area does not count. A text painted twice in place (a glow) does not
+/// count either.
+pub fn painted_overlaps(h: &Harness<'_, E2eApp>, area: egui::Rect) -> Vec<String> {
+    fn rows(shape: &egui::epaint::Shape, clip: egui::Rect, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::epaint::Shape::Text(ts) => {
+                for row in &ts.galley.rows {
+                    let ink: Vec<&egui::epaint::text::Glyph> = row
+                        .glyphs
+                        .iter()
+                        .filter(|g| !g.chr.is_whitespace())
+                        .collect();
+                    let (Some(first), Some(last)) = (ink.first(), ink.last()) else {
+                        continue;
+                    };
+                    let r = egui::Rect::from_min_max(
+                        egui::pos2(first.pos.x, row.rect.top()),
+                        egui::pos2(last.pos.x + last.advance_width, row.rect.bottom()),
+                    )
+                    .translate(ts.pos.to_vec2())
+                    .intersect(clip);
+                    let text: String = row.glyphs.iter().map(|g| g.chr).collect();
+                    out.push((text, r));
+                }
+            }
+            egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| rows(s, clip, out)),
+            _ => {}
+        }
+    }
+    let mut texts = Vec::new();
+    for c in &h.output().shapes {
+        rows(&c.shape, c.clip_rect, &mut texts);
+    }
+    texts.retain(|(_, r)| r.width() > 1.0 && r.height() > 1.0 && area.contains_rect(*r));
+    let mut out = Vec::new();
+    for (i, (a, ra)) in texts.iter().enumerate() {
+        for (b, rb) in &texts[i + 1..] {
+            let x = ra.intersect(*rb);
+            let glow = a == b && (ra.center() - rb.center()).length() < 2.0;
+            if !glow && x.width() > 1.0 && x.height() > 1.0 {
+                out.push(format!("{a:?} {ra:?} overlaps {b:?} {rb:?}"));
+            }
+        }
+    }
+    out
+}
+
 /// Pairs of named Label / Button nodes inside `area` whose boxes overlap by more than a
 /// pixel each way. Nested nodes (one inside the other) do not count.
 pub fn overlaps(h: &Harness<'_, E2eApp>, area: egui::Rect) -> Vec<String> {

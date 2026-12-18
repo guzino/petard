@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Sticky Steer Bar (constraints chips, inline Reject / + Constraint / + Snapshot / Restore
-//! confirmation forms, Approve rev N with 409 stale banner, Approved -> Export menu) and
+//! confirmation forms, Approve rev N with 409 stale banner, Approved -> Export) and
 //! strictly scoped Review keyboard shortcuts (no single-key Approve shortcut).
 
 use crate::chat::palette::{paint_glyph_icon, GlyphIcon};
@@ -249,13 +249,16 @@ pub fn draw_steer_upper_chrome(
 ) {
     let active_constraints: Vec<_> = view.constraints.iter().filter(|c| c.active).collect();
     let has_inline_steer_form = state.pending_restore_snap.is_some()
+        || state.pending_retire.is_some()
         || state.reject_open
         || state.constraint_open
         || state.snapshot_open;
+    let approvable = approve_enabled(view, state) && signing_screen(view).is_none();
     let has_upper = !active_constraints.is_empty()
         || view.working_tree_dirty
         || state.stale_approve_error.is_some()
-        || has_inline_steer_form;
+        || has_inline_steer_form
+        || approvable;
 
     if !has_upper {
         return;
@@ -274,7 +277,7 @@ pub fn draw_steer_upper_chrome(
                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
                     ui.label(RichText::new("Constraints:").size(10.5).color(t.muted));
                     for c in active_constraints {
-                        draw_constraint_chip(ui, t, c, actions);
+                        draw_constraint_chip(ui, t, c, &mut state.pending_retire);
                     }
                 });
             });
@@ -291,6 +294,9 @@ pub fn draw_steer_upper_chrome(
     if let Some(snap_id) = state.pending_restore_snap.clone() {
         draw_restore_confirm_form(ui, t, &snap_id, state, actions);
         ui.add_space(4.0);
+    } else if let Some((id, text)) = state.pending_retire.clone() {
+        draw_retire_confirm_form(ui, t, &id, &text, state, actions);
+        ui.add_space(4.0);
     } else if state.reject_open {
         draw_reject_form(ui, t, view, state, actions);
         ui.add_space(4.0);
@@ -300,32 +306,135 @@ pub fn draw_steer_upper_chrome(
     } else if state.snapshot_open {
         draw_snapshot_form(ui, t, state, actions);
         ui.add_space(4.0);
+    } else if approvable {
+        draw_approve_options(ui, t, state);
+        ui.add_space(4.0);
     }
+}
+
+/// Approval note and "snapshot first" (#985 m9): both go with the signed approve request.
+/// Folded by default to one line, so the diff keeps its room.
+fn draw_approve_options(ui: &mut Ui, t: &Tokens, state: &mut ReviewViewState) {
+    let preview = if state.approve_note.trim().is_empty() && !state.approve_snapshot {
+        "Approval note and snapshot".to_string()
+    } else {
+        let mut bits = Vec::new();
+        if !state.approve_note.trim().is_empty() {
+            bits.push(format!(
+                "Note: {}",
+                short_text(state.approve_note.trim(), 40)
+            ));
+        }
+        if state.approve_snapshot {
+            bits.push("snapshot first".to_string());
+        }
+        bits.join(" · ")
+    };
+    if icons::disclosure_button(
+        ui,
+        state.approve_options_open,
+        RichText::new(preview).size(11.0).color(t.muted),
+        t.muted,
+        t.ink,
+    )
+    .clicked()
+    {
+        state.approve_options_open = !state.approve_options_open;
+    }
+    if !state.approve_options_open {
+        return;
+    }
+    ui.add_space(4.0);
+    let width = ui.available_width();
+    shell::themed_text_input(
+        ui,
+        t,
+        "review_approve_note",
+        &mut state.approve_note,
+        TextInputOptions::new("Note kept with the approval (optional)", width),
+    );
+    ui.add_space(4.0);
+    shell::themed_checkbox(
+        ui,
+        t,
+        &mut state.approve_snapshot,
+        "Snapshot the workspace when approving",
+    );
 }
 
 /// Island row gap. Same 6 pt as the silk gutter and the accountability strip.
 pub const STEER_ROW_GAP: f32 = 6.0;
 pub const STEER_BUTTON_H: f32 = CONTROL_HEIGHT;
-/// Widths that hold the full label.
-pub const STEER_REJECT_W: f32 = 84.0;
-pub const STEER_CONSTRAINT_W: f32 = 108.0;
-pub const STEER_FORCE_W: f32 = 128.0;
-pub const STEER_APPROVE_W: f32 = 156.0;
-/// Export (#978): the only way an approved revision leaves the review store (#979).
-pub const STEER_EXPORT_W: f32 = 84.0;
 const STEER_ROW_TOP: f32 = 4.0;
 /// Gap between the action buttons of an inline Steer form.
 const FORM_BUTTON_GAP: f32 = 8.0;
+const CONSTRAINT_LABEL: &str = "Constraint";
+const EXPORT_LABEL: &str = "Export";
+/// Size of the `Base <sha>  subject` line above the buttons.
+const BASE_LINE_SIZE: f32 = 10.5;
 
-/// How many lines the action row needs so every label stays intact at `inner_w`.
-pub fn steer_action_row_count(inner_w: f32, approved: bool) -> u32 {
-    let lead = [STEER_REJECT_W, STEER_CONSTRAINT_W];
-    // Export (#978) is offered for every signed approved revision, GitHub-backed or not.
-    let decision: &[f32] = if approved {
-        &[STEER_EXPORT_W]
+/// The action row's buttons at the widths their labels need (measured with the kit's
+/// button metrics, never guessed), and the `Base` line above them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SteerRowWidths {
+    /// Reject, + Constraint.
+    pub lead: Vec<f32>,
+    /// Force approve and Approve; Export once approved (#978).
+    pub decision: Vec<f32>,
+    /// Height of the `Base <sha>` line plus its gap; 0 without a base commit (#782).
+    pub base_line_h: f32,
+}
+
+/// Measures the action row `view` would draw now.
+pub fn steer_row_widths(
+    ui: &Ui,
+    view: &ProjectionViewDto,
+    state: &ReviewViewState,
+) -> SteerRowWidths {
+    let w = |label: &str, icon: bool| shell::themed_button_width(ui, label, icon);
+    let lead = vec![w(&reject_label(), false), w(CONSTRAINT_LABEL, true)];
+    let decision = if shows_export(view) {
+        vec![w(EXPORT_LABEL, false)]
     } else {
-        &[STEER_FORCE_W, STEER_APPROVE_W]
+        vec![
+            w(&force_label(view, state), false),
+            w(&approve_label(view, state), false),
+        ]
     };
+    let base_line_h = if base_commit_line(view).is_some() {
+        ui.fonts(|f| f.row_height(&egui::FontId::monospace(BASE_LINE_SIZE))) + STEER_ROW_GAP
+    } else {
+        0.0
+    };
+    SteerRowWidths {
+        lead,
+        decision,
+        base_line_h,
+    }
+}
+
+/// Widths close to the kit's for the default labels, for tests that need no fonts.
+#[cfg(test)]
+pub fn sample_row_widths(approved: bool) -> SteerRowWidths {
+    SteerRowWidths {
+        lead: vec![84.0, 108.0],
+        decision: if approved {
+            vec![84.0]
+        } else {
+            vec![128.0, 156.0]
+        },
+        base_line_h: 0.0,
+    }
+}
+
+/// An approved revision with a valid signature offers Export instead of the approvals.
+fn shows_export(view: &ProjectionViewDto) -> bool {
+    view.status == ProjectionStatus::Approved && !approval_unsigned(view)
+}
+
+/// How many button lines the action row needs so every label stays whole at `inner_w`.
+pub fn steer_action_row_count(inner_w: f32, widths: &SteerRowWidths) -> u32 {
+    let (lead, decision) = (&widths.lead, &widths.decision);
     if inner_w <= 0.0 {
         return (lead.len() + decision.len()) as u32;
     }
@@ -336,7 +445,7 @@ pub fn steer_action_row_count(inner_w: f32, approved: bool) -> u32 {
     }
     // Wrapped: the edit actions and the decision cluster each start their own line, so
     // Force approve / Approve never split with one button left behind.
-    greedy_rows(&lead, inner_w) + greedy_rows(decision, inner_w)
+    greedy_rows(lead, inner_w) + greedy_rows(decision, inner_w)
 }
 
 fn greedy_rows(widths: &[f32], inner_w: f32) -> u32 {
@@ -353,11 +462,13 @@ fn greedy_rows(widths: &[f32], inner_w: f32) -> u32 {
     rows
 }
 
-/// One line stays 40 px, matching `pane::STEER_ACTION_ROW_HEIGHT`. A narrow pane grows by full
-/// button rows plus the 6 pt gap.
-pub fn steer_action_row_height(inner_w: f32, approved: bool) -> f32 {
-    let rows = steer_action_row_count(inner_w, approved).max(1);
+/// One line of buttons stays 40 px, matching `pane::STEER_ACTION_ROW_HEIGHT`. A narrow pane
+/// grows by full button rows plus the 6 pt gap, and the `Base` line adds its own height
+/// (#985 M7: it used to be drawn inside the row without being budgeted).
+pub fn steer_action_row_height(inner_w: f32, widths: &SteerRowWidths) -> f32 {
+    let rows = steer_action_row_count(inner_w, widths).max(1);
     let content = STEER_ROW_TOP
+        + widths.base_line_h
         + STEER_BUTTON_H * rows as f32
         + STEER_ROW_GAP * rows.saturating_sub(1) as f32;
     content.max(40.0)
@@ -375,21 +486,33 @@ pub fn draw_steer_action_row(
     state: &mut ReviewViewState,
     actions: &mut Vec<ReviewAction>,
 ) {
+    let widths = steer_row_widths(ui, view, state);
+    ui.spacing_mut().item_spacing.y = STEER_ROW_GAP;
     ui.add_space(STEER_ROW_TOP);
     if let Some(line) = base_commit_line(view) {
-        ui.label(RichText::new(line).monospace().size(10.5).color(t.muted))
-            .on_hover_text(BASE_COMMIT_TIP);
+        let width = ui.available_width();
+        ui.add_sized(
+            Vec2::new(width, widths.base_line_h - STEER_ROW_GAP),
+            egui::Label::new(
+                RichText::new(line)
+                    .monospace()
+                    .size(BASE_LINE_SIZE)
+                    .color(t.muted),
+            )
+            .truncate(),
+        )
+        .on_hover_text(BASE_COMMIT_TIP);
     }
 
     let busy = state.action_in_flight;
     // An approval with no valid signature (#782) does not count: offer Approve (of the
     // diff on screen) again.
-    let is_approved = view.status == ProjectionStatus::Approved && !approval_unsigned(view);
+    let is_approved = shows_export(view);
     let width = ui.available_width();
-    if steer_action_row_count(width, is_approved) <= 1 {
+    if steer_action_row_count(width, &widths) <= 1 {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = STEER_ROW_GAP;
-            draw_reject_button(ui, t, view, state, busy, is_approved);
+            draw_reject_button(ui, t, view, state, busy);
             draw_constraint_button(ui, t, state, busy);
             let rest = ui.available_width().max(0.0);
             ui.allocate_ui_with_layout(
@@ -408,7 +531,7 @@ pub fn draw_steer_action_row(
             ui.spacing_mut().item_spacing.y = STEER_ROW_GAP;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(STEER_ROW_GAP, STEER_ROW_GAP);
-                draw_reject_button(ui, t, view, state, busy, is_approved);
+                draw_reject_button(ui, t, view, state, busy);
                 draw_constraint_button(ui, t, state, busy);
             });
             ui.horizontal_wrapped(|ui| {
@@ -419,19 +542,37 @@ pub fn draw_steer_action_row(
     }
 }
 
+fn reject_label() -> String {
+    format!("{}  Reject", icons::REJECT)
+}
+
+/// Only a proposed revision can be rejected: control answers `409 not_proposed` for any
+/// other status (#985 m2).
+pub fn reject_button_enabled(view: &ProjectionViewDto, busy: bool) -> bool {
+    !busy
+        && view.revision > 0
+        && view.status == ProjectionStatus::Proposed
+        && !approval_unsigned(view)
+}
+
 fn draw_reject_button(
     ui: &mut Ui,
     t: &Tokens,
     view: &ProjectionViewDto,
     state: &mut ReviewViewState,
     busy: bool,
-    is_approved: bool,
 ) {
-    let can_reject =
-        !busy && view.revision > 0 && !is_approved && view.status != ProjectionStatus::Approved;
-    let label = format!("{}  Reject", icons::REJECT);
-    if shell::themed_danger_button(ui, t, &label, can_reject).clicked() {
+    let can_reject = reject_button_enabled(view, busy);
+    let resp = shell::themed_danger_button(ui, t, &reject_label(), can_reject);
+    if resp.clicked() {
         state.open_reject_form();
+    }
+    if !can_reject {
+        resp.on_hover_text(if busy {
+            "Action in flight"
+        } else {
+            "Only a Proposed revision can be rejected"
+        });
     }
 }
 
@@ -440,7 +581,7 @@ fn draw_constraint_button(ui: &mut Ui, t: &Tokens, state: &mut ReviewViewState, 
         ui,
         t,
         Some(shell::KitIcon::Plus),
-        "Constraint",
+        CONSTRAINT_LABEL,
         shell::ButtonVariant::Secondary,
         !busy,
     )
@@ -487,6 +628,34 @@ fn draw_decision_cluster_reading_order(
     }
 }
 
+fn force_enabled(view: &ProjectionViewDto, state: &ReviewViewState) -> bool {
+    force_approve_button_enabled(
+        view,
+        state.stale_approve_error.is_some(),
+        state.action_in_flight,
+    ) && !no_signing(view)
+}
+
+/// The Force approve label: it first shows the whole change set when the screen does not
+/// (#782), and names the files not shown in full.
+fn force_label(view: &ProjectionViewDto, state: &ReviewViewState) -> String {
+    if force_enabled(view, state) && signing_screen(view).is_some() {
+        return if view.frozen || view.revision == 0 {
+            "Show full change set to force approve".to_string()
+        } else {
+            format!("Show rev {} to force approve", view.revision)
+        };
+    }
+    match (
+        not_shown_in_full(view).len(),
+        partial_ack_pending(view, state),
+    ) {
+        (0, _) => "Force approve".to_string(),
+        (n, true) => format!("Force approve: {n} file(s) not shown in full"),
+        (n, false) => format!("I force approve {n} file(s) not shown in full"),
+    }
+}
+
 fn draw_force_button(
     ui: &mut Ui,
     t: &Tokens,
@@ -495,17 +664,12 @@ fn draw_force_button(
     actions: &mut Vec<ReviewAction>,
     busy: bool,
 ) {
-    let can_force = force_approve_button_enabled(view, state.stale_approve_error.is_some(), busy)
-        && !no_signing(view);
+    let can_force = force_enabled(view, state);
+    let label = force_label(view, state);
     // Only the whole change set to be signed may be on screen when it is signed (#782): a
     // stale revision N shows the live diff, and a delta hides part of it. The first click
     // shows it; only a click on that screen signs.
     if let Some(query) = can_force.then(|| signing_screen(view)).flatten() {
-        let label = if view.frozen || view.revision == 0 {
-            "Show full change set to force approve".to_string()
-        } else {
-            format!("Show rev {} to force approve", view.revision)
-        };
         let resp = shell::themed_secondary_button(ui, t, &label, true);
         if resp.clicked() {
             actions.push(ReviewAction::ShowFullChangeSet(query));
@@ -514,11 +678,6 @@ fn draw_force_button(
         return;
     }
     let partial = not_shown_in_full(view);
-    let label = match (partial.len(), partial_ack_pending(view, state)) {
-        (0, _) => "Force approve".to_string(),
-        (n, true) => format!("Force approve: {n} file(s) not shown in full"),
-        (n, false) => format!("I force approve {n} file(s) not shown in full"),
-    };
     let force_resp = shell::themed_secondary_button(ui, t, &label, can_force);
     if force_resp.clicked() {
         if partial_ack_pending(view, state) {
@@ -545,41 +704,32 @@ fn draw_force_button(
     }
 }
 
-fn draw_approve_button(
-    ui: &mut Ui,
-    t: &Tokens,
-    view: &ProjectionViewDto,
-    state: &mut ReviewViewState,
-    actions: &mut Vec<ReviewAction>,
-    busy: bool,
-) {
-    let unsigned = approval_unsigned(view);
-    // An approval with no valid signature is treated like a proposed revision (#782): the
-    // person reviews the diff on screen and approves it if they agree.
-    let gate_status = if unsigned {
+/// An approval with no valid signature is treated like a proposed revision (#782): the
+/// person reviews the diff on screen and approves it if they agree.
+fn approve_enabled(view: &ProjectionViewDto, state: &ReviewViewState) -> bool {
+    let gate_status = if approval_unsigned(view) {
         ProjectionStatus::Proposed
     } else {
         view.status
     };
-    let can_approve = approve_button_enabled(
+    approve_button_enabled(
         view.revision,
         gate_status,
         view.working_tree_dirty,
         state.stale_approve_error.is_some(),
-        busy,
-    ) && !no_signing(view);
-    if let Some(query) = can_approve.then(|| signing_screen(view)).flatten() {
-        let label = format!("{}  Show full change set to approve", icons::APPROVE);
-        let resp = shell::themed_primary_button(ui, t, &label, true);
-        if resp.clicked() {
-            actions.push(ReviewAction::ShowFullChangeSet(query));
-        }
-        resp.on_hover_text(SHOW_BEFORE_SIGNING_TIP);
-        return;
+        state.action_in_flight,
+    ) && !no_signing(view)
+}
+
+fn approve_label(view: &ProjectionViewDto, state: &ReviewViewState) -> String {
+    if approve_enabled(view, state) && signing_screen(view).is_some() {
+        return format!("{}  Show full change set to approve", icons::APPROVE);
     }
     // Files the screen does not show line by line need an explicit second click (#782).
-    let partial = not_shown_in_full(view);
-    let label = match (partial.len(), partial_ack_pending(view, state)) {
+    match (
+        not_shown_in_full(view).len(),
+        partial_ack_pending(view, state),
+    ) {
         (0, _) if view.revision > 0 => {
             format!("{}  Approve rev {}", icons::APPROVE, view.revision)
         }
@@ -589,15 +739,39 @@ fn draw_approve_button(
             "{}  I approve {n} file(s) not shown in full",
             icons::APPROVE
         ),
-    };
+    }
+}
+
+fn draw_approve_button(
+    ui: &mut Ui,
+    t: &Tokens,
+    view: &ProjectionViewDto,
+    state: &mut ReviewViewState,
+    actions: &mut Vec<ReviewAction>,
+    _busy: bool,
+) {
+    let unsigned = approval_unsigned(view);
+    let can_approve = approve_enabled(view, state);
+    let label = approve_label(view, state);
+    if let Some(query) = can_approve.then(|| signing_screen(view)).flatten() {
+        let resp = shell::themed_primary_button(ui, t, &label, true);
+        if resp.clicked() {
+            actions.push(ReviewAction::ShowFullChangeSet(query));
+        }
+        resp.on_hover_text(SHOW_BEFORE_SIGNING_TIP);
+        return;
+    }
+    let partial = not_shown_in_full(view);
     let resp = shell::themed_primary_button(ui, t, &label, can_approve);
     if resp.clicked() {
         if partial_ack_pending(view, state) {
             state.partial_ack = Some(view.tree_sha256.clone());
         } else {
+            let note = state.approve_note.trim();
             actions.push(ReviewAction::Approve {
                 revision: view.revision,
-                note: None,
+                note: (!note.is_empty()).then(|| note.to_string()),
+                snapshot: state.approve_snapshot,
                 shown: crate::review::feed::ShownTree::of(view),
             });
         }
@@ -776,7 +950,7 @@ fn draw_constraint_chip(
     ui: &mut Ui,
     t: &Tokens,
     c: &crate::review::feed::ConstraintItemDto,
-    actions: &mut Vec<ReviewAction>,
+    pending_retire: &mut Option<(String, String)>,
 ) {
     // The fill and the kind label tell Contract from Intent; islands carry no border.
     let (fill, kind_label) = match c.kind {
@@ -806,10 +980,10 @@ fn draw_constraint_chip(
                     ui.label(RichText::new("agent").monospace().size(9.5).color(t.muted))
                         .on_hover_text("Agent-authored constraint (via MCP apply_constraint)");
                 }
-                let retire =
-                    close_icon_button(ui, t, "Retire constraint (DELETE /api/constraints/:id)");
+                // Retiring asks first (#985 m9): the rule stops reaching the agent.
+                let retire = close_icon_button(ui, t, "Retire constraint");
                 if retire.clicked() {
-                    actions.push(ReviewAction::RetireConstraint(c.id.clone()));
+                    *pending_retire = Some((c.id.clone(), c.text.clone()));
                 }
             });
         });
@@ -917,6 +1091,18 @@ fn draw_reject_form(
 
             if state.reject_add_constraint {
                 ui.add_space(4.0);
+                // Contract or Intent, as in + Constraint (#985 m9: it was always Intent).
+                shell::themed_segmented_control(
+                    ui,
+                    t,
+                    "review_reject_constraint_kind",
+                    &mut state.reject_constraint_kind,
+                    &[
+                        SegmentOption::new(ConstraintKind::Contract, "Contract"),
+                        SegmentOption::new(ConstraintKind::Intent, "Intent"),
+                    ],
+                );
+                ui.add_space(4.0);
                 let width = ui.available_width();
                 shell::themed_text_input(
                     ui,
@@ -928,12 +1114,20 @@ fn draw_reject_form(
             }
 
             let trimmed = state.reject_note.trim().to_string();
-            let can_submit = !trimmed.is_empty();
+            // The draft stays until control takes the rejection (#985 m2): a refused or lost
+            // request leaves it here to send again.
+            let sending = state.reject_sending;
+            let can_submit = !trimmed.is_empty() && !sending;
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = FORM_BUTTON_GAP;
+                let submit_label = if sending {
+                    "Sending..."
+                } else {
+                    "Submit Reject"
+                };
                 let submit_clicked =
-                    shell::themed_danger_button(ui, t, "Submit Reject", can_submit).clicked();
+                    shell::themed_danger_button(ui, t, submit_label, can_submit).clicked();
                 if (submit_clicked || ctrl_enter) && can_submit {
                     let hunk_ids = if state.reject_attach_hunk {
                         state
@@ -948,7 +1142,7 @@ fn draw_reject_form(
                     let constraint = if state.reject_add_constraint {
                         let ctext = state.reject_constraint_text.trim().to_string();
                         (!ctext.is_empty()).then_some(NewConstraintRequest {
-                            kind: ConstraintKind::Intent,
+                            kind: state.reject_constraint_kind,
                             text: ctext,
                         })
                     } else {
@@ -960,7 +1154,7 @@ fn draw_reject_form(
                         hunk_ids,
                         constraint,
                     });
-                    state.close_inline_forms();
+                    state.reject_sending = true;
                 }
                 if shell::themed_secondary_button(ui, t, "Cancel", true).clicked() {
                     state.close_inline_forms();
@@ -1102,6 +1296,46 @@ fn draw_restore_confirm_form(
                 ui.spacing_mut().item_spacing.x = FORM_BUTTON_GAP;
                 if shell::themed_danger_button(ui, t, "Confirm Restore", true).clicked() {
                     actions.push(ReviewAction::RestoreSnapshot(snap_id.to_string()));
+                    state.close_inline_forms();
+                }
+                if shell::themed_secondary_button(ui, t, "Cancel", true).clicked() {
+                    state.close_inline_forms();
+                }
+            });
+        });
+}
+
+/// Confirms retiring a constraint (#985 m9): it stops reaching the IR and the agent.
+fn draw_retire_confirm_form(
+    ui: &mut Ui,
+    t: &Tokens,
+    id: &str,
+    text: &str,
+    state: &mut ReviewViewState,
+    actions: &mut Vec<ReviewAction>,
+) {
+    egui::Frame::NONE
+        .fill(t.danger.gamma_multiply(0.14))
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(ISLAND_RADIUS))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "Retire constraint \"{}\"? The agent and the IR stop seeing it.",
+                        short_text(text, 80)
+                    ))
+                    .size(11.5)
+                    .color(t.ink),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = FORM_BUTTON_GAP;
+                if shell::themed_danger_button(ui, t, "Retire", true).clicked() {
+                    actions.push(ReviewAction::RetireConstraint(id.to_string()));
                     state.close_inline_forms();
                 }
                 if shell::themed_secondary_button(ui, t, "Cancel", true).clicked() {
@@ -1718,7 +1952,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(steer_action_row_count(2000.0, true), 1);
+        assert_eq!(steer_action_row_count(2000.0, &sample_row_widths(true)), 1);
     }
 
     /// #782: a change set with files not shown line by line (binary, over the budget) is
@@ -1790,6 +2024,7 @@ mod tests {
         let [ReviewAction::Approve {
             revision: 2,
             note: None,
+            snapshot: false,
             shown,
         }] = actions.as_slice()
         else {
@@ -1850,44 +2085,201 @@ mod tests {
         assert!(!force_approve_button_enabled(&stale, false, true));
     }
 
+    /// The row widths `view` would draw, measured with the app's fonts.
+    fn measured_widths(view: &ProjectionViewDto, state: &ReviewViewState) -> SteerRowWidths {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, &Tokens::default());
+        let mut widths = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                widths = Some(steer_row_widths(ui, view, state));
+            });
+        });
+        widths.expect("measured")
+    }
+
     #[test]
     fn steer_row_wraps_on_a_narrow_pane_and_keeps_full_labels() {
-        let wide = steer_action_row_count(900.0, false);
+        let view = signable_view();
+        let state = ReviewViewState::default();
+        let widths = measured_widths(&view, &state);
+        let wide = steer_action_row_count(900.0, &widths);
         assert_eq!(wide, 1);
-        assert_eq!(steer_action_row_height(900.0, false), 40.0);
-        assert_eq!(steer_action_row_count(2000.0, true), 1);
+        assert_eq!(steer_action_row_height(900.0, &widths), 40.0);
+        assert_eq!(steer_action_row_count(2000.0, &sample_row_widths(true)), 1);
 
         let docked = 300.0;
-        let rows = steer_action_row_count(docked, false);
+        let rows = steer_action_row_count(docked, &widths);
         assert!(rows >= 2, "narrow pane should wrap, got {rows} rows");
-        assert!(steer_action_row_height(docked, false) > 40.0);
+        assert!(steer_action_row_height(docked, &widths) > 40.0);
 
-        let widths = [
-            STEER_REJECT_W,
-            STEER_CONSTRAINT_W,
-            STEER_FORCE_W,
-            STEER_APPROVE_W,
-        ];
-        for w in widths {
+        let all: Vec<f32> = widths
+            .lead
+            .iter()
+            .chain(&widths.decision)
+            .copied()
+            .collect();
+        for w in &all {
             assert!(
-                w <= docked,
+                *w <= docked,
                 "a single label must fit the narrow pane: {w} > {docked}"
             );
         }
-        let mut used = 0.0f32;
-        let mut line = 1u32;
-        for w in widths {
-            let gap = if used == 0.0 { 0.0 } else { STEER_ROW_GAP };
-            if used > 0.0 && used + gap + w > docked + 0.5 {
-                line += 1;
-                used = w;
-            } else {
-                used += gap + w;
-            }
-            assert!(used <= docked + 0.5, "line {line} overflowed: {used}");
-        }
-        assert_eq!(line, rows);
+        let lines = greedy_rows(&widths.lead, docked) + greedy_rows(&widths.decision, docked);
+        assert_eq!(lines, rows);
         assert!((STEER_ROW_GAP - 6.0).abs() < f32::EPSILON);
+    }
+
+    /// #985 m1 / M7: the row is sized from the labels it draws, not fixed guesses, so a long
+    /// label ("I force approve 3 file(s) not shown in full") wraps instead of being cut, and
+    /// the Base line is budgeted, so the buttons stay inside the row.
+    #[test]
+    fn long_labels_and_the_base_line_stay_whole_inside_the_row() {
+        fn texts(shapes: &[egui::epaint::Shape], out: &mut Vec<(String, Rect)>) {
+            for shape in shapes {
+                match shape {
+                    egui::epaint::Shape::Text(ts) => out.push((
+                        ts.galley.text().to_string(),
+                        ts.galley.rect.translate(ts.pos.to_vec2()),
+                    )),
+                    egui::epaint::Shape::Vec(v) => texts(v, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut view = signable_view();
+        view.working_tree_dirty = true;
+        view.status = ProjectionStatus::Evolving;
+        view.files = (0..3)
+            .map(|i| crate::review::feed::DiffFileDto {
+                path: format!("blob{i}.bin"),
+                is_binary: true,
+                size: Some(3),
+                sha256: Some("d".repeat(64)),
+                ..Default::default()
+            })
+            .collect();
+        let parsed: ProjectionViewDto = serde_json::from_value(serde_json::json!({
+            "project_id": "p1",
+            "base_commit": { "sha": "1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d", "subject": "Tidy the loop bound" },
+        }))
+        .unwrap();
+        view.base_commit = parsed.base_commit;
+        // Acknowledged once: the longest label, the one that signs.
+        let state = ReviewViewState {
+            partial_ack: Some(view.tree_sha256.clone()),
+            ..Default::default()
+        };
+        let force = force_label(&view, &state);
+        assert_eq!(force, "I force approve 3 file(s) not shown in full");
+        let widths = measured_widths(&view, &state);
+        assert!(widths.base_line_h > 10.0, "{widths:?}");
+        assert!(widths.decision[0] > 200.0, "{widths:?}");
+
+        for width in [520.0_f32, 560.0, 600.0, 620.0] {
+            let t = Tokens::default();
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx, &t);
+            let row_h = steer_action_row_height(width, &widths);
+            let mut state = ReviewViewState {
+                partial_ack: Some(view.tree_sha256.clone()),
+                ..Default::default()
+            };
+            let mut actions = Vec::new();
+            let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, row_h));
+            // A new area is laid out unseen on its first frame: draw the second.
+            let mut out = None;
+            for _ in 0..2 {
+                out = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 600.0))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::Area::new(Id::new("row"))
+                            .fixed_pos(Pos2::ZERO)
+                            .show(ctx, |ui| {
+                                ui.set_width(width);
+                                ui.set_max_width(width);
+                                ui.allocate_ui_with_layout(
+                                    area.size(),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        draw_steer_action_row(
+                                            ui,
+                                            &t,
+                                            &view,
+                                            &mut state,
+                                            &mut actions,
+                                        )
+                                    },
+                                );
+                            });
+                    },
+                ));
+            }
+            let shapes: Vec<_> = out
+                .expect("ran")
+                .shapes
+                .into_iter()
+                .map(|c| c.shape)
+                .collect();
+            let mut drawn = Vec::new();
+            texts(&shapes, &mut drawn);
+            for label in [force.as_str(), "Base 1a2b3c4d5e6f  Tidy the loop bound"] {
+                let (_, rect) = drawn
+                    .iter()
+                    .find(|(s, _)| s == label)
+                    .unwrap_or_else(|| panic!("{width}: {label:?} not drawn whole: {drawn:?}"));
+                assert!(
+                    area.expand(0.5).contains_rect(*rect),
+                    "{width}: {label:?} at {rect:?} outside the row {area:?}"
+                );
+            }
+        }
+    }
+
+    /// #985 m2: Reject only for a proposed revision (control refuses the rest with 409), and a
+    /// sent rejection keeps its draft until control takes it.
+    #[test]
+    fn reject_is_offered_for_proposed_revisions_and_keeps_its_draft_until_taken() {
+        let proposed = signable_view();
+        assert!(reject_button_enabled(&proposed, false));
+        assert!(!reject_button_enabled(&proposed, true));
+        for status in [
+            ProjectionStatus::Evolving,
+            ProjectionStatus::NeedsRevision,
+            ProjectionStatus::Approved,
+            ProjectionStatus::Idle,
+        ] {
+            let mut v = signable_view();
+            v.status = status;
+            assert!(!reject_button_enabled(&v, false), "{status:?}");
+        }
+
+        let mut state = ReviewViewState::default();
+        state.open_reject_form();
+        state.reject_note = "add a guard".into();
+        state.reject_sending = true;
+        // Refused: the draft stays to send again.
+        let _ = state.apply_mutation_outcome(
+            crate::review::feed::ReviewMutationOutcome::ToastErr(
+                "Reject refused (not_proposed): revision 2 is not proposed".into(),
+            ),
+            None,
+        );
+        assert!(state.reject_open && !state.reject_sending);
+        assert_eq!(state.reject_note, "add a guard");
+        // Taken: the form closes.
+        state.reject_sending = true;
+        let entry = state.apply_mutation_outcome(
+            crate::review::feed::ReviewMutationOutcome::Rejected(Box::new(
+                crate::review::feed::ReviewMutationOutcome::ToastOk("Rejected rev 2".into()),
+            )),
+            None,
+        );
+        assert!(!state.reject_open && state.reject_note.is_empty());
+        assert_eq!(entry.text, "Rejected rev 2");
     }
 
     #[test]
