@@ -1,9 +1,0 @@
-This PKCS#8 file is the public RSA-2048 test vector shipped with ring 0.17.14
-(tests/rsa_test_private_key_2048.p8). It is a published test key. It is not a
-GitHub App private key and it is not a secret.
-
-Copyright (c) 2015-2016 Brian Smith.
-
-Permission to use, copy, modify, and/or distribute this software for any
-purpose with or without fee is hereby granted, provided that the above
-copyright notice and this permission notice appear in all copies.
