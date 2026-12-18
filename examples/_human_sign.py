@@ -24,7 +24,7 @@ Rules:
   seed. Use one only on a dev stack, and give it back the app's key afterwards.
 - Without `PETARD_TEST_HUMAN_KEY` the scripts skip the human-only step and say so.
 
-The scheme matches `crates/control/src/human_sig.rs` byte for byte: headers
+The scheme matches `crates/common/src/human_sig.rs` byte for byte: headers
 `X-Petard-Human-Ts` (unix seconds), `X-Petard-Human-Nonce` (32 lowercase hex) and
 `X-Petard-Human-Sig` (128 hex), the signature over
 
