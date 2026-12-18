@@ -1807,9 +1807,6 @@ async fn accept_ws_with_preface(
     preface: &[u8],
     bus: Arc<EventBus>,
 ) -> Result<()> {
-    // Put bytes back: use a Cursor-backed combine. Simpler path: parse key and
-    // complete handshake manually, then frame with tungstenite on the stream.
-    // Prefer: PeekableIO - custom AsyncRead that yields preface first.
     let stream = PrefaceStream::new(stream, preface.to_vec());
     let ws = accept_async(stream).await.context("websocket accept")?;
     let (mut sink, mut stream) = ws.split();

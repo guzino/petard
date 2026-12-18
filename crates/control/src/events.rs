@@ -179,10 +179,6 @@ impl EventBus {
         })
     }
 
-    pub fn emit_started(&self, started: OpStarted) {
-        self.emit_started_with_focus(started, None);
-    }
-
     /// `op_started` with a `focus` object (#855: where the op acts), skipped when empty.
     pub fn emit_started_with_focus(&self, started: OpStarted, focus: Option<Value>) {
         let mut v = json!({
