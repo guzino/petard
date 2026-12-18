@@ -19,6 +19,7 @@ The surfaces and actions below come from the code: the app menu (`menu.rs`), `En
 | S01 | `s01_starts_disconnected.rs` | With nothing at the surface URL, the app opens the start screen and reports the sandbox as offline. The start screen's text is in the AccessKit tree, and no labelled text overlaps. |
 | S02 | `s02_thirty_tabs.rs` | With 30 agent tabs (the Coordinator plus 29 spawned agents), the selected tab is on screen and visible tabs do not overlap. Every tab can be reached, with Ctrl+PageDown and from the overflow menu, and is on screen when selected; the strip has no `+` (#982). |
 | S03 | `s03_long_review_diff.rs` | A 400-line review diff with long lines. The Review dock loads it, and the mouse wheel scrolls to the last line. Expanded and switched to side by side (`U`), Shift+wheel scrolls sideways. No labelled text overlaps. Snapshots are taken at the top and after scrolling. |
+| S09 | `s09_context_menu_width.rs` | The agent tab's right-click menu (a region menu) and the title bar's right-click menu (a context menu) are as wide as their rows, not the window or a fixed 400 points, and stay inside the window. A snapshot shows the tab menu open. |
 
 ## Window and titlebar
 
@@ -34,6 +35,7 @@ The surfaces and actions below come from the code: the app menu (`menu.rs`), `En
 | Titlebar | Settings gear | | gap |
 | Titlebar | Review / Context / Terminal dock toggles, unseen-proposal dot | | gap |
 | Titlebar | Minimize, maximize, close (close guard) | | gap |
+| Titlebar | Right-click menu fits its rows | S09 | covered |
 | Window | Every surface at every size without overlap | S01, S02, S03 (labelled text only) | partial |
 
 ## App menu

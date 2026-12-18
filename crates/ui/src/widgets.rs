@@ -1561,11 +1561,57 @@ pub fn themed_selectable(
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// Width context menus open at, so short menus line up with the long ones.
-pub const MENU_MIN_W: f32 = 200.0;
+/// Narrowest a context menu gets: a menu of short labels still reads as a menu.
+pub const MENU_MIN_W: f32 = 160.0;
 
-/// Widest a menu row grows for its label; longer labels end in `…` with the full text on hover.
+/// Widest a context menu gets; longer labels end in `…` with the full text on hover.
 pub const MENU_MAX_W: f32 = 360.0;
+
+/// The kit menu being drawn, while [`menu_body`] runs: its rows report the width they want.
+fn current_menu_id() -> Id {
+    Id::new("kit_menu_current")
+}
+
+/// Lays out a context menu's rows at the width its widest row wants (label, icon column
+/// and shortcut, plus padding), clamped to [`MENU_MIN_W`]..=[`MENU_MAX_W`], never the
+/// width of the panel or screen it opened over. The width is measured as the rows are
+/// drawn and kept per menu; a pass that finds it changed is drawn again.
+fn menu_body<R>(ui: &mut Ui, menu: Id, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let width_id = menu.with("kit_menu_w");
+    let wanted_id = menu.with("kit_menu_wanted");
+    let known: Option<f32> = ui.data(|d| d.get_temp(width_id));
+    let width = known.unwrap_or(MENU_MIN_W);
+    ui.data_mut(|d| {
+        d.insert_temp(current_menu_id(), menu);
+        d.insert_temp(wanted_id, 0.0_f32);
+    });
+    ui.set_min_width(width);
+    ui.set_max_width(width);
+    ui.spacing_mut().item_spacing.y = 1.0;
+    let inner = add_contents(ui);
+    let wanted: f32 = ui.data_mut(|d| {
+        d.remove::<Id>(current_menu_id());
+        d.get_temp(wanted_id).unwrap_or(0.0)
+    });
+    let fit = wanted.clamp(MENU_MIN_W, MENU_MAX_W);
+    if known != Some(fit) {
+        ui.data_mut(|d| d.insert_temp(width_id, fit));
+        ui.ctx().request_discard("menu width");
+        ui.ctx().request_repaint();
+    }
+    inner
+}
+
+/// The width a kit menu row asks of the menu it is in, when it is in one.
+fn want_menu_width(ui: &Ui, w: f32) {
+    if let Some(menu) = ui.data(|d| d.get_temp::<Id>(current_menu_id())) {
+        let wanted_id = menu.with("kit_menu_wanted");
+        ui.data_mut(|d| {
+            let now: f32 = d.get_temp(wanted_id).unwrap_or(0.0);
+            d.insert_temp(wanted_id, now.max(w));
+        });
+    }
+}
 
 /// One context-menu row for [`themed_menu_item`]: label, optional leading icon, right-aligned
 /// shortcut hint, and an enabled flag (disabled rows draw muted and ignore clicks).
@@ -1603,14 +1649,12 @@ impl<'a> MenuItem<'a> {
     }
 }
 
-/// Opens the kit context menu on right-click of `resp`: [`MENU_MIN_W`] wide, tight rows.
-/// Build it from [`themed_menu_item`] and [`themed_menu_separator`].
+/// Opens the kit context menu on right-click of `resp`, as wide as its widest row
+/// ([`menu_body`]), with tight rows. Build it from [`themed_menu_item`] and
+/// [`themed_menu_separator`].
 pub fn themed_context_menu(resp: &Response, add_contents: impl FnOnce(&mut Ui)) {
-    let _ = resp.context_menu(|ui| {
-        ui.set_min_width(MENU_MIN_W);
-        ui.spacing_mut().item_spacing.y = 1.0;
-        add_contents(ui);
-    });
+    let menu = resp.id.with("kit_context_menu");
+    let _ = resp.context_menu(|ui| menu_body(ui, menu, add_contents));
 }
 
 /// The kit context menu for a whole region (a chat bubble, a card) whose children keep their
@@ -1662,10 +1706,10 @@ pub fn themed_region_menu(
             .show(&ctx, |ui| {
                 egui::Frame::menu(ui.style())
                     .show(ui, |ui| {
-                        ui.set_min_width(MENU_MIN_W);
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.with_layout(Layout::top_down_justified(Align::LEFT), add_contents)
-                            .inner
+                        menu_body(ui, id, |ui| {
+                            ui.with_layout(Layout::top_down_justified(Align::LEFT), add_contents)
+                                .inner
+                        })
                     })
                     .inner
             })
@@ -1713,6 +1757,7 @@ pub fn themed_menu_item(ui: &mut Ui, t: &Tokens, item: MenuItem<'_>) -> bool {
     });
     let min_w =
         (20.0 + icon_w + label_w + if hint_w > 0.0 { hint_w + 24.0 } else { 0.0 }).min(MENU_MAX_W);
+    want_menu_width(ui, min_w);
     let w = ui.available_width().max(min_w);
     let sense = if item.enabled {
         Sense::click()
@@ -1775,7 +1820,7 @@ pub fn themed_menu_item(ui: &mut Ui, t: &Tokens, item: MenuItem<'_>) -> bool {
     clicked
 }
 
-/// Thin divider between menu row groups.
+/// Thin divider between menu row groups, as wide as the menu.
 pub fn themed_menu_separator(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 7.0), Sense::hover());
     ui.painter().hline(
