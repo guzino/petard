@@ -3573,9 +3573,8 @@ fn escaped_secrets_in_old_previews_are_scrubbed() {
     let loaded = crate::project_store::load_project_chat(&dir);
     let shown = serde_json::to_string(&loaded).unwrap();
     assert!(!shown.contains(&pat), "loaded: {shown}");
-    let steps = &loaded[0].tool_steps;
-    for i in 0..3 {
-        let p = steps[i].args_preview.as_deref().unwrap();
+    for step in &loaded[0].tool_steps[..3] {
+        let p = step.args_preview.as_deref().unwrap();
         assert!(serde_json::from_str::<Value>(p).is_ok(), "still JSON: {p}");
         assert!(p.contains("[redacted]"), "{p}");
     }
