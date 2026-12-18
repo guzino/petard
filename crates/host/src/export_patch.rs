@@ -499,9 +499,11 @@ fn one_line(text: &str) -> String {
     line.chars().filter(|c| !c.is_control()).collect()
 }
 
-/// An RFC 2047 encoded word when the text is not plain ASCII.
+/// An RFC 2047 encoded word when the text is not plain ASCII, or when it holds `=?`: the
+/// summary is the agent's text, and `git am` would decode an encoded word in it into other
+/// text, so the commit subject would not be what the person saw (#978 follow-up).
 fn header_text(text: &str) -> String {
-    if text.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+    if !text.contains("=?") && text.bytes().all(|b| (0x20..0x7f).contains(&b)) {
         text.to_string()
     } else {
         format!(
@@ -677,5 +679,58 @@ mod tests {
         assert_eq!(quote("a/b c"), "a/b c");
         assert_eq!(quote_tabbed("a/b c"), "a/b c\t");
         assert_eq!(quote("a/\u{e9}\t\"x"), "\"a/\\303\\251\\t\\\"x\"");
+    }
+
+    /// The subject `git mailinfo` reads from the patch for `subject` (#978 follow-up).
+    fn mailinfo_subject(subject: &str) -> String {
+        let patch = format_patch(
+            &[],
+            &Mail {
+                author: "Petard <petard@example.invalid>",
+                date_secs: 1_700_000_000,
+                subject,
+                body: "",
+                trailers: &[],
+            },
+            false,
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "petard-mailinfo-{}-{}",
+            std::process::id(),
+            subject.len()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut child = std::process::Command::new("git")
+            .arg("mailinfo")
+            .arg(dir.join("msg"))
+            .arg(dir.join("patch"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("git");
+        use std::io::Write as _;
+        child.stdin.take().unwrap().write_all(&patch).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        text.lines()
+            .find_map(|l| l.strip_prefix("Subject: "))
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// A summary line that looks like an RFC 2047 encoded word reaches the commit as typed:
+    /// `git am` must not decode it into other text.
+    #[test]
+    fn an_encoded_word_subject_is_kept_as_typed() {
+        for subject in [
+            "=?UTF-8?B?SGVsbG8gd29ybGQ=?=",
+            "fix =?utf-8?q?caf=C3=A9?= parsing",
+            "a =? b",
+            "plain subject",
+            "caf\u{e9} cr\u{e8}me",
+        ] {
+            assert_eq!(mailinfo_subject(subject), subject, "{subject}");
+        }
     }
 }
