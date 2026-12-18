@@ -153,7 +153,7 @@ async fn memory_routes_stay_live_during_continue_and_track_maps_across_stops() {
 }
 
 /// The same with the tight bound (#892). Ignored: wall-clock latency is only
-/// meaningful without other tests competing for the CPUs. On the test VM:
+/// meaningful without other tests competing for the CPUs. On an idle Linux machine:
 /// `cargo test -p petard-control -- --ignored --test-threads=1 memory_routes_stay_live_during_continue_and_track_maps_across_stops_is_tight`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "latency check: run alone on an idle machine (#892)"]
@@ -438,7 +438,7 @@ async fn memory_reads_mask_breakpoints_report_holes_gate_epochs_and_eval() {
 }
 
 /// The same with the tight bound (#892). Ignored: wall-clock latency is only
-/// meaningful without other tests competing for the CPUs. On the test VM:
+/// meaningful without other tests competing for the CPUs. On an idle Linux machine:
 /// `cargo test -p petard-control -- --ignored --test-threads=1 memory_reads_mask_breakpoints_report_holes_gate_epochs_and_eval_is_tight`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "latency check: run alone on an idle machine (#892)"]
@@ -744,7 +744,7 @@ async fn ledger_captures_before_after_patch_uniqueness_guards_and_post_exit_ops(
 }
 
 /// The same with the tight bound (#892). Ignored: wall-clock latency is only
-/// meaningful without other tests competing for the CPUs. On the test VM:
+/// meaningful without other tests competing for the CPUs. On an idle Linux machine:
 /// `cargo test -p petard-control -- --ignored --test-threads=1 ledger_captures_before_after_patch_uniqueness_guards_and_post_exit_ops_is_tight`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "latency check: run alone on an idle machine (#892)"]

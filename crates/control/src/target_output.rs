@@ -451,7 +451,7 @@ mod tests {
     }
 
     /// The same with the tight bound (#892). Ignored: wall-clock latency is only
-    /// meaningful without other tests competing for the CPUs. On the test VM:
+    /// meaningful without other tests competing for the CPUs. On an idle Linux machine:
     /// `cargo test -p petard-control -- --ignored --test-threads=1 sync_is_not_starved_by_the_reader_thread_is_tight`.
     #[test]
     #[ignore = "latency check: run alone on an idle machine (#892)"]
