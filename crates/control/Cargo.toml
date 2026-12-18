@@ -8,6 +8,9 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme = "../../README.md"
+keywords = ["petard", "ptrace", "mcp", "dwarf", "sandbox"]
+categories = ["development-tools::debugging", "development-tools"]
 description = "Petard control process: the sandbox's ptrace debugger, Semantic IR and review store over MCP and HTTP"
 
 [[bin]]
@@ -15,6 +18,7 @@ name = "petard-control"
 path = "src/main.rs"
 
 [dependencies]
+petard-common = { path = "../common", version = "0.1.0" }
 anyhow = "1"
 clap = { version = "=4.5.37", features = ["derive"] }
 # Itanium C++ symbol names (`_ZN2ns6Widget4pokeEi` -> `ns::Widget::poke(int)`).
@@ -52,5 +56,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+# Fixed signing keys and the entrypoint runner shared with the other crates' tests.
+petard-common = { path = "../common", version = "0.1.0", features = ["test-support"] }
 # Synthetic DWARF for tests (cross-unit `DW_FORM_ref_addr` references, #442).
 gimli = { version = "=0.34.0", default-features = false, features = ["read", "std", "write"] }

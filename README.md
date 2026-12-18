@@ -37,6 +37,7 @@ Petard is for engineers who work on systems and low-level software, memory-unsaf
 
   The **Human Review** pane docks beside every page.
 - **`petard-control`** (`crates/control`). MCP server on `:7400` with the debugger, memory, IR, `project`, `record_test`, constraint, and snapshot tools. Surface on `:7410` serves the JSON/WS API the app uses: IR, review, constraints, snapshots, the live op feed, `/review/*` files, and proxies to the host. It serves no HTML.
+- **`petard-common`** (`crates/common`). The code control, host and the app share byte for byte: signed human-only requests, the sandbox command environment and op event text redaction.
 - **`petard-host`** (`crates/host`). Runs in the same container on loopback `:7420`. Mounts projects under `/workspace/projects/<id>/`, runs build toolchains, drives the model tool loop (offline stub or an OpenAI-compatible provider), injects active constraints into the system prompt, and turns review decisions into revision turns.
 
 ## Projected Diffs & Human Review

@@ -9,7 +9,7 @@ GitHub Actions runs [.github/workflows/ci.yml](../.github/workflows/ci.yml) on e
 | `changes` | always | Lists the paths the PR changes (`git diff --name-only` against the merge commit's first parent) and sets the `control`, `host` and `ui` outputs. |
 | `lint` | always | `cargo fmt --all --check`, the relative-link check over every Markdown file ([check-links.py](../.github/scripts/check-links.py)), and the product-name rule. |
 | `gitleaks` | always | The secret scan (see [below](#secret-scan-gitleaks)). |
-| `control` | `control` | `cargo clippy -p petard-control --all-targets -- -D warnings` and `cargo test -p petard-control`, in the sandbox image. |
+| `control` | `control` | `cargo clippy -p petard-control -p petard-common --all-targets -- -D warnings` and `cargo test -p petard-control -p petard-common`, in the sandbox image. |
 | `host` | `host` | The same for `petard-host`, in the sandbox image. |
 | `ui` | `ui` | `cargo clippy -p petard-ui --all-targets -- -D warnings` and `cargo test -p petard-ui` (lib tests and the headless e2e scenarios), natively on Linux. |
 | `ci-ok` | always | Passes when every job above passed or was skipped, and fails when any failed or was cancelled. This is the one check to make required. |
@@ -19,7 +19,7 @@ GitHub Actions runs [.github/workflows/ci.yml](../.github/workflows/ci.yml) on e
 | Path | Suites |
 |---|---|
 | `crates/control/src/mcp.rs` | control, host (host's tests read control's MCP tool list) |
-| `crates/*/Cargo.toml` | all |
+| `crates/common/**`, `crates/*/Cargo.toml` | all (petard-common is built into control, host and ui) |
 | `crates/ui/fixtures/**` | control, ui (control's contract tests read the ui's memory fixtures) |
 | `crates/control/**` | control |
 | `crates/host/**` | host |
@@ -93,13 +93,13 @@ Sometimes GitHub does not deliver the event for a PR's first push, and no CI run
 
 1. `cargo clippy -p petard-ui --all-targets -- -D warnings`.
 2. `cargo test -p petard-ui`.
-3. `cargo test -p petard-host`. It runs even when the UI tests fail.
+3. `cargo test -p petard-host -p petard-common`. It runs even when the UI tests fail.
 
 The Rust version is the same `RUST_VERSION` as in `ci.yml` and the `Dockerfile`, installed with the runner's `rustup`. On Linux the job first installs the X11, Wayland and xkbcommon development packages that eframe's winit backend uses.
 
 **When it runs, and what it costs.** macOS minutes cost ten times Linux minutes, and Windows minutes cost twice as much.
 
-- **Pull requests:** Linux and Windows only, and only when `crates/ui/**`, `crates/host/**`, `Cargo.lock`, `Cargo.toml` or `desktop.yml` changed. A PR that touches none of them does not start the workflow. A PR that changes `desktop.yml` itself also runs macOS, so a workflow change is proven on all three OSes before it merges. A small `plan` job on Linux picks the OSes from the PR's merge commit.
+- **Pull requests:** Linux and Windows only, and only when `crates/ui/**`, `crates/host/**`, `crates/common/**`, `Cargo.lock`, `Cargo.toml` or `desktop.yml` changed. A PR that touches none of them does not start the workflow. A PR that changes `desktop.yml` itself also runs macOS, so a workflow change is proven on all three OSes before it merges. A small `plan` job on Linux picks the OSes from the PR's merge commit.
 - **Push to `main`:** all three OSes, with the same path filter.
 - **`v*` tag or manual run** (`workflow_dispatch`): all three OSes.
 - **Limits:** each job times out after 60 minutes. A newer push to a PR cancels the older run.

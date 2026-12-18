@@ -72,7 +72,8 @@ jobs:
               case "$path" in
                 # host's tests read control's MCP tool list.
                 crates/control/src/mcp.rs) control=true host=true ;;
-                crates/*/Cargo.toml) control=true host=true ui=true ;;
+                # petard-common is built into control, host and ui.
+                crates/common/*|crates/*/Cargo.toml) control=true host=true ui=true ;;
                 # control's contract tests read the ui's memory fixtures.
                 crates/ui/fixtures/*) control=true ui=true ;;
                 crates/control/*) control=true ;;
@@ -184,7 +185,7 @@ jobs:
           --exit-code 1 --log-opts="--all --full-history -m"
 
   control:
-    name: petard-control clippy and tests (sandbox)
+    name: petard-control and petard-common clippy and tests (sandbox)
     needs: changes
     if: ${{ needs.changes.outputs.control == 'true' }}
     runs-on: ubuntu-latest
@@ -241,16 +242,17 @@ jobs:
             rustc --version | tee /dev/stderr | grep -q "rustc ${{ env.RUST_VERSION }} "
           '
 
-      - name: cargo clippy -p petard-control
+      - name: cargo clippy -p petard-control -p petard-common
         run: >-
           .github/scripts/sandbox-run.sh
-          'cargo clippy -q --locked -p petard-control --all-targets -- -D warnings'
+          'cargo clippy -q --locked -p petard-control -p petard-common --all-targets -- -D warnings'
 
       # Uses the image's own TMPDIR (/workspace/.petard/tmp), like the sandbox.
-      - name: cargo test -p petard-control
+      # petard-common's tests (signing, sandbox environment, redaction) run with control's.
+      - name: cargo test -p petard-control -p petard-common
         id: test
         run: |
-          .github/scripts/sandbox-run.sh 'cargo test --locked -p petard-control' 2>&1 \
+          .github/scripts/sandbox-run.sh 'cargo test --locked -p petard-control -p petard-common' 2>&1 \
             | tee "$RUNNER_TEMP/test-control.log"
 
       - name: Test counts

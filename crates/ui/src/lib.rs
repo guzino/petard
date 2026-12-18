@@ -22,10 +22,6 @@ mod facts;
 mod github;
 mod github_session;
 mod human_key;
-// Shared with petard-control and petard-host so all three build the same signed string (#778).
-#[allow(dead_code)]
-#[path = "../../control/src/human_sig.rs"]
-mod human_sig;
 mod icons;
 mod ir_graph;
 mod key_store;
@@ -60,6 +56,8 @@ use eframe::{egui_wgpu, wgpu};
 use endpoints::Endpoints;
 use ir_graph::IrFeedState;
 use memory::{MemoryAction, MemoryDeepLink};
+// Shared with petard-control and petard-host so all three build the same signed string (#778).
+use petard_common::human_sig;
 use review::{ReviewAction, ReviewFeedState, ReviewMode, ReviewViewState};
 use serde::Deserialize;
 use settings::{ModelSettings, SettingsStore, StartPage, UiSettings};
