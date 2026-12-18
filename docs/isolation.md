@@ -5,7 +5,7 @@ Petard records the isolation backend on the IR as `sandbox_backend`. The control
 | Backend | How to run | Notes |
 |---------|------------|-------|
 | `docker` (default) | `docker compose up --build` | MCP `7400` and surface `7410` are published on `127.0.0.1`, with bind mounts for `workspace` and `review`. |
-| `strong-docker` | `docker compose -f docker-compose.yml -f docker-compose.strong.yml up --build` | Hardening without Firecracker: `network_mode: none`, tighter tmpfs and no outbound network. MCP is reachable only through the port the base file publishes. Use it with Docker Engine on Linux. |
+| `strong-docker` | `docker compose -f docker-compose.yml -f docker-compose.strong.yml up --build` | An overlay on the base file: it sets the `strong-docker` label, shrinks `/tmp` to 32 MB and turns Go module downloads off (`GOPROXY=off`). The network and the published ports are the base file's. |
 | `firecracker` | Linux host with KVM; see `sandbox/firecracker/` | A microVM. Not available on Docker Desktop or Windows without nested virtualization. |
 
 Set the label the control process records:
@@ -137,7 +137,7 @@ Full Firecracker needs:
 - `firecracker` binary + kernel + rootfs with petard-control
 - vsock or forwarded TCP for MCP
 
-Until such a host is set up, **strong-docker** is the supported alternative: the same control process and MCP and IR surface, with a stronger container boundary. `sandbox/firecracker/` holds a bring-up sketch for Linux KVM.
+Until such a host is set up, **strong-docker** is the supported alternative. It is the default container with the changes in the table above; it does not add a stronger boundary. `sandbox/firecracker/` holds a bring-up sketch for Linux KVM.
 
 ## Limits
 
