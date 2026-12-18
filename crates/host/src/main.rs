@@ -4739,18 +4739,13 @@ async fn handle_project_fetch(
         }
         Err(err) => return bad(err.to_string()),
     }
-    for dir in [workspace.join("projects"), root.clone()] {
-        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-            return (
-                409,
-                json!({
-                    "ok": false,
-                    "reason": "not_a_plain_repository",
-                    "error": format!("{} is a link or not a directory", dir.display()),
-                }),
-            );
-        }
-    }
+    // Opened once here, every component without following a link, and held: the Fetch
+    // writes only through this descriptor, so a folder swapped for a link (or another
+    // repository) while the remote is fetched is never written (#1031 review).
+    let held = match project_fetch::open_project(&workspace, &project_id) {
+        Ok(held) => held,
+        Err(err) => return (err.status, err.to_json()),
+    };
     let Some(url) = body.get("url").and_then(Value::as_str) else {
         return bad("url is required: the repository the person fetches".into());
     };
@@ -4819,10 +4814,10 @@ async fn handle_project_fetch(
     let _done = Done(project_id.clone());
 
     tracing::info!(project = %project_id, url = %parsed.clean_url, "person-started fetch");
-    match project_fetch::fetch(
+    match project_fetch::fetch_project(
         &parsed.clean_url,
         auth.as_ref(),
-        &root,
+        &held,
         project_fetch::Limits::default(),
     )
     .await

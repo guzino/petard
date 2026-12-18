@@ -56,12 +56,12 @@ const ROUTES: &[(&str, &str, &str)] = &[
     (
         "POST",
         "/project",
-        r#"{"kind":" GitHub ","name":"p","source":"https://github.com/"}"#,
+        r#"{"kind":" GitHub ","name":"p","source":"https://petard-probe.invalid/"}"#,
     ),
     (
         "POST",
         "/project",
-        r#"{"kind":"github","async":true,"name":"p","source":"https://github.com/"}"#,
+        r#"{"kind":"github","async":true,"name":"p","source":"https://petard-probe.invalid/"}"#,
     ),
     ("POST", "/project", r#"{"kind":"svn"}"#),
     ("POST", "/github/session", "{}"),
@@ -688,11 +688,11 @@ async fn an_unsigned_clone_is_refused_and_creates_nothing() {
     let state = state().await;
     let workspace = state.lock().await.workspace.clone();
     for body in [
-        r#"{"kind":"github","name":"p","source":"https://github.com/someone/private"}"#,
-        r#"{"kind":"github","async":true,"name":"p","source":"https://github.com/someone/private"}"#,
-        r#"{"kind":"CLONE","name":"p","source":"https://github.com/someone/private"}"#,
-        r#"{"kind":"chat","kind":"github","name":"p","source":"https://github.com/someone/private"}"#,
-        r#"{"name":"p","source":"https://github.com/someone/private"}"#,
+        r#"{"kind":"github","name":"p","source":"https://petard-probe.invalid/someone/private"}"#,
+        r#"{"kind":"github","async":true,"name":"p","source":"https://petard-probe.invalid/someone/private"}"#,
+        r#"{"kind":"CLONE","name":"p","source":"https://petard-probe.invalid/someone/private"}"#,
+        r#"{"kind":"chat","kind":"github","name":"p","source":"https://petard-probe.invalid/someone/private"}"#,
+        r#"{"name":"p","source":"https://petard-probe.invalid/someone/private"}"#,
         "not json",
     ] {
         for path in ["/project"] {
@@ -730,7 +730,7 @@ async fn an_unsigned_clone_is_refused_and_creates_nothing() {
         &state,
         "POST",
         "/project",
-        r#"{"kind":"github","name":"p","source":"https://github.com/"}"#,
+        r#"{"kind":"github","name":"p","source":"https://petard-probe.invalid/"}"#,
     )
     .await;
     assert!(code == 400 && !human_error(&reply), "{code} {reply}");

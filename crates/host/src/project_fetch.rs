@@ -102,31 +102,7 @@ pub fn route_fetch(method: &str, path: &str) -> Option<String> {
 /// The project's `.git` and the directories the fetch writes in, each checked to be a real
 /// directory: a link (to the host's own files, or another repository) is refused.
 struct ProjectGit {
-    git_dir: PathBuf,
-}
-
-fn real_dir(path: &Path) -> Result<(), FetchError> {
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => Err(FetchError::new(
-            409,
-            "not_a_plain_repository",
-            format!(
-                "{} is a link; Fetch writes only into plain directories",
-                shown(path)
-            ),
-        )),
-        Ok(m) if m.is_dir() => Ok(()),
-        Ok(_) => Err(FetchError::new(
-            409,
-            "not_a_plain_repository",
-            format!("{} is not a directory", shown(path)),
-        )),
-        Err(e) => Err(FetchError::new(
-            409,
-            "not_a_plain_repository",
-            format!("{}: {e}", shown(path)),
-        )),
-    }
+    git: Dir,
 }
 
 /// The path from `.git` on, for messages.
@@ -219,7 +195,23 @@ impl Dir {
         }
     }
 
+    /// The workspace a walk starts from: a directory, a link to one allowed (it is the
+    /// stack's own mount, not the agent's).
+    fn open_followed(path: &Path) -> io::Result<Self> {
+        use nix::libc;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+            .open(path)?;
+        Ok(Self {
+            fd: file.into(),
+            shown: shown(path),
+        })
+    }
+
     /// `path` itself must be a directory, not a link to one.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn open(path: &Path) -> io::Result<Self> {
         use nix::libc;
         use std::os::unix::fs::OpenOptionsExt;
@@ -368,6 +360,19 @@ impl Dir {
         Ok(self.path.join(name))
     }
 
+    fn open_followed(path: &Path) -> io::Result<Self> {
+        if !fs::metadata(path)?.is_dir() {
+            return Err(io::Error::other(format!(
+                "{} is not a directory",
+                path.display()
+            )));
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            shown: shown(path),
+        })
+    }
+
     fn open(path: &Path) -> io::Result<Self> {
         let m = fs::symlink_metadata(path)?;
         if !m.is_dir() || m.file_type().is_symlink() {
@@ -505,10 +510,31 @@ fn not_plain(what: &str, e: &io::Error) -> FetchError {
     )
 }
 
-fn check_project(root: &Path) -> Result<ProjectGit, FetchError> {
-    let git_dir = root.join(".git");
-    match fs::symlink_metadata(&git_dir) {
-        Ok(m) if m.is_file() => {
+/// A project opened for a Fetch: its folder, held as a descriptor from the moment the
+/// route checked it, so a folder swapped for a link (or another repository) while the
+/// remote is fetched is never written (#1031 review). Every write of the Fetch goes
+/// through it.
+pub struct ProjectRoot(Dir);
+
+/// Opens `workspace/projects/<id>` with no link followed on the way: the workspace, then
+/// each component through its parent's descriptor (`openat` with `O_NOFOLLOW |
+/// O_DIRECTORY`).
+pub fn open_project(workspace: &Path, project_id: &str) -> Result<ProjectRoot, FetchError> {
+    let ws = Dir::open_followed(workspace)
+        .map_err(|e| not_plain(&workspace.display().to_string(), &e))?;
+    let projects = ws.sub("projects").map_err(|e| not_plain("projects", &e))?;
+    let root = projects
+        .sub(project_id)
+        .map_err(|e| not_plain(&format!("projects/{project_id}"), &e))?;
+    Ok(ProjectRoot(root))
+}
+
+/// The project's `.git`, opened once through the held project folder and checked; the
+/// returned handle is the only way the Fetch reaches the repository.
+fn check_project(root: &Dir) -> Result<ProjectGit, FetchError> {
+    match root.kind(".git") {
+        Ok(Kind::Dir) => {}
+        Ok(Kind::File) => {
             return Err(FetchError::new(
                 409,
                 "not_a_plain_repository",
@@ -516,33 +542,33 @@ fn check_project(root: &Path) -> Result<ProjectGit, FetchError> {
                  the repository's own .git directory",
             ))
         }
-        Err(_) => {
+        Ok(Kind::Missing) => {
             return Err(FetchError::new(
                 409,
                 "not_a_repository",
                 "the project is not a git repository",
             ))
         }
-        _ => {}
+        Ok(Kind::Other) => return Err(not_plain(".git", &io::Error::other("a link"))),
+        Err(e) => return Err(not_plain(".git", &e)),
     }
-    for dir in [
-        git_dir.clone(),
-        git_dir.join("objects"),
-        git_dir.join("objects/pack"),
-        git_dir.join("refs"),
-    ] {
-        real_dir(&dir)?;
-    }
+    let git = root.sub(".git").map_err(|e| not_plain(".git", &e))?;
+    let objects = git
+        .sub("objects")
+        .map_err(|e| not_plain(".git/objects", &e))?;
+    objects
+        .sub("pack")
+        .map_err(|e| not_plain(".git/objects/pack", &e))?;
+    let refs = git.sub("refs").map_err(|e| not_plain(".git/refs", &e))?;
     // Checked before anything is fetched, so a link here never leaves the refs half written.
-    for dir in [
-        git_dir.join("refs/remotes"),
-        git_dir.join("refs/remotes/origin"),
-    ] {
-        if fs::symlink_metadata(&dir).is_ok() {
-            real_dir(&dir)?;
-        }
+    if let Some(remotes) = refs.sub_if_present("remotes")? {
+        remotes.sub_if_present("origin")?;
     }
-    if git_dir.join("reftable").exists() {
+    if git
+        .kind("reftable")
+        .map_err(|e| not_plain(".git/reftable", &e))?
+        != Kind::Missing
+    {
         return Err(FetchError::new(
             409,
             "unsupported_repository",
@@ -551,8 +577,8 @@ fn check_project(root: &Path) -> Result<ProjectGit, FetchError> {
     }
     // A SHA-256 repository cannot take the SHA-1 objects GitHub serves. The config is
     // read without following a link or blocking on a FIFO, and only up to a size.
-    let config = Dir::open(&git_dir)
-        .and_then(|d| d.read_small("config", MAX_CONFIG_BYTES))
+    let config = git
+        .read_small("config", MAX_CONFIG_BYTES)
         .map_err(|e| not_plain(".git/config", &e))?
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_default();
@@ -571,7 +597,7 @@ fn check_project(root: &Path) -> Result<ProjectGit, FetchError> {
             "the project is not a SHA-1 repository",
         ));
     }
-    Ok(ProjectGit { git_dir })
+    Ok(ProjectGit { git })
 }
 
 /// A branch name as git stores it under `refs/heads/`: plain components only, so the
@@ -673,13 +699,26 @@ fn tail(stderr: &[u8], secret: Option<&str>) -> String {
 
 /// The fetch: `url` into a private mirror with `auth` (step 1), then the branches into the
 /// project's `refs/remotes/origin/*` with no git run in the project (step 2).
+/// [`fetch_project`] for a folder opened by path (the tests' projects).
+#[cfg(all(test, unix))]
 pub async fn fetch(
     url: &str,
     auth: Option<&CloneAuth>,
     project_root: &Path,
     limits: Limits,
 ) -> Result<Value, FetchError> {
-    let project = check_project(project_root)?;
+    let root = Dir::open(project_root).map_err(|e| not_plain("the project folder", &e))?;
+    fetch_project(url, auth, &ProjectRoot(root), limits).await
+}
+
+/// The fetch into the project folder `root` holds open: nothing reopens it by path.
+pub async fn fetch_project(
+    url: &str,
+    auth: Option<&CloneAuth>,
+    root: &ProjectRoot,
+    limits: Limits,
+) -> Result<Value, FetchError> {
+    let project = check_project(&root.0)?;
     let failed = |e: anyhow::Error| FetchError::new(500, "fetch_failed", format!("{e:#}"));
     let clean = CleanGit::new().map_err(failed)?;
     let home = clean.home().to_path_buf();
@@ -878,9 +917,9 @@ pub async fn fetch(
 
     // Step 2: no git and no credential from here on; only files under `.git` are written.
     if let Some((hash, pack_file, idx_file)) = &pack {
-        install_pack(&project.git_dir, hash, pack_file, idx_file)?;
+        install_pack(&project.git, hash, pack_file, idx_file)?;
     }
-    let report = write_remote_refs(&project.git_dir, &branches)?;
+    let report = write_remote_refs(&project.git, &branches)?;
     drop(clean);
     Ok(json!({
         "ok": true,
@@ -996,9 +1035,9 @@ async fn fetch_capped(
 /// renames them in, the index last (git uses a pack once its index is there). The
 /// directory is opened link-free, and a rename replaces a link at the final name rather
 /// than writing through it.
-fn install_pack(git_dir: &Path, hash: &str, pack: &Path, idx: &Path) -> Result<(), FetchError> {
-    let dir = Dir::open(git_dir)
-        .and_then(|g| g.sub("objects"))
+fn install_pack(git: &Dir, hash: &str, pack: &Path, idx: &Path) -> Result<(), FetchError> {
+    let dir = git
+        .sub("objects")
         .and_then(|o| o.sub("pack"))
         .map_err(|e| not_plain(".git/objects/pack", &e))?;
     let final_pack = format!("pack-{hash}.pack");
@@ -1207,22 +1246,18 @@ fn branch_dir(origin: &Dir, branch: &str, make: bool) -> Result<Option<(Dir, Str
 /// 3. **Commit:** the locks are renamed in (loose refs first, `packed-refs` last), then
 ///    the dropped branches' loose files are removed. Only an I/O error can stop it here,
 ///    and every branch is then at its old or its new value.
-fn write_remote_refs(
-    git_dir: &Path,
-    branches: &[(String, String)],
-) -> Result<RefReport, FetchError> {
-    write_remote_refs_with(git_dir, branches, &mut || {})
+fn write_remote_refs(gd: &Dir, branches: &[(String, String)]) -> Result<RefReport, FetchError> {
+    write_remote_refs_with(gd, branches, &mut || {})
 }
 
 /// [`write_remote_refs`], calling `after_checks` between steps 1 and 2 (tests change the
 /// tree there, as a racing agent would).
 fn write_remote_refs_with(
-    git_dir: &Path,
+    gd: &Dir,
     branches: &[(String, String)],
     after_checks: &mut dyn FnMut(),
 ) -> Result<RefReport, FetchError> {
     use std::collections::{BTreeMap, BTreeSet};
-    let gd = Dir::open(git_dir).map_err(|e| not_plain(".git", &e))?;
     match gd.kind("packed-refs.lock") {
         Ok(Kind::Missing) => {}
         Ok(_) => return Err(lock_busy(".git/packed-refs.lock")),
@@ -1296,6 +1331,26 @@ fn write_remote_refs_with(
                     return Err(lock_busy(&format!("{}/{lock}", dir.shown)));
                 }
             }
+        }
+    }
+
+    // Step 2 holds one descriptor per directory it writes in: refused now, before any
+    // lock, if the process has not got that many to spare.
+    let dirs: BTreeSet<&str> = now
+        .iter()
+        .flat_map(|(branch, _)| branch.match_indices('/').map(move |(i, _)| &branch[..i]))
+        .collect();
+    if let Some(room) = spare_descriptors() {
+        let need = dirs.len() as u64 + 64;
+        if need > room {
+            return Err(FetchError::new(
+                409,
+                "too_many_ref_directories",
+                format!(
+                    "the branches need {need} open directories and petard-host can open \
+                     {room} more; nothing was written (raise the container's open-file limit)"
+                ),
+            ));
         }
     }
 
@@ -1411,6 +1466,31 @@ fn write_remote_refs_with(
         removed,
         unchanged,
     })
+}
+
+/// How many more descriptors this process may open: its soft open-file limit less those
+/// open now. `None` where that cannot be told.
+fn spare_descriptors() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::libc;
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `lim` is a valid `rlimit` for the kernel to fill.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0
+            || lim.rlim_cur == libc::RLIM_INFINITY
+        {
+            return None;
+        }
+        let open = fs::read_dir("/proc/self/fd").ok()?.count() as u64;
+        Some((lim.rlim_cur as u64).saturating_sub(open))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// Directories under `origin`, each opened once (link-free) and kept by its path.
@@ -1666,6 +1746,8 @@ mod fetch_tests {
         /// Ask for this Authorization, then answer with a ref advertisement that never
         /// ends: a byte every 200 ms for a minute.
         Stall(String),
+        /// Serve `root` with no credential, each request 400 ms late.
+        Slow(PathBuf),
     }
 
     fn server(mode: Mode) -> (u16, Seen) {
@@ -1756,9 +1838,13 @@ mod fetch_tests {
                 );
                 return;
             }
-            Mode::Serve(root, want) => (root, want),
+            Mode::Serve(root, want) => (root, want.as_ref()),
+            Mode::Slow(root) => {
+                std::thread::sleep(Duration::from_millis(400));
+                (root, None)
+            }
         };
-        if want.is_some() && auth.as_ref() != want.as_ref() {
+        if want.is_some() && auth.as_ref() != want {
             let _ = c.write_all(
                 b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"t\"\r\n\
                   Content-Length: 0\r\nConnection: close\r\n\r\n",
@@ -1966,6 +2052,14 @@ mod fetch_tests {
         found
     }
 
+    /// Held while a test lowers the process's open-file limit.
+    static FD_LIMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A directory opened as the Fetch holds one.
+    fn gdir(path: &Path) -> Dir {
+        Dir::open(path).unwrap()
+    }
+
     fn heads(remote: &Path) -> Vec<(String, String)> {
         remote_heads(remote)
             .iter()
@@ -2066,7 +2160,7 @@ mod fetch_tests {
         assert_eq!(ref_files(&f.project), before);
         // The writer refuses it too, before writing anything.
         branches.push(("HEAD/x".into(), main.trim().to_string()));
-        let err = write_remote_refs(&f.project.join(".git"), &branches)
+        let err = write_remote_refs(&gdir(&f.project.join(".git")), &branches)
             .err()
             .expect("HEAD/x lands under origin/HEAD");
         assert_eq!((err.status, err.reason), (409, "ref_conflict"), "{err:?}");
@@ -2100,7 +2194,7 @@ mod fetch_tests {
         // Taken after the checks: `feature/y` (sorted first; `feature/x` is unchanged and
         // loose) was locked by then, and is released.
         let before = ref_files(&f.project);
-        let err = write_remote_refs_with(&git_dir, &branches, &mut || {
+        let err = write_remote_refs_with(&gdir(&git_dir), &branches, &mut || {
             fs::write(&held, "late\n").unwrap();
         })
         .err()
@@ -2115,7 +2209,7 @@ mod fetch_tests {
         assert_eq!(ref_files(&f.project), before);
 
         // `packed-refs.lock` taken late: every ref lock is released.
-        let err = write_remote_refs_with(&git_dir, &branches, &mut || {
+        let err = write_remote_refs_with(&gdir(&git_dir), &branches, &mut || {
             fs::write(git_dir.join("packed-refs.lock"), "late\n").unwrap();
         })
         .err()
@@ -2127,7 +2221,7 @@ mod fetch_tests {
         // With nothing held, the same write goes through.
         // (Read from the files: the project has not got the new objects, so git would skip
         // those refs.)
-        write_remote_refs(&git_dir, &branches).unwrap_or_else(|e| panic!("{e:?}"));
+        write_remote_refs(&gdir(&git_dir), &branches).unwrap_or_else(|e| panic!("{e:?}"));
         for (branch, sha) in &branches {
             assert_eq!(
                 fs::read_to_string(git_dir.join("refs/remotes/origin").join(branch)).unwrap(),
@@ -2164,7 +2258,7 @@ mod fetch_tests {
         let elsewhere = f.base.join("elsewhere");
         fs::create_dir_all(&elsewhere).unwrap();
         let mut after_swap = None;
-        let err = write_remote_refs_with(&git_dir, &branches, &mut || {
+        let err = write_remote_refs_with(&gdir(&git_dir), &branches, &mut || {
             fs::rename(origin.join("zz"), elsewhere.join("zz")).unwrap();
             std::os::unix::fs::symlink(elsewhere.join("zz"), origin.join("zz")).unwrap();
             after_swap = Some(ref_files(&f.project));
@@ -2193,7 +2287,7 @@ mod fetch_tests {
         fs::remove_file(origin.join("zz")).unwrap();
         fs::rename(elsewhere.join("zz"), origin.join("zz")).unwrap();
         let mut after_swap = None;
-        let err = write_remote_refs_with(&git_dir, &branches, &mut || {
+        let err = write_remote_refs_with(&gdir(&git_dir), &branches, &mut || {
             fs::rename(&origin, elsewhere.join("origin")).unwrap();
             std::os::unix::fs::symlink(elsewhere.join("origin"), &origin).unwrap();
             after_swap = Some(ref_files(&f.project));
@@ -2227,7 +2321,7 @@ mod fetch_tests {
             ("a/b".to_string(), sha.clone()),
             ("main".to_string(), sha.clone()),
         ];
-        let out = write_remote_refs(&git_dir, &to_dir).unwrap_or_else(|e| panic!("{e:?}"));
+        let out = write_remote_refs(&gdir(&git_dir), &to_dir).unwrap_or_else(|e| panic!("{e:?}"));
         assert!(out.removed.contains(&"a".to_string()));
         assert_eq!(
             fs::read_to_string(git_dir.join("refs/remotes/origin/a/b")).unwrap(),
@@ -2237,7 +2331,7 @@ mod fetch_tests {
             ("a".to_string(), sha.clone()),
             ("main".to_string(), sha.clone()),
         ];
-        write_remote_refs(&git_dir, &back).unwrap_or_else(|e| panic!("{e:?}"));
+        write_remote_refs(&gdir(&git_dir), &back).unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(
             fs::read_to_string(git_dir.join("refs/remotes/origin/a")).unwrap(),
             format!("{sha}\n")
@@ -2266,12 +2360,16 @@ mod fetch_tests {
         let config = fs::read(git_dir.join("config")).unwrap();
         fs::remove_file(git_dir.join("config")).unwrap();
         fifo(&git_dir.join("config"));
-        let err = check_project(&f.project).err().expect("a FIFO config");
+        let err = check_project(&gdir(&f.project))
+            .err()
+            .expect("a FIFO config");
         assert_eq!(err.reason, "not_a_plain_repository", "{err:?}");
         fs::remove_file(git_dir.join("config")).unwrap();
         fs::write(f.base.join("cfg"), &config).unwrap();
         std::os::unix::fs::symlink(f.base.join("cfg"), git_dir.join("config")).unwrap();
-        let err = check_project(&f.project).err().expect("a linked config");
+        let err = check_project(&gdir(&f.project))
+            .err()
+            .expect("a linked config");
         assert_eq!(err.reason, "not_a_plain_repository", "{err:?}");
         fs::remove_file(git_dir.join("config")).unwrap();
         fs::write(git_dir.join("config"), &config).unwrap();
@@ -2280,13 +2378,13 @@ mod fetch_tests {
         let packed = git_dir.join("packed-refs");
         fs::rename(&packed, f.base.join("packed")).unwrap();
         fifo(&packed);
-        let err = write_remote_refs(&git_dir, &branches)
+        let err = write_remote_refs(&gdir(&git_dir), &branches)
             .err()
             .expect("a FIFO packed-refs");
         assert_eq!(err.reason, "not_a_plain_repository", "{err:?}");
         fs::remove_file(&packed).unwrap();
         std::os::unix::fs::symlink(f.base.join("packed"), &packed).unwrap();
-        let err = write_remote_refs(&git_dir, &branches)
+        let err = write_remote_refs(&gdir(&git_dir), &branches)
             .err()
             .expect("a linked packed-refs");
         assert_eq!(err.reason, "not_a_plain_repository", "{err:?}");
@@ -2341,6 +2439,8 @@ mod fetch_tests {
         branches.push(("main".into(), sha.clone()));
         branches.extend((0..990).map(|i| (format!("d{}/b{i:04}", i % 10), sha.clone())));
         use nix::libc;
+        // One test at a time changes the process's limit.
+        let _one = FD_LIMIT.lock().unwrap_or_else(|e| e.into_inner());
         let mut lim = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
@@ -2354,7 +2454,7 @@ mod fetch_tests {
             };
             assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &low), 0);
         }
-        let out = write_remote_refs(&git_dir, &branches);
+        let out = write_remote_refs(&gdir(&git_dir), &branches);
         // SAFETY: as above.
         unsafe {
             libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
@@ -2470,6 +2570,112 @@ mod fetch_tests {
         );
         let _ = fs::remove_dir_all(&a.base);
         let _ = fs::remove_dir_all(&b.base);
+    }
+
+    /// ab3d #1034 round 3 (tx7): the project folder swapped for a link to another
+    /// repository after git has started. The Fetch writes only through the folder it
+    /// opened, so the real project is updated and the other repository is byte-identical.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_project_folder_swapped_mid_fetch_is_not_written_through() {
+        if !have_git() {
+            return;
+        }
+        let a = fixture("swapa");
+        let victim = fixture("swapv");
+        let workspace = a.base.join("ws");
+        let dir_a = workspace.join("projects").join("p-a");
+        fs::create_dir_all(dir_a.parent().unwrap()).unwrap();
+        fs::rename(&a.project, &dir_a).unwrap();
+        let packs = |p: &Path| {
+            let mut v: Vec<String> = fs::read_dir(p.join(".git/objects/pack"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect();
+            v.sort();
+            v
+        };
+        let victim_refs = ref_files(&victim.project);
+        let victim_packs = packs(&victim.project);
+        let (port, seen) = server(Mode::Slow(a.base.join("srv")));
+        let url = format!("http://127.0.0.1:{port}/r.git");
+        let held = open_project(&workspace, "p-a").unwrap_or_else(|e| panic!("{e:?}"));
+        let run =
+            tokio::spawn(async move { fetch_project(&url, None, &held, Limits::default()).await });
+        // Swap as soon as git's first request reaches the remote.
+        let started = std::time::Instant::now();
+        while seen.lock().unwrap().is_empty() {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "git never asked"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let moved = a.base.join("moved-a");
+        fs::rename(&dir_a, &moved).unwrap();
+        std::os::unix::fs::symlink(&victim.project, &dir_a).unwrap();
+        assert!(!run.is_finished(), "the swap came after the fetch ended");
+        let out = run.await.unwrap();
+        assert_eq!(ref_files(&victim.project), victim_refs, "{out:?}");
+        assert_eq!(packs(&victim.project), victim_packs, "{out:?}");
+        let out = out.unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(
+            origin_refs(&moved),
+            remote_heads(&a.remote),
+            "the real project"
+        );
+        let _ = fs::remove_dir_all(&a.base);
+        let _ = fs::remove_dir_all(&victim.base);
+    }
+
+    /// ab3d #1034 round 3: with too few descriptors to spare for the directories the
+    /// branches need, the write is refused before any lock, with nothing written.
+    #[tokio::test]
+    async fn too_many_ref_directories_for_the_file_limit_are_refused_cleanly() {
+        if !have_git() {
+            return;
+        }
+        let (f, _) = ref_fixture("fdcap");
+        let git_dir = f.project.join(".git");
+        let sha = git(&f.project, &["rev-parse", "origin/main"])
+            .trim()
+            .to_string();
+        let branches: Vec<(String, String)> = (0..3_000)
+            .map(|i| (format!("d{i:04}/x"), sha.clone()))
+            .collect();
+        let before = ref_files(&f.project);
+        let held = gdir(&git_dir);
+        use nix::libc;
+        // One test at a time changes the process's limit.
+        let _one = FD_LIMIT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: valid `rlimit` structs for this process's own limit.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim), 0);
+            let low = libc::rlimit {
+                rlim_cur: lim.rlim_cur.min(1024),
+                rlim_max: lim.rlim_max,
+            };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &low), 0);
+        }
+        let out = write_remote_refs(&held, &branches);
+        // SAFETY: as above.
+        unsafe {
+            libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+        }
+        let err = out.err().expect("3,000 directories under a limit of 1024");
+        assert_eq!(
+            (err.status, err.reason),
+            (409, "too_many_ref_directories"),
+            "{err:?}"
+        );
+        assert_eq!(ref_files(&f.project), before);
+        assert_eq!(locks_under(&git_dir), Vec::<String>::new());
+        let _ = fs::remove_dir_all(&f.base);
     }
 
     /// Processes whose command line names `needle`.
@@ -2929,7 +3135,7 @@ mod fetch_tests {
             (400, Some("bad_request")),
             "{v}"
         );
-        let (code, v) = send(r#"{"url":"https://u:p@github.com/o/r"}"#).await;
+        let (code, v) = send(r#"{"url":"https://u:p@petard-probe.invalid/o/r"}"#).await;
         assert_eq!(code, 400, "{v}");
         let (code, v) = send(r#"{}"#).await;
         assert_eq!(code, 400, "{v}");
@@ -2958,8 +3164,8 @@ mod fetch_tests {
             .fetch_origins
             .insert("p-1031".into(), "https://petard-probe.invalid/o/r".into());
         for other in [
-            r#"{"url":"https://github.com/agent/fork"}"#,
-            r#"{"url":"https://github.com/agent/fork","record":true}"#,
+            r#"{"url":"https://petard-fork.invalid/agent/fork"}"#,
+            r#"{"url":"https://petard-fork.invalid/agent/fork","record":true}"#,
         ] {
             let (code, v) = send(other).await;
             assert_eq!(
