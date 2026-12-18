@@ -287,8 +287,10 @@ fn run_session(
     egui_ctx: Option<&egui::Context>,
 ) -> Result<(), String> {
     let generation = endpoints::generation();
+    let held = endpoints::hold();
     let (mut ws, _) =
         connect(endpoints::current().ws("/ws")).map_err(|e| format!("connect: {e}"))?;
+    drop(held);
     if let Ok(mut g) = slot.lock() {
         g.connected = true;
         g.snapshot_seen = false;
@@ -398,6 +400,7 @@ fn reconcile_http(
 }
 
 fn fetch_recent_json() -> Option<Value> {
+    let _held = crate::endpoints::hold();
     let resp = ureq::get(&endpoints::surface("/events/recent"))
         .timeout(Duration::from_millis(700))
         .call()

@@ -4642,8 +4642,10 @@ fn spawn_status_poller(
             let mut read_token_session: Option<String> = None;
             loop {
                 let generation = endpoints::generation();
+                let held = endpoints::hold();
                 let eps = endpoints::current();
                 let (next, raw) = ping_host_with(&eps, &http_fetch_json);
+                drop(held);
                 let up = next.error.is_none() && next.host.is_some();
                 if let Ok(mut g) = host_up.lock() {
                     *g = up;

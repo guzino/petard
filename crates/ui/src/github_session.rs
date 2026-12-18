@@ -296,6 +296,7 @@ pub fn refresh(shared: &SharedReadToken) -> Result<SessionView, String> {
 
 /// `DELETE /api/github/session`. Closing the app calls this too.
 pub fn delete_github_session() -> Result<Value, String> {
+    let _held = crate::endpoints::hold();
     let url = endpoints::current()
         .candidates("/api/github/session", "/github/session")
         .into_iter()
@@ -309,6 +310,7 @@ pub fn delete_github_session() -> Result<Value, String> {
 
 /// `GET /api/github/status`.
 fn get_github_status() -> Result<Value, String> {
+    let _held = crate::endpoints::hold();
     let mut last = "unreachable".to_string();
     for (_src, url) in endpoints::current().candidates("/api/github/status", "/github/status") {
         match ureq::get(&url)

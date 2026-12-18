@@ -1091,6 +1091,7 @@ fn post_host_signed(
     tail: &str,
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, HostPostError> {
+    let _held = crate::endpoints::hold();
     let endpoints = crate::endpoints::current();
     let host_path = format!("/projects/{project_id}/{tail}");
     let url = endpoints
