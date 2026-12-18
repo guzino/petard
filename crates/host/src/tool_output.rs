@@ -65,71 +65,18 @@ fn scrub_between_escapes(s: &str) -> String {
     if !s.contains('\\') {
         return s.to_string();
     }
-    // Runs and escapes, in order: `(start, end, is_escape)`.
-    let mut pieces = Vec::new();
+    let mut out = String::with_capacity(s.len());
     let (mut start, mut i) = (0, 0);
     while let Some(at) = s[i..].find('\\') {
         let at = i + at;
         let len = escape_len(&s[at..]);
-        pieces.push((start, at, false));
-        pieces.push((at, at + len, true));
+        out.push_str(&rescrub_run(&s[start..at]));
+        out.push_str(&s[at..at + len]);
         i = at + len;
         start = i;
     }
-    pieces.push((start, s.len(), false));
-    let cores: Vec<&str> = pieces
-        .iter()
-        .filter(|&&(a, b, esc)| !esc && may_hide_a_secret(s[a..b].trim()))
-        .map(|&(a, b, _)| s[a..b].trim())
-        .collect();
-    let mut found = redacted_alone(&cores).into_iter();
-    let mut out = String::with_capacity(s.len());
-    for &(a, b, esc) in &pieces {
-        let run = &s[a..b];
-        let redacted = if esc || !may_hide_a_secret(run.trim()) {
-            None
-        } else {
-            found.next().flatten()
-        };
-        match redacted {
-            Some(r) => {
-                out.push_str(&run[..run.len() - run.trim_start().len()]);
-                out.push_str(&r);
-                out.push_str(&run[run.trim_end().len()..]);
-            }
-            None => out.push_str(run),
-        }
-    }
+    out.push_str(&rescrub_run(&s[start..]));
     scrub_decoded_spans(&out)
-}
-
-/// How many texts [`redacted_alone`] checks with one `redact_text` call.
-const REDACT_BATCH: usize = 64;
-
-/// For each of `items`, its redaction when [`text_guard::redact_text`] on it alone
-/// redacts more than it already shows, else `None`. The items are checked 64 at a time
-/// in one call, joined by spaces; only a batch whose text that call changes is checked
-/// item by item. So many short runs or spans with no secret cost one call per batch, not
-/// one per item (#1032).
-fn redacted_alone(items: &[&str]) -> Vec<Option<String>> {
-    let alone = |item: &str| {
-        let r = text_guard::redact_text(item, usize::MAX / 8);
-        (r.matches(REDACTED).count() > item.matches(REDACTED).count()).then_some(r)
-    };
-    let mut out = Vec::with_capacity(items.len());
-    for batch in items.chunks(REDACT_BATCH) {
-        if let [one] = batch {
-            out.push(alone(one));
-            continue;
-        }
-        let joined = batch.join(" ");
-        if text_guard::redact_text(&joined, usize::MAX / 8) == joined {
-            out.extend(batch.iter().map(|_| None));
-        } else {
-            out.extend(batch.iter().map(|item| alone(item)));
-        }
-    }
-    out
 }
 
 /// The length of the escape `s` starts with (`s` starts with a backslash): `\uXXXX`, a
@@ -154,57 +101,42 @@ fn scrub_decoded_spans(s: &str) -> String {
     if !s.contains('\\') {
         return s.to_string();
     }
-    // Spans and what lies between them, in order: `(start, end, is_span)`.
-    let mut pieces = Vec::new();
-    let (mut span_start, mut gap_start, mut i): (Option<usize>, usize, usize) = (None, 0, 0);
+    let mut out = String::with_capacity(s.len());
+    let mut span_start: Option<usize> = None;
+    let mut i = 0;
+    let flush = |out: &mut String, span: &str| {
+        if !span.contains('\\') {
+            out.push_str(span);
+            return;
+        }
+        let decoded = decode_escapes(span);
+        let redacted = text_guard::redact_text(&decoded, usize::MAX / 8);
+        if redacted.matches(REDACTED).count() > decoded.matches(REDACTED).count() {
+            out.push_str(REDACTED);
+        } else {
+            out.push_str(span);
+        }
+    };
     while i < s.len() {
         let c = s[i..].chars().next().unwrap_or(' ');
         if c == '\\' {
-            if span_start.is_none() {
-                pieces.push((gap_start, i, false));
-                span_start = Some(i);
-            }
+            span_start.get_or_insert(i);
             i += escape_len(&s[i..]);
             continue;
         }
         let ends = c.is_whitespace() || matches!(c, '"' | ',' | ':' | '{' | '}' | '[' | ']');
         if ends {
             if let Some(st) = span_start.take() {
-                pieces.push((st, i, true));
-                gap_start = i;
+                flush(&mut out, &s[st..i]);
             }
-        } else if span_start.is_none() {
-            pieces.push((gap_start, i, false));
-            span_start = Some(i);
+            out.push(c);
+        } else {
+            span_start.get_or_insert(i);
         }
         i += c.len_utf8();
     }
-    match span_start {
-        Some(st) => pieces.push((st, s.len(), true)),
-        None => pieces.push((gap_start, s.len(), false)),
-    }
-    // A decoded span is never longer than the span.
-    let candidate = |span: &str| span.len() >= MIN_SECRET_WORD && has_joining_escape(span);
-    let decoded: Vec<String> = pieces
-        .iter()
-        .filter(|&&(a, b, is_span)| is_span && candidate(&s[a..b]))
-        .map(|&(a, b, _)| decode_escapes(&s[a..b]))
-        .collect();
-    let checked: Vec<&str> = decoded
-        .iter()
-        .map(String::as_str)
-        .filter(|d| may_hide_a_secret(d))
-        .collect();
-    let mut found = redacted_alone(&checked).into_iter();
-    let mut decoded = decoded.iter();
-    let mut out = String::with_capacity(s.len());
-    for &(a, b, is_span) in &pieces {
-        let span = &s[a..b];
-        let hides = is_span
-            && candidate(span)
-            && decoded.next().is_some_and(|d| may_hide_a_secret(d))
-            && found.next().flatten().is_some();
-        out.push_str(if hides { REDACTED } else { span });
+    if let Some(st) = span_start {
+        flush(&mut out, &s[st..]);
     }
     out
 }
@@ -234,59 +166,20 @@ fn decode_escapes(s: &str) -> String {
     out
 }
 
-/// The shortest word [`text_guard::redact_text`] redacts on its own, with no key before
-/// it: a prefixed token (`ghp_` and 12 more) is 16; a token-shaped run is 20.
-const MIN_SECRET_WORD: usize = 16;
-
-/// Whether `s`, taken alone, can hold something [`text_guard::redact_text`] redacts that
-/// the whole line did not show it. Outside a key's value that is a token-shaped word
-/// (20+ characters with a numeral), a JWT (dot-joined runs), a percent-encoded word or a
-/// URL; so this asks for a word of [`MIN_SECRET_WORD`] or more (split as it splits
-/// words) with a numeral, a `%` or a `.`, a URL, or a key that names a secret before `=`
-/// or `:` (`pw=abc`). A run between escapes or a decoded span with none is kept as is,
-/// so text with many backslashes and no such word costs no `redact_text` call (#1032).
-fn may_hide_a_secret(s: &str) -> bool {
-    const WORD_ENDS: &str = "{}[]()'\"`,&?;<>";
-    if s.contains(['=', ':'])
-        && s.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
-            .any(|w| !w.is_empty() && text_guard::names_secret(w))
-    {
-        return true;
+/// One run between escapes, redacted on its own; kept byte for byte unless that redacts
+/// more than it already shows.
+fn rescrub_run(run: &str) -> String {
+    let core = run.trim();
+    if core.is_empty() {
+        return run.to_string();
     }
-    if s.len() < MIN_SECRET_WORD {
-        return false;
+    let redacted = text_guard::redact_text(core, usize::MAX / 8);
+    if redacted.matches(REDACTED).count() <= core.matches(REDACTED).count() {
+        return run.to_string();
     }
-    s.contains("://")
-        || s.split(|c: char| c.is_whitespace() || WORD_ENDS.contains(c))
-            .any(|w| {
-                w.len() >= MIN_SECRET_WORD
-                    && w.bytes()
-                        .any(|b| b.is_ascii_digit() || b == b'%' || b == b'.')
-            })
-}
-
-/// Whether `span` has an escape whose decoding can join two parts of a token: `\uXXXX`,
-/// `\/`, or a backslash alone before a token character. The other escapes decode to a
-/// character no token holds (a quote, a backslash, a space), so each part was already
-/// checked as a run between escapes.
-fn has_joining_escape(span: &str) -> bool {
-    let mut i = 0;
-    while let Some(at) = span[i..].find('\\') {
-        let at = i + at;
-        let len = escape_len(&span[at..]);
-        let next = span.as_bytes().get(at + 1).copied();
-        let joins = len == 6
-            || next == Some(b'/')
-            || (len == 1
-                && next.is_some_and(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'=' | b'.')
-                }));
-        if joins {
-            return true;
-        }
-        i = at + len;
-    }
-    false
+    let lead = &run[..run.len() - run.trim_start().len()];
+    let trail = &run[run.trim_end().len()..];
+    format!("{lead}{redacted}{trail}")
 }
 
 /// Whether `line` ends with a key that names a secret and no value: `password:`,
@@ -1387,5 +1280,265 @@ mod tests {
         assert!(!p.contains("hunter2pw"), "{p}");
         assert_eq!(shown_name(&s[0]), REDACTED);
         assert_eq!(shown_name(&format!("run {}", s[3])), REDACTED);
+    }
+}
+
+/// #1032 (a4e7's round-4 re-test): the escape passes against a plain reference that
+/// checks every run between escapes and every span with an escape on its own, one
+/// `redact_text` call each. A prefilter that skips runs (round 4 leaked through one) or a
+/// batching of calls must give the same text on every line, or these fail.
+#[cfg(test)]
+mod escape_reference_tests {
+    use super::*;
+
+    fn ref_redact(s: &str) -> String {
+        text_guard::redact_text(s, usize::MAX / 8)
+    }
+
+    fn ref_run(run: &str) -> String {
+        let core = run.trim();
+        if core.is_empty() {
+            return run.to_string();
+        }
+        let redacted = ref_redact(core);
+        if redacted.matches(REDACTED).count() <= core.matches(REDACTED).count() {
+            return run.to_string();
+        }
+        let lead = &run[..run.len() - run.trim_start().len()];
+        let trail = &run[run.trim_end().len()..];
+        format!("{lead}{redacted}{trail}")
+    }
+
+    fn ref_spans(s: &str) -> String {
+        let mut out = String::new();
+        let mut span_start: Option<usize> = None;
+        let flush = |out: &mut String, span: &str| {
+            if !span.contains('\\') {
+                out.push_str(span);
+                return;
+            }
+            let decoded = decode_escapes(span);
+            let redacted = ref_redact(&decoded);
+            if redacted.matches(REDACTED).count() > decoded.matches(REDACTED).count() {
+                out.push_str(REDACTED);
+            } else {
+                out.push_str(span);
+            }
+        };
+        let mut i = 0;
+        while i < s.len() {
+            let c = s[i..].chars().next().unwrap_or(' ');
+            if c == '\\' {
+                span_start.get_or_insert(i);
+                i += escape_len(&s[i..]);
+                continue;
+            }
+            if c.is_whitespace() || matches!(c, '"' | ',' | ':' | '{' | '}' | '[' | ']') {
+                if let Some(st) = span_start.take() {
+                    flush(&mut out, &s[st..i]);
+                }
+                out.push(c);
+            } else {
+                span_start.get_or_insert(i);
+            }
+            i += c.len_utf8();
+        }
+        if let Some(st) = span_start {
+            flush(&mut out, &s[st..]);
+        }
+        out
+    }
+
+    fn ref_escapes(s: &str) -> String {
+        if !s.contains('\\') {
+            return s.to_string();
+        }
+        let mut out = String::new();
+        let (mut start, mut i) = (0, 0);
+        while let Some(at) = s[i..].find('\\') {
+            let at = i + at;
+            let len = escape_len(&s[at..]);
+            out.push_str(&ref_run(&s[start..at]));
+            out.push_str(&s[at..at + len]);
+            i = at + len;
+            start = i;
+        }
+        out.push_str(&ref_run(&s[start..]));
+        ref_spans(&out)
+    }
+
+    /// What `scrub_line` gives by the reference.
+    fn ref_line(line: &str) -> String {
+        let rest = line.trim_start();
+        if rest.is_empty() {
+            return String::new();
+        }
+        let lead: String = line[..line.len() - rest.len()]
+            .chars()
+            .map(|c| if c == '\t' { c } else { ' ' })
+            .collect();
+        format!("{lead}{}", ref_escapes(&ref_redact(rest)))
+    }
+
+    /// a4e7's 18 leaks of the round-4 prefilter, more of its probes, a weak key or an
+    /// auth scheme left open before the next run, and one secret among 200 runs: each
+    /// gives the reference's text.
+    #[test]
+    fn hand_cases_match_the_reference() {
+        let tok = format!("{}{}", "Zq7Lm2Rx9Tb4", "Kd8Wf3Hs6Jn1");
+        let nodigit = "AbCdEfGhIjKlMnOpQrStUvWx";
+        let mut cases: Vec<(&str, String)> = vec![
+            ("tab_bearer_short", "x\\tBearer abc123".into()),
+            ("tab_bearer_nodigit", format!("x\\tBearer {nodigit}")),
+            ("tab_basic", "x\\tBasic dXNlcjpwYXNz".into()),
+            ("tab_pin", "x\\tpin 4829".into()),
+            ("tab_key", "x\\tkey hunter".into()),
+            ("tab_otp", "x\\totp code 482913".into()),
+            ("tab_pass", "x\\tpass hunter2".into()),
+            ("tab_pin_arrow", "x\\tpin -> 4829".into()),
+            ("pw_tab_val", "{\"o\":\"password\\thunter2\"}".into()),
+            ("bearer_tab_val", "{\"o\":\"Bearer\\tabc123\"}".into()),
+            ("pw_b_val", "{\"o\":\"password\\bhunter2\"}".into()),
+            ("pw_f_val", "{\"o\":\"password\\fhunter2\"}".into()),
+            ("pw_r_val", "{\"o\":\"password\\rhunter2\"}".into()),
+            ("u_colon_pin", "x pin\\u003a1234 y".into()),
+            ("u_eq_token", "x token\\u003dabc y".into()),
+            ("u_space_pw", "x password\\u0020hunter2 y".into()),
+            ("u_tab_pw", "x password\\u0009hunter2 y".into()),
+            ("u_space_bearer", "x Bearer\\u0020abc123 y".into()),
+            (
+                "auth_tab_bearer",
+                "{\"o\":\"Authorization:\\tBearer\\tabc123\"}".into(),
+            ),
+            ("pw_bs_val", "{\"o\":\"password\\\\hunter2\"}".into()),
+            ("u_eq_short", "x pw\\u003dabc y".into()),
+            ("slash_tok", format!("x {}\\/{} y", &tok[..10], &tok[10..])),
+            (
+                "bs_alone_tok",
+                format!("x {}\\{} y", &tok[..10], &tok[10..]),
+            ),
+            ("short_tok_esc", format!("x \\\"{}\\\" y", &tok[..18])),
+            (
+                "jwt_esc",
+                "x \\\"eyJhbGciOi.eyJzdWIiOi.SflKxwRJSM\\\" y".into(),
+            ),
+            ("pct_esc", "x \\\"pw%3Dhunter2\\\" y".into()),
+            ("url_esc", "x \\\"https://bob:pw@h.example/x\\\" y".into()),
+            ("q_key_val", "x \\\"pin\\\":\\\"4829\\\" y".into()),
+            ("weak_key_then_glued_token", format!("x\\pass\\{tok}9:")),
+            ("bearer_then_token_run", format!("a\\Bearer\\{tok}")),
+            ("key_eq_then_run", "a\\pw=\\hunter2".into()),
+            ("open_bracket_then_run", "a\\secret {\\hunter2".into()),
+        ];
+        let mut one_secret = String::new();
+        let mut one_token = String::new();
+        for i in 0..200 {
+            one_secret.push_str(&match i {
+                137 => "\\tpw=hunter2".to_string(),
+                _ => format!("\\tabcdefghijklmn{i:03}"),
+            });
+            one_token.push_str(&match i {
+                70 => format!("\\t{tok}"),
+                _ => format!("\\tabcdefghijklmn{i:03}"),
+            });
+        }
+        cases.push(("batch_one_secret", one_secret));
+        cases.push(("batch_one_token", one_token));
+        for (name, line) in &cases {
+            assert_eq!(scrub_line(line), ref_line(line), "{name}: {line}");
+        }
+        // The reference does redact a4e7's values.
+        assert!(!scrub_line("x\\tpass hunter2").contains("hunter2"));
+        assert!(!scrub_line("{\"o\":\"password\\fhunter2\"}").contains("hunter2"));
+        assert!(!scrub_line("x Bearer\\u0020abc123 y").contains("abc123"));
+    }
+
+    /// a4e7's differential fuzz, seeded: 20k lines of secret words, values, tokens and
+    /// every kind of escape, a tenth of them 60+ pieces long; the escape passes give the
+    /// reference's text on every one.
+    #[test]
+    fn scrub_matches_the_unbatched_reference() {
+        let frags: &[&str] = &[
+            "password",
+            "pw",
+            "pin",
+            "key",
+            "token",
+            "Bearer",
+            "Basic",
+            "otp",
+            "auth",
+            "session",
+            "api_key",
+            "secret",
+            "is",
+            "hunter2",
+            "abc",
+            "4829",
+            "x",
+            "Zq7Lm2Rx9Tb4Kd8Wf3Hs",
+            "AbCdEfGhIjKlMnOpQrSt",
+            "eyJhbGciOi.eyJzdWIiOi.SflKxwRJSM",
+            "dXNlcjpwYXNz",
+            "https://u:p@h/x",
+            "%3D",
+            "=",
+            ":",
+            "->",
+            " ",
+            " ",
+            "\t",
+            "\\t",
+            "\\n",
+            "\\\"",
+            "\\\\",
+            "\\/",
+            "\\u0041",
+            "\\u003d",
+            "\\u003a",
+            "\\u0020",
+            "\\u0009",
+            "\\x",
+            "\\é",
+            "\"",
+            "'",
+            "{",
+            "}",
+            "[",
+            "]",
+            ",",
+            "\\b",
+            "\\f",
+            "\\r",
+            "\\",
+            "abcdefghijklmnop1",
+            "zq",
+            "(",
+            ")",
+            "[redacted]",
+        ];
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut diffs = Vec::new();
+        for n in 0..20_000 {
+            let len = if n % 10 == 0 {
+                60 + (next() % 200) as usize
+            } else {
+                1 + (next() % 14) as usize
+            };
+            let line: String = (0..len)
+                .map(|_| frags[(next() % frags.len() as u64) as usize])
+                .collect();
+            let (got, want) = (scrub_line(&line), ref_line(&line));
+            if got != want && diffs.len() < 5 {
+                diffs.push(format!("in={line:?}\n got={got:?}\nwant={want:?}"));
+            }
+        }
+        assert!(diffs.is_empty(), "{}", diffs.join("\n"));
     }
 }
