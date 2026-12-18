@@ -330,9 +330,16 @@ impl EventBus {
     pub fn emit_run_gate(&self, gate: &serde_json::Map<String, Value>) {
         let mut v = json!({ "type": "run_gate", "ts_ms": now_ms() });
         let obj = v.as_object_mut().expect("object literal");
-        for key in ["turn_id", "pause_id", "decision", "tool", "summary"] {
+        for key in ["turn_id", "pause_id", "decision", "tool"] {
             obj.insert(key.into(), gate.get(key).cloned().unwrap_or(Value::Null));
         }
+        // The held call's summary (its arguments, cut), scrubbed like op event text: the
+        // host scrubs it too, but the audit does not take that on trust (#1032).
+        let summary = gate
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(|s| json!(crate::text_guard::redact_text(s, 2000)));
+        obj.insert("summary".into(), summary.unwrap_or(Value::Null));
         // A Deny's note to the agent (#982), scrubbed and bounded like op event text.
         if let Some(note) = gate.get("note").and_then(Value::as_str) {
             obj.insert(
@@ -843,6 +850,32 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1032: the audit entry's summary (a held call's arguments) is scrubbed, whatever
+    /// the host sent; a plain one is kept.
+    #[test]
+    fn run_gate_scrubs_the_summary() {
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let pat = format!("gh{}{}", "p_", "Zq7Lm2Rx9Tb4Kd8Wf3Hs6Jn1Pv5Yc0Ga2Ue7");
+        let gate = json!({ "turn_id": "t-1", "pause_id": 3, "decision": "approved",
+                           "tool": "write_memory",
+                           "summary": format!("{{\"addr\":\"0x401000\",\"note\":\"{pat}\",\"password\":\"hunter2-x\"}}") });
+        bus.emit_run_gate(gate.as_object().unwrap());
+        let v: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        let summary = v["summary"].as_str().unwrap();
+        assert!(
+            !summary.contains(&pat) && !summary.contains("hunter2-x"),
+            "{summary}"
+        );
+        assert!(summary.contains("0x401000"), "{summary}");
+
+        let plain = json!({ "turn_id": "t-1", "pause_id": 4, "decision": "approved",
+                            "tool": "write_memory", "summary": "{\"addr\":\"0x401000\",\"data\":\"9090\"}" });
+        bus.emit_run_gate(plain.as_object().unwrap());
+        let v: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(v["summary"], "{\"addr\":\"0x401000\",\"data\":\"9090\"}");
+    }
 
     /// #982: the audit entry of a Deny keeps the person's note, scrubbed.
     #[test]

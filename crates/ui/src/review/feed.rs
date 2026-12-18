@@ -358,6 +358,11 @@ pub struct BaseCommitDto {
     /// verified (#1015 round 7).
     #[serde(default)]
     pub repin_head: Option<String>,
+    /// The review continued from its last reviewed content after a re-pin (#1015 round
+    /// 9): `sha` cannot be read; the old side is the verified baseline copy, and Export's
+    /// patch applies onto `sha`.
+    #[serde(default)]
+    pub continued: bool,
 }
 
 /// What control's live scan left out under build-output names (`target/`, `build/`,
@@ -1386,13 +1391,15 @@ pub fn post_repin_base_async(
                     ))
                 }
                 Err(ureq::Error::Status(409, resp)) => conflict_outcome(
-                    "Re-pin",
+                    "Continue review",
                     resp.into_json::<serde_json::Value>().unwrap_or_default(),
                 ),
                 Err(ureq::Error::Status(code, _)) => {
-                    ReviewMutationOutcome::ToastErr(format!("Re-pin failed (HTTP {code})"))
+                    ReviewMutationOutcome::ToastErr(format!("Continue review failed (HTTP {code})"))
                 }
-                Err(_) => ReviewMutationOutcome::ToastErr("Re-pin failed (surface offline)".into()),
+                Err(_) => ReviewMutationOutcome::ToastErr(
+                    "Continue review failed (surface offline)".into(),
+                ),
             };
             push_outcome(&inbox, Some(&dirty), outcome);
         })

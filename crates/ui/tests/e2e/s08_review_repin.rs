@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! S08 (#1015): re-pinning a review whose base commit can no longer be read.
-//! - With `base_unverified` and a `repin_head`, the decision slot offers Re-pin base to HEAD
-//!   instead of Approve and Force approve.
+//! - With `base_unverified` and a `repin_head`, the decision slot offers Continue from last
+//!   reviewed content instead of Approve and Force approve.
 //! - It asks first, and the confirmation says what happens: review continues from the last
 //!   reviewed content and every change since, commits included, is shown. Cancel sends
 //!   nothing.
@@ -19,7 +19,8 @@ use serde_json::json;
 use std::time::Duration;
 
 const REPIN: &str = "/api/review/base/repin";
-const LABEL: &str = "Re-pin base to HEAD";
+const LABEL: &str = "Continue from last reviewed content";
+const TITLE: &str = "Continue review from last reviewed content";
 
 fn base_sha() -> String {
     "1a2b3c4d5e6f".repeat(4)[..40].to_string()
@@ -60,7 +61,7 @@ fn repin(size: WindowSize) {
     assert!(
         support::painted_whole_in(&h, LABEL, screen),
         "{LABEL:?} not on screen: {:?}",
-        support::painted(&h, "Re-pin")
+        support::painted(&h, "Continue")
     );
     assert!(
         support::painted(&h, "Approve").is_empty(),
@@ -75,6 +76,7 @@ fn repin(size: WindowSize) {
     h.get_by_label(LABEL).click();
     support::settle(&mut h, 6);
     for text in [
+        TITLE,
         "Review continues from the last reviewed content",
         "including commits",
     ] {
@@ -94,7 +96,7 @@ fn repin(size: WindowSize) {
     // Confirmed: one signed request naming the project and the HEAD shown.
     h.get_by_label(LABEL).click();
     support::settle(&mut h, 6);
-    h.get_by_label("Re-pin base").click();
+    h.get_by_label("Continue review").click();
     support::step_until(&mut h, Duration::from_secs(15), "the re-pin", |h| {
         !h.state().review_busy()
     });
