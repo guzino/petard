@@ -6,12 +6,6 @@
 use super::*;
 
 impl DebugSession {
-    #[allow(dead_code)]
-    pub fn read_memory(&mut self, addr: u64, len: usize) -> Result<serde_json::Value> {
-        let (val, _, _) = self.read_memory_for_op(addr, len, None)?;
-        Ok(val)
-    }
-
     /// Reads memory and records a single `op_id`-keyed IR `AddressRange` node with SHA-256 digest.
     pub fn read_memory_for_op(
         &mut self,
@@ -100,12 +94,6 @@ impl DebugSession {
             }
         }
         Some(buf)
-    }
-
-    #[allow(dead_code)]
-    pub fn write_memory(&mut self, addr: u64, data_hex: &str) -> Result<serde_json::Value> {
-        let (val, _, _) = self.write_memory_for_op(addr, data_hex, None, None)?;
-        Ok(val)
     }
 
     /// Writes memory and records a single `op_id`-keyed IR `Patch` node with before/after digests.

@@ -1321,7 +1321,7 @@ mod tests {
         }
         ledger.mark_gone(40);
 
-        // Persisted evidence survives ring rollover!
+        // The persisted evidence survives ring rollover.
         let persisted = store.persisted_memory_ops(1).unwrap();
         assert_eq!(persisted.len(), 1);
         assert_eq!(persisted[0].op_id, "op-0001");

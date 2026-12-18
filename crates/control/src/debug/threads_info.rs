@@ -28,7 +28,7 @@ impl DebugSession {
             let view: Vec<(i32, &str)> = threads.iter().map(|t| (t.0, t.1.as_str())).collect();
             self.ir.sync_threads(&process_id, &view);
         }
-        let resolver = self.symbols_for_threads();
+        let resolver = self.resolver().ok();
         let shadow = self.breakpoint_shadow();
         let slot = self.active_slot()?;
         let current = slot.tasks.current;
@@ -105,10 +105,6 @@ impl DebugSession {
             "current_tid": current,
             "threads": entries,
         }))
-    }
-
-    fn symbols_for_threads(&mut self) -> Option<Resolver> {
-        self.resolver().ok()
     }
 
     /// Make `tid` the current thread for registers, memory-relative work, backtrace

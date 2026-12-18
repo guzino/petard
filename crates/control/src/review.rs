@@ -3770,7 +3770,7 @@ impl ReviewStore {
 
     /// Read persisted memory ops for a frozen revision from disk (`memory_ops.json` / `rev.json`),
     /// surviving 10k ring rollover and target exit (Decision C5).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn persisted_memory_ops(&self, revision: u32) -> ReviewResult<Vec<MemOpRecord>> {
         self.require_session()?;
         let session = self.session.as_ref().expect("session");
@@ -8701,7 +8701,7 @@ mod tests {
         let root_b = workspace.join("projects/proj-b");
         fs::create_dir_all(root_a.join("src")).unwrap();
         fs::create_dir_all(root_b.join("src")).unwrap();
-        // Identical files in both projects so their tree_hash values are identical!
+        // Identical files in both projects, so their tree_hash values are identical.
         fs::write(root_a.join("src/a.c"), c_source("<=")).unwrap();
         fs::write(root_b.join("src/a.c"), c_source("<=")).unwrap();
 

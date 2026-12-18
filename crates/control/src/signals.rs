@@ -238,7 +238,6 @@ impl WaitStatus {
         })
     }
 
-    #[allow(dead_code)]
     pub fn pid(&self) -> Option<Pid> {
         match *self {
             WaitStatus::Exited(p, _)
