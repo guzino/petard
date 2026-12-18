@@ -393,7 +393,9 @@ pub fn steer_row_widths(
 ) -> SteerRowWidths {
     let w = |label: &str, icon: bool| shell::themed_button_width(ui, label, icon);
     let lead = vec![w(&reject_label(), false), w(CONSTRAINT_LABEL, true)];
-    let decision = if shows_export(view) {
+    let decision = if repin_offer(view).is_some() {
+        vec![w(REPIN_LABEL, false)]
+    } else if shows_export(view) {
         vec![w(EXPORT_LABEL, false)]
     } else {
         vec![
@@ -602,11 +604,96 @@ fn draw_decision_cluster(
     busy: bool,
     is_approved: bool,
 ) {
-    if is_approved {
+    if repin_offer(view).is_some() {
+        draw_repin_button(ui, t, view, state, busy);
+    } else if is_approved {
         draw_export_button(ui, t, view, state, actions, busy);
     } else {
         draw_approve_button(ui, t, view, state, actions, busy);
         draw_force_button(ui, t, view, state, actions, busy);
+    }
+}
+
+pub const REPIN_LABEL: &str = "Re-pin base to HEAD";
+
+const REPIN_TIP: &str = "The base commit cannot be read and verified any more (removed, or \
+a tree git rejects), so nothing can be proposed or approved against it. Re-pinning starts a \
+new review at the project's current HEAD; this review's revisions are archived, not deleted, \
+and nothing is approved by it.";
+
+/// The HEAD control offers for a re-pin: only while the base cannot be read and verified
+/// (#1015 round 7).
+pub fn repin_offer(view: &ProjectionViewDto) -> Option<&str> {
+    if !view.base_unverified {
+        return None;
+    }
+    view.base_commit.as_ref()?.repin_head.as_deref()
+}
+
+fn draw_repin_button(
+    ui: &mut Ui,
+    t: &Tokens,
+    view: &ProjectionViewDto,
+    state: &mut ReviewViewState,
+    busy: bool,
+) {
+    let Some(head) = repin_offer(view) else {
+        return;
+    };
+    let resp = shell::themed_secondary_button(ui, t, REPIN_LABEL, !busy);
+    if resp.clicked() {
+        state.close_inline_forms();
+        state.confirm_repin = Some((view.project_id.clone(), head.to_string()));
+    }
+    resp.on_hover_text(if busy { "Action in flight" } else { REPIN_TIP });
+}
+
+/// Confirms a re-pin (#1015 round 7): the person signs it, naming the HEAD shown here.
+pub fn draw_repin_popup(
+    ui: &mut Ui,
+    t: &Tokens,
+    state: &mut ReviewViewState,
+    actions: &mut Vec<ReviewAction>,
+) {
+    let Some((project_id, head)) = state.confirm_repin.clone() else {
+        return;
+    };
+    let can_confirm = !state.action_in_flight;
+    let short: String = head.chars().take(12).collect();
+    let modal = shell::themed_modal(ui.ctx(), t, "review_repin_base", REPIN_LABEL, 460.0, |ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "The base commit of this review cannot be read and verified any more. \
+                     Start a new review at HEAD {short}? Every revision of this review, \
+                     approved ones included, is archived in the review store (kept, not \
+                     deleted). Nothing is approved, and the working tree is not changed."
+                ))
+                .size(12.5)
+                .color(t.ink),
+            )
+            .wrap(),
+        );
+        ui.add_space(12.0);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let mut dismiss = false;
+            if shell::themed_danger_button(ui, t, "Re-pin base", can_confirm).clicked() {
+                actions.push(ReviewAction::RepinBase {
+                    project_id: project_id.clone(),
+                    head: head.clone(),
+                });
+                dismiss = true;
+            }
+            if shell::themed_secondary_button(ui, t, "Cancel", true).clicked() {
+                dismiss = true;
+            }
+            dismiss
+        })
+        .inner
+    });
+    if modal.inner || modal.close {
+        state.confirm_repin = None;
     }
 }
 
@@ -620,7 +707,9 @@ fn draw_decision_cluster_reading_order(
     busy: bool,
     is_approved: bool,
 ) {
-    if is_approved {
+    if repin_offer(view).is_some() {
+        draw_repin_button(ui, t, view, state, busy);
+    } else if is_approved {
         draw_export_button(ui, t, view, state, actions, busy);
     } else {
         draw_force_button(ui, t, view, state, actions, busy);
@@ -1809,6 +1898,32 @@ mod tests {
         run(vec![egui::Event::PointerMoved(pos), ev(true)], &mut actions);
         run(vec![ev(false)], &mut actions);
         actions
+    }
+
+    /// #1015 round 7: Re-pin is offered only while control says the base cannot be read
+    /// and verified and names the HEAD to re-pin to; it then takes the decision slot
+    /// (Approve and Force approve cannot sign anything there).
+    #[test]
+    fn repin_is_offered_only_for_an_unverified_base_with_a_head() {
+        let mut view = signable_view();
+        view.base_commit = Some(crate::review::feed::BaseCommitDto {
+            sha: "a".repeat(40),
+            subject: String::new(),
+            repin_head: Some("b".repeat(40)),
+        });
+        assert_eq!(
+            repin_offer(&view),
+            None,
+            "a readable base is never re-pinned"
+        );
+        view.base_unverified = true;
+        let head = "b".repeat(40);
+        assert_eq!(repin_offer(&view), Some(head.as_str()));
+        view.base_commit.as_mut().unwrap().repin_head = None;
+        assert_eq!(repin_offer(&view), None);
+        let dto: crate::review::feed::BaseCommitDto =
+            serde_json::from_value(serde_json::json!({"sha": "a", "subject": ""})).unwrap();
+        assert_eq!(dto.repin_head, None);
     }
 
     fn signable_view() -> ProjectionViewDto {

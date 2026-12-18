@@ -378,6 +378,11 @@ pub struct BaseCommit {
     /// `.`, `..`, `.git` or `/` name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_not_adopted: Option<HeadNotAdopted>,
+    /// The project's current `HEAD`, offered for the person's re-pin (#1015 round 7,
+    /// `POST /api/review/base/repin`) while this base commit cannot be read and verified
+    /// (`base_unverified`): nothing can be proposed or approved against it any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repin_head: Option<String>,
 }
 
 /// See [`BaseCommit::head_not_adopted`].
@@ -1628,8 +1633,11 @@ impl ReviewStore {
                     return Err(ReviewError::conflict(json!({
                         "reason": "base_commit_unavailable",
                         "error": "the base commit this review is pinned to cannot be read \
-                                  or verified (removed or rewritten); open the project \
-                                  again to review against its current HEAD",
+                                  or verified (removed or rewritten); in Review, use \
+                                  \"Re-pin base to HEAD\" (POST /api/review/base/repin, \
+                                  the person's signed action) to start a new review at the \
+                                  project's current HEAD",
+                        "action": "/api/review/base/repin",
                         "base": session.state.git_head,
                     })));
                 }
@@ -1958,7 +1966,10 @@ impl ReviewStore {
         // that is gone or replaced, the diff would be against nothing (#825).
         let base_unverified = matches!(base, TreeRef::Baseline)
             && if session.state.git_head.is_some() {
-                git_old.is_err()
+                // The paths shown are read one by one; the whole tree (its links, its
+                // submodules, its ignore rules) is read too, so a base nothing can be
+                // proposed against is never shown as verified (#1015 round 7).
+                git_old.is_err() || session.rules().is_none()
             } else {
                 !baseline_copy_present(session)
             };
@@ -1974,6 +1985,10 @@ impl ReviewStore {
                     reason: reason.to_string(),
                 }
             }),
+            repin_head: (base_unverified
+                && git_dir_id(&session.state.root) == session.state.git_dir_id)
+                .then(|| read_git_head(&session.state.root))
+                .flatten(),
         });
         let git_old = git_old.ok().map(|read| read.files);
         let tree_sha256 = if base_unverified {
@@ -2201,7 +2216,49 @@ impl ReviewStore {
             let session = self.session.as_ref().expect("session");
             check_signed_tree(session, approval, TreeRef::Rev(latest), &live.manifest)?;
         }
-        let overrides: &[&str] = if frozen != live_hash { &["stale"] } else { &[] };
+        // Whether the working tree is the frozen revision is decided by SHA-256 from the
+        // bytes, as `approve` decides it (#1015 round 7): `rev.json` (its manifest, its
+        // `tree_hash`, its `tree_sha256`) is a file the agent can write, so a forged
+        // revision whose recorded hash matches the live tree records no override.
+        // The revision's tree hash is recomputed from what it froze, its link changes
+        // included (#1035): a revision that changes a link is not `stale` for that alone.
+        let (frozen_sha, live_sha, stored_sha, manifest_hash, links_match) = {
+            let live = self.live.as_ref().expect("refreshed");
+            let session = self.session.as_ref().expect("session");
+            let rec = session.revs.get(&latest).expect("latest rev");
+            (
+                change_set_hash(session, TreeRef::Rev(latest), &live.manifest),
+                change_set_hash(session, TreeRef::Live, &live.manifest),
+                rec.tree_sha256.clone(),
+                rev_tree_hash(rec),
+                link_set_digest(&link_changes(session, TreeRef::Rev(latest)))
+                    == link_set_digest(&live_link_changes(session)),
+            )
+        };
+        // The frozen bytes are not the fingerprint recorded when it was proposed.
+        if frozen_sha.is_none() || (stored_sha.is_some() && stored_sha != frozen_sha) {
+            return Err(ReviewError::conflict(json!({
+                "reason": "tree_changed",
+                "error": "the revision's frozen files are not the ones recorded when it was proposed; review it again",
+                "tree_sha256": frozen_sha,
+                "frozen_tree_sha256": stored_sha,
+            })));
+        }
+        // Link changes are not overridden (#1035): frozen ones that are not the working
+        // tree's are a revision no live tree ever had (a link forged into `rev.json`), or
+        // a link moved since; Export would refuse it (`link_mismatch`) either way.
+        if !links_match {
+            return Err(ReviewError::conflict(json!({
+                "reason": "link_mismatch",
+                "error": "the revision's link changes are not the working tree's; propose again",
+                "current_rev": latest,
+            })));
+        }
+        let moved = frozen != live_hash
+            || manifest_hash != live_hash
+            || live_sha.is_none()
+            || live_sha != frozen_sha;
+        let overrides: &[&str] = if moved { &["stale"] } else { &[] };
         self.finish_approve(latest, note, true, overrides, approval)
     }
 
@@ -2594,6 +2651,94 @@ impl ReviewStore {
     /// Callers do not pass a revision id, and this does not use a counter only
     /// the current process minted. Earlier revisions, the session, the baseline,
     /// snapshots, and the working tree stay.
+    /// `POST /api/review/base/repin {project_id, head}` (#1015): the person's signed way out
+    /// when the pinned base commit cannot be read or verified any more (removed by gc, or
+    /// a tree `git fsck` rejects): every `project` answers `409 base_commit_unavailable`
+    /// and registering again never re-pins. Allowed only then, and only to the project's
+    /// current `HEAD`, which the signed body names (the commit the person saw) and whose
+    /// tree must read. The review store's project directory, every revision and approval
+    /// in it, is moved aside under `projects/.archived/` (kept, never deleted), and a new
+    /// review starts at that `HEAD` with no revision: nothing is approved by it.
+    pub fn repin_base(
+        &mut self,
+        project_id: &str,
+        head: &str,
+        ir: &IrGraph,
+    ) -> ReviewResult<Value> {
+        self.require_session()?;
+        let session = self.session.as_ref().expect("session");
+        if session.state.project_id != project_id.trim() {
+            return Err(ReviewError::conflict(json!({
+                "reason": "wrong_project",
+                "error": format!("the open review is project {}, not {}", session.state.project_id, project_id.trim()),
+            })));
+        }
+        check_root(session.root_base())?;
+        let root = session.state.root.clone();
+        let Some(old_base) = session.state.git_head.clone() else {
+            return Err(ReviewError::conflict(json!({
+                "reason": "no_base_commit",
+                "error": "this review has no base commit to re-pin",
+            })));
+        };
+        // Only through the `.git` recorded with the base: a swapped one is not adopted.
+        if !crate::git_base::is_git_dir(&root) || git_dir_id(&root) != session.state.git_dir_id {
+            return Err(ReviewError::conflict(json!({
+                "reason": "git_unavailable",
+                "error": "the project's .git is not the one this review was opened with",
+            })));
+        }
+        if session.rules().is_some() {
+            return Err(ReviewError::conflict(json!({
+                "reason": "base_readable",
+                "error": "the pinned base commit still reads and verifies; it is moved only by committing an approved revision",
+                "base": old_base,
+            })));
+        }
+        let head = head.trim().to_ascii_lowercase();
+        let live = read_git_head(&root);
+        if live.as_deref() != Some(head.as_str()) {
+            return Err(ReviewError::conflict(json!({
+                "reason": "head_moved",
+                "error": "the project's HEAD is not the commit you confirmed; review it again",
+                "head": live,
+                "signed_head": head,
+            })));
+        }
+        if crate::git_base::tree_files(&root, &head).is_none() {
+            return Err(ReviewError::conflict(json!({
+                "reason": "head_tree_unreadable",
+                "error": "the project's HEAD cannot be read or verified either (a tree git fsck rejects, or missing objects)",
+                "head": head,
+            })));
+        }
+        let session = self.session.take().expect("session");
+        let archive = self.projects.join(".archived");
+        fs::create_dir_all(&archive)?;
+        let mut to = archive.join(format!("{project_id}.{}", now_ms()));
+        let mut k = 0;
+        while to.exists() {
+            k += 1;
+            to = archive.join(format!("{project_id}.{}-{k}", now_ms()));
+        }
+        if let Err(e) = fs::rename(&session.dir, &to) {
+            self.session = Some(session);
+            return Err(e.into());
+        }
+        let revisions = session.revs.len();
+        drop(session);
+        self.live = None;
+        self.dirty = true;
+        let mut out = self.register_session(project_id.trim(), &root, Some(&head), ir)?;
+        out["repinned"] = json!({
+            "from": old_base,
+            "to": head,
+            "archived": to.strip_prefix(&self.projects).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+            "archived_revisions": revisions,
+        });
+        Ok(out)
+    }
+
     pub fn delete_last_revision(&mut self) -> ReviewResult<Value> {
         self.require_session()?;
         // The root is checked before anything is deleted (#825): a missing or replaced
@@ -5359,10 +5504,14 @@ fn safe_symlinks(root: &Path) -> Vec<ExportLink> {
 /// ones, spaces or combining marks anywhere in it, or in full-width form (`．ｇｉｔ`); on
 /// NTFS with the trailing dots or spaces Windows drops, an alternate stream
 /// (`.git::$INDEX_ALLOCATION`), or an 8.3 short name (`GIT~1`..`GIT~9`, `GI7EBA~1`).
-/// It folds more than any one file system does, failing closed. One helper, so git's
-/// own `is_hfs_dotgit`/`is_ntfs_dotgit` check can replace or join it once `git_base`
-/// has one (#1015).
+/// git's own `is_ntfs_dotgit`/`is_hfs_dotgit` (`git_base`, #1015) are applied first;
+/// this folds more than any one file system does, failing closed.
 fn names_git_dir(name: &str) -> bool {
+    // git's own checks (fsck's `hasDotgit`, as `git_base`'s tree parser applies them)
+    // first; the folding below is wider, and either one is enough.
+    if crate::git_base::is_ntfs_dotgit(name) || crate::git_base::is_hfs_dotgit(name) {
+        return true;
+    }
     let folded: String = name
         .chars()
         .filter_map(|c| {
@@ -8637,6 +8786,7 @@ mod tests {
                 sha: head.clone(),
                 subject: "base".into(),
                 head_not_adopted: None,
+                repin_head: None,
             })
         );
         let paths: Vec<&str> = v.files.iter().map(|f| f.path.as_str()).collect();
@@ -11545,9 +11695,28 @@ mod tests {
         forged
     }
 
+    /// #1015 round 7 with #1035: force-approve decides `stale` from the revision's tree
+    /// hash recomputed with its link changes, so a revision that changes a link and still
+    /// is the working tree records no override.
+    #[cfg(unix)]
+    #[test]
+    fn force_approving_a_current_link_change_records_no_override() {
+        let (env, mut store) = tool_links("review-1035-force-link", true);
+        retarget(&env, "tools/run", "other");
+        store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+        let tree = shown(&mut store, 1);
+        let force = signed(&test_keys::human(), FORCE_APPROVE_TARGET, "p1", 1, &tree);
+        let out = store
+            .force_approve(&IrGraph::new(), Some(1), None, Some(&force))
+            .unwrap();
+        assert_eq!(out["overrides"], json!([]), "{out}");
+        assert!(commit_check(&mut store, 1).is_ok());
+    }
+
     /// aebb's blocker (#1035): a link forged into `rev.json` before approval, with the
-    /// fingerprint recomputed, is shown and can be force-approved, but Export refuses it:
-    /// an escaping target by its text, and any link that is not the working tree's.
+    /// fingerprint recomputed, is shown, but force-approve refuses it (`link_mismatch`), and
+    /// so does Export had it been approved: an escaping target by its text, and any link
+    /// that is not the working tree's.
     #[cfg(unix)]
     #[test]
     fn a_link_forged_into_rev_json_is_never_exported() {
@@ -11577,14 +11746,16 @@ mod tests {
                 "{:?}",
                 shown_paths(&view)
             );
+            // Refused at force-approve: the frozen link changes are not the live tree's.
             let force = signed(&test_keys::human(), FORCE_APPROVE_TARGET, "p1", 1, &forged);
-            if store
+            let err = store
                 .force_approve(&IrGraph::new(), Some(1), None, Some(&force))
-                .is_err()
-            {
-                // Refused at approval (the live SHA-256 check, #1015): nothing to export.
-                continue;
-            }
+                .unwrap_err();
+            assert_eq!(reason(&err), "link_mismatch", "{rel}: {}", err.body);
+            // And at Export, had it been approved (`state.json` is agent-writable too).
+            drop(store);
+            env.forge_approved(1);
+            let mut store = env.reload();
             let worktree = store.test_stamp().1.unwrap();
             let err = store.export_files("p1", 1, &worktree).unwrap_err();
             assert_eq!(reason(&err), refused, "{rel} -> {target}: {}", err.body);
@@ -11750,12 +11921,13 @@ mod tests {
             let tree = forge_rev_links(&env, 1, forged.clone());
             let mut store = env.reload();
             let force = signed(&test_keys::human(), FORCE_APPROVE_TARGET, "p1", 1, &tree);
-            if store
+            let err = store
                 .force_approve(&IrGraph::new(), Some(1), None, Some(&force))
-                .is_err()
-            {
-                continue;
-            }
+                .unwrap_err();
+            assert_eq!(reason(&err), "link_mismatch", "{forged}: {}", err.body);
+            drop(store);
+            env.forge_approved(1);
+            let mut store = env.reload();
             let worktree = store.test_stamp().1.unwrap();
             let err = store.export_files("p1", 1, &worktree).unwrap_err();
             assert!(
@@ -12686,6 +12858,252 @@ mod tests {
         assert_eq!(base_of(&store), Some(head));
     }
 
+    /// The pinned base made unreadable the way the agent can: removed by an orphan
+    /// branch, reflog expiry and gc. Returns the store reloaded after it.
+    fn wedge_by_gc(env: &Env, store: ReviewStore, head: &str) -> ReviewStore {
+        let branch = git(&env.root, None, &["symbolic-ref", "--short", "HEAD"]).unwrap();
+        git(&env.root, None, &["checkout", "-q", "--orphan", "fresh"]).unwrap();
+        agent_commit(env, "orphan");
+        git(&env.root, None, &["branch", "-q", "-D", &branch]).unwrap();
+        git(
+            &env.root,
+            None,
+            &["reflog", "expire", "--expire=now", "--all"],
+        )
+        .unwrap();
+        git(&env.root, None, &["gc", "-q", "--prune=now"]).unwrap();
+        assert!(git(&env.root, None, &["cat-file", "-e", head]).is_err());
+        drop(store);
+        env.reload()
+    }
+
+    /// #1015 round 7 / #1029 (a8502648): a base commit whose tree is a chain of 40 trees,
+    /// each naming the next as `a` and `b` (2^40 directories, no file), stalled all of
+    /// control in `register_session`. It is refused at once: the base is unverified,
+    /// nothing is proposed, and the person can re-pin.
+    #[cfg(unix)]
+    #[test]
+    fn a_base_tree_naming_2_pow_40_directories_is_refused_at_once() {
+        let env = Env::new("review-1015-chain");
+        env.write("src/a.c", "int a;\n");
+        env.commit_all();
+        let mktree = |listing: String| {
+            let path = env.workspace.join("chain-listing");
+            fs::write(&path, listing).unwrap();
+            let out = std::process::Command::new("git")
+                .arg("mktree")
+                .current_dir(&env.root)
+                .stdin(fs::File::open(&path).unwrap())
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let mut tree = mktree(String::new());
+        for _ in 0..40 {
+            tree = mktree(format!("040000 tree {tree}\ta\n040000 tree {tree}\tb\n"));
+        }
+        let parent = env.head();
+        let chain = git(
+            &env.root,
+            None,
+            &["commit-tree", &tree, "-p", &parent, "-m", "chain"],
+        )
+        .unwrap();
+        git(&env.root, None, &["reset", "-q", "--soft", &chain]).unwrap();
+        let started = Instant::now();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&chain), &IrGraph::new())
+            .unwrap();
+        let view = live_view(&mut store);
+        let elapsed = started.elapsed();
+        eprintln!("CHAIN register and view in {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert!(view.base_unverified);
+        let e = store.propose(&IrGraph::new(), &[], &args("x")).unwrap_err();
+        assert_eq!(reason(&e), "base_commit_unavailable");
+    }
+
+    /// #1015 round 7 (aebb, from #1039): `force_approve` decided "the working tree is the
+    /// revision" from `rev.json`'s own `tree_hash`. The agent forges revision 1 (an entry
+    /// and its frozen file added, `tree_sha256` recomputed, `tree_hash` set to the live
+    /// tree's) while the working tree does not have that file: the person's force approve
+    /// must record the `stale` override, not pass silently. A forged `tree_sha256` the
+    /// frozen bytes do not match is refused (`tree_changed`).
+    #[test]
+    fn a_force_approve_of_a_forged_revision_records_the_override() {
+        for header in [false, true] {
+            let (env, mut store, _) = pinned_project(&format!("review-1015-forge-{header}"));
+            env.write("src/a.c", &c_source("<"));
+            store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+            // Forge: an extra entry with its frozen copy.
+            let (name, bytes) = if header {
+                ("src/evil.h", b"int evil_h;\n".to_vec())
+            } else {
+                ("src/evil.c", b"int evil;\n".to_vec())
+            };
+            let rev_tree = env.review.join("projects/p1/revs/rev-1/tree");
+            fs::create_dir_all(rev_tree.join("src")).unwrap();
+            fs::write(rev_tree.join(name), &bytes).unwrap();
+            {
+                let live_hash = store.live.as_ref().unwrap().tree_hash.clone();
+                let session = store.session.as_mut().unwrap();
+                let rec = session.revs.get_mut(&1).unwrap();
+                rec.manifest.insert(
+                    name.to_string(),
+                    FileEntry {
+                        size: bytes.len() as u64,
+                        hash: crate::human_sig::sha256_hex(&bytes),
+                        exec: false,
+                    },
+                );
+                rec.tree_hash = live_hash;
+            }
+            let live = store.live.as_ref().unwrap().manifest.clone();
+            let forged = {
+                let session = store.session.as_ref().unwrap();
+                change_set_hash(session, TreeRef::Rev(1), &live).unwrap()
+            };
+            store
+                .session
+                .as_mut()
+                .unwrap()
+                .revs
+                .get_mut(&1)
+                .unwrap()
+                .tree_sha256 = Some(forged.clone());
+            let out = store
+                .force_approve(
+                    &IrGraph::new(),
+                    Some(1),
+                    None,
+                    Some(&approval_of("p1", 1, &forged)),
+                )
+                .unwrap();
+            assert_eq!(out["overrides"], json!(["stale"]), "header={header}: {out}");
+
+            // A recorded fingerprint the frozen bytes do not match is refused.
+            let (env, mut store, _) = pinned_project(&format!("review-1015-forge2-{header}"));
+            env.write("src/a.c", &c_source("<"));
+            store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+            let tree = shown(&mut store, 1);
+            fs::write(
+                env.review.join("projects/p1/revs/rev-1/tree/src/a.c"),
+                c_source("<<"),
+            )
+            .unwrap();
+            let e = store
+                .force_approve(
+                    &IrGraph::new(),
+                    Some(1),
+                    None,
+                    Some(&approval_of("p1", 1, &tree)),
+                )
+                .unwrap_err();
+            assert_eq!(reason(&e), "tree_changed", "{}", e.body);
+        }
+    }
+
+    /// #1015 round 7 (a639's wedge): once the pinned base cannot be read, every
+    /// `project` answered `409` for good, and opening the project again never re-pins.
+    /// The person's signed re-pin (only then, only to the HEAD they confirmed) archives
+    /// the old review and starts a new one at HEAD: the next proposal is revision 1.
+    #[test]
+    fn a_wedged_base_is_recovered_by_the_persons_repin() {
+        let (env, mut store, head) = pinned_project("review-1015-wedge");
+        env.write("src/a.c", &c_source("<"));
+        store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+        approve_latest(&mut store);
+        let mut store = wedge_by_gc(&env, store, &head);
+        env.write("src/more.c", "int more;\n");
+        let err = store
+            .propose(&IrGraph::new(), &[], &args("r2"))
+            .unwrap_err();
+        assert_eq!(reason(&err), "base_commit_unavailable");
+        assert_eq!(err.body["action"], json!("/api/review/base/repin"));
+        assert!(err.body["error"]
+            .as_str()
+            .unwrap()
+            .contains("Re-pin base to HEAD"));
+        // The view offers the person's re-pin, to the project's HEAD.
+        let now = env.head();
+        let view = live_view(&mut store);
+        assert!(view.base_unverified);
+        assert_eq!(view.base_commit.unwrap().repin_head, Some(now.clone()));
+        // Registering again does not re-pin.
+        store
+            .register_session("p1", &env.root, Some(&now), &IrGraph::new())
+            .unwrap();
+        assert_eq!(base_of(&store), Some(head.clone()));
+        // Only to the HEAD the person confirmed, in the open project.
+        let e = store.repin_base("p1", &head, &IrGraph::new()).unwrap_err();
+        assert_eq!(reason(&e), "head_moved");
+        let e = store.repin_base("p2", &now, &IrGraph::new()).unwrap_err();
+        assert_eq!(reason(&e), "wrong_project");
+        let out = store.repin_base("p1", &now, &IrGraph::new()).unwrap();
+        assert_eq!(out["repinned"]["from"], json!(head));
+        assert_eq!(out["repinned"]["to"], json!(now));
+        assert_eq!(out["repinned"]["archived_revisions"], json!(1));
+        let archived = env
+            .review
+            .join("projects")
+            .join(out["repinned"]["archived"].as_str().unwrap());
+        assert!(
+            archived.join("revs/rev-1/approval.json").is_file(),
+            "the old review is kept"
+        );
+        assert_eq!(base_of(&store), Some(now.clone()));
+        assert_eq!(store.latest_rev(), 0);
+        assert_eq!(live_view(&mut store).base_commit.unwrap().repin_head, None);
+        // Nothing approved by it: the next change is revision 1, proposed.
+        env.write("src/next.c", "int next;\n");
+        let out = store.propose(&IrGraph::new(), &[], &args("after")).unwrap();
+        assert_eq!(out["revision"], json!(1), "{out}");
+        assert!(rev_at(&mut store, 1).contains(&"src/next.c:Added".to_string()));
+        // And with the base readable again, a second re-pin is refused.
+        let e = store.repin_base("p1", &now, &IrGraph::new()).unwrap_err();
+        assert_eq!(reason(&e), "base_readable");
+    }
+
+    /// #1015 round 7: the re-pin is refused while the pinned base reads (it never moves a
+    /// readable base), and a base made unreadable by a tree `git fsck` rejects is
+    /// recovered the same way as one removed by gc.
+    #[cfg(unix)]
+    #[test]
+    fn a_repin_is_refused_while_the_base_reads_and_recovers_a_malformed_one() {
+        let (env, mut store, head) = pinned_project("review-1015-repin-readable");
+        env.write("src/evil.c", "int evil;\n");
+        agent_commit(&env, "agent");
+        let moved = env.head();
+        let e = store.repin_base("p1", &moved, &IrGraph::new()).unwrap_err();
+        assert_eq!((e.status, reason(&e)), (409, "base_readable"));
+        assert_eq!(base_of(&store), Some(head));
+        assert!(shown_paths(&live_view(&mut store)).contains(&"src/evil.c:Added".to_string()));
+
+        let env = Env::new("review-1015-repin-malformed");
+        env.write("src/a.c", "int a;\n");
+        env.commit_all();
+        let bad = commit_with_a_duplicate(&env, "src", "a.c", "planted\n", true);
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&bad), &IrGraph::new())
+            .unwrap();
+        env.write("src/b.c", "int b;\n");
+        let e = store.propose(&IrGraph::new(), &[], &args("x")).unwrap_err();
+        assert_eq!(reason(&e), "base_commit_unavailable");
+        // HEAD is still the malformed commit: re-pinning to it is refused too.
+        let e = store.repin_base("p1", &bad, &IrGraph::new()).unwrap_err();
+        assert_eq!(reason(&e), "head_tree_unreadable");
+        git(&env.root, None, &["add", "-A"]).unwrap();
+        git(&env.root, None, &["commit", "-q", "-m", "fixed"]).unwrap();
+        let fixed = env.head();
+        store.repin_base("p1", &fixed, &IrGraph::new()).unwrap();
+        env.write("src/c.c", "int c;\n");
+        let out = store.propose(&IrGraph::new(), &[], &args("y")).unwrap();
+        assert_eq!(out["revision"], json!(1), "{out}");
+    }
+
     /// #1011: when git cannot run in a git project, the base commit's files under
     /// build-output names are not all shown as deleted, and the view does not say the
     /// project has no repository.
@@ -13131,6 +13549,66 @@ mod tests {
                 })
             );
         }
+    }
+
+    /// #1015 round 7 (a639): the agent commits a tree that lists one subtree 16 times,
+    /// nested 5 deep (1,048,576 paths in 6 tree objects). Reading it as a candidate base
+    /// stops at the entry cap: the base stays and the view says `head_tree_unreadable`.
+    #[cfg(unix)]
+    #[test]
+    fn a_head_tree_naming_millions_of_paths_is_refused_at_the_cap() {
+        let (env, mut store, head) = pinned_project("review-1015-fanout");
+        env.write("src/c.c", FNV_TWIN_ON);
+        store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+        approve_latest(&mut store);
+        let file = env.workspace.join("fan-blob");
+        fs::write(&file, "x\n").unwrap();
+        let blob = git(
+            &env.root,
+            None,
+            &["hash-object", "-w", file.to_str().unwrap()],
+        )
+        .unwrap();
+        let mktree = |listing: String| {
+            let path = env.workspace.join("fan-listing");
+            fs::write(&path, listing).unwrap();
+            let out = std::process::Command::new("git")
+                .arg("mktree")
+                .current_dir(&env.root)
+                .stdin(fs::File::open(&path).unwrap())
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let mut tree = mktree(format!("100644 blob {blob}\tf.c\n"));
+        for _ in 0..5 {
+            tree = mktree(
+                (0..16)
+                    .map(|i| format!("040000 tree {tree}\t{i:x}\n"))
+                    .collect(),
+            );
+        }
+        let commit = git(
+            &env.root,
+            None,
+            &["commit-tree", &tree, "-p", &head, "-m", "fan"],
+        )
+        .unwrap();
+        git(&env.root, None, &["reset", "-q", "--soft", &commit]).unwrap();
+        env.write("src/decoy.c", "int decoy;\n");
+        let started = Instant::now();
+        let _ = store.propose(&IrGraph::new(), &[], &args("r2"));
+        eprintln!("FANOUT propose in {:?}", started.elapsed());
+        let view = live_view(&mut store);
+        assert_eq!(base_of(&store), Some(head));
+        assert_eq!(
+            view.base_commit.unwrap().head_not_adopted,
+            Some(HeadNotAdopted {
+                head: commit,
+                reason: "head_tree_unreadable".into(),
+            })
+        );
     }
 
     /// #1015 round 5: a base commit whose tree lists a file twice (the agent committed it
