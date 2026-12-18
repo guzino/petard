@@ -20,7 +20,6 @@ Real public bugs used to test Petard and discover capability gaps. Each bug gets
 ## Already in progress
 
 - unbound #1292 (libevent evmap ring): a paused reproduction.
-- `examples/advantage_suite` e1-e8 and `examples/capability_bench` - existing synthetic scenarios.
 
 The corpus below has no synthetic bugs and does not repeat unbound #1292. Every entry is a real, already-fixed public bug. Its fix commit or advisory was checked on 2026-12-05 through the GitHub API, NVD, or the project's own advisory.
 

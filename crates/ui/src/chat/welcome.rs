@@ -12,7 +12,8 @@ const CARD_H: f32 = 74.0;
 const CARD_GAP: f32 = 10.0;
 /// Space between the tagline and the cards.
 const TAGLINE_GAP: f32 = 18.0;
-const TAGLINE: &str = "Agent-native debugging, memory inspection, and verified patching.";
+const TAGLINE: &str =
+    "Agent-native development: live process control, memory inspection, and verified patching.";
 
 pub struct Starter {
     pub title: &'static str,

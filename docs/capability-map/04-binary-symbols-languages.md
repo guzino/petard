@@ -397,7 +397,7 @@ Read from `crates/control/src` on 2026-12-05. Symbol work lives in `symbols.rs` 
 - **Petard today:** **Partial.** `write_memory` hex keeps breakpoints armed over the write (`debug.rs:1112-1140`). `disassemble` explains how to patch by hand (`debug.rs:1842`). IR records `Patch` nodes for memory writes (`ir.rs:625`). There is no assembler and no thread-in-range check.
 - **Domains:** 1, 2, 3, 5, 6.
 - **Who has it:** pwndbg `patch` *(unverified current command name)*, gef `patch`, x64dbg, IDA/Binja patching (static), Frida `Memory.patchCode` + `Interceptor.replace` ([Frida API](https://frida.re/docs/javascript-api/)). X=2 for patch-as-evidence linked to a projected source diff.
-- **Unblocks bugs:** verifying a security fix in a binary without a rebuild (domain 2), long-rebuild projects (wall-clock advantage).
+- **Unblocks bugs:** verifying a security fix in a binary without a rebuild (domain 2), long-rebuild projects, where a live patch saves a rebuild.
 - **Agent angle:** `patch_code` returns `{before_asm, after_asm, source_line, patch_node_id}`. `project` can cite the node as "proved in memory", and the reviewer sees the machine-level change next to the source diff.
 - **Sandbox constraints:** none beyond today's write path.
 - **Scores:** U=2? D=3 X=2 C=2 -> **P=4.5**

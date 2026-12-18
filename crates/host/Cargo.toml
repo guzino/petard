@@ -8,7 +8,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Petard agent host skeleton: MCP client to control + attach HTTP API"
+description = "Petard host: the agent's model tool loop, projects and toolchains, an MCP client of petard-control"
 
 [[bin]]
 name = "petard-host"

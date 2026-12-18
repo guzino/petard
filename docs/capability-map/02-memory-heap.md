@@ -217,7 +217,7 @@ Code read on 2026-12-05 of `crates/control/src/` (control process, MCP), `crates
 - **Petard today:** Partial. The ledger keeps SHA-256 of every agent read with `epoch`/`write_seq` (`memory/ledger.rs:4-13`), and `regions_delta` diffs the map list (`memory/mod.rs:145`); the UI diffs registers against the previous epoch (`crates/ui/src/memory/inspector.rs:100`). Nothing diffs bytes, and the agent gets no "changed since last stop" view.
 - **Domains:** 1, 2, 3, 5, 6.
 - **Who has it:** No mainstream live debugger diffs memory between stops; Cheat Engine-style "changed value" scans in game hacking (*not cited*); rr/Undo/WinDbg TTD answer it by replaying (03). Diff by comparing two `dump` files is the gdb workaround.
-- **Unblocks bugs:** corpus empty. Classes: sticky state after a reset (Petard's own `examples/advantage_e2`, `advantage_e8` are this shape), unexpected writes by a callee, state machines that drift.
+- **Unblocks bugs:** corpus empty. Classes: sticky state after a reset, unexpected writes by a callee, state machines that drift.
 - **Agent angle:** `pin_memory {addr, len, type?}` and every stop result carries `changed: [{addr, field, old, new}]` for pinned ranges (bounded). `dirty_pages {since: "last_stop"}` returns region-grouped page counts, so the agent can find *which* allocation a call touched without knowing in advance. Diffs become IR evidence: "between the CLEAR and the REPORT stop, `g_acc.committed` changed 5 -> 5 (not reset)".
 - **Sandbox constraints:** `/proc/PID/clear_refs` write and `/proc/PID/pagemap` read need ptrace-level access to the target (we have it). Soft-dirty needs `CONFIG_MEM_SOFT_DIRTY` on the host kernel; Docker Desktop / WSL2 kernel config *unverified*. Clearing soft-dirty makes every page fault once more on write (small slowdown).
 - **Scores:** U=2? D=3 X=2 C=1 -> **P=9.0** (level 1; level 2 is C=2)
@@ -386,7 +386,7 @@ Code read on 2026-12-05 of `crates/control/src/` (control process, MCP), `crates
 - **Petard today:** Partial. Recording yes (ledger, IR `Patch` nodes, `/api/memory/ops` for humans), no agent-facing `list_patches` / `revert_patch`, and stop results do not say "3 live patches active".
 - **Domains:** 1, 2, 3, 4.
 - **Who has it:** pwndbg `patch`, `patch-list`, `patch-revert`; Frida `Memory.patchCode` (no revert list). x64dbg has a patch manager (*not cited*).
-- **Unblocks bugs:** corpus empty. Supports the "prove in memory, then promote" loop on every live-patch task (`examples/advantage_e5`, `advantage_e7`).
+- **Unblocks bugs:** corpus empty. Supports the "prove in memory, then promote" loop on every live-patch task.
 - **Agent angle:** `list_patches {}`, `revert_patch {op_id | "all"}`; `record_test` and `project` stamp the set of live patches active at the time, so a reviewer can tell a result obtained with a live patch from one obtained on the rebuilt binary.
 - **Sandbox constraints:** None.
 - **Scores:** U=1? D=2 X=1 C=1 -> **P=5.0**
@@ -427,4 +427,4 @@ Code read on 2026-12-05 of `crates/control/src/` (control process, MCP), `crates
 
 ## Notes for the corpus
 
-Bugs worth adding to [bug-corpus.md](bug-corpus.md) to test this file (classes only; IDs pending): one ASan-reproduced heap UAF from OSS-Fuzz (C-MEM-05/06/03), one glibc heap overflow that aborts later in `malloc` (C-MEM-01/02/09), one stack smash caught by `__stack_chk_fail` (C-MEM-17), one uninitialized read that hides under zeroed memory (C-MEM-19/22), one long-running leak (C-MEM-14), one sticky-state bug (C-MEM-10, like `examples/advantage_e2`).
+Bugs worth adding to [bug-corpus.md](bug-corpus.md) to test this file (classes only; IDs pending): one ASan-reproduced heap UAF from OSS-Fuzz (C-MEM-05/06/03), one glibc heap overflow that aborts later in `malloc` (C-MEM-01/02/09), one stack smash caught by `__stack_chk_fail` (C-MEM-17), one uninitialized read that hides under zeroed memory (C-MEM-19/22), one long-running leak (C-MEM-14), one sticky-state bug (C-MEM-10).
