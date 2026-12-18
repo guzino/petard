@@ -53,6 +53,8 @@ const IGNORED_EXTS: [&str; 6] = ["o", "so", "a", "obj", "pyc", "d"];
 const MAX_EXPORT_FILES: usize = 200;
 /// See `SessionState::baseline_version`.
 const BASELINE_VERSION: u32 = 2;
+/// See `SessionState::link_digest_version`.
+const LINK_DIGEST_VERSION: u32 = 1;
 /// At most this many skipped paths are named in a view (#987).
 const SKIPPED_SAMPLE: usize = 20;
 const MAX_EXPORT_BYTES: u64 = 25 * 1024 * 1024;
@@ -623,7 +625,7 @@ fn rehash_rev_manifests(session: &mut Session, old_baseline: &Manifest) -> Revie
             }
         }
         if changed {
-            rec.tree_hash = tree_hash(&rec.manifest);
+            rec.tree_hash = rev_tree_hash(rec);
             write_json(&rev_dir(&dir, *n).join("rev.json"), &*rec)?;
         }
     }
@@ -667,6 +669,11 @@ struct SessionState {
     /// before they were recorded, where every link shows as a change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     baseline_links: Option<BTreeMap<String, String>>,
+    /// How the link changes are digested into tree hashes: 0 as `rel\0target` lines, which
+    /// a line break in a path or target made ambiguous; [`LINK_DIGEST_VERSION`] (1) as
+    /// JSON (#1035). An older state's revisions are upgraded when it is loaded.
+    #[serde(default)]
+    link_digest_version: u32,
     #[serde(default)]
     baseline_ir: BTreeMap<String, u64>,
     status: ProjectionStatus,
@@ -1076,6 +1083,9 @@ impl ReviewStore {
             {
                 rehash_rev_manifests(&mut s, &old)?;
             }
+            if s.state.link_digest_version < LINK_DIGEST_VERSION {
+                upgrade_rev_link_digests(&mut s)?;
+            }
             s
         } else {
             if dir.exists() {
@@ -1096,6 +1106,7 @@ impl ReviewStore {
                     baseline_version: BASELINE_VERSION,
                     git_dir_id: git_dir_id(&root),
                     baseline_links: Some(baseline_link_map(&root, git_head)),
+                    link_digest_version: LINK_DIGEST_VERSION,
                     baseline_ir: ir_node_map(ir),
                     status: ProjectionStatus::Idle,
                     latest_rev: 0,
@@ -3596,16 +3607,55 @@ fn live_tree_hash(manifest: &Manifest, link_digest: Option<&str>) -> String {
     }
 }
 
+/// A revision's tree hash from what it froze: its manifest, and the digest of its link
+/// changes when it has any, as [`live_tree_hash`] took it from the live tree (#1035).
+fn rev_tree_hash(rec: &RevisionRecord) -> String {
+    let digest = rec
+        .links
+        .as_deref()
+        .filter(|l| !l.is_empty())
+        .map(link_set_digest);
+    live_tree_hash(&rec.manifest, digest.as_deref())
+}
+
+/// [`rev_tree_hash`] as it was before [`LINK_DIGEST_VERSION`] 1, when the link changes
+/// were digested as `rel\0target` lines, which a path or target with a line break in it
+/// made ambiguous. Only to recognize a stored hash for its upgrade.
+fn rev_tree_hash_v0(rec: &RevisionRecord) -> Option<String> {
+    let links = rec.links.as_deref().filter(|l| !l.is_empty())?;
+    let mut sorted: Vec<&ExportLink> = links.iter().collect();
+    sorted.sort_by(|a, b| a.rel.cmp(&b.rel));
+    let lines: Vec<String> = sorted
+        .iter()
+        .map(|l| format!("{}\0{}", l.rel, l.target.as_deref().unwrap_or("\0deleted")))
+        .collect();
+    let digest = sha256_hex(lines.join("\n").as_bytes());
+    Some(live_tree_hash(&rec.manifest, Some(&digest)))
+}
+
+/// Revisions frozen before [`LINK_DIGEST_VERSION`] 1 get their tree hash with the
+/// unambiguous link digest, each only when its stored hash is exactly the old one of
+/// what it froze (#1035). One that is not stays as it is: it no longer matches the live
+/// tree, so it is stale, never approved or exported on a guess.
+fn upgrade_rev_link_digests(session: &mut Session) -> ReviewResult<()> {
+    let dir = session.dir.clone();
+    for (n, rec) in session.revs.iter_mut() {
+        if rev_tree_hash_v0(rec).as_deref() == Some(rec.tree_hash.as_str()) {
+            rec.tree_hash = rev_tree_hash(rec);
+            write_json(&rev_dir(&dir, *n).join("rev.json"), &*rec)?;
+        }
+    }
+    session.state.link_digest_version = LINK_DIGEST_VERSION;
+    Ok(())
+}
+
 /// Without a git scan (no base commit), the digest of the links that differ from the
 /// baseline's, as [`link_scan`] makes it; `None` when none does or the baseline's links
 /// were not recorded.
 fn walked_link_digest(session: &Session) -> Option<String> {
     session.state.baseline_links.as_ref()?;
-    let changed: Vec<String> = live_link_changes(session)
-        .iter()
-        .map(|l| format!("{}\0{}", l.rel, l.target.as_deref().unwrap_or("\0deleted")))
-        .collect();
-    (!changed.is_empty()).then(|| sha256_hex(changed.join("\n").as_bytes()))
+    let changed = live_link_changes(session);
+    (!changed.is_empty()).then(|| link_set_digest(&changed))
 }
 
 /// The links of `links` (a tree's link changes) export adds to tree `manifest`'s change
@@ -4964,7 +5014,10 @@ fn link_scan(
                 scan.unreviewed_links.push(rel.clone());
                 continue;
             }
-            changed.push(format!("{rel}\0{}", now.as_deref().unwrap_or("\0deleted")));
+            changed.push(ExportLink {
+                rel: rel.clone(),
+                target: now.clone(),
+            });
         }
         if now.is_none() && present {
             continue;
@@ -4975,7 +5028,7 @@ fn link_scan(
         });
     }
     if !changed.is_empty() {
-        scan.link_digest = Some(sha256_hex(changed.join("\n").as_bytes()));
+        scan.link_digest = Some(link_set_digest(&changed));
     }
     scan
 }
@@ -5360,13 +5413,14 @@ fn names_git_dir(name: &str) -> bool {
     if n == ".git" {
         return true;
     }
-    // An 8.3 short name: `git~N`, or the hashed `gi` + up to four characters + `~N`.
+    // An 8.3 short name of `.git`: `git~N`, or the hashed form, `gi` and four hex
+    // digits, then `~N`.
     match n.split_once('~') {
         Some((stem, num)) => {
-            stem.starts_with("gi")
-                && stem.len() <= 6
-                && !num.is_empty()
-                && num.bytes().all(|b| b.is_ascii_digit())
+            let hashed = stem.len() == 6
+                && stem.starts_with("gi")
+                && stem[2..].bytes().all(|b| b.is_ascii_hexdigit());
+            (stem == "git" || hashed) && !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())
         }
         None => false,
     }
@@ -11740,6 +11794,90 @@ mod tests {
         for name in ["git", "gitignore", ".github", "digit~", "src", ".gitkeep"] {
             assert!(!names_git_dir(name), "{name}");
         }
+    }
+
+    /// aebb round 3 (#1035): the 8.3 rule reads only `.git`'s short names, `GIT~N` and
+    /// the hashed `GI` + four hex digits + `~N`.
+    #[test]
+    fn only_git_s_own_short_names_are_git() {
+        for name in ["GIT~1", "git~2", "GIT~10", "GI7EBA~1", "gi0f3c~9"] {
+            assert!(names_git_dir(name), "{name}");
+        }
+        for name in [
+            "giant~1", "gizmo~2", "GI~1", "gift~3", "gitlab~1", "GI7EBZ~1", "git~",
+        ] {
+            assert!(!names_git_dir(name), "{name}");
+        }
+    }
+
+    /// aebb round 3 (#1035): two live link states whose old `rel\0target` line digests
+    /// were equal, a line break in a target in one and in a path in the other. State B
+    /// retargets, deletes and adds a link against state A; the working tree's hash moves.
+    #[cfg(unix)]
+    #[test]
+    fn the_live_link_digest_tells_apart_line_breaks_in_paths_and_targets() {
+        use std::os::unix::fs::symlink;
+        let (env, mut store) = tool_links("review-1035-live-digest", false);
+        retarget(&env, "tools/run", "o\ntools/s");
+        symlink("y", env.root.join("tools/t")).unwrap();
+        store.mark_dirty();
+        let a = store.test_stamp().1.unwrap();
+        retarget(&env, "tools/run", "o");
+        fs::remove_file(env.root.join("tools/t")).unwrap();
+        fs::create_dir_all(env.root.join("tools/s\ntools")).unwrap();
+        symlink("y", env.root.join("tools/s\ntools/t")).unwrap();
+        store.mark_dirty();
+        let b = store.test_stamp().1.unwrap();
+        assert_ne!(a, b, "state B is not state A");
+    }
+
+    /// A fresh store loading a project without a base commit from disk.
+    fn reload_unpinned(env: &Env) -> ReviewStore {
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+        store
+    }
+
+    /// aebb round 3 (#1035): a revision frozen with the old link digest gets the new one
+    /// when the store is loaded, only where its stored hash is exactly the old one of
+    /// what it froze, so it stays the live tree's and can be approved.
+    #[cfg(unix)]
+    #[test]
+    fn a_revision_hashed_with_the_old_link_digest_is_upgraded_in_place() {
+        let (env, mut store) = tool_links("review-1035-digest-upgrade", false);
+        retarget(&env, "tools/run", "other");
+        store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+        let rec = store.session.as_ref().unwrap().revs[&1].clone();
+        assert_eq!(rec.tree_hash, rev_tree_hash(&rec));
+        let old = rev_tree_hash_v0(&rec).unwrap();
+        assert_ne!(old, rec.tree_hash);
+        drop(store);
+        edit_json(&env.rev_file(1, "rev.json"), |r| {
+            r["tree_hash"] = json!(old)
+        });
+        edit_json(&env.review.join("projects/p1/state.json"), |st| {
+            st.as_object_mut().unwrap().remove("link_digest_version");
+        });
+        let mut store = reload_unpinned(&env);
+        let session = store.session.as_ref().unwrap();
+        assert_eq!(session.state.link_digest_version, LINK_DIGEST_VERSION);
+        assert_eq!(session.revs[&1].tree_hash, rec.tree_hash);
+        approve_latest(&mut store);
+        // A stored hash that is not the old one of what was frozen is left: stale.
+        let (env, mut store) = tool_links("review-1035-digest-upgrade-2", false);
+        retarget(&env, "tools/run", "other");
+        store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+        drop(store);
+        edit_json(&env.rev_file(1, "rev.json"), |r| {
+            r["tree_hash"] = json!("0123")
+        });
+        edit_json(&env.review.join("projects/p1/state.json"), |st| {
+            st.as_object_mut().unwrap().remove("link_digest_version");
+        });
+        let store = reload_unpinned(&env);
+        assert_eq!(store.session.as_ref().unwrap().revs[&1].tree_hash, "0123");
     }
 
     /// #1035 follow-up: a link that reaches `.git`, or a directory holding it, is never
