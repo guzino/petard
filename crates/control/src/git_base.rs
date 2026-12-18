@@ -573,11 +573,16 @@ impl GitBase {
         depth: usize,
         max_entries: usize,
         out: &mut TreeFiles,
+        count: &mut usize,
     ) -> Option<()> {
         if depth > 256 {
             return None;
         }
         for entry in self.tree(oid)? {
+            // Past the cap only the count goes on, and only up to its own ceiling.
+            if *count >= count_ceiling(max_entries) {
+                return Some(());
+            }
             let name = String::from_utf8(entry.name.clone()).ok()?;
             if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
                 return None;
@@ -588,12 +593,14 @@ impl GitBase {
                 format!("{dir}/{name}")
             };
             match entry.mode.as_str() {
-                "40000" => self.collect_entries(&entry.oid, &path, depth + 1, max_entries, out)?,
+                "40000" => {
+                    self.collect_entries(&entry.oid, &path, depth + 1, max_entries, out, count)?
+                }
                 "100644" | "100755" | "120000" | "160000" => {
-                    if out.len() >= max_entries {
-                        return None;
+                    *count += 1;
+                    if *count <= max_entries {
+                        out.insert(path, (entry.mode.clone(), entry.oid.clone()));
                     }
-                    out.insert(path, (entry.mode.clone(), entry.oid.clone()));
                 }
                 _ => return None,
             }
@@ -735,7 +742,7 @@ pub fn tree_files(root: &Path, commit: &str) -> Option<TreeFiles> {
     let files = GitBase::open_with(root, commit, None).and_then(|mut base| {
         let mut out = TreeFiles::new();
         let tree = base.root_tree.clone();
-        base.collect_entries(&tree, "", 0, usize::MAX, &mut out)
+        base.collect_entries(&tree, "", 0, usize::MAX, &mut out, &mut 0)
             .map(|()| out)
     });
     extend_budget(started.elapsed());
@@ -744,23 +751,37 @@ pub fn tree_files(root: &Path, commit: &str) -> Option<TreeFiles> {
 
 /// Every entry of commit `commit`'s tree but its directories (#1016): path to (mode,
 /// object id), every tree verified. For a submodule's checkout: `root` is its directory,
-/// whose `.git` git reads. `None` when an object cannot be read or verified, or the tree
-/// has more than `max_entries` entries.
+/// whose `.git` git reads. `None` when an object cannot be read or verified;
+/// `Some(Err(count))` when the tree has more than `max_entries` entries: `count` of them,
+/// counted (tree objects only) up to [`count_ceiling`].
 pub fn base_entries(
     root: &Path,
     git_dir: &Path,
     commit: &str,
     max_entries: usize,
-) -> Option<TreeFiles> {
+) -> Option<Result<TreeFiles, usize>> {
     let started = Instant::now();
     let entries = GitBase::open_in(root, git_dir, commit, None).and_then(|mut base| {
         let mut out = TreeFiles::new();
+        let mut count = 0;
         let tree = base.root_tree.clone();
-        base.collect_entries(&tree, "", 0, max_entries, &mut out)
-            .map(|()| out)
+        base.collect_entries(&tree, "", 0, max_entries, &mut out, &mut count)
+            .map(|()| {
+                if count > max_entries {
+                    Err(count)
+                } else {
+                    Ok(out)
+                }
+            })
     });
     extend_budget(started.elapsed());
     entries
+}
+
+/// How far entries are counted past a cap of `max_entries` (50 times it), so a huge
+/// tree is not walked to its end only to say how much too large it is.
+pub fn count_ceiling(max_entries: usize) -> usize {
+    max_entries.saturating_mul(50)
 }
 
 /// The first line of a commit object's message.
