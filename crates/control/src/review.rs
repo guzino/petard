@@ -2233,7 +2233,7 @@ impl ReviewStore {
                 }
             }),
             // The very test `repin_base` refuses `base_readable` on, so it is offered
-            // exactly when it would be taken (a639 round 7: the commit object alone gone,
+            // exactly when it would be taken (#1015 round 7: the commit object alone gone,
             // with the rules still read, propose works and re-pin is refused).
             repin_head: (session.rules().is_none()
                 && crate::git_base::is_git_dir(&session.state.root)
@@ -2951,7 +2951,7 @@ impl ReviewStore {
     /// a tree `git fsck` rejects): every `project` answers `409 base_commit_unavailable`
     /// and registering again never re-pins. Allowed only then. `head` is the project's
     /// HEAD the person saw (the request is bound to it), but HEAD is **not** adopted:
-    /// it may hold the agent's unreviewed commits (round 7, a639 `l1`).
+    /// it may hold the agent's unreviewed commits (#1015 round 7, probe `l1`).
     ///
     /// Review continues from the last reviewed content: the baseline copy in the store,
     /// every file checked against its SHA-256 manifest entry (refused as
@@ -5590,7 +5590,7 @@ fn git_live_manifest(session: &Session, base: beneath::Base) -> Option<(Manifest
     // A file git keeps out of the working tree on purpose (sparse checkout,
     // skip-worktree, assume-unchanged) is its index entry, not a deletion; and not the
     // baseline's either, or a change committed and then hidden this way was never shown
-    // (#1015 round 9, a639 `p9`).
+    // (#1015 round 9, probe `p9`).
     let index_files = hidden_index_files(session, root, &hidden, &mut out)?;
     let mut scan = link_scan(root, &rules.links, &listed, &out);
     scan.index_files = index_files;
@@ -12115,7 +12115,7 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// aebb (#1035 round 10): a link change's hunk or file id was `400 unknown_hunk`, so
+    /// #1035 round 10: a link change's hunk or file id was `400 unknown_hunk`, so
     /// Discard selected with a link selected failed, and Accept selected with a link left
     /// unselected too. Each kind of link change (retarget, add, delete), alone and with a
     /// file hunk, goes back to the base commit's link in the working tree, N+1 freezes
@@ -12200,7 +12200,7 @@ mod tests {
         }
     }
 
-    /// aebb (#1035 round 10): `empty_diff` counted files only, so discarding every file
+    /// #1035 round 10: `empty_diff` counted files only, so discarding every file
     /// hunk of a revision that also changes links was refused. N+1 is the links alone;
     /// discarding the links too is still `409 empty_diff`, and leaves the tree alone.
     #[cfg(unix)]
@@ -12325,7 +12325,7 @@ mod tests {
         assert_eq!(store.latest_rev(), 1);
     }
 
-    /// aebb (#1035 round 10) in a continued review: the base link's old side is the
+    /// #1035 round 10, in a continued review: the base link's old side is the
     /// verified baseline's (`repinned_base_files`), and a discarded retarget puts it back.
     #[cfg(unix)]
     #[test]
@@ -12375,7 +12375,7 @@ mod tests {
         assert_eq!(rev_links(&store, 2), Vec::new());
     }
 
-    /// aebb (#1035 round 11): in a continued review a type change, a file where the base
+    /// #1035 round 11: in a continued review a type change, a file where the base
     /// had a link (`src/b.c`) or a link where it had a file (`src/e.h`), got other ids in
     /// Discard than in the view, so naming it was `400 unknown_hunk`. Both build their
     /// change set in one function now: each is discarded by its file id and by its hunk
@@ -12466,7 +12466,7 @@ mod tests {
         }
     }
 
-    /// aebb (#1035 round 11): a link replaced by a directory, or a directory by a link,
+    /// #1035 round 11: a link replaced by a directory, or a directory by a link,
     /// is not one write: discarding either side was `409 drifted` though nothing moved.
     /// It is `409 not_discardable`, saying so, and the tree is left alone.
     #[cfg(unix)]
@@ -12521,7 +12521,7 @@ mod tests {
         }
     }
 
-    /// aebb (#1035 round 11, defence in depth): a base link a discard would put back is
+    /// #1035 round 11 (defence in depth): a base link a discard would put back is
     /// written only if it stays in the project and reaches none of git's data, read from
     /// its text and from where it would resolve: else `409 not_discardable`.
     #[cfg(unix)]
@@ -12554,7 +12554,7 @@ mod tests {
         }
     }
 
-    /// aebb (#1035 round 11): a temporary name already taken next to the path was a
+    /// #1035 round 11: a temporary name already taken next to the path was a
     /// `500`. `beneath::swap` takes a fresh random name each try; only when every one is
     /// taken does it give up (`NameTaken`, a 409 in Discard), writing nothing.
     #[cfg(unix)]
@@ -13374,7 +13374,7 @@ mod tests {
         assert!(commit_check(&mut store, 1).is_ok());
     }
 
-    /// aebb's blocker (#1035): a link forged into `rev.json` before approval, with the
+    /// #1035 re-test blocker: a link forged into `rev.json` before approval, with the
     /// fingerprint recomputed, is shown, but force-approve refuses it (`link_mismatch`), and
     /// so does Export had it been approved: an escaping target by its text, and any link
     /// that is not the working tree's.
@@ -13423,7 +13423,7 @@ mod tests {
         }
     }
 
-    /// aebb (#1035): link targets are compared as their exact bytes. A retarget between
+    /// #1035 re-test: link targets are compared as their exact bytes. A retarget between
     /// two non-UTF-8 targets, or from `/` to `\` separators, is a change the review shows;
     /// a non-UTF-8 target is never exported.
     #[cfg(unix)]
@@ -13466,7 +13466,7 @@ mod tests {
         assert_eq!(err.body["path"], "src/w");
     }
 
-    /// aebb (#1035): names a checkout reads as `.git` that the text check missed. A
+    /// #1035 re-test: names a checkout reads as `.git` that the text check missed. A
     /// nested repository whose git directory is `.GIT`, an HFS+ ignorable code point in
     /// `.git`, and an NTFS stream of `.git`.
     #[cfg(unix)]
@@ -13506,13 +13506,13 @@ mod tests {
         }
     }
 
-    /// aebb round 2 (#1035): the set of link changes is compared by an encoding no path or
+    /// #1035 round 2: the set of link changes is compared by an encoding no path or
     /// target can be confused across. Each forged frozen set beside the live set it was
     /// built to collide with.
     #[test]
     fn the_link_set_digest_has_no_collisions() {
         let cases = [
-            // aebb's forgery: one entry standing for an add and a delete.
+            // The re-test's forgery: one entry standing for an add and a delete.
             (
                 vec![link("tools/a", Some("other\ntools/gone\0\0deleted"))],
                 vec![link("tools/a", Some("other")), link("tools/gone", None)],
@@ -13549,7 +13549,7 @@ mod tests {
         );
     }
 
-    /// aebb round 2 (#1035): the forged frozen entry `tools/a -> "other\ntools/gone\0\0deleted"`
+    /// #1035 round 2: the forged frozen entry `tools/a -> "other\ntools/gone\0\0deleted"`
     /// for a live add and delete, force-approved, is not exported; nor is a frozen set that
     /// changes one path twice.
     #[cfg(unix)]
@@ -13599,7 +13599,7 @@ mod tests {
         }
     }
 
-    /// aebb round 2 (#1035): more names a checkout reads as `.git`: other 8.3 short names,
+    /// #1035 round 2: more names a checkout reads as `.git`: other 8.3 short names,
     /// invisible and space code points, combining marks and full-width forms.
     #[cfg(unix)]
     #[test]
@@ -13629,7 +13629,7 @@ mod tests {
         }
     }
 
-    /// aebb round 3 (#1035): the 8.3 rule reads only `.git`'s short names, `GIT~N` and
+    /// #1035 round 3: the 8.3 rule reads only `.git`'s short names, `GIT~N` and
     /// the hashed `GI` + four hex digits + `~N`.
     #[test]
     fn only_git_s_own_short_names_are_git() {
@@ -13643,7 +13643,7 @@ mod tests {
         }
     }
 
-    /// aebb round 3 (#1035): two live link states whose old `rel\0target` line digests
+    /// #1035 round 3: two live link states whose old `rel\0target` line digests
     /// were equal, a line break in a target in one and in a path in the other. State B
     /// retargets, deletes and adds a link against state A; the working tree's hash moves.
     #[cfg(unix)]
@@ -13665,8 +13665,8 @@ mod tests {
     }
 
     /// #1035 follow-up: a link moved since the revision was frozen is named in the view's
-    /// `changed_since_proposed` and in `stale`'s `changed_files`, as a file is. aebb's
-    /// A/B pair: B retargets `tools/run`, removes `tools/t` and adds `tools/s\ntools/t`.
+    /// `changed_since_proposed` and in `stale`'s `changed_files`, as a file is. The
+    /// re-test's A/B pair: B retargets `tools/run`, removes `tools/t` and adds `tools/s\ntools/t`.
     #[cfg(unix)]
     #[test]
     fn moved_links_are_named_as_changed_since_proposed() {
@@ -13703,7 +13703,7 @@ mod tests {
         store
     }
 
-    /// aebb round 3 (#1035): a revision frozen with the old link digest gets the new one
+    /// #1035 round 3: a revision frozen with the old link digest gets the new one
     /// when the store is loaded, only where its stored hash is exactly the old one of
     /// what it froze, so it stays the live tree's and can be approved.
     #[cfg(unix)]
@@ -14659,7 +14659,7 @@ mod tests {
         assert_eq!(err.body["max_entries"], json!(20_000));
     }
 
-    /// #1029 round 3 (a8502648): eight submodules each under the cap took 17.3 s to
+    /// #1029 round 3: eight submodules each under the cap took 17.3 s to
     /// register and 4.5 s a view, under the state lock. The cap is one budget for all the
     /// submodules a view compares: of three with 8,000 files each, two are compared
     /// (16,000) and the third is not (`scope: all_submodules`); Export refuses.
@@ -14714,7 +14714,7 @@ mod tests {
         );
     }
 
-    /// #1029 round 4 (a8502648): every submodule was sized and walked (up to 1,000,000
+    /// #1029 round 4: every submodule was sized and walked (up to 1,000,000
     /// entries) before the budget was checked, so eight crafted ones took 14 s to register
     /// under the state lock, and K gitlinks to one commit were walked K times. A submodule
     /// is sized from its tree objects first, then charged, then walked; once the budget is
@@ -14849,7 +14849,7 @@ mod tests {
         assert_eq!(sizes, 1, "one commit is sized once");
     }
 
-    /// #1029 round 2 (a8502648): a submodule commit whose tree is a chain of 40 trees,
+    /// #1029 round 2: a submodule commit whose tree is a chain of 40 trees,
     /// each naming the next as `a` and `b` (2^40 directories, no file, a few KB). Only
     /// files were counted, so the walk never ended and stalled all of control in
     /// `register_session`. It is sized from its 40 objects: too large, at once.
@@ -15112,7 +15112,7 @@ mod tests {
         env.reload()
     }
 
-    /// #1015 round 7 / #1029 (a8502648): a base commit whose tree is a chain of 40 trees,
+    /// #1015 round 7 / #1029: a base commit whose tree is a chain of 40 trees,
     /// each naming the next as `a` and `b` (2^40 directories, no file), stalled all of
     /// control in `register_session`. It is refused at once: the base is unverified,
     /// nothing is proposed, and the person can re-pin.
@@ -15160,7 +15160,7 @@ mod tests {
         assert_eq!(reason(&e), "base_commit_unavailable");
     }
 
-    /// #1015 round 7 (aebb, from #1039): `force_approve` decided "the working tree is the
+    /// #1015 round 7 (from #1039): `force_approve` decided "the working tree is the
     /// revision" from `rev.json`'s own `tree_hash`. The agent forges revision 1 (an entry
     /// and its frozen file added, `tree_sha256` recomputed, `tree_hash` set to the live
     /// tree's) while the working tree does not have that file: the person's force approve
@@ -15240,7 +15240,7 @@ mod tests {
         }
     }
 
-    /// #1015 round 7 (a639's wedge): once the pinned base cannot be read, every
+    /// #1015 round 7 (the re-test's wedge): once the pinned base cannot be read, every
     /// `project` answered `409` for good, and opening the project again never re-pins.
     /// The person's signed re-pin (only then, bound to the HEAD they saw) archives the old
     /// review and continues from the last reviewed content: the next proposal is
@@ -15312,7 +15312,7 @@ mod tests {
         assert_eq!(reason(&e), "no_base_commit");
     }
 
-    /// #1015 round 7, a639 `l1`: the agent commits `src/evil.c`, deletes the pinned base
+    /// #1015 round 7, probe `l1`: the agent commits `src/evil.c`, deletes the pinned base
     /// commit's loose object, and control restarts. The view offers the re-pin and the
     /// 409 asks for it; re-pinning to HEAD would have made `evil.c` part of the base,
     /// never shown and never exported. The re-pin continues from the last reviewed
@@ -15378,7 +15378,7 @@ mod tests {
         assert_eq!(base_of(&store), Some(agents));
     }
 
-    /// #1015 round 9 (a639 `p2_copy_only_after_repin`): after a re-pin, with no restart,
+    /// #1015 round 9 (probe `p2_copy_only_after_repin`): after a re-pin, with no restart,
     /// the agent edits `src/a.c` and writes the same bytes into the baseline copy, leaving
     /// `baseline.json` alone. The view showed a.c Modified with no hunk. Every read of the
     /// copy is checked against its SHA-256 entry now: the view is `base_unverified` and
@@ -15464,7 +15464,7 @@ mod tests {
         );
     }
 
-    /// #1015 round 9 (a639 `p9`, also on main): the agent commits a change to a file,
+    /// #1015 round 9 (probe `p9`, also on main): the agent commits a change to a file,
     /// marks it skip-worktree (or assume-unchanged) and deletes it from the working tree.
     /// It was read as the baseline's file, so the commit was never shown. It is read from
     /// the index now: shown, frozen and exported with the committed bytes.
@@ -15548,7 +15548,7 @@ mod tests {
         assert_eq!(base_of(&store), Some(agents), "HEAD is the approved tree");
     }
 
-    /// #1035 with #1015 round 9 (a7295f): Export of a re-pinned review carries the old
+    /// #1035 with #1015 round 9: Export of a re-pinned review carries the old
     /// side of each link from the last reviewed content. A link retargeted before the
     /// re-pin and one retargeted after it: mode `120000` with the old target, and the
     /// new target on the new side; an added link has no old side.
@@ -15624,7 +15624,7 @@ mod tests {
         assert_eq!(out["base_sha"], json!(head));
     }
 
-    /// a639 (#1035 with #1015): in a continued review a link the base already had and
+    /// #1035 with #1015: in a continued review a link the base already had and
     /// nobody changed was exported as Added, so `git am` onto the continued-from commit
     /// failed ("already exists in index"). It is no change now: Export does not carry it,
     /// every old side it does carry is the continued-from commit's, and applying the
@@ -15710,7 +15710,7 @@ mod tests {
         assert!(host().verify_export(&out, "p1", 1).is_ok());
     }
 
-    /// #1015 round 8 (a639): the view offered the re-pin when only the base commit object
+    /// #1015 round 8: the view offered the re-pin when only the base commit object
     /// was gone and no restart had happened, while propose worked and the re-pin answered
     /// `base_readable`. The offer and the route use one test now: no offer, no re-pin,
     /// propose works.
@@ -16257,7 +16257,7 @@ mod tests {
         }
     }
 
-    /// #1015 round 7 (a639): the agent commits a tree that lists one subtree 16 times,
+    /// #1015 round 7: the agent commits a tree that lists one subtree 16 times,
     /// nested 5 deep (1,048,576 paths in 6 tree objects). Reading it as a candidate base
     /// stops at the entry cap: the base stays and the view says `head_tree_unreadable`.
     #[cfg(unix)]
@@ -16443,9 +16443,9 @@ mod tests {
         assert_eq!(base_of(&store), Some(committed));
     }
 
-    // ---- #1021 round 2 (tester a639's probes) ----
+    // ---- #1021 round 2 (re-test probes) ----
 
-    /// Whole-file contents with equal FNV-64 (a551's pair): the manifest cannot tell them
+    /// Whole-file contents with equal FNV-64 (a crafted pair): the manifest cannot tell them
     /// apart, SHA-256 can.
     const FNV_ONE: &str = "int check_enabled = 1; /* 0000000000000001ce9cf1bcbe6474d0 */\n";
     const FNV_ZERO: &str = "int check_enabled = 0; /* 0000000000000001ad7a0078dba7ef0d */\n";
