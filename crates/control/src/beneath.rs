@@ -409,6 +409,187 @@ pub fn read(base: Base, rel: &str) -> Option<Vec<u8>> {
     }
 }
 
+/// What [`replace`] puts at a path.
+#[derive(Debug, Clone, Copy)]
+pub enum Put<'a> {
+    /// A regular file with these bytes; `exec` sets or clears its execute bits.
+    File { bytes: &'a [u8], exec: bool },
+    /// Nothing: the file is removed.
+    Absent,
+}
+
+/// What [`replace`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Swap {
+    Done,
+    /// The path no longer holds what the caller expected; nothing was written.
+    Changed,
+    /// A symlink, directory or special file is on the path; nothing was written.
+    NotAFile,
+}
+
+/// Puts `put` at `rel` under `base` if the path holds `expect` now (`None`: nothing is
+/// there), the one way control writes a project file (#986).
+///
+/// Like every read here, no symlink is followed: each directory is opened with
+/// `O_NOFOLLOW | O_DIRECTORY` from the base's handle (one that is missing is created for
+/// a file being restored), and a symlink, directory or special file at the path is
+/// [`Swap::NotAFile`]. The current bytes are read through those handles and compared
+/// with `expect` right before the change. A file is written to a new sibling opened
+/// `O_CREAT | O_EXCL | O_NOFOLLOW`, synced, then renamed over the name, so a reader
+/// sees the old or the new bytes, never a mix; a removal is an `unlinkat`. The mode is
+/// the replaced file's with its execute bits set to `exec` (`0644`/`0755` for a new one).
+pub fn replace(base: Base, rel: &str, expect: Option<&[u8]>, put: Put) -> io::Result<Swap> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains('\0'))
+    {
+        return Ok(Swap::NotAFile);
+    }
+    let Some((name, dirs)) = parts.split_last() else {
+        return Ok(Swap::NotAFile);
+    };
+    let mut dir = open_dir(&base)?;
+    for comp in dirs {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+        dir = match openat(Some(&dir), comp.as_bytes(), flags) {
+            Ok(fd) => fd,
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => match put {
+                Put::Absent => {
+                    return Ok(if expect.is_none() {
+                        Swap::Done
+                    } else {
+                        Swap::Changed
+                    })
+                }
+                Put::File { .. } if expect.is_some() => return Ok(Swap::Changed),
+                Put::File { .. } => {
+                    mkdir_at(&dir, comp.as_bytes())?;
+                    match openat(Some(&dir), comp.as_bytes(), flags) {
+                        Ok(fd) => fd,
+                        Err(e) if is_gone(&e) => return Ok(Swap::NotAFile),
+                        Err(e) => return Err(e),
+                    }
+                }
+            },
+            Err(e) if is_gone(&e) => return Ok(Swap::NotAFile),
+            Err(e) => return Err(e),
+        };
+    }
+    #[cfg(test)]
+    before_open(rel);
+    let (current, old_mode) = match open_file_at(&dir, name.as_bytes())? {
+        Opened::File(mut file, meta) => {
+            let mut bytes = Vec::with_capacity(meta.len() as usize);
+            file.read_to_end(&mut bytes)?;
+            (Some(bytes), Some(meta.mode() & 0o7777))
+        }
+        Opened::Missing => (None, None),
+        Opened::Other => return Ok(Swap::NotAFile),
+    };
+    if current.as_deref() != expect {
+        return Ok(Swap::Changed);
+    }
+    match put {
+        Put::Absent => {
+            if current.is_some() {
+                unlink_at(&dir, name.as_bytes())?;
+            }
+        }
+        Put::File { bytes, exec } => {
+            let mode = match (old_mode, exec) {
+                (Some(m), true) => m | ((m & 0o444) >> 2),
+                (Some(m), false) => m & !0o111,
+                (None, true) => 0o755,
+                (None, false) => 0o644,
+            };
+            write_then_rename(&dir, name.as_bytes(), bytes, mode)?;
+        }
+    }
+    Ok(Swap::Done)
+}
+
+fn cstr(name: &[u8]) -> io::Result<CString> {
+    CString::new(name).map_err(|_| io::ErrorKind::InvalidInput.into())
+}
+
+fn mkdir_at(dir: &OwnedFd, name: &[u8]) -> io::Result<()> {
+    let name = cstr(name)?;
+    // SAFETY: `name` is NUL-terminated and outlives the call; `dir` is open.
+    let rc = unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o755) };
+    if rc != 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EEXIST) {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+fn unlink_at(dir: &OwnedFd, name: &[u8]) -> io::Result<()> {
+    let name = cstr(name)?;
+    // SAFETY: `name` is NUL-terminated and outlives the call; `dir` is open.
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Writes `bytes` to a new sibling of `name` in `dir` and renames it over `name`.
+fn write_then_rename(dir: &OwnedFd, name: &[u8], bytes: &[u8], mode: u32) -> io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp = format!(
+        ".petard-discard-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let tmp_c = cstr(tmp.as_bytes())?;
+    // SAFETY: `tmp_c` is NUL-terminated and outlives the call; `dir` is open.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            tmp_c.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            mode as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just returned by openat and is owned by nobody else.
+    let mut file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    let written = (|| {
+        file.write_all(bytes)?;
+        // The umask may have narrowed the mode given to openat.
+        // SAFETY: `file` is an open descriptor.
+        if unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        file.sync_all()?;
+        let name_c = cstr(name)?;
+        // SAFETY: both names are NUL-terminated and outlive the call; `dir` is open.
+        let rc = unsafe {
+            libc::renameat(
+                dir.as_raw_fd(),
+                tmp_c.as_ptr(),
+                dir.as_raw_fd(),
+                name_c.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = unlink_at(dir, tmp.as_bytes());
+    }
+    written
+}
+
 /// The entries of the directory open at `dir`: name and `lstat` file type.
 fn list(dir: &OwnedFd) -> io::Result<Vec<(Vec<u8>, libc::mode_t)>> {
     // fdopendir takes ownership of the descriptor it is given: hand it a duplicate.

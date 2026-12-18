@@ -103,6 +103,128 @@ pub struct DiffFile {
     pub size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// The whole file's change as one id (#986): `f-` and 12 hex characters over the path
+    /// and both sides' content and mode, so it stays the same while the file's change
+    /// does. Set by the review store; a file with no line hunks (binary, too large, mode
+    /// only) is discarded by it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file_id: String,
+}
+
+/// [`DiffFile::file_id`] from the path and each side's content hash and exec bit
+/// (`None` for an absent side).
+pub fn file_id(path: &str, old: Option<(&str, bool)>, new: Option<(&str, bool)>) -> String {
+    let mut buf = Vec::with_capacity(path.len() + 48);
+    buf.extend_from_slice(path.as_bytes());
+    buf.extend_from_slice(b"\0file\0");
+    for side in [old, new] {
+        match side {
+            Some((hash, exec)) => {
+                buf.extend_from_slice(hash.as_bytes());
+                buf.push(if exec { b'x' } else { b'-' });
+            }
+            None => buf.extend_from_slice(b"absent"),
+        }
+        buf.push(0);
+    }
+    format!("f-{}", fnv_hex12(&buf))
+}
+
+/// A file rebuilt with some of its hunks taken back to the old side (#986).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Discarded {
+    /// The file's bytes with the named hunks discarded and every other change kept.
+    pub bytes: Vec<u8>,
+    /// The hunks that were discarded, as the diff shows them.
+    pub hunks: Vec<DiffHunk>,
+    /// Every hunk of the file was discarded: the file is the old side again.
+    pub all: bool,
+    /// Ids named here that more than one hunk of the file has (identical lines and
+    /// context): which one is meant cannot be told, so nothing is discarded for them.
+    pub ambiguous: Vec<String>,
+}
+
+/// Takes the hunks of `path` whose ids are in `ids` back to `old`, keeping every other
+/// change of `new`. Only text files shown line by line have hunks; for any other file
+/// (binary, too large, equal) this is `None`.
+///
+/// The diff is computed once and both the hunk ids and the rebuild come from it, so a
+/// hunk is discarded exactly as it was shown: no context matching, no fuzz. Line ends
+/// (CRLF, a last line without a newline) are kept byte for byte.
+pub fn discard_text(
+    path: &str,
+    old: &[u8],
+    new: &[u8],
+    ids: &std::collections::BTreeSet<String>,
+) -> Option<Discarded> {
+    if old == new || is_binary(old) || is_binary(new) {
+        return None;
+    }
+    let (old_text, new_text) = (as_text(Some(old)), as_text(Some(new)));
+    if old_text.len().max(new_text.len()) > MAX_STATS_DIFF_BYTES {
+        return None;
+    }
+    let old_lines = split_lines(old_text);
+    let new_lines = split_lines(new_text);
+    let ops = line_ops(&old_lines, &new_lines);
+    let (a, d) = count_changes(&ops);
+    if a + d > MAX_CHANGED_LINES {
+        return None;
+    }
+    let groups = group_diff_ops(ops.clone(), CONTEXT_LINES);
+    let hunks = build_hunks(path, &old_lines, &new_lines, ops.clone());
+    let mut seen = std::collections::BTreeMap::<&str, usize>::new();
+    for h in &hunks {
+        *seen.entry(h.id.as_str()).or_default() += 1;
+    }
+    let ambiguous: Vec<String> = ids
+        .iter()
+        .filter(|id| seen.get(id.as_str()).is_some_and(|n| *n > 1))
+        .cloned()
+        .collect();
+    // The changed ops of each discarded group, by where they start on both sides.
+    let mut back = std::collections::BTreeSet::<(usize, usize)>::new();
+    let mut discarded = Vec::new();
+    for (group, hunk) in groups.iter().zip(&hunks) {
+        if !ids.contains(&hunk.id) || ambiguous.contains(&hunk.id) {
+            continue;
+        }
+        for op in group {
+            if !matches!(op, DiffOp::Equal { .. }) {
+                back.insert((op.old_range().start, op.new_range().start));
+            }
+        }
+        discarded.push(hunk.clone());
+    }
+    let mut out = String::with_capacity(new_text.len().max(old_text.len()));
+    let push = |out: &mut String, l: &Line<'_>| {
+        out.push_str(l.raw);
+        if l.eol {
+            out.push('\n');
+        }
+    };
+    for op in &ops {
+        let take_old = match op {
+            DiffOp::Equal { .. } => true,
+            _ => back.contains(&(op.old_range().start, op.new_range().start)),
+        };
+        if take_old {
+            old_lines[op.old_range()]
+                .iter()
+                .for_each(|l| push(&mut out, l));
+        } else {
+            new_lines[op.new_range()]
+                .iter()
+                .for_each(|l| push(&mut out, l));
+        }
+    }
+    let all = !hunks.is_empty() && discarded.len() == hunks.len();
+    Some(Discarded {
+        bytes: if all { old.to_vec() } else { out.into_bytes() },
+        hunks: discarded,
+        all,
+        ambiguous,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -360,6 +482,7 @@ pub fn mode_change(path: &str, mode: &str) -> DiffFile {
         mode: Some(mode.to_string()),
         size: None,
         sha256: None,
+        file_id: String::new(),
     }
 }
 
@@ -396,6 +519,7 @@ pub fn diff_file(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> Option<D
         mode: None,
         size: None,
         sha256: None,
+        file_id: String::new(),
     };
     if binary {
         return Some(file);
@@ -1319,5 +1443,129 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("crlf.txt")).unwrap(), b"x\r\nz\r\n");
         assert!(!dir.join("gone.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn ids(list: &[&str]) -> std::collections::BTreeSet<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// #986: discarding the middle of three hunks puts exactly that change back and
+    /// keeps the other two, whose ids do not change.
+    #[test]
+    fn discard_takes_one_hunk_back_and_keeps_the_rest() {
+        let body: Vec<String> = (1..=60).map(|i| format!("line {i}")).collect();
+        let old = body.join("\n") + "\n";
+        let mut edited = body.clone();
+        edited[4] = "line 5 changed".into();
+        edited[29] = "line 30 changed".into();
+        edited[54] = "line 55 changed".into();
+        let new = edited.join("\n") + "\n";
+        let shown = file("src/a.c", &old, &new);
+        assert_eq!(shown.hunks.len(), 3);
+        let mid = shown.hunks[1].id.clone();
+        let out = discard_text("src/a.c", old.as_bytes(), new.as_bytes(), &ids(&[&mid]))
+            .expect("a text file");
+        let mut want = edited.clone();
+        want[29] = "line 30".into();
+        assert_eq!(
+            String::from_utf8(out.bytes.clone()).unwrap(),
+            want.join("\n") + "\n"
+        );
+        assert_eq!(out.hunks.len(), 1);
+        assert_eq!(out.hunks[0].id, mid);
+        assert!(!out.all && out.ambiguous.is_empty());
+        let kept = file("src/a.c", &old, std::str::from_utf8(&out.bytes).unwrap());
+        let kept_ids: Vec<&str> = kept.hunks.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(
+            kept_ids,
+            [shown.hunks[0].id.as_str(), shown.hunks[2].id.as_str()]
+        );
+    }
+
+    /// Line ends are kept byte for byte: CRLF lines and a last line with no newline.
+    #[test]
+    fn discard_keeps_crlf_and_a_missing_final_newline() {
+        let old = "a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh\r\ni\r\nj\r\nk";
+        let new = "A\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh\r\ni\r\nj\r\nK";
+        let shown = file("w.txt", old, new);
+        assert_eq!(shown.hunks.len(), 2);
+        let out = discard_text(
+            "w.txt",
+            old.as_bytes(),
+            new.as_bytes(),
+            &ids(&[&shown.hunks[1].id]),
+        )
+        .unwrap();
+        assert_eq!(
+            out.bytes,
+            b"A\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh\r\ni\r\nj\r\nk"
+        );
+    }
+
+    /// Every hunk discarded is the old side exactly; an id two identical hunks share is
+    /// ambiguous and discards nothing; an unknown id is simply not found.
+    #[test]
+    fn discard_all_ambiguous_and_unknown() {
+        let old = "x\n1\n2\n3\n4\n5\n6\n7\n8\n9\nx\n";
+        let new = "y\n1\n2\n3\n4\n5\n6\n7\n8\n9\ny\n";
+        let shown = file("t.txt", old, new);
+        let all: Vec<&str> = shown.hunks.iter().map(|h| h.id.as_str()).collect();
+        let out = discard_text("t.txt", old.as_bytes(), new.as_bytes(), &ids(&all)).unwrap();
+        assert!(out.all);
+        assert_eq!(out.bytes, old.as_bytes());
+        let out = discard_text(
+            "t.txt",
+            old.as_bytes(),
+            new.as_bytes(),
+            &ids(&["000000000000"]),
+        )
+        .unwrap();
+        assert!(out.hunks.is_empty() && !out.all);
+        assert_eq!(out.bytes, new.as_bytes());
+
+        let block = "1\n2\n3\n4\n5\n6\n7\n";
+        let twice_old = format!("{block}a\n{block}{block}a\n{block}");
+        let twice_new = format!("{block}b\n{block}{block}b\n{block}");
+        let twice = file("d.txt", &twice_old, &twice_new);
+        assert_eq!(twice.hunks.len(), 2);
+        assert_eq!(
+            twice.hunks[0].id, twice.hunks[1].id,
+            "identical hunks share an id"
+        );
+        let out = discard_text(
+            "d.txt",
+            twice_old.as_bytes(),
+            twice_new.as_bytes(),
+            &ids(&[&twice.hunks[0].id]),
+        )
+        .unwrap();
+        assert_eq!(out.ambiguous, [twice.hunks[0].id.clone()]);
+        assert!(out.hunks.is_empty());
+        assert_eq!(out.bytes, twice_new.as_bytes());
+    }
+
+    /// Binary files have no hunks to discard; the whole-file id covers them.
+    #[test]
+    fn binary_files_have_no_line_discard_and_file_ids_track_content() {
+        assert!(discard_text("b.bin", b"\0a", b"\0b", &ids(&["x"])).is_none());
+        let a = file_id("b.bin", Some(("h1", false)), Some(("h2", false)));
+        assert!(a.starts_with("f-") && a.len() == 14);
+        assert_eq!(
+            a,
+            file_id("b.bin", Some(("h1", false)), Some(("h2", false)))
+        );
+        assert_ne!(
+            a,
+            file_id("b.bin", Some(("h1", false)), Some(("h3", false)))
+        );
+        assert_ne!(a, file_id("b.bin", Some(("h1", false)), Some(("h2", true))));
+        assert_ne!(
+            a,
+            file_id("c.bin", Some(("h1", false)), Some(("h2", false)))
+        );
+        assert_ne!(
+            file_id("n.c", None, Some(("h", false))),
+            file_id("n.c", Some(("h", false)), None)
+        );
     }
 }

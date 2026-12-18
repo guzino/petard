@@ -2407,7 +2407,7 @@ fn render_inline_chip(
             pill_rect,
             palette::R_CHIP,
             fill,
-            Stroke::new(1.0, border),
+            Stroke::new(1.0_f32, border),
             StrokeKind::Inside,
         );
         ui.painter().galley(
@@ -2438,7 +2438,7 @@ fn render_inline_chip(
                 badge_rect,
                 palette::R_CHIP,
                 palette::GREEN_TINT,
-                Stroke::new(1.0, COPIED_CHIP_BORDER),
+                Stroke::new(1.0_f32, COPIED_CHIP_BORDER),
                 StrokeKind::Inside,
             );
             palette::paint_glyph_icon(
