@@ -33,6 +33,7 @@ Covered routes:
 |----------|--------|------|-----------------|
 | Surface `:7410` | POST | `/api/review/approve`, `/api/review/force-approve`, `/api/review/reject`, `/api/review/hunks/discard` | - |
 | Surface `:7410` | POST | `/api/review/revisions/last` (delete the newest revision) | - |
+| Surface `:7410` | POST | `/api/review/base/repin` (re-pin an unreadable base to HEAD, #1015) | - |
 | Surface `:7410` | POST | `/api/constraints` (records a human-authored constraint) | - |
 | Surface `:7410` | DELETE | `/api/constraints/:id` | - |
 | Surface `:7410` | POST | `/api/snapshots/:id/restore` | - |
@@ -106,6 +107,7 @@ The desktop app and agents should prefer **surface** proxies (`/api/host/*`, `/a
 | POST | `/api/review/approve` | — | Human-only, signed: approve (`409 Conflict` if stale); forwards to host `/review/feedback` |
 | POST | `/api/review/reject` | — | Human-only, signed: reject with note (+ optional constraint); forwards to host `/review/feedback` |
 | POST | `/api/review/hunks/discard` | — | Human-only, signed: put selected hunks back to the base in the working tree and freeze the rest as the next revision (#986); forwards to host `/review/feedback` |
+| POST | `/api/review/base/repin` | — | Human-only, signed: while the pinned base commit cannot be read and verified, archive the review and start a new one at the project's current HEAD (#1015) |
 | POST | `/api/review/session` | — | Host route (`PETARD_HOST_TOKEN`): register active project root & capture per-project baseline; registering again never moves the pinned base |
 | POST | `/api/review/touch` | — | Host-only: notify `workspace_write` for 400 ms debounced live diff |
 | GET/POST | `/api/constraints` | — | List active constraints (+ `hash`) / add human-authored `contract` or `intent` (POST is human-only, signed) |
@@ -478,7 +480,7 @@ When `needs_full` is true, clients should refetch `GET /api/ir`.
 MCP `project` freezes the active session's working tree as the next `proposed` revision and writes two IR files: `/review/ir.json` (canonical graph) and `/review/DIFF.ir.patch` (unified diff against the previous `ir.json`). Its result lists `files`, IR counts, and the proposed revision under `review`.
 
 **Human-only accountability invariants:**
-- `POST /api/review/approve`, `POST /api/review/reject`, `POST /api/review/hunks/discard`, `DELETE /api/constraints/:id`, and `POST /api/snapshots/:id/restore` are **HTTP-only** and are never exposed as MCP tools to the agent.
+- `POST /api/review/approve`, `POST /api/review/reject`, `POST /api/review/hunks/discard`, `POST /api/review/base/repin`, `DELETE /api/constraints/:id`, and `POST /api/snapshots/:id/restore` are **HTTP-only** and are never exposed as MCP tools to the agent.
 - An approved revision leaves the review store only through the human-only, signed host action Export (`POST /projects/:id/export`), never an MCP tool; Petard holds no VCS write credentials (#979).
 - MCP `restore_snapshot` is the deliberate exception for IR: it restores the snapshot's IR only and never writes the workspace, refuses while a live target is attached, and is offered to the coordinator only (debugger workers never get it). Restoring files on disk stays the human HTTP route above.
 - Optional `project` MCP args (`summary`, `rationale`, `confidence`, `confidence_note`, `evidence_node_ids`) cannot advance status past `proposed`.
@@ -647,6 +649,15 @@ The signed body must also name the active project and the `tree_sha256` the app 
 Body: `{ "revision": 3, "reason": "Add NULL guard before dereference", "hunk_ids": ["…"], "constraint": { "kind": "contract|intent", "text": "…" } }`. Records the rejection note in projection `history` (not as a persistent constraint unless `constraint` is provided), broadcasts `review_decided`, and forwards to host `POST /review/feedback`.
 
 Each id in `hunk_ids` must be a hunk of revision N: in its whole change set (cumulative scope) or in its delta from N-1, as the screen the person flagged it on showed it. An id it does not have is refused with `400 unknown_hunk` (`ids` lists them); at most 500 ids. The feedback carries `hunks`, each `{ id, path, header, symbol, start, end, lines, more_lines }` (the first 12 changed lines, `+`/`-` prefixed, secrets redacted), so the agent reads `src/a.c:120-134 (in pick_slot)` and the lines, not bare ids.
+
+### `POST /api/review/base/repin` (surface only, human-only) (#1015)
+
+Body: `{ "project_id": "p1", "head": "<the project's HEAD sha>" }`, signed by the desktop app (Review's **Re-pin base to HEAD**, after a confirmation). The way out when the pinned base commit cannot be read and verified any more (the agent removed it with a reset and gc, or it is a tree `git fsck` rejects): every `project` then answers `409 base_commit_unavailable` (its `action` names this route), and registering the project again never re-pins.
+
+- **Only then.** Refused with `409 base_readable` while the pinned base reads and verifies (a readable base moves only to an approved tree), `409 wrong_project`, `409 no_base_commit`, `409 git_unavailable` (the `.git` is not the one recorded with the base), `409 head_moved` (HEAD is not the signed `head`: review again) and `409 head_tree_unreadable` (HEAD's tree cannot be read or verified either).
+- **What it does.** The project's directory in the review store, every revision and stored approval in it, is moved to `projects/.archived/<project>.<ms>` (kept, never deleted), and a new review session is registered at `head` with no revision: nothing is approved by it, and the working tree is not touched. The next `project` freezes revision 1 against the new base.
+- **Offer.** While the base is `base_unverified`, the view's `base_commit.repin_head` is the project's current HEAD, which the app shows and signs.
+- **Reply.** The session reply plus `repinned: { from, to, archived, archived_revisions }`.
 
 ### `POST /api/review/hunks/discard` (surface only, human-only) (#986)
 

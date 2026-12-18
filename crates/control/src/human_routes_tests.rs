@@ -25,6 +25,12 @@ const ROUTES: &[(&str, &str, &str)] = &[
         r#"{"revision":1,"reason":"no"}"#,
     ),
     ("POST", "/api/review/revisions/last", "{}"),
+    // Archives the revisions and re-pins the base (#1015).
+    (
+        "POST",
+        "/api/review/base/repin",
+        r#"{"project_id":"p1","head":"0123456789abcdef0123456789abcdef01234567"}"#,
+    ),
     // Writes the project's files (#986).
     (
         "POST",
@@ -618,4 +624,30 @@ async fn a_signed_discard_reaches_the_host() {
         (409, Some("stale")),
         "{reply}"
     );
+}
+
+/// #1015: re-pinning the base is the person's signed action on this surface: unsigned it
+/// is refused (see `ROUTES`), and signed it reaches the review, which refuses while
+/// the pinned base still reads (`409 base_readable`): it is a way out of a base that is
+/// gone, never a way to move a readable one.
+#[tokio::test]
+async fn a_signed_repin_reaches_the_review_and_refuses_a_readable_base() {
+    let (addr, state, root) = surface_with_git_change().await;
+    let head = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let head = String::from_utf8(head.stdout).unwrap().trim().to_string();
+    let body = serde_json::json!({ "project_id": "p1", "head": head }).to_string();
+    let (code, reply) = send(&addr, "POST", "/api/review/base/repin", &body, &[]).await;
+    assert_eq!(code, 401, "{reply}");
+    let (code, reply) = signed_post(&addr, "/api/review/base/repin", &body).await;
+    assert_eq!(
+        (code, reply["reason"].as_str()),
+        (409, Some("base_readable")),
+        "{reply}"
+    );
+    let app = state.lock().await;
+    assert_eq!(app.review.latest_rev(), 0);
 }
