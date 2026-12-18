@@ -627,6 +627,9 @@ struct ForceApproveReq {
 struct DiscardReq {
     project_id: String,
     revision: u32,
+    /// The fingerprint of revision N the person saw and signed.
+    #[serde(default)]
+    tree_sha256: String,
     #[serde(default)]
     hunk_ids: Vec<String>,
     #[serde(default)]
@@ -1086,6 +1089,18 @@ async fn post_discard(body: &[u8], state: &Arc<Mutex<AppState>>, signed: Signed<
     }
     let request = stored_approval(signed);
     let feedback = with_app(state, move |app| {
+        // Again under the lock, from the state the host last published: a turn that
+        // started while the host was asked is refused here, not raced.
+        if let Some(busy) = cached_turn_running(&app.events.recent_snapshot()["agent_state"]) {
+            return Err(Reply::json(
+                409,
+                &json!({
+                    "reason": "agent_turn_running",
+                    "error": "the agent is working in this project; stop or finish its turn before discarding",
+                    "run_state": busy,
+                }),
+            ));
+        }
         let ir = app.session.ir.clone();
         let feedback = app
             .review
@@ -1093,6 +1108,7 @@ async fn post_discard(body: &[u8], state: &Arc<Mutex<AppState>>, signed: Signed<
                 &ir,
                 &req.project_id,
                 req.revision,
+                &req.tree_sha256,
                 &req.hunk_ids,
                 req.note.as_deref(),
                 request.as_ref(),
@@ -1160,16 +1176,22 @@ async fn agent_turn_running(base: &str, cached: Value, project_id: &str) -> Opti
             }
             worker(&status["agents"])
         }
-        // The cached value is the host's `run` object (`/events/agent_state`), with the
-        // worker list folded in.
-        None => {
-            let state = cached["state"].as_str().unwrap_or("");
-            if busy(state) {
-                return Some(state.to_string());
-            }
-            worker(&cached["agents"])
-        }
+        None => cached_turn_running(&cached),
     }
+}
+
+/// [`agent_turn_running`] from the state the host last published: the host's `run` object
+/// (`/events/agent_state`), with the worker list folded in.
+fn cached_turn_running(cached: &Value) -> Option<String> {
+    let state = cached["state"].as_str().unwrap_or("");
+    if matches!(state, "running" | "pausing" | "paused" | "stopping") {
+        return Some(state.to_string());
+    }
+    cached["agents"].as_array().and_then(|a| {
+        a.iter()
+            .find(|w| matches!(w["status"].as_str(), Some("running" | "waiting_gate")))
+            .map(|w| format!("worker {}", w["agent_id"].as_str().unwrap_or("?")))
+    })
 }
 
 async fn post_constraint(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
