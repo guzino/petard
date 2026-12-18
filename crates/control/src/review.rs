@@ -11756,6 +11756,58 @@ mod tests {
         assert_eq!(store.approve(2, None, None).unwrap()["decision"], "approve");
     }
 
+    /// #1035 round 10 self-attack: an agent that retargets the link while the discard
+    /// writes is caught by the link's exact target: `409 drifted`, the file already
+    /// written is put back, the agent's link is left as it made it, and no revision is
+    /// frozen.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_retargeted_during_its_discard_is_drifted() {
+        use std::os::unix::fs::symlink;
+        let env = Env::new("review-1035-discard-link-race");
+        env.write("src/a.c", &three_hunk_text(false));
+        env.write("src/other.c", "int other;\n");
+        symlink("a.c", env.root.join("src/t.h")).unwrap();
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &ir)
+            .unwrap();
+        env.write("src/a.c", &three_hunk_text(true));
+        retarget(&env, "src/t.h", "other.c");
+        store.propose(&ir, &[], &args("a link and hunks")).unwrap();
+        let ids = rev_ids(&mut store, &ir);
+        let named = vec![ids["src/a.c"].1[1].clone(), ids["src/t.h"].0.clone()];
+        let root = env.root.clone();
+        let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+        let hook_fired = fired.clone();
+        crate::beneath::TEST_BEFORE_OPEN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |rel: &str| {
+                if rel == "src/t.h" && !hook_fired.get() {
+                    hook_fired.set(true);
+                    fs::remove_file(root.join("src/t.h")).unwrap();
+                    symlink("evil.c", root.join("src/t.h")).unwrap();
+                }
+            }));
+        });
+        let e = store
+            .discard_hunks(&ir, "p1", 1, &frozen_sha(&store, 1), &named, None, None)
+            .unwrap_err();
+        crate::beneath::TEST_BEFORE_OPEN.with(|h| *h.borrow_mut() = None);
+        assert!(fired.get(), "the retarget ran");
+        assert_eq!((e.status, reason(&e)), (409, "drifted"), "{}", e.body);
+        assert_eq!(
+            fs::read_to_string(env.root.join("src/a.c")).unwrap(),
+            three_hunk_text(true),
+            "the file written is put back"
+        );
+        assert_eq!(
+            fs::read_link(env.root.join("src/t.h")).unwrap(),
+            Path::new("evil.c")
+        );
+        assert_eq!(store.latest_rev(), 1);
+    }
+
     /// aebb (#1035 round 10) in a continued review: the base link's old side is the
     /// verified baseline's (`repinned_base_files`), and a discarded retarget puts it back.
     #[cfg(unix)]
