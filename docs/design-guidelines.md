@@ -263,10 +263,12 @@ text), the `…` glyph is allowed instead. Copy is plain English: "Opened ir.rs:
   readers), the session tabs taking all the remaining width (newest first, a status dot and a
   short title from the program on, the whole command in the tooltip; a finished session's dot
   turns into a close icon on hover or selection), the settings gear, Expand and Collapse.
-  Under it one status line: exit status and the whole command, exactly as it runs
-  (`VAR=value` settings, `env` and the program's directory included, line breaks shown as
-  `\n`), cut to one line with the full text in the tooltip; Stop, Fetch, Find, Copy and Clear
-  right. The gear opens the prompt policy in a movable `themed_modal` window
+  Under it one status line: exit status left; Stop, Fetch, Find, Copy and Clear right. Under
+  that, the whole command exactly as it runs (`VAR=value` settings, `env` and the program's
+  directory included), wrapping to up to three lines before `…`, with the full text in the
+  tooltip. Nothing in it can hide: line breaks show as `\n`, invisible characters (zero-width,
+  BOM, bidi controls, separators, non-ASCII spaces) as `\u{…}`, and a run of spaces as
+  `·×N`. The gear opens the prompt policy in a movable `themed_modal` window
   (X or Esc closes it; it reopens where it was moved for the session).
 - **Panel alignment:** every page island and the side dock's top island start at the same top
   edge and end at the same bottom edge. A panel's header row sits inside its top island, never

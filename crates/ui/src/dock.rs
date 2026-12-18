@@ -386,7 +386,7 @@ pub fn draw_tab_strip(
                         );
                     }
                     if let Some(c) = dot(tab).filter(|_| has_dot) {
-                        let x = rect.left() + 10.0 + 16.0 + label_w + 2.0;
+                        let x = rect.left() + 10.0 + 16.0 + label_w + 8.0;
                         p.circle_filled(Pos2::new(x, rect.center().y), 3.0, c);
                     }
                 }
