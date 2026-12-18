@@ -3685,6 +3685,53 @@ fn old_json_previews_without_secrets_keep_their_bytes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #1032 (a4e7's re-test, failing first): a secret in the first of two values for one
+/// key, at the top or nested, is not kept by the disk path's byte-keeping (a parsed value
+/// holds only the last).
+#[test]
+fn a_secret_under_a_duplicate_key_is_scrubbed_on_load() {
+    let pat = format!("gh{}{}", "p_", "Zq7Lm2Rx9Tb4Kd8Wf3Hs6Jn1Pv5Yc0Ga2Ue7");
+    let previews = [
+        format!(r#"{{"a":"say {pat}","a":"x"}}"#),
+        format!(r#"{{"o":{{"k":["{pat}"],"k":1}}}}"#),
+        format!(r#"[{{"n":1}},{{"k":{{"t":"{pat}"}},"k":2}}]"#),
+    ];
+    let steps: Vec<Value> = previews
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            json!({
+                "id": format!("c{i}"), "round": 1, "name": "exec", "status": "ok",
+                "args_preview": p, "output_preview": p,
+            })
+        })
+        .collect();
+    let gates: Vec<Value> = previews
+        .iter()
+        .enumerate()
+        .map(
+            |(i, p)| json!({ "pause_id": i, "tool": "exec", "decision": "approved", "summary": p }),
+        )
+        .collect();
+    let chat = json!([{
+        "role": "assistant", "text": "done",
+        "tool_steps": steps, "gate_resolutions": gates,
+    }]);
+    let dir =
+        std::env::temp_dir().join(format!("petard-1032b-dup-{}-{}", std::process::id(), rid()));
+    let path = crate::project_store::chat_path(&dir);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, chat.to_string()).unwrap();
+    let loaded = crate::project_store::load_project_chat(&dir);
+    let shown = serde_json::to_string(&loaded).unwrap();
+    assert!(!shown.contains(&pat), "loaded: {shown}");
+    let raw: Vec<ChatMessage> = serde_json::from_value(chat).unwrap();
+    crate::project_store::save_project_chat(&dir, &raw).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains(&pat), "saved: {saved}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn empty_reply(reasoning_tokens: u32) -> Value {
     json!({
         "choices": [{

@@ -65,18 +65,71 @@ fn scrub_between_escapes(s: &str) -> String {
     if !s.contains('\\') {
         return s.to_string();
     }
-    let mut out = String::with_capacity(s.len());
+    // Runs and escapes, in order: `(start, end, is_escape)`.
+    let mut pieces = Vec::new();
     let (mut start, mut i) = (0, 0);
     while let Some(at) = s[i..].find('\\') {
         let at = i + at;
         let len = escape_len(&s[at..]);
-        out.push_str(&rescrub_run(&s[start..at]));
-        out.push_str(&s[at..at + len]);
+        pieces.push((start, at, false));
+        pieces.push((at, at + len, true));
         i = at + len;
         start = i;
     }
-    out.push_str(&rescrub_run(&s[start..]));
+    pieces.push((start, s.len(), false));
+    let cores: Vec<&str> = pieces
+        .iter()
+        .filter(|&&(a, b, esc)| !esc && may_hide_a_secret(s[a..b].trim()))
+        .map(|&(a, b, _)| s[a..b].trim())
+        .collect();
+    let mut found = redacted_alone(&cores).into_iter();
+    let mut out = String::with_capacity(s.len());
+    for &(a, b, esc) in &pieces {
+        let run = &s[a..b];
+        let redacted = if esc || !may_hide_a_secret(run.trim()) {
+            None
+        } else {
+            found.next().flatten()
+        };
+        match redacted {
+            Some(r) => {
+                out.push_str(&run[..run.len() - run.trim_start().len()]);
+                out.push_str(&r);
+                out.push_str(&run[run.trim_end().len()..]);
+            }
+            None => out.push_str(run),
+        }
+    }
     scrub_decoded_spans(&out)
+}
+
+/// How many texts [`redacted_alone`] checks with one `redact_text` call.
+const REDACT_BATCH: usize = 64;
+
+/// For each of `items`, its redaction when [`text_guard::redact_text`] on it alone
+/// redacts more than it already shows, else `None`. The items are checked 64 at a time
+/// in one call, joined by spaces; only a batch whose text that call changes is checked
+/// item by item. So many short runs or spans with no secret cost one call per batch, not
+/// one per item (#1032).
+fn redacted_alone(items: &[&str]) -> Vec<Option<String>> {
+    let alone = |item: &str| {
+        let r = text_guard::redact_text(item, usize::MAX / 8);
+        (r.matches(REDACTED).count() > item.matches(REDACTED).count()).then_some(r)
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for batch in items.chunks(REDACT_BATCH) {
+        if let [one] = batch {
+            out.push(alone(one));
+            continue;
+        }
+        let joined = batch.join(" ");
+        if text_guard::redact_text(&joined, usize::MAX / 8) == joined {
+            out.extend(batch.iter().map(|_| None));
+        } else {
+            out.extend(batch.iter().map(|item| alone(item)));
+        }
+    }
+    out
 }
 
 /// The length of the escape `s` starts with (`s` starts with a backslash): `\uXXXX`, a
@@ -96,47 +149,62 @@ fn escape_len(s: &str) -> usize {
 /// `s` with each span (between whitespace, an unescaped quote and JSON punctuation) that
 /// holds a backslash replaced by `[redacted]` when its decoded text (`\uXXXX` and the
 /// simple escapes undone) redacts more than the decoded text already shows: a token cut
-/// by a literal `A`, which no run between escapes shows whole.
+/// by a literal `\u0041`, which no run between escapes shows whole.
 fn scrub_decoded_spans(s: &str) -> String {
     if !s.contains('\\') {
         return s.to_string();
     }
-    let mut out = String::with_capacity(s.len());
-    let mut span_start: Option<usize> = None;
-    let mut i = 0;
-    let flush = |out: &mut String, span: &str| {
-        if !span.contains('\\') {
-            out.push_str(span);
-            return;
-        }
-        let decoded = decode_escapes(span);
-        let redacted = text_guard::redact_text(&decoded, usize::MAX / 8);
-        if redacted.matches(REDACTED).count() > decoded.matches(REDACTED).count() {
-            out.push_str(REDACTED);
-        } else {
-            out.push_str(span);
-        }
-    };
+    // Spans and what lies between them, in order: `(start, end, is_span)`.
+    let mut pieces = Vec::new();
+    let (mut span_start, mut gap_start, mut i): (Option<usize>, usize, usize) = (None, 0, 0);
     while i < s.len() {
         let c = s[i..].chars().next().unwrap_or(' ');
         if c == '\\' {
-            span_start.get_or_insert(i);
+            if span_start.is_none() {
+                pieces.push((gap_start, i, false));
+                span_start = Some(i);
+            }
             i += escape_len(&s[i..]);
             continue;
         }
         let ends = c.is_whitespace() || matches!(c, '"' | ',' | ':' | '{' | '}' | '[' | ']');
         if ends {
             if let Some(st) = span_start.take() {
-                flush(&mut out, &s[st..i]);
+                pieces.push((st, i, true));
+                gap_start = i;
             }
-            out.push(c);
-        } else {
-            span_start.get_or_insert(i);
+        } else if span_start.is_none() {
+            pieces.push((gap_start, i, false));
+            span_start = Some(i);
         }
         i += c.len_utf8();
     }
-    if let Some(st) = span_start {
-        flush(&mut out, &s[st..]);
+    match span_start {
+        Some(st) => pieces.push((st, s.len(), true)),
+        None => pieces.push((gap_start, s.len(), false)),
+    }
+    // A decoded span is never longer than the span.
+    let candidate = |span: &str| span.len() >= MIN_SECRET_WORD && has_joining_escape(span);
+    let decoded: Vec<String> = pieces
+        .iter()
+        .filter(|&&(a, b, is_span)| is_span && candidate(&s[a..b]))
+        .map(|&(a, b, _)| decode_escapes(&s[a..b]))
+        .collect();
+    let checked: Vec<&str> = decoded
+        .iter()
+        .map(String::as_str)
+        .filter(|d| may_hide_a_secret(d))
+        .collect();
+    let mut found = redacted_alone(&checked).into_iter();
+    let mut decoded = decoded.iter();
+    let mut out = String::with_capacity(s.len());
+    for &(a, b, is_span) in &pieces {
+        let span = &s[a..b];
+        let hides = is_span
+            && candidate(span)
+            && decoded.next().is_some_and(|d| may_hide_a_secret(d))
+            && found.next().flatten().is_some();
+        out.push_str(if hides { REDACTED } else { span });
     }
     out
 }
@@ -166,20 +234,59 @@ fn decode_escapes(s: &str) -> String {
     out
 }
 
-/// One run between escapes, redacted on its own; kept byte for byte unless that redacts
-/// more than it already shows.
-fn rescrub_run(run: &str) -> String {
-    let core = run.trim();
-    if core.is_empty() {
-        return run.to_string();
+/// The shortest word [`text_guard::redact_text`] redacts on its own, with no key before
+/// it: a prefixed token (`ghp_` and 12 more) is 16; a token-shaped run is 20.
+const MIN_SECRET_WORD: usize = 16;
+
+/// Whether `s`, taken alone, can hold something [`text_guard::redact_text`] redacts that
+/// the whole line did not show it. Outside a key's value that is a token-shaped word
+/// (20+ characters with a numeral), a JWT (dot-joined runs), a percent-encoded word or a
+/// URL; so this asks for a word of [`MIN_SECRET_WORD`] or more (split as it splits
+/// words) with a numeral, a `%` or a `.`, a URL, or a key that names a secret before `=`
+/// or `:` (`pw=abc`). A run between escapes or a decoded span with none is kept as is,
+/// so text with many backslashes and no such word costs no `redact_text` call (#1032).
+fn may_hide_a_secret(s: &str) -> bool {
+    const WORD_ENDS: &str = "{}[]()'\"`,&?;<>";
+    if s.contains(['=', ':'])
+        && s.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
+            .any(|w| !w.is_empty() && text_guard::names_secret(w))
+    {
+        return true;
     }
-    let redacted = text_guard::redact_text(core, usize::MAX / 8);
-    if redacted.matches(REDACTED).count() <= core.matches(REDACTED).count() {
-        return run.to_string();
+    if s.len() < MIN_SECRET_WORD {
+        return false;
     }
-    let lead = &run[..run.len() - run.trim_start().len()];
-    let trail = &run[run.trim_end().len()..];
-    format!("{lead}{redacted}{trail}")
+    s.contains("://")
+        || s.split(|c: char| c.is_whitespace() || WORD_ENDS.contains(c))
+            .any(|w| {
+                w.len() >= MIN_SECRET_WORD
+                    && w.bytes()
+                        .any(|b| b.is_ascii_digit() || b == b'%' || b == b'.')
+            })
+}
+
+/// Whether `span` has an escape whose decoding can join two parts of a token: `\uXXXX`,
+/// `\/`, or a backslash alone before a token character. The other escapes decode to a
+/// character no token holds (a quote, a backslash, a space), so each part was already
+/// checked as a run between escapes.
+fn has_joining_escape(span: &str) -> bool {
+    let mut i = 0;
+    while let Some(at) = span[i..].find('\\') {
+        let at = i + at;
+        let len = escape_len(&span[at..]);
+        let next = span.as_bytes().get(at + 1).copied();
+        let joins = len == 6
+            || next == Some(b'/')
+            || (len == 1
+                && next.is_some_and(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'=' | b'.')
+                }));
+        if joins {
+            return true;
+        }
+        i = at + len;
+    }
+    false
 }
 
 /// Whether `line` ends with a key that names a secret and no value: `password:`,
@@ -331,9 +438,11 @@ fn scrub_json_text(s: &mut String) {
     let out = match serde_json::from_str::<Value>(s) {
         // Rewritten only when scrubbing took something out, so JSON with no secret keeps
         // its bytes (key order, `\/`, `\u00e9`, tabs, spacing).
+        // Text with a key twice parses to its last value only, and the text scrub sees
+        // the escaped form, so the bytes are kept only when neither finds anything either.
         Ok(v) => {
             let scrubbed = scrub_json(&v);
-            if same_but_spacing(&scrubbed, &v) {
+            if same_but_spacing(&scrubbed, &v) && !has_duplicate_keys(s) && scrub(s) == *s {
                 return;
             }
             serde_json::to_string(&scrubbed).unwrap_or_else(|_| scrub(s))
@@ -343,6 +452,58 @@ fn scrub_json_text(s: &mut String) {
     if out != *s {
         *s = out;
     }
+}
+
+/// Whether the JSON `s` has an object with the same key twice, at any depth. A parsed
+/// [`Value`] keeps only the last, so a secret in the first is never seen there.
+fn has_duplicate_keys(s: &str) -> bool {
+    use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+    struct Unique;
+    impl<'de> Deserialize<'de> for Unique {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(UniqueVisitor)
+        }
+    }
+    struct UniqueVisitor;
+    impl<'de> Visitor<'de> for UniqueVisitor {
+        type Value = Unique;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("JSON with unique keys")
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+        fn visit_unit<E>(self) -> Result<Unique, E> {
+            Ok(Unique)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Unique, A::Error> {
+            while seq.next_element::<Unique>()?.is_some() {}
+            Ok(Unique)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Unique, A::Error> {
+            let mut seen = std::collections::HashSet::new();
+            while let Some(k) = map.next_key::<String>()? {
+                if !seen.insert(k) {
+                    return Err(A::Error::custom("duplicate key"));
+                }
+                map.next_value::<Unique>()?;
+            }
+            Ok(Unique)
+        }
+    }
+    serde_json::from_str::<Unique>(s).is_err()
 }
 
 /// Whether `a` and `b` differ at most in the spacing of their strings, which is all
@@ -973,6 +1134,56 @@ mod tests {
 
     /// Escaped JSON text with no secret in it comes back byte for byte, escapes included;
     /// a token glued to an escape is redacted and the escapes around it are kept (#1032).
+    /// #1032: release timings of [`scrub`] on 1 MiB adversarial shapes, next to the
+    /// line-level `redact_text` alone (what `scrub` cost before the escape passes). Run
+    /// with `cargo test --release -p petard-host --bin petard-host -- --ignored
+    /// scrub_timings --nocapture`.
+    #[test]
+    #[ignore]
+    fn scrub_timings_on_adversarial_shapes() {
+        let mb = 1 << 20;
+        let rep = |u: &str| u.repeat(mb / u.len());
+        let shapes: Vec<(&str, String)> = vec![
+            ("a\\", rep("a\\")),
+            ("\\\"x", rep("\\\"x")),
+            ("A", rep("A")),
+            ("\\\"x sp", rep("\\\"x ")),
+            ("\\u0041", rep("\\u0041")),
+            ("a\\é", rep("a\\é")),
+            ("\\\\", rep("\\\\")),
+            ("word\\ sp", rep("abcdefghijklmnopq\\ ")),
+            ("tok\\u", rep("Zq7Lm2Rx9Tb4\\u004b")),
+            ("digit\\ sp", rep("abcdefghijklmnop1\\ ")),
+            ("digit\\u sp", rep("abcdefgh1\\u0041ijklmnop2 ")),
+            ("pw=a\\", rep("pw=a\\")),
+            ("dots\\", rep("abcdefgh.abcdefgh.abcdefgh\\")),
+            (
+                "json lines",
+                rep("{\"stdout\":\"say \\\"hello\\\" now\\n\"}\n"),
+            ),
+            ("plain text", rep("the quick brown fox 12 jumps\n")),
+            ("hex lines", rep("0123456789abcdef0123456789abcdef\n")),
+        ];
+        for (name, text) in &shapes {
+            let t = std::time::Instant::now();
+            let lines: usize = text
+                .split('\n')
+                .map(|l| text_guard::redact_text(l, usize::MAX / 8).len())
+                .sum();
+            eprintln!(
+                "{name:>12}: redact_text alone {:>7.1} ms ({lines} bytes)",
+                t.elapsed().as_secs_f64() * 1e3
+            );
+            let t = std::time::Instant::now();
+            let out = scrub(text);
+            eprintln!(
+                "{name:>12}: scrub {:>7.1} ms (out {} bytes)",
+                t.elapsed().as_secs_f64() * 1e3,
+                out.len()
+            );
+        }
+    }
+
     #[test]
     fn escaped_text_keeps_its_escapes() {
         for plain in [
