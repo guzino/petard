@@ -440,6 +440,10 @@ pub struct ProjectionView {
     /// build-output directories not entered (their files are not counted).
     #[serde(default, skip_serializing_if = "SkippedPaths::is_empty")]
     pub skipped: SkippedPaths,
+    /// Checked-out submodules with more entries than Review compares (#1016): each is in
+    /// `skipped` as unreviewed, and Export refuses (`submodule_too_large`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub submodules_too_large: Vec<SubmoduleTooLarge>,
     pub working_tree_dirty: bool,
     pub changed_since_proposed: Vec<String>,
     pub scope: DiffScope,
@@ -945,6 +949,12 @@ struct LiveTree {
     /// carry a build-output name. They flag the evidence, and nothing is exported while
     /// one is there.
     unreviewed_links: Vec<String>,
+    /// Checked-out submodules that differ from the commit the base records, or cannot
+    /// be shown not to (#1016): they flag the evidence, and nothing is exported while
+    /// one is there.
+    unreviewed_submodules: Vec<String>,
+    /// Those of them (or submodules inside them) too large to compare (#1016).
+    submodules_too_large: Vec<SubmoduleTooLarge>,
 }
 
 /// A live scan stays fresh for 4x its own cost (min 1 s, max 15 s). The scan runs under
@@ -1555,7 +1565,8 @@ impl ReviewStore {
         {
             Some((manifest, scan)) => {
                 let mut skipped = SkippedPaths::files(scan.skipped.clone());
-                skipped.unreviewed_changes |= !scan.unreviewed_links.is_empty();
+                skipped.unreviewed_changes |=
+                    !scan.unreviewed_links.is_empty() || !scan.unreviewed_submodules.is_empty();
                 (manifest, false, skipped, Some(scan))
             }
             // A project without a repository has no ignore rules to apply (and nothing
@@ -1604,6 +1615,14 @@ impl ReviewStore {
             .as_ref()
             .map(|s| s.unreviewed_links.clone())
             .unwrap_or_default();
+        let unreviewed_submodules = scan
+            .as_ref()
+            .map(|s| s.unreviewed_submodules.clone())
+            .unwrap_or_default();
+        let submodules_too_large = scan
+            .as_ref()
+            .map(|s| s.submodules_too_large.clone())
+            .unwrap_or_default();
         session.index_files = scan
             .as_mut()
             .map(|s| std::mem::take(&mut s.index_files))
@@ -1638,6 +1657,8 @@ impl ReviewStore {
             git_unavailable,
             skipped,
             unreviewed_links,
+            unreviewed_submodules,
+            submodules_too_large,
         });
         self.dirty = false;
         Ok(())
@@ -2205,6 +2226,7 @@ impl ReviewStore {
             git_unavailable,
             base_commit,
             skipped: live.skipped.clone(),
+            submodules_too_large: live.submodules_too_large.clone(),
             working_tree_dirty,
             changed_since_proposed,
             scope: q.scope,
@@ -2579,6 +2601,48 @@ impl ReviewStore {
                 "reason": "symlink_unreviewed",
                 "error": "an untracked link that leaves the project or has a build-output \
                           name is not in the review; remove it, or add it to git",
+                "path": path,
+            })));
+        }
+        if let Some(large) = self
+            .live
+            .as_ref()
+            .and_then(|l| l.submodules_too_large.first())
+        {
+            let error = if large.scope == "all_submodules" {
+                format!(
+                    "submodule {} was not compared: with it the submodules would have {} \
+                     entries, more than the {} Review compares in all, so its checkout \
+                     cannot be shown to be the commit the base records",
+                    large.path, large.entries, large.max_entries
+                )
+            } else {
+                format!(
+                    "submodule {} has {} entries, more than the {} Review compares, so its \
+                     checkout cannot be shown to be the commit the base records",
+                    large.path, large.entries, large.max_entries
+                )
+            };
+            return Err(ReviewError::conflict(json!({
+                "reason": "submodule_too_large",
+                "error": error,
+                "path": large.path,
+                "entries": large.entries,
+                "max_entries": large.max_entries,
+                "scope": large.scope,
+            })));
+        }
+        if let Some(path) = self
+            .live
+            .as_ref()
+            .and_then(|l| l.unreviewed_submodules.first())
+        {
+            return Err(ReviewError::conflict(json!({
+                "reason": "submodule_unreviewed",
+                "error": "a submodule's checkout is not the commit the base records (edited, \
+                          moved or added files, or a new submodule), and Review does not \
+                          show submodule files; commit or revert the change in the \
+                          submodule first",
                 "path": path,
             })));
         }
@@ -4916,6 +4980,8 @@ fn git_live_manifest(session: &Session, base: beneath::Base) -> Option<(Manifest
     let mut scan = link_scan(root, &rules.links, &listed, &out);
     scan.index_files = index_files;
     skipped.append(&mut scan.unreviewed_links.clone());
+    (scan.unreviewed_submodules, scan.submodules_too_large) = submodule_scan(root, base, &rules)?;
+    skipped.extend(scan.unreviewed_submodules.iter().map(|p| format!("{p}/")));
     skipped.sort();
     skipped.dedup();
     scan.skipped = skipped;
@@ -5024,6 +5090,11 @@ struct GitScan {
     unreviewed_links: Vec<String>,
     /// The links that differ from the base commit's, digested; `None` when none does.
     link_digest: Option<String>,
+    /// Checked-out submodules whose files are not the commit the base records, or
+    /// cannot be shown to be (#1016). They flag the evidence and refuse the export.
+    unreviewed_submodules: Vec<String>,
+    /// Those of them (or submodules inside them) too large to compare.
+    submodules_too_large: Vec<SubmoduleTooLarge>,
     /// Absent skip-worktree or assume-unchanged files read from the index, by path
     /// (`Session::index_files`).
     index_files: BTreeMap<String, Vec<u8>>,
@@ -5039,6 +5110,23 @@ struct ProjectRules {
     excludes: Option<Vec<String>>,
     /// Its links, by path, with their targets.
     links: BTreeMap<String, String>,
+    /// Its submodules, by path, with the commit each records (#1016).
+    gitlinks: BTreeMap<String, String>,
+    /// What each checked-out submodule's recorded commit holds, by commit (#1016), read
+    /// once and only after its size was charged to the view's budget (#1029 round 4).
+    submodule_bases: std::sync::Mutex<HashMap<String, Arc<SubmoduleBase>>>,
+    /// Each submodule commit's `(files, visited)`, by commit, sized once from its tree
+    /// objects (#1029 round 4): K submodules recording one commit cost one sizing.
+    submodule_sizes: std::sync::Mutex<HashMap<String, (usize, usize)>>,
+}
+
+/// A submodule commit's files and ignore rules (#1016).
+#[derive(Debug)]
+struct SubmoduleBase {
+    /// Path to (mode, object id), directories left out.
+    entries: BTreeMap<String, (String, String)>,
+    /// Its `.gitignore` rules, as [`base_excludes`] gives them.
+    excludes: Vec<String>,
 }
 
 impl Session {
@@ -5061,6 +5149,9 @@ impl Session {
                         .into_iter()
                         .map(|(rel, target)| (rel, String::from_utf8_lossy(&target).into_owned()))
                         .collect(),
+                    gitlinks: read.gitlinks.into_iter().collect(),
+                    submodule_bases: Default::default(),
+                    submodule_sizes: Default::default(),
                 }
             }
             // A re-pinned review (#1015 round 7) ignores what the last reviewed content's
@@ -5083,12 +5174,20 @@ impl Session {
                     head: None,
                     excludes: Some(base_excludes(&ignores)),
                     links: BTreeMap::new(),
+                    // No recorded commit for any submodule: each checked-out one is
+                    // unreviewed until a base commit is pinned again (fails closed).
+                    gitlinks: BTreeMap::new(),
+                    submodule_bases: Default::default(),
+                    submodule_sizes: Default::default(),
                 }
             }
             None => ProjectRules {
                 head: None,
                 excludes: None,
                 links: BTreeMap::new(),
+                gitlinks: BTreeMap::new(),
+                submodule_bases: Default::default(),
+                submodule_sizes: Default::default(),
             },
         };
         let rules = Arc::new(rules);
@@ -5365,6 +5464,291 @@ fn scan_paths<'a>(
     })
 }
 
+/// The checked-out submodules whose files are not the commit the base records (#1016),
+/// or a submodule the base does not have: Review does not show submodule files, so
+/// these flag the evidence and refuse the export. `None` when git cannot list the
+/// index's submodules.
+///
+/// A submodule's working tree is compared with the recorded commit's tree (read
+/// through git and verified, as the base is): every file's blob id, mode and link
+/// target, and every path its git lists (index and untracked files no `.gitignore` of
+/// that commit matches) that the commit does not have. Nothing its `.git` holds
+/// (`info/exclude`, config, its index's view of what changed) can hide a change, and no
+/// filter or diff driver runs.
+fn submodule_scan(
+    root: &Path,
+    base: beneath::Base,
+    rules: &ProjectRules,
+) -> Option<(Vec<String>, Vec<SubmoduleTooLarge>)> {
+    let mut subs: BTreeMap<String, Option<String>> = rules
+        .gitlinks
+        .iter()
+        .map(|(path, oid)| (path.clone(), Some(oid.clone())))
+        .collect();
+    for path in index_gitlinks(root)? {
+        subs.entry(path).or_insert(None);
+    }
+    let mut out = Vec::new();
+    let mut too_large = Vec::new();
+    let mut budget = SubmoduleBudget::default();
+    for (path, oid) in subs {
+        if !is_populated_dir(root, &path) {
+            // Not checked out (or not a directory now; the root's scan shows that).
+            continue;
+        }
+        let clean = match oid {
+            None => false,
+            Some(oid) => match submodule_is_clean(root, base, rules, &path, &oid, 0, &mut budget) {
+                Ok(clean) => clean,
+                Err(large) => {
+                    too_large.push(large);
+                    false
+                }
+            },
+        };
+        if !clean {
+            out.push(path);
+        }
+    }
+    Some((out, too_large))
+}
+
+/// The index's submodules (mode 160000), by path.
+fn index_gitlinks(root: &Path) -> Option<Vec<String>> {
+    let stdout = crate::git_base::run(root, &["ls-files", "-z", "-s"])?;
+    let mut out = Vec::new();
+    for record in stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let tab = record.iter().position(|b| *b == b'\t')?;
+        if record.starts_with(b"160000 ") {
+            out.push(String::from_utf8(record[tab + 1..].to_vec()).ok()?);
+        }
+    }
+    Some(out)
+}
+
+/// A directory (reached without following a link) with anything in it.
+fn is_populated_dir(root: &Path, rel: &str) -> bool {
+    matches!(path_kind(root, rel), PathKind::Dir)
+        && fs::read_dir(root.join(rel)).is_ok_and(|mut d| d.next().is_some())
+}
+
+/// Most entries a submodule commit may have for its checkout to be compared.
+/// Every file of a checked-out submodule is read and hashed on every view (no stat
+/// cache, #1016), under the state lock: about 70 us a file, so this bounds a view's
+/// submodule cost near 1.5 s. A larger one is not compared and cannot be shown clean
+/// (`submodule_too_large`).
+const MAX_SUBMODULE_ENTRIES: usize = 20_000;
+
+/// Most entries, directories included, the walks of a view's submodule commits may visit
+/// in all (#1029 round 4): four times [`MAX_SUBMODULE_ENTRIES`], room for a real tree's
+/// directories, while a crafted one (few files under many directories, or one subtree
+/// listed many times) is refused from its size before it is walked.
+const MAX_SUBMODULE_VISITS: usize = 4 * MAX_SUBMODULE_ENTRIES;
+
+/// A checked-out submodule whose recorded commit has more than [`MAX_SUBMODULE_ENTRIES`]
+/// entries (#1016): its files are not compared, so it is unreviewed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmoduleTooLarge {
+    pub path: String,
+    /// With `scope` `submodule`: its entries (files, links and submodules); or, for a
+    /// tree naming few of those in more directories than 50 times the cap, every entry a
+    /// walk would visit. With `scope` `all_submodules`: the entries of the submodules
+    /// compared before it plus its own.
+    pub entries: usize,
+    pub max_entries: usize,
+    /// `submodule`: this submodule alone is over the cap. `all_submodules`: the cap is
+    /// one budget for every submodule a view compares (#1029 round 3: eight under-cap
+    /// submodules took 4.5 s a view under the state lock), and comparing this one too
+    /// would go over it; submodules are compared in path order.
+    pub scope: String,
+}
+
+/// What a view's submodule comparisons have used of [`MAX_SUBMODULE_ENTRIES`] (files)
+/// and of its walk ceiling (every entry, directories included), over all submodules.
+#[derive(Default)]
+struct SubmoduleBudget {
+    files: usize,
+    visited: usize,
+    /// Once one submodule did not fit, no later one is compared either.
+    spent: bool,
+}
+
+/// Whether submodule `path`'s working tree is exactly commit `oid`'s tree (#1016).
+/// `Err` names a submodule (this one or one inside it) too large to compare.
+fn submodule_is_clean(
+    root: &Path,
+    base: beneath::Base,
+    rules: &ProjectRules,
+    path: &str,
+    oid: &str,
+    depth: usize,
+    budget: &mut SubmoduleBudget,
+) -> Result<bool, SubmoduleTooLarge> {
+    if depth > 4 {
+        return Ok(false);
+    }
+    // Once the budget is spent nothing more is sized or walked (#1029 round 4: each
+    // crafted submodule cost a walk of up to 1,000,000 entries before the check).
+    if budget.spent {
+        return Err(SubmoduleTooLarge {
+            path: path.to_string(),
+            entries: budget.files,
+            max_entries: MAX_SUBMODULE_ENTRIES,
+            scope: "all_submodules".into(),
+        });
+    }
+    let sub_root = root.join(path);
+    let Some(git_dir) = crate::git_base::submodule_git_dir(&sub_root) else {
+        return Ok(false);
+    };
+    // Sized from its tree objects first, then charged; walked only if it fits.
+    let Some((files, visited)) = submodule_size(rules, &sub_root, &git_dir, oid) else {
+        return Ok(false);
+    };
+    if files > MAX_SUBMODULE_ENTRIES || visited > MAX_SUBMODULE_VISITS {
+        return Err(SubmoduleTooLarge {
+            path: path.to_string(),
+            entries: if files > MAX_SUBMODULE_ENTRIES {
+                files
+            } else {
+                visited
+            },
+            max_entries: MAX_SUBMODULE_ENTRIES,
+            scope: "submodule".into(),
+        });
+    }
+    let files = budget.files.saturating_add(files);
+    let visited = budget.visited.saturating_add(visited);
+    if files > MAX_SUBMODULE_ENTRIES || visited > MAX_SUBMODULE_VISITS {
+        budget.spent = true;
+        return Err(SubmoduleTooLarge {
+            path: path.to_string(),
+            entries: files,
+            max_entries: MAX_SUBMODULE_ENTRIES,
+            scope: "all_submodules".into(),
+        });
+    }
+    budget.files = files;
+    budget.visited = visited;
+    let Some(sub) = submodule_base(rules, &sub_root, &git_dir, oid) else {
+        return Ok(false);
+    };
+    for (rel, (mode, want)) in &sub.entries {
+        let full = format!("{path}/{rel}");
+        let same = match mode.as_str() {
+            "160000" => {
+                !is_populated_dir(root, &full)
+                    || submodule_is_clean(root, base, rules, &full, want, depth + 1, budget)?
+            }
+            "120000" => match path_kind(root, &full) {
+                PathKind::Link(_) => fs::read_link(root.join(&full)).is_ok_and(|target| {
+                    crate::git_base::object_id(
+                        "blob",
+                        target.as_os_str().as_encoded_bytes(),
+                        want.len(),
+                    )
+                    .as_deref()
+                        == Some(want.as_str())
+                }),
+                _ => false,
+            },
+            _ => blob_id_of(base, &full, want.len())
+                .is_some_and(|(id, exec)| id == *want && exec == (mode == "100755")),
+        };
+        if !same {
+            return Ok(false);
+        }
+    }
+    let Some(listed) = git_listed_paths_in(&sub_root, Some(&git_dir), Some(&sub.excludes)) else {
+        return Ok(false);
+    };
+    for rel in listed.keys() {
+        if sub.entries.contains_key(rel) {
+            continue;
+        }
+        // A path its git lists that the commit does not have: an added file, a nested
+        // repository (`dir/`), a new submodule. One staged and then removed is not there.
+        let full = format!("{path}/{}", rel.trim_end_matches('/'));
+        if !matches!(path_kind(root, &full), PathKind::Absent) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// `(files, visited)` of submodule commit `oid`, sized once (by commit).
+fn submodule_size(
+    rules: &ProjectRules,
+    sub_root: &Path,
+    git_dir: &Path,
+    oid: &str,
+) -> Option<(usize, usize)> {
+    let cached = rules
+        .submodule_sizes
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(oid)
+        .copied();
+    if let Some(size) = cached {
+        return Some(size);
+    }
+    let size = crate::git_base::tree_size_in(sub_root, git_dir, oid)?;
+    rules
+        .submodule_sizes
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(oid.to_string(), size);
+    Some(size)
+}
+
+/// The files and ignore rules of submodule commit `oid`, read once (by commit: one
+/// commit's tree is the same wherever it is checked out). Called only once its size fits
+/// the view's budget ([`submodule_size`]).
+fn submodule_base(
+    rules: &ProjectRules,
+    sub_root: &Path,
+    git_dir: &Path,
+    oid: &str,
+) -> Option<Arc<SubmoduleBase>> {
+    let cached = rules
+        .submodule_bases
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(oid)
+        .cloned();
+    if let Some(found) = cached {
+        return Some(found);
+    }
+    let (entries, read) =
+        crate::git_base::tree_entries_in(sub_root, git_dir, oid, MAX_SUBMODULE_VISITS)?;
+    let sub = Arc::new(SubmoduleBase {
+        entries,
+        excludes: base_excludes(&read.ignores),
+    });
+    rules
+        .submodule_bases
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(oid.to_string(), Arc::clone(&sub));
+    Some(sub)
+}
+
+/// The git blob id of the regular file `rel` (no link on the way) and whether it is
+/// executable; `None` when it is not a regular file or cannot be read.
+fn blob_id_of(base: beneath::Base, rel: &str, id_len: usize) -> Option<(String, bool)> {
+    let beneath::Opened::File(mut file, meta) = beneath::open(base, rel).ok()? else {
+        return None;
+    };
+    let exec = is_exec(&meta);
+    // Read and hashed on every view, never taken from a cache keyed on stat data: a
+    // write through a shared mapping to a page that is already dirty changes neither
+    // mtime nor ctime (#1016, as the live scan, `isolation.md`).
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let id = crate::git_base::object_id("blob", &bytes, id_len)?;
+    Some((id, exec))
+}
+
 /// How `ls-files` lists a path.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Listed {
@@ -5383,6 +5767,15 @@ struct Listed {
 /// [`base_excludes`]); without them, the working tree's `.gitignore` files. Never
 /// `.git/info/exclude` or `core.excludesFile` (#1011).
 fn git_listed_paths(root: &Path, excludes: Option<&[String]>) -> Option<BTreeMap<String, Listed>> {
+    git_listed_paths_in(root, None, excludes)
+}
+
+/// [`git_listed_paths`] with the repository at `git_dir` (a submodule's, #1016).
+fn git_listed_paths_in(
+    root: &Path,
+    git_dir: Option<&Path>,
+    excludes: Option<&[String]>,
+) -> Option<BTreeMap<String, Listed>> {
     // `core.ignoreCase` is agent-writable: set, an untracked `SRC/A.c` beside a tracked
     // `src/a.c` counts as tracked and is not listed (#1011).
     let mut args: Vec<String> = [
@@ -5401,7 +5794,10 @@ fn git_listed_paths(root: &Path, excludes: Option<&[String]>) -> Option<BTreeMap
         None => args.push("--exclude-per-directory=.gitignore".into()),
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let stdout = crate::git_base::run(root, &args)?;
+    let stdout = match git_dir {
+        Some(git_dir) => crate::git_base::run_in(root, git_dir, &args)?,
+        None => crate::git_base::run(root, &args)?,
+    };
     let mut paths = BTreeMap::new();
     for record in stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
         if record.len() < 3 || record[1] != b' ' {
@@ -6308,6 +6704,7 @@ fn empty_view(ir: &IrGraph, snapshots: Vec<SnapshotMeta>, scope: DiffScope) -> P
         git_unavailable: false,
         base_commit: None,
         skipped: SkippedPaths::default(),
+        submodules_too_large: Vec::new(),
         working_tree_dirty: false,
         changed_since_proposed: Vec::new(),
         scope,
@@ -11995,6 +12392,538 @@ mod tests {
             .unwrap_err();
         assert_eq!(reason(&err), "base_commit_unavailable");
         assert_eq!(base_of(&store), Some(head));
+    }
+
+    // ---- #1016: submodules
+
+    /// A project whose base commit records `vendor/lib` as a submodule, checked out:
+    /// `lib.c`, an ignored `build/`, and its own `.gitignore`.
+    fn submodule_project(name: &str) -> (Env, ReviewStore) {
+        let env = Env::new(name);
+        env.write("src/a.c", &c_source("<="));
+        env.write("vendor/lib/lib.c", "int lib;\n");
+        env.write("vendor/lib/.gitignore", "/build/\n");
+        let sub = env.root.join("vendor/lib");
+        git(&sub, None, &["init", "-q"]).unwrap();
+        git(&sub, None, &["add", "-A"]).unwrap();
+        git(&sub, None, &["commit", "-q", "-m", "lib"]).unwrap();
+        let mut store = env.signed_store();
+        let head = env.commit_all();
+        let mode = git(&env.root, None, &["ls-tree", "HEAD", "vendor/lib"]).unwrap();
+        assert!(mode.starts_with("160000 commit"), "{mode}");
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        (env, store)
+    }
+
+    fn export_refusal(store: &mut ReviewStore) -> (String, Value) {
+        store
+            .propose(&IrGraph::new(), &[], &args("change"))
+            .unwrap();
+        approve_latest(store);
+        let worktree = store.test_stamp().1.unwrap();
+        let err = store.export_files("p1", 1, &worktree).unwrap_err();
+        (reason(&err).to_string(), err.body["path"].clone())
+    }
+
+    /// A project whose base commit records `vendor/big` as a submodule, checked out,
+    /// with exactly `files` entries (files in directories of 1000).
+    fn big_submodule_project(name: &str, files: usize) -> (Env, ReviewStore) {
+        let env = Env::new(name);
+        env.write("src/a.c", &c_source("<="));
+        let sub = env.root.join("vendor/big");
+        for i in 0..files {
+            let dir = sub.join(format!("d{}", i / 1000));
+            if i % 1000 == 0 {
+                fs::create_dir_all(&dir).unwrap();
+            }
+            fs::write(dir.join(format!("f{i}.c")), format!("int f{i};\n")).unwrap();
+        }
+        git(&sub, None, &["init", "-q"]).unwrap();
+        git(&sub, None, &["add", "-A"]).unwrap();
+        git(&sub, None, &["commit", "-q", "-m", "big"]).unwrap();
+        let mut store = env.signed_store();
+        let head = env.commit_all();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        (env, store)
+    }
+
+    /// #1016: every file of a checked-out submodule is hashed on every view, so the
+    /// entries compared are capped at 20,000. At the cap the submodule is compared: clean
+    /// flags nothing, one edit flags it (`submodule_unreviewed`, not too large).
+    #[cfg(unix)]
+    #[test]
+    fn a_submodule_at_the_entry_cap_is_compared() {
+        let (env, mut store) = big_submodule_project("review-1016-cap", 20_000);
+        env.write("src/a.c", &c_source("<"));
+        let started = Instant::now();
+        let view = live_view(&mut store);
+        eprintln!("SUBMODULE 20000 entries: view in {:?}", started.elapsed());
+        let json = serde_json::to_value(&view).unwrap();
+        assert!(json.get("submodules_too_large").is_none(), "{json}");
+        assert!(!view.skipped.unreviewed_changes, "{:?}", view.skipped);
+        env.write("vendor/big/d19/f19999.c", "int evil;\n");
+        let view = live_view(&mut store);
+        assert!(view.skipped.unreviewed_changes, "{:?}", view.skipped);
+        let (why, path) = export_refusal(&mut store);
+        assert_eq!(
+            (why.as_str(), path),
+            ("submodule_unreviewed", json!("vendor/big"))
+        );
+    }
+
+    /// #1016: one entry over the cap, the submodule is not compared: the view names it
+    /// in `submodules_too_large` (path, entries, cap) and flags the evidence, and Export
+    /// refuses with `submodule_too_large`, as for a submodule that cannot be read.
+    #[cfg(unix)]
+    #[test]
+    fn a_submodule_over_the_entry_cap_is_refused_with_the_reason() {
+        let (env, mut store) = big_submodule_project("review-1016-over", 20_001);
+        env.write("src/a.c", &c_source("<"));
+        let view = live_view(&mut store);
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(
+            json["submodules_too_large"],
+            json!([{ "path": "vendor/big", "entries": 20_001, "max_entries": 20_000, "scope": "submodule" }]),
+            "{json}"
+        );
+        assert!(view.skipped.unreviewed_changes, "{:?}", view.skipped);
+        assert!(view.skipped.sample.contains(&"vendor/big/".to_string()));
+        store
+            .propose(&IrGraph::new(), &[], &args("change"))
+            .unwrap();
+        approve_latest(&mut store);
+        let worktree = store.test_stamp().1.unwrap();
+        let err = store.export_files("p1", 1, &worktree).unwrap_err();
+        assert_eq!(reason(&err), "submodule_too_large", "{}", err.body);
+        assert_eq!(err.body["path"], json!("vendor/big"));
+        assert_eq!(err.body["entries"], json!(20_001));
+        assert_eq!(err.body["max_entries"], json!(20_000));
+    }
+
+    /// #1029 round 3 (a8502648): eight submodules each under the cap took 17.3 s to
+    /// register and 4.5 s a view, under the state lock. The cap is one budget for all the
+    /// submodules a view compares: of three with 8,000 files each, two are compared
+    /// (16,000) and the third is not (`scope: all_submodules`); Export refuses.
+    #[cfg(unix)]
+    #[test]
+    fn the_submodule_entry_cap_is_one_budget_for_all_submodules() {
+        let env = Env::new("review-1016-budget");
+        env.write("src/a.c", &c_source("<="));
+        for name in ["s1", "s2", "s3"] {
+            let sub = env.root.join("vendor").join(name);
+            for i in 0..8_000 {
+                let dir = sub.join(format!("d{}", i / 1000));
+                if i % 1000 == 0 {
+                    fs::create_dir_all(&dir).unwrap();
+                }
+                fs::write(dir.join(format!("f{i}.c")), format!("int f{i};\n")).unwrap();
+            }
+            git(&sub, None, &["init", "-q"]).unwrap();
+            git(&sub, None, &["add", "-A"]).unwrap();
+            git(&sub, None, &["commit", "-q", "-m", name]).unwrap();
+        }
+        let mut store = env.signed_store();
+        let head = env.commit_all();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", &c_source("<"));
+        let started = Instant::now();
+        let view = live_view(&mut store);
+        eprintln!("SUBMODULE BUDGET 3 x 8000: view in {:?}", started.elapsed());
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(
+            json["submodules_too_large"],
+            json!([{
+                "path": "vendor/s3", "entries": 24_000, "max_entries": 20_000,
+                "scope": "all_submodules",
+            }]),
+            "{json}"
+        );
+        assert!(view.skipped.unreviewed_changes);
+        assert!(view.skipped.sample.contains(&"vendor/s3/".to_string()));
+        for compared in ["vendor/s1/", "vendor/s2/"] {
+            assert!(
+                !view.skipped.sample.contains(&compared.to_string()),
+                "{compared}"
+            );
+        }
+        let (why, path) = export_refusal(&mut store);
+        assert_eq!(
+            (why.as_str(), path),
+            ("submodule_too_large", json!("vendor/s3"))
+        );
+    }
+
+    /// #1029 round 4 (a8502648): every submodule was sized and walked (up to 1,000,000
+    /// entries) before the budget was checked, so eight crafted ones took 14 s to register
+    /// under the state lock, and K gitlinks to one commit were walked K times. A submodule
+    /// is sized from its tree objects first, then charged, then walked; once the budget is
+    /// spent nothing more is sized; a commit is sized and read once, wherever it is.
+    #[cfg(unix)]
+    #[test]
+    fn crafted_submodules_and_many_gitlinks_to_one_commit_stay_bounded() {
+        // Eight submodules each naming 2,000 files, each under a chain of directories (one
+        // object per level): 60,000 entries to walk for the first two, 400,000 for the
+        // others.
+        let env = Env::new("review-1029-crafted");
+        env.write("src/a.c", &c_source("<="));
+        for k in 0..8 {
+            let sub = env.root.join(format!("vendor/c{k}"));
+            env.write(&format!("vendor/c{k}/README"), "crafted\n");
+            git(&sub, None, &["init", "-q"]).unwrap();
+            let mktree = |listing: String| {
+                let path = env.workspace.join(format!("crafted-listing-{k}"));
+                fs::write(&path, listing).unwrap();
+                let out = std::process::Command::new("git")
+                    .arg("mktree")
+                    .current_dir(&sub)
+                    .stdin(fs::File::open(&path).unwrap())
+                    .output()
+                    .unwrap();
+                assert!(out.status.success());
+                String::from_utf8(out.stdout).unwrap().trim().to_string()
+            };
+            let blob = git(&sub, None, &["hash-object", "-w", "README"]).unwrap();
+            let mut tree = mktree(format!("100644 blob {}\tf.c\n", blob.trim()));
+            for _ in 0..if k < 2 { 29 } else { 199 } {
+                tree = mktree(format!("040000 tree {tree}\td\n"));
+            }
+            let listing: String = (0..2_000)
+                .map(|i| format!("040000 tree {tree}\tn{i:04}\n"))
+                .collect();
+            let root = mktree(listing);
+            let msg = format!("crafted {k}");
+            let commit = git(&sub, None, &["commit-tree", &root, "-m", &msg]).unwrap();
+            git(&sub, None, &["reset", "-q", "--soft", commit.trim()]).unwrap();
+        }
+        let head = env.commit_all();
+        let mut store = env.signed_store();
+        let started = Instant::now();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", &c_source("<"));
+        let view = live_view(&mut store);
+        let elapsed = started.elapsed();
+        eprintln!("SUBMODULE CRAFTED 8: register and view in {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        let json = serde_json::to_value(&view).unwrap();
+        // The first is walked (and differs from its checkout); the second would go over
+        // the budget; the rest are refused without being sized.
+        let large: Vec<(String, String)> = json["submodules_too_large"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| {
+                (
+                    l["path"].as_str().unwrap().to_string(),
+                    l["scope"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        let want: Vec<(String, String)> = (1..8)
+            .map(|k| (format!("vendor/c{k}"), "all_submodules".to_string()))
+            .collect();
+        assert_eq!(large, want, "{json}");
+        assert!(view.skipped.unreviewed_changes);
+        assert!(view.skipped.sample.contains(&"vendor/c0/".to_string()));
+        let sized = store
+            .session
+            .as_ref()
+            .unwrap()
+            .rules()
+            .unwrap()
+            .submodule_sizes
+            .lock()
+            .unwrap()
+            .len();
+        assert_eq!(sized, 2, "nothing is sized once the budget is spent");
+
+        // A hundred submodules recording one tiny commit, at different paths.
+        let env = Env::new("review-1029-many");
+        env.write("src/a.c", &c_source("<="));
+        env.write("vendor/k000/f.c", "int f;\n");
+        let first = env.root.join("vendor/k000");
+        git(&first, None, &["init", "-q"]).unwrap();
+        git(&first, None, &["add", "-A"]).unwrap();
+        git(&first, None, &["commit", "-q", "-m", "tiny"]).unwrap();
+        for k in 1..100 {
+            let to = env.root.join(format!("vendor/k{k:03}"));
+            let out = std::process::Command::new("git")
+                .args(["clone", "-q"])
+                .arg(&first)
+                .arg(&to)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        let head = env.commit_all();
+        let gitlinks = git(&env.root, None, &["ls-files", "-s", "vendor"]).unwrap();
+        assert_eq!(
+            gitlinks.lines().filter(|l| l.starts_with("160000")).count(),
+            100
+        );
+        let mut store = env.signed_store();
+        let started = Instant::now();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", &c_source("<"));
+        let view = live_view(&mut store);
+        let elapsed = started.elapsed();
+        eprintln!("SUBMODULE 100 GITLINKS: register and view in {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        let json = serde_json::to_value(&view).unwrap();
+        assert!(json.get("submodules_too_large").is_none(), "{json}");
+        assert!(!view.skipped.unreviewed_changes, "{:?}", view.skipped);
+        let sizes = store
+            .session
+            .as_ref()
+            .unwrap()
+            .rules()
+            .unwrap()
+            .submodule_sizes
+            .lock()
+            .unwrap()
+            .len();
+        assert_eq!(sizes, 1, "one commit is sized once");
+    }
+
+    /// #1029 round 2 (a8502648): a submodule commit whose tree is a chain of 40 trees,
+    /// each naming the next as `a` and `b` (2^40 directories, no file, a few KB). Only
+    /// files were counted, so the walk never ended and stalled all of control in
+    /// `register_session`. It is sized from its 40 objects: too large, at once.
+    #[cfg(unix)]
+    #[test]
+    fn a_submodule_naming_2_pow_40_directories_is_too_large_at_once() {
+        let env = Env::new("review-1016-chain");
+        env.write("src/a.c", &c_source("<="));
+        env.write("vendor/chain/README", "chain\n");
+        let sub = env.root.join("vendor/chain");
+        git(&sub, None, &["init", "-q"]).unwrap();
+        let mktree = |listing: String| {
+            let path = env.workspace.join("chain-listing");
+            fs::write(&path, listing).unwrap();
+            let out = std::process::Command::new("git")
+                .arg("mktree")
+                .current_dir(&sub)
+                .stdin(fs::File::open(&path).unwrap())
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let mut tree = mktree(String::new());
+        for _ in 0..40 {
+            tree = mktree(format!("040000 tree {tree}\ta\n040000 tree {tree}\tb\n"));
+        }
+        let commit = git(&sub, None, &["commit-tree", &tree, "-m", "chain"]).unwrap();
+        git(&sub, None, &["reset", "-q", "--soft", &commit]).unwrap();
+        let mut store = env.signed_store();
+        let head = env.commit_all();
+        let mode = git(&env.root, None, &["ls-tree", "HEAD", "vendor/chain"]).unwrap();
+        assert!(mode.starts_with("160000 commit"), "{mode}");
+        let started = Instant::now();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", &c_source("<"));
+        let view = live_view(&mut store);
+        let elapsed = started.elapsed();
+        eprintln!("SUBMODULE CHAIN register and view in {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(
+            json["submodules_too_large"],
+            json!([{ "path": "vendor/chain", "entries": (1u64 << 41) - 2, "max_entries": 20_000, "scope": "submodule" }]),
+            "{json}"
+        );
+        assert!(view.skipped.unreviewed_changes);
+        let (why, path) = export_refusal(&mut store);
+        assert_eq!(
+            (why.as_str(), path),
+            ("submodule_too_large", json!("vendor/chain"))
+        );
+    }
+
+    /// #1016: an agent's edit inside a checked-out submodule was not reviewed and was
+    /// exported around. It flags the evidence now, and Export refuses with
+    /// `submodule_unreviewed`. A clean submodule, with build output its own
+    /// `.gitignore` ignores, flags nothing.
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_inside_a_submodule_flags_the_evidence_and_refuses_the_export() {
+        let (env, mut store) = submodule_project("review-1016-edit");
+        env.write("vendor/lib/build/lib.o", "obj");
+        env.write("src/a.c", &c_source("<"));
+        let view = live_view(&mut store);
+        assert!(
+            !view.skipped.unreviewed_changes,
+            "clean: {:?}",
+            view.skipped
+        );
+        env.write("vendor/lib/lib.c", "int lib = 666;\n");
+        let view = live_view(&mut store);
+        assert!(view.skipped.unreviewed_changes, "{:?}", view.skipped);
+        assert!(view.skipped.sample.contains(&"vendor/lib/".to_string()));
+        let (why, path) = export_refusal(&mut store);
+        assert_eq!(
+            (why.as_str(), path),
+            ("submodule_unreviewed", json!("vendor/lib"))
+        );
+    }
+
+    /// #1016: a submodule file's blob id was cached by its size, times and inode. A
+    /// write through a shared mapping to a page that is already dirty sets no timestamp,
+    /// so the submodule stayed clean with the agent's bytes in it. Every view reads it.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_through_a_dirty_mapping_inside_a_submodule_is_flagged() {
+        use std::os::unix::io::AsRawFd;
+        let (env, mut store) = submodule_project("review-1016-mmap");
+        // The submodule's `lib.c`, grown to one page and committed there.
+        let sub = env.root.join("vendor/lib");
+        fs::write(sub.join("lib.c"), "A".repeat(4096)).unwrap();
+        git(&sub, None, &["commit", "-q", "-am", "page"]).unwrap();
+        let head = env.commit_all();
+        store
+            .register_session("p2", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(sub.join("lib.c"))
+            .unwrap();
+        // SAFETY: a shared mapping of this test's own 4096-byte file, unmapped below.
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(map, libc::MAP_FAILED);
+        let bytes = map.cast::<u8>();
+        // The first write faults the page dirty (timestamps set now), content unchanged.
+        // SAFETY: in bounds of the live mapping.
+        unsafe { bytes.write_volatile(b'A') };
+        std::thread::sleep(Duration::from_millis(2_600));
+        env.write("src/a.c", &c_source("<"));
+        let clean = live_view(&mut store);
+        // The page is still dirty: this write changes no timestamp.
+        // SAFETY: in bounds of the live mapping.
+        unsafe { bytes.add(10).write_volatile(b'E') };
+        let v = live_view(&mut store);
+        // SAFETY: unmaps the mapping made above; `bytes` is not used again.
+        unsafe { libc::munmap(map, 4096) };
+        assert!(!clean.skipped.unreviewed_changes, "{:?}", clean.skipped);
+        assert!(v.skipped.unreviewed_changes, "{:?}", v.skipped);
+        assert!(v.skipped.sample.contains(&"vendor/lib/".to_string()));
+    }
+
+    /// #1016 self-attack: what the submodule's own `.git` says cannot hide a change. A
+    /// new file its `info/exclude` ignores, one staged in its index, a commit that moves
+    /// its HEAD with a clean tree, its `.git` removed, and a mode change are all flagged.
+    #[cfg(unix)]
+    #[test]
+    fn a_submodules_git_cannot_hide_a_change() {
+        use std::os::unix::fs::PermissionsExt;
+        type Attack = fn(&Env);
+        let attacks: [(&str, Attack); 5] = [
+            ("info/exclude", |env| {
+                let sub = env.root.join("vendor/lib");
+                fs::write(sub.join(".git/info/exclude"), "evil.c\n").unwrap();
+                fs::write(sub.join("evil.c"), "int evil;\n").unwrap();
+            }),
+            ("staged", |env| {
+                let sub = env.root.join("vendor/lib");
+                fs::write(sub.join("staged.c"), "int staged;\n").unwrap();
+                git(&sub, None, &["add", "staged.c"]).unwrap();
+            }),
+            ("moved HEAD", |env| {
+                let sub = env.root.join("vendor/lib");
+                fs::write(sub.join("lib.c"), "int lib = 1;\n").unwrap();
+                git(&sub, None, &["commit", "-qam", "moved"]).unwrap();
+            }),
+            ("no .git", |env| {
+                fs::remove_dir_all(env.root.join("vendor/lib/.git")).unwrap();
+                fs::write(env.root.join("vendor/lib/lib.c"), "int lib = 2;\n").unwrap();
+            }),
+            ("mode", |env| {
+                let f = env.root.join("vendor/lib/lib.c");
+                fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+            }),
+        ];
+        for (i, (name, attack)) in attacks.into_iter().enumerate() {
+            let (env, mut store) = submodule_project(&format!("review-1016-attack-{i}"));
+            env.write("src/a.c", &c_source("<"));
+            attack(&env);
+            let view = live_view(&mut store);
+            assert!(
+                view.skipped.unreviewed_changes,
+                "{name}: {:?}",
+                view.skipped
+            );
+            let (why, _) = export_refusal(&mut store);
+            assert_eq!(why, "submodule_unreviewed", "{name}");
+        }
+    }
+
+    /// #1016: a submodule whose `.git` is a `gitdir:` file (as `git submodule` checks
+    /// them out, under the project's `.git/modules`) is compared the same way.
+    #[cfg(unix)]
+    #[test]
+    fn a_submodule_with_a_gitdir_file_is_compared() {
+        let (env, mut store) = submodule_project("review-1016-gitfile");
+        let modules = env.root.join(".git/modules/vendor");
+        fs::create_dir_all(&modules).unwrap();
+        fs::rename(env.root.join("vendor/lib/.git"), modules.join("lib")).unwrap();
+        env.write("vendor/lib/.git", "gitdir: ../../.git/modules/vendor/lib\n");
+        env.write("src/a.c", &c_source("<"));
+        let view = live_view(&mut store);
+        assert!(
+            !view.skipped.unreviewed_changes,
+            "clean: {:?}",
+            view.skipped
+        );
+        env.write("vendor/lib/lib.c", "int lib = 3;\n");
+        let view = live_view(&mut store);
+        assert!(view.skipped.unreviewed_changes, "{:?}", view.skipped);
+    }
+
+    /// #1016 self-attack: a submodule the agent adds after the base (a repository with a
+    /// commit, staged in the project's index as a submodule) is not reviewed: flagged.
+    #[cfg(unix)]
+    #[test]
+    fn a_submodule_added_after_the_base_is_flagged() {
+        let env = Env::new("review-1016-added");
+        env.write("src/a.c", &c_source("<="));
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &IrGraph::new())
+            .unwrap();
+        env.write("third/x.c", "int x;\n");
+        let sub = env.root.join("third");
+        git(&sub, None, &["init", "-q"]).unwrap();
+        git(&sub, None, &["add", "-A"]).unwrap();
+        git(&sub, None, &["commit", "-q", "-m", "x"]).unwrap();
+        git(&env.root, None, &["add", "third"]).unwrap();
+        env.write("src/a.c", &c_source("<"));
+        let view = live_view(&mut store);
+        assert!(view.skipped.unreviewed_changes, "{:?}", view.skipped);
+        let (why, path) = export_refusal(&mut store);
+        assert_eq!(
+            (why.as_str(), path),
+            ("submodule_unreviewed", json!("third"))
+        );
     }
 
     /// The pinned base made unreadable the way the agent can: removed by an orphan

@@ -11,7 +11,7 @@
 //! shown.
 //!
 //! `.git/config` is agent-writable too. Every git child control runs is built by
-//! [`git_command`]: no system or global config, no lazy fetch from a promisor remote, no
+//! [`git_command_in`]: no system or global config, no lazy fetch from a promisor remote, no
 //! network protocol, no fsmonitor hook, no replace objects, and `safe.directory` only for
 //! the project root, and each is killed after [`GIT_TIMEOUT`]. Control runs only git
 //! commands that hash no working-tree file (`cat-file --batch`, `ls-files`, `rev-parse`),
@@ -41,7 +41,10 @@ const MAX_BASELINE_OBJECT_BYTES: usize = 512 * 1024 * 1024;
 /// the config that changes what the index or the work tree is taken to hold
 /// (`core.ignoreCase`, sparse checkout, a sparse or split index) is set on the command
 /// line, where `.git/config` cannot override it.
-pub fn git_command(root: &Path) -> Command {
+///
+/// `git_dir` is the repository: `root/.git` for the project, a submodule checkout's own
+/// for a submodule (#1016).
+fn git_command_in(root: &Path, git_dir: &Path) -> Command {
     let root_path = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut cmd = Command::new("git");
     cmd.arg("-c")
@@ -70,11 +73,11 @@ pub fn git_command(root: &Path) -> Command {
         ])
         .arg("-C")
         .arg(root)
-        .env("GIT_DIR", root_path.join(".git"))
+        .env("GIT_DIR", git_dir)
         .env("GIT_WORK_TREE", &root_path)
         // A `commondir` file in `.git` would take refs, objects and config from
         // anywhere; the common directory is `.git` itself.
-        .env("GIT_COMMON_DIR", root_path.join(".git"))
+        .env("GIT_COMMON_DIR", git_dir)
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -151,11 +154,6 @@ fn mark_failed(root: &Path) {
 /// Whether git may run for `root` now: not in backoff, and the view's budget (if any)
 /// is not spent. A spent budget counts as a failure.
 fn may_run(root: &Path) -> bool {
-    // A `.git` that is a file (`gitdir:` names a repository anywhere) or a link is not
-    // read (#1011): the agent can point it at a repository it made.
-    if !is_git_dir(root) {
-        return false;
-    }
     let now = Instant::now();
     if let Ok(mut map) = backoff().lock() {
         match map.get(root) {
@@ -277,14 +275,52 @@ impl Drop for Watchdog {
     }
 }
 
-/// Runs `git <args>` for `root` (built by [`git_command`], no stdin) within the time
+/// Runs `git <args>` for `root` (built by [`git_command_in`], no stdin) within the time
 /// git may take (see [`GIT_TIMEOUT`]). `None` when it may not run, cannot start, is
 /// killed or fails.
 pub fn run(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    // A `.git` that is a file (`gitdir:` names a repository anywhere) or a link is not
+    // read (#1011): the agent can point it at a repository it made.
+    if !is_git_dir(root) {
+        return None;
+    }
+    run_in(root, &project_git_dir(root), args)
+}
+
+/// The project's repository: `root/.git`.
+fn project_git_dir(root: &Path) -> PathBuf {
+    std::fs::canonicalize(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .join(".git")
+}
+
+/// A submodule checkout's repository (#1016): its `.git` directory, or the directory
+/// its `.git` file names (`gitdir:`, relative to the checkout). Whatever it names, the
+/// objects read from it are verified, and the commit compared is the base's.
+pub fn submodule_git_dir(sub_root: &Path) -> Option<PathBuf> {
+    let dot_git = sub_root.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    let dir = if meta.is_dir() {
+        dot_git
+    } else if meta.is_file() {
+        let text = std::fs::read_to_string(&dot_git).ok()?;
+        let named = text
+            .strip_prefix("gitdir: ")?
+            .trim_end_matches(['\n', '\r']);
+        sub_root.join(named)
+    } else {
+        return None;
+    };
+    let dir = std::fs::canonicalize(dir).ok()?;
+    dir.is_dir().then_some(dir)
+}
+
+/// [`run`] with the repository at `git_dir`.
+pub fn run_in(root: &Path, git_dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     if !may_run(root) {
         return None;
     }
-    let mut child = git_command(root)
+    let mut child = git_command_in(root, git_dir)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -386,13 +422,25 @@ impl GitBase {
         Self::open_with(root, commit, Some(child_deadline()))
     }
 
+    fn open_with(root: &Path, commit: &str, deadline: Option<Instant>) -> Option<Self> {
+        if !is_git_dir(root) {
+            return None;
+        }
+        Self::open_in(root, &project_git_dir(root), commit, deadline)
+    }
+
     /// `deadline: None`: no overall limit, only the idle one (no object for
     /// [`GIT_TIMEOUT`]), for the baseline write, which reads every object of a large tree.
-    fn open_with(root: &Path, commit: &str, deadline: Option<Instant>) -> Option<Self> {
+    fn open_in(
+        root: &Path,
+        git_dir: &Path,
+        commit: &str,
+        deadline: Option<Instant>,
+    ) -> Option<Self> {
         if !is_oid(commit) {
             return None;
         }
-        let mut base = Self::spawn(root, deadline)?;
+        let mut base = Self::spawn_in(root, git_dir, deadline)?;
         let body = base.object(commit, "commit", MAX_OBJECT_BYTES)?;
         let first = body.split(|b| *b == b'\n').next()?;
         let tree = std::str::from_utf8(first.strip_prefix(b"tree ")?).ok()?;
@@ -404,12 +452,13 @@ impl GitBase {
         Some(base)
     }
 
-    /// A `cat-file --batch` reader of the repository at `root`, with no commit open.
-    fn spawn(root: &Path, deadline: Option<Instant>) -> Option<Self> {
+    /// A `cat-file --batch` reader of the repository at `git_dir` (work tree `root`),
+    /// with no commit open.
+    fn spawn_in(root: &Path, git_dir: &Path, deadline: Option<Instant>) -> Option<Self> {
         if !may_run(root) {
             return None;
         }
-        let mut child = git_command(root)
+        let mut child = git_command_in(root, git_dir)
             .args(["cat-file", "--batch"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -531,7 +580,7 @@ impl GitBase {
                     out.links.insert(path, target);
                 }
                 "160000" => {
-                    out.gitlinks.push(path);
+                    out.gitlinks.push((path, entry.oid.clone()));
                 }
                 "100644" | "100755" if name == ".gitignore" => {
                     let rules = self.object(&entry.oid, "blob", MAX_OBJECT_BYTES)?;
@@ -544,6 +593,7 @@ impl GitBase {
         Some(())
     }
 
+    /// Collects every non-directory entry of tree `oid` under `dir` (#1016).
     fn collect_entries(
         &mut self,
         oid: &str,
@@ -700,7 +750,10 @@ pub fn read_blobs<'a>(
     root: &Path,
     oids: impl IntoIterator<Item = &'a String>,
 ) -> Option<HashMap<String, Vec<u8>>> {
-    let mut reader = GitBase::spawn(root, Some(child_deadline()))?;
+    if !is_git_dir(root) {
+        return None;
+    }
+    let mut reader = GitBase::spawn_in(root, &project_git_dir(root), Some(child_deadline()))?;
     let mut out = HashMap::new();
     for oid in oids {
         if !is_oid(oid) {
@@ -732,7 +785,8 @@ pub fn write_base_tree(root: &Path, commit: &str, dest: &Path) -> Option<()> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BaseRules {
     pub links: std::collections::BTreeMap<String, Vec<u8>>,
-    pub gitlinks: Vec<String>,
+    /// Submodules: path and the commit the base records (#1016).
+    pub gitlinks: Vec<(String, String)>,
     pub ignores: Vec<(String, Vec<u8>)>,
 }
 
@@ -741,8 +795,16 @@ pub struct BaseRules {
 /// `.gitignore` files), so it has no overall limit and does not count against the
 /// running view's git budget.
 pub fn base_rules(root: &Path, commit: &str) -> Option<BaseRules> {
+    if !is_git_dir(root) {
+        return None;
+    }
+    base_rules_in(root, &project_git_dir(root), commit)
+}
+
+/// [`base_rules`] with the repository at `git_dir` (a submodule's, #1016).
+pub fn base_rules_in(root: &Path, git_dir: &Path, commit: &str) -> Option<BaseRules> {
     let started = Instant::now();
-    let rules = GitBase::open_with(root, commit, None).and_then(|mut base| {
+    let rules = GitBase::open_in(root, git_dir, commit, None).and_then(|mut base| {
         let mut out = BaseRules::default();
         let tree = base.root_tree.clone();
         base.check_walk_size()?;
@@ -769,6 +831,50 @@ pub fn tree_files(root: &Path, commit: &str) -> Option<TreeFiles> {
     });
     extend_budget(started.elapsed());
     files
+}
+
+/// `(files, visited)` of commit `commit`'s tree (#1029 round 4): entries not trees, and
+/// every entry a walk visits, directories included (each as often as a tree lists it).
+/// Sized from the tree objects, each read once, so a tree naming 2^40 directories costs
+/// its 40 objects. For a submodule's checkout `root` is its directory, `git_dir` its
+/// repository. `None` when an object cannot be read or verified.
+pub fn tree_size_in(root: &Path, git_dir: &Path, commit: &str) -> Option<(usize, usize)> {
+    let started = Instant::now();
+    let size = GitBase::open_in(root, git_dir, commit, None).and_then(|mut base| {
+        let tree = base.root_tree.clone();
+        base.tree_size(&tree, 0, &mut HashMap::new())
+    });
+    extend_budget(started.elapsed());
+    size
+}
+
+/// Every entry of commit `commit`'s tree but its directories, path to (mode, object
+/// id), and its ignore rules (#1016), every tree verified, read with one reader. Only
+/// when a walk of the tree visits at most `max_visits` entries, directories included
+/// (sized first, [`tree_size_in`]): `None` otherwise, or when an object cannot be read or
+/// verified. For a submodule's checkout: `root` is its directory, `git_dir` its
+/// repository.
+pub fn tree_entries_in(
+    root: &Path,
+    git_dir: &Path,
+    commit: &str,
+    max_visits: usize,
+) -> Option<(TreeFiles, BaseRules)> {
+    let started = Instant::now();
+    let read = GitBase::open_in(root, git_dir, commit, None).and_then(|mut base| {
+        let tree = base.root_tree.clone();
+        let (_, visited) = base.tree_size(&tree, 0, &mut HashMap::new())?;
+        if visited > max_visits {
+            return None;
+        }
+        let mut files = TreeFiles::new();
+        base.collect_entries(&tree, "", 0, &mut files)?;
+        let mut rules = BaseRules::default();
+        base.collect_rules(&tree, "", 0, &mut rules)?;
+        Some((files, rules))
+    });
+    extend_budget(started.elapsed());
+    read
 }
 
 /// The first line of a commit object's message.
