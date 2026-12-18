@@ -1751,6 +1751,9 @@ impl ReviewStore {
             Some(&target_bytes),
             git_old.as_ref(),
         );
+        // A base file a link replaced shows as that link's change (#1035).
+        let held = link_paths(session, target_manifest, &links);
+        files.retain(|f| !held.contains(&f.path));
         files.extend(symlink_files(
             session,
             target_manifest,
@@ -2161,7 +2164,12 @@ impl ReviewStore {
         let mut files = Vec::new();
         let mut deleted = Vec::new();
         let mut total: u64 = 0;
+        let held = link_paths(session, &manifest, &changes);
         for path in changed_paths(&baseline, &manifest) {
+            if held.contains(&path) {
+                // A link replaced this base file: it is carried with the links (#1035).
+                continue;
+            }
             if !export_path_ok(&path) {
                 return Err(ReviewError::bad_request(format!("rejected path {path}")));
             }
@@ -2193,10 +2201,7 @@ impl ReviewStore {
                 deleted.push(path);
             }
         }
-        for link in changes {
-            if baseline.contains_key(&link.rel) || manifest.contains_key(&link.rel) {
-                continue;
-            }
+        for link in exported_links(session, &manifest, &changes).cloned() {
             if files.len() + deleted.len() >= MAX_EXPORT_FILES {
                 return Err(export_too_large(files.len() + deleted.len(), total));
             }
@@ -2691,7 +2696,11 @@ fn fingerprint_of(
 ) -> Option<String> {
     use crate::human_sig::ChangeEntry;
     let mut entries = Vec::new();
+    let held = link_paths(session, manifest, links);
     for path in changed_paths(&session.baseline, manifest) {
+        if held.contains(&path) {
+            continue;
+        }
         let file = match manifest.get(&path) {
             Some(entry) => Some((git_mode(entry).to_string(), sha256_hex(bytes.get(&path)?))),
             None => None,
@@ -2797,15 +2806,26 @@ fn walked_link_digest(session: &Session) -> Option<String> {
 }
 
 /// The links of `links` (a tree's link changes) export adds to tree `manifest`'s change
-/// set: none where a file is.
+/// set: none where a file is. A link in the place of a base file is one (#1035): it
+/// stands for that path's change, not the file's deletion ([`link_paths`]).
 fn exported_links<'a>(
     session: &'a Session,
     manifest: &'a Manifest,
     links: &'a [ExportLink],
 ) -> impl Iterator<Item = &'a ExportLink> {
-    links
-        .iter()
-        .filter(|l| !session.baseline.contains_key(&l.rel) && !manifest.contains_key(&l.rel))
+    links.iter().filter(|l| {
+        !manifest.contains_key(&l.rel)
+            && (l.target.is_some() || !session.baseline.contains_key(&l.rel))
+    })
+}
+
+/// The paths a link now holds in tree `manifest`'s change set (#1035): a base file
+/// replaced by a link is that link's change, never a deletion beside it.
+fn link_paths(session: &Session, manifest: &Manifest, links: &[ExportLink]) -> BTreeSet<String> {
+    exported_links(session, manifest, links)
+        .filter(|l| l.target.is_some())
+        .map(|l| l.rel.clone())
+        .collect()
 }
 
 /// The symlinks the fingerprint and export carry, shown as files whose content is the
@@ -9630,6 +9650,35 @@ mod tests {
             "{export}"
         );
         assert_eq!(export["deleted"], json!(["tools/gone"]));
+        assert_eq!(human_sig::export_tree_hash(&export).unwrap(), tree);
+    }
+
+    /// #1035 self-attack: a tracked file replaced by a link showed only as a deletion,
+    /// and Export deleted the file without carrying the link. The link is that path's
+    /// change now: shown with the file as its old side, signed and exported as mode
+    /// `120000`, with no deletion beside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_replaced_by_a_link_is_that_links_change() {
+        let (env, mut store) = tool_links("review-1035-file-to-link", true);
+        fs::remove_file(env.root.join("tools/other")).unwrap();
+        std::os::unix::fs::symlink("probe", env.root.join("tools/other")).unwrap();
+        let view = live_view(&mut store);
+        assert_eq!(shown_paths(&view), vec!["tools/other:Modified".to_string()]);
+        let hunks = link_hunks(&view, "tools/other");
+        assert!(
+            hunks.contains("exit 1") && hunks.contains("probe"),
+            "{hunks}"
+        );
+        store.propose(&IrGraph::new(), &[], &args("swap")).unwrap();
+        let tree = approve_latest(&mut store);
+        let export = commit_check(&mut store, 1).unwrap();
+        assert_eq!(export["deleted"], json!([]), "{export}");
+        let files = export["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "{export}");
+        assert_eq!(files[0]["path"], "tools/other");
+        assert_eq!(files[0]["mode"], "120000");
+        assert_eq!(files[0]["content_base64"], base64_encode(b"probe"));
         assert_eq!(human_sig::export_tree_hash(&export).unwrap(), tree);
     }
 
