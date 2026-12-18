@@ -3,8 +3,8 @@
 
 //! Text that reaches op events from agents or external servers (#855): hidden
 //! characters stripped, secret shapes redacted, lengths bounded, paths kept inside the
-//! project. No dependencies: petard-host includes this file too (`#[path]`), so both
-//! sides redact the same way.
+//! project. No dependencies: petard-control and petard-host both use this module from
+//! petard-common, so both sides redact the same way.
 
 /// The longest workspace path a focus keeps.
 const MAX_PATH: usize = 512;

@@ -20,9 +20,6 @@ mod host_op;
 mod host_routes;
 #[cfg(test)]
 mod human_routes_tests;
-// Shared with petard-host and petard-ui (`#[path]`); only tests sign here.
-#[cfg_attr(not(test), allow(dead_code))]
-mod human_sig;
 mod ir;
 mod launch_env;
 mod mcp;
@@ -30,7 +27,6 @@ mod memory;
 mod op_focus;
 mod project;
 mod review;
-mod sandbox_env;
 mod sandbox_profile;
 mod siginfo;
 mod signals;
@@ -41,7 +37,6 @@ mod syscall_decode;
 mod syscalls;
 mod target_input;
 mod target_output;
-mod text_guard;
 mod threads;
 mod tracer;
 mod trigger;
@@ -50,6 +45,8 @@ mod value_render;
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
 use mcp::{serve_stdio, serve_tcp, AppState, McpCtx};
+// Shared with petard-host and petard-ui through petard-common (#778, #772, #855).
+use petard_common::{human_sig, sandbox_env, text_guard};
 use std::path::PathBuf;
 use std::sync::Arc;
 
