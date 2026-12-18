@@ -7959,8 +7959,11 @@ mod terminal_no_credential_tests {
         }
         let base = std::env::temp_dir().join(format!("petard-1000-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("work")).unwrap();
+        // git matches `includeIf.gitdir` against the resolved path (macOS's temp dir is
+        // behind the `/var` link).
+        let base = std::fs::canonicalize(&base).unwrap();
         let root = base.join("work");
-        std::fs::create_dir_all(&root).unwrap();
         let b = base.to_string_lossy().to_string();
         git(&root, &["init", "-q", "-b", "main"]);
         commit(&root, "i");
