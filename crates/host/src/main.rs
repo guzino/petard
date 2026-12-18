@@ -26,6 +26,7 @@ mod human_sig;
 mod mcp_ext;
 mod mount;
 mod multiagent;
+mod project_fetch;
 mod project_store;
 mod provider;
 mod review_client;
@@ -507,6 +508,11 @@ struct HostState {
     context_index: context_index::IndexState,
     /// The person's GitHub read token (#979). RAM only. Dropped with this state.
     github_read_token: Arc<github_auth::ReadTokenStore>,
+    /// Where Fetch may fetch each project from (#1031), by project id: the URL a clone
+    /// made here came from, or one the person typed and signed. RAM only, because every
+    /// file in the sandbox is the agent's to write (the project's `meta.json` included);
+    /// a project with no entry here asks the person to type its URL.
+    fetch_origins: std::collections::HashMap<String, String>,
     /// GitHub API base for the read token's user lookup and `github_read`. Production is
     /// `https://api.github.com`.
     github_api_base: String,
@@ -694,6 +700,7 @@ impl HostState {
             mcp_ext: mcp_ext::Pool::default(),
             context_index: context_index::IndexState::default(),
             github_read_token: Arc::new(github_auth::ReadTokenStore::new()),
+            fetch_origins: std::collections::HashMap::new(),
             github_api_base: "https://api.github.com".to_string(),
             multiagent: Arc::new(std::sync::Mutex::new(
                 multiagent::MultiAgentRegistry::default(),
@@ -1095,6 +1102,8 @@ impl HostState {
             "control": self.control,
             "ok": self.status != HostStatus::Error,
             "project": self.project,
+            // Where Fetch fetches the open project from (#1031); `null` when unrecorded.
+            "fetch_origin": self.project.as_ref().and_then(|p| self.fetch_origins.get(&p.id)),
             "chat": self.chat,
             "provider": self.model.label(),
             "provider_ready": self.model.ready(),
@@ -3267,6 +3276,7 @@ fn route_project_delete<'a>(method: &str, path: &'a str) -> Option<&'a str> {
 /// - model settings: `POST /model` (can point `base_url` anywhere the stored key is then
 ///   sent), `/model/key`, `/model/test` (sends the key to the configured endpoint);
 /// - Export of an approved revision: `POST /projects/:id/export` (#978);
+/// - Fetch with the person's read token: `POST /projects/:id/fetch` (#1031);
 /// - the GitHub read token hand-off (#979; any method but `GET`);
 /// - deleting a project: `DELETE /projects/:id` and its `/api` alias (#970);
 /// - starting or stopping an external MCP server: `POST /facts/mcp/servers/{name}`.
@@ -3292,8 +3302,27 @@ fn human_route(method: &str, path: &str) -> bool {
         ))
         || route_project_delete(method, path).is_some()
         || review_export::route_export(method, path).is_some()
+        || project_fetch::route_fetch(method, path).is_some()
         || (method != "GET" && github_human_route(path).is_some())
         || (method == "POST" && path.starts_with("/facts/mcp/servers/"))
+}
+
+/// `POST /project` that clones (`clone`, `github`, or any kind but the three that fetch
+/// nothing): only the person may start it, because petard-host clones a GitHub URL with
+/// their read token, and an agent's unsigned request could otherwise pull any private
+/// repository the token reads into the sandbox (#1031 review). Chat, local and upload
+/// projects stay unsigned; a body that is not JSON counts as a clone.
+fn project_create_is_human(method: &str, path: &str, body: &[u8]) -> bool {
+    if method != "POST" || path != "/project" {
+        return false;
+    }
+    let kind = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("kind").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    !matches!(kind.as_str(), "chat" | "local" | "upload")
 }
 
 /// Checks the signature on a [`human_route`]. The desktop app may reach the route directly
@@ -3595,6 +3624,16 @@ async fn handle_projects_list(state: &Arc<Mutex<HostState>>) -> (u16, Value) {
 
 async fn activate_created_project(state: &Arc<Mutex<HostState>>, project: Project) -> (u16, Value) {
     let mut st = state.lock().await;
+    // A clone made here, under a new id: Fetch may update its origin/* from that URL only.
+    if matches!(project.kind.as_str(), "clone" | "github") && project.mount_status == "ready" {
+        if let Some(url) = project
+            .source
+            .as_deref()
+            .filter(|u| u.starts_with("https://"))
+        {
+            st.fetch_origins.insert(project.id.clone(), url.to_string());
+        }
+    }
     if st.is_turn_busy() {
         return (
             409,
@@ -4637,6 +4676,171 @@ async fn handle_project_close(state: &Arc<Mutex<HostState>>, body_json: &Value) 
     )
 }
 
+/// Whether a project record's `workspace_path` is the project's own folder
+/// (`workspace/projects/<id>`), written as it was at creation or with a trailing slash.
+fn same_project_root(recorded: &str, root: &Path) -> bool {
+    let recorded = recorded.trim();
+    let recorded = recorded.strip_suffix(['/', '\\']).unwrap_or(recorded);
+    Path::new(recorded) == root
+}
+
+/// `POST /projects/:id/fetch {url, record?}` (#1031), signed by the person: fetches the
+/// https URL in the body into the project's `origin/*`, with the read token for a GitHub
+/// URL. One Fetch per project at a time.
+///
+/// The URL must be the project's recorded origin ([`HostState::fetch_origins`]): the one
+/// a clone made here came from, never the agent-writable `meta.json`. Another URL is
+/// `409 source_mismatch`. A project with no record (made before this run of petard-host,
+/// or not cloned here) is `409 source_unrecorded` unless the body says `"record": true`,
+/// which the app sends only with a URL the person typed themselves; that URL becomes the
+/// record once its Fetch succeeds.
+async fn handle_project_fetch(
+    state: &Arc<Mutex<HostState>>,
+    project_id: &str,
+    body: &Value,
+) -> (u16, Value) {
+    let bad = |msg: String| {
+        (
+            400,
+            json!({ "ok": false, "reason": "bad_request", "error": msg }),
+        )
+    };
+    let project_id = match project_store::validate_project_id(project_id) {
+        Ok(id) => id,
+        Err(err) => return bad(err.to_string()),
+    };
+    let (workspace, read_token) = {
+        let st = state.lock().await;
+        (st.workspace.clone(), Arc::clone(&st.github_read_token))
+    };
+    // The root is derived here, never taken from `meta.json`: the agent can write that,
+    // and its `workspace_path` could name another project or a directory outside the
+    // workspace while the person confirms this project's URL.
+    let root = mount::project_dir(&workspace, &project_id);
+    match project_store::find_project(&workspace, &project_id) {
+        Ok(Some((meta, true))) => {
+            if !same_project_root(&meta.workspace_path, &root) {
+                return (
+                    409,
+                    json!({
+                        "ok": false,
+                        "reason": "workspace_mismatch",
+                        "error": "the project's record names a folder other than its own \
+                                  (workspace/projects/<id>); Fetch writes only there",
+                    }),
+                );
+            }
+        }
+        Ok(_) => {
+            return (
+                404,
+                json!({ "ok": false, "reason": "not_found", "error": "project not found" }),
+            )
+        }
+        Err(err) => return bad(err.to_string()),
+    }
+    // Opened once here, every component without following a link, and held: the Fetch
+    // writes only through this descriptor, so a folder swapped for a link (or another
+    // repository) while the remote is fetched is never written (#1031 review).
+    let held = match project_fetch::open_project(&workspace, &project_id) {
+        Ok(held) => held,
+        Err(err) => return (err.status, err.to_json()),
+    };
+    let Some(url) = body.get("url").and_then(Value::as_str) else {
+        return bad("url is required: the repository the person fetches".into());
+    };
+    let parsed = match mount::validate_clone_url(url) {
+        Ok(parsed) => parsed,
+        Err(err) => return bad(format!("{err:#}")),
+    };
+    if parsed.inline_auth.is_some() {
+        return bad("the URL must not carry a credential".into());
+    }
+    let record = body.get("record").and_then(Value::as_bool) == Some(true);
+    let recorded = state.lock().await.fetch_origins.get(&project_id).cloned();
+    match &recorded {
+        Some(origin) if *origin != parsed.clean_url => {
+            return (
+                409,
+                json!({
+                    "ok": false,
+                    "reason": "source_mismatch",
+                    "origin": origin,
+                    "error": format!(
+                        "this project's origin is {origin}; Fetch updates origin/* from it only"
+                    ),
+                }),
+            )
+        }
+        Some(_) => {}
+        None if record => {}
+        None => {
+            return (
+                409,
+                json!({
+                    "ok": false,
+                    "reason": "source_unrecorded",
+                    "error": "petard-host has no record of where this project came from; \
+                              type the repository URL to fetch from",
+                }),
+            )
+        }
+    }
+    let auth = match clone_credential(&parsed.clean_url, None, &read_token) {
+        Ok(auth) => auth,
+        Err(err) => return bad(err),
+    };
+
+    static RUNNING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        if running.contains(&project_id) {
+            return (
+                409,
+                json!({ "ok": false, "reason": "busy", "error": "a Fetch of this project is already running" }),
+            );
+        }
+        running.push(project_id.clone());
+    }
+    struct Done(String);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            RUNNING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|id| id != &self.0);
+        }
+    }
+    let _done = Done(project_id.clone());
+
+    tracing::info!(project = %project_id, url = %parsed.clean_url, "person-started fetch");
+    match project_fetch::fetch_project(
+        &parsed.clean_url,
+        auth.as_ref(),
+        &held,
+        project_fetch::Limits::default(),
+    )
+    .await
+    {
+        Ok(value) => {
+            if recorded.is_none() {
+                // The person typed and signed this URL, and it fetched: it is the record now.
+                state
+                    .lock()
+                    .await
+                    .fetch_origins
+                    .entry(project_id.clone())
+                    .or_insert_with(|| parsed.clean_url.clone());
+            }
+            (200, value)
+        }
+        Err(err) => {
+            tracing::warn!(project = %project_id, reason = err.reason, "fetch failed: {}", err.message);
+            (err.status, err.to_json())
+        }
+    }
+}
+
 /// `POST /projects/:id/export {revision, worktree_hash}` (human-only, #978): what the
 /// desktop app writes into the folder the person picks. Nothing is written here.
 async fn handle_review_export(
@@ -4781,7 +4985,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         Ok(b) => b,
         Err((status, body)) => return write_json(stream, status, &body).await,
     };
-    if human_route(&method, &path) {
+    if human_route(&method, &path) || project_create_is_human(&method, &path, &body_bytes) {
         let verifier = Arc::clone(&state.lock().await.human);
         if let Err((status, body)) =
             authorize_human(&verifier, &method, &path, &query, &body_bytes, &headers)
@@ -5210,6 +5414,10 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 Err((code, err)) => (code, json!({ "ok": false, "error": err })),
             }
         }
+        (method, path) if project_fetch::route_fetch(method, path).is_some() => {
+            let id = project_fetch::route_fetch(method, path).expect("fetch route");
+            handle_project_fetch(&state, &id, &body_json).await
+        }
         (method, path) if review_export::route_export(method, path).is_some() => {
             let id = review_export::route_export(method, path).expect("export route");
             handle_review_export(&state, &id, &body_json).await
@@ -5304,6 +5512,34 @@ async fn serve_http(bind: &str, state: Arc<Mutex<HostState>>) -> Result<()> {
     }
 }
 
+/// Raises the soft open-file limit to the hard one: a Fetch keeps a descriptor per ref
+/// directory while it locks (#1031), and the usual soft limit is 1024.
+fn raise_open_file_limit() {
+    #[cfg(unix)]
+    {
+        use nix::libc;
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `lim` is a valid `rlimit` for the kernel to fill and read.
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 && lim.rlim_cur < lim.rlim_max {
+                let wanted = libc::rlimit {
+                    rlim_cur: lim.rlim_max,
+                    rlim_max: lim.rlim_max,
+                };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &wanted) != 0 {
+                    tracing::warn!(
+                        "could not raise the open-file limit: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Take the secrets (host token, model keys, GitHub tokens) out of the environment
@@ -5322,6 +5558,7 @@ async fn main() -> Result<()> {
     if let Err(e) = dumpable {
         tracing::warn!("could not make petard-host non-dumpable: {e}");
     }
+    raise_open_file_limit();
     tracing::info!(
         secrets_removed = sealed,
         "secrets kept out of child environments"
@@ -6655,6 +6892,65 @@ b" }),
             assert_eq!(code, 400, "expected 400 for {label}, got {body}");
             assert_eq!(body["ok"], false);
         }
+    }
+
+    /// #1031 (ab3d #1034 item 1): a clone made here records its URL as the project's Fetch
+    /// origin, in memory; other projects (and a failed clone) record none, and the status
+    /// names the open project's origin.
+    #[tokio::test]
+    async fn a_clone_made_here_records_the_fetch_origin() {
+        let (surface, _seen) = fake_surface(|_, _| (200, r#"{"ok":true}"#.into())).await;
+        let state = test_state(&surface);
+        let ws = project_dir("fetch-origin-ws");
+        state.lock().await.workspace = ws.clone();
+        let project = |id: &str, kind: &str, status: &str, source: Option<&str>| Project {
+            id: id.into(),
+            name: id.into(),
+            kind: kind.into(),
+            toolchain: "none".into(),
+            source: source.map(str::to_string),
+            git_branch: None,
+            workspace_path: ws.join(id).display().to_string(),
+            mount_status: status.into(),
+            mount_note: String::new(),
+            created_at_ms: 0,
+            last_opened_at_ms: 0,
+        };
+        for p in [
+            project("p-local", "local", "ready", Some("repos/x")),
+            project(
+                "p-upload",
+                "upload",
+                "ready",
+                Some("https://github.com/o/u"),
+            ),
+            project(
+                "p-failed",
+                "github",
+                "failed",
+                Some("https://github.com/o/f"),
+            ),
+        ] {
+            let (code, v) = activate_created_project(&state, p).await;
+            assert_eq!(code, 200, "{v}");
+        }
+        assert!(state.lock().await.fetch_origins.is_empty());
+        assert_eq!(state.lock().await.snapshot()["fetch_origin"], Value::Null);
+        let (code, v) = activate_created_project(
+            &state,
+            project("p-gh", "github", "ready", Some("https://github.com/o/r")),
+        )
+        .await;
+        assert_eq!(code, 200, "{v}");
+        let st = state.lock().await;
+        assert_eq!(
+            st.fetch_origins.get("p-gh").map(String::as_str),
+            Some("https://github.com/o/r")
+        );
+        assert_eq!(st.fetch_origins.len(), 1);
+        assert_eq!(st.snapshot()["fetch_origin"], "https://github.com/o/r");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[tokio::test]

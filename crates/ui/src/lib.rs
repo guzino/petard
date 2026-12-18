@@ -208,6 +208,9 @@ pub(crate) struct HostStatus {
     pub(crate) last_error: Option<String>,
     #[serde(default)]
     pub(crate) project: Option<HostProject>,
+    /// Where Fetch fetches the open project from, as petard-host recorded it (#1031).
+    #[serde(default)]
+    pub(crate) fetch_origin: Option<String>,
     #[serde(default)]
     pub(crate) run: Option<HostRunInfo>,
     /// Host `CARGO_PKG_VERSION`; empty on hosts that predate the field.
@@ -2577,6 +2580,30 @@ impl PetardApp {
         self.review_view
             .terminal
             .set_project(host_project.as_deref(), stored);
+        // Fetch (#1031) updates origin/* from the origin petard-host recorded for the
+        // project; the project's own `source` (agent-writable) only decides it is offered.
+        let (origin, offered) = self
+            .status
+            .lock()
+            .ok()
+            .and_then(|s| {
+                let host = s.host.as_ref()?;
+                let project = host
+                    .project
+                    .as_ref()
+                    .filter(|p| host_project.as_deref() == Some(p.id.as_str()))?;
+                let offered = project
+                    .source
+                    .as_deref()
+                    .is_some_and(|u| u.trim().starts_with("https://"));
+                Some((host.fetch_origin.clone(), offered))
+            })
+            .unwrap_or((None, false));
+        if host_project.is_some() {
+            self.review_view
+                .terminal
+                .set_fetch_source(origin.as_deref(), offered);
+        }
         self.review_view.terminal.poll(ctx, terminal_visible);
         if let Some((id, policy)) = self.review_view.terminal.take_saved_policy() {
             self.settings.update(|s| {
