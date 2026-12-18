@@ -4495,9 +4495,6 @@ struct ProjectRules {
     /// What each checked-out submodule's recorded commit holds, by `path@commit`, read
     /// once (#1016).
     submodule_bases: std::sync::Mutex<HashMap<String, Arc<SubmoduleBase>>>,
-    /// Blob ids of the submodules' files, by path, kept while the file's size, times and
-    /// inode stay the same (#1016).
-    blob_ids: std::sync::Mutex<HashMap<PathBuf, (FileStamp, String)>>,
 }
 
 /// A submodule commit's files and ignore rules (#1016).
@@ -4507,15 +4504,6 @@ struct SubmoduleBase {
     entries: BTreeMap<String, (String, String)>,
     /// Its `.gitignore` rules, as [`base_excludes`] gives them.
     excludes: Vec<String>,
-}
-
-/// What says a file is unchanged since its blob id was computed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    len: u64,
-    mtime_ns: i128,
-    ctime_ns: i128,
-    ino: u64,
 }
 
 impl Session {
@@ -4540,7 +4528,6 @@ impl Session {
                         .collect(),
                     gitlinks: read.gitlinks.into_iter().collect(),
                     submodule_bases: Default::default(),
-                    blob_ids: Default::default(),
                 }
             }
             None => ProjectRules {
@@ -4549,7 +4536,6 @@ impl Session {
                 links: BTreeMap::new(),
                 gitlinks: BTreeMap::new(),
                 submodule_bases: Default::default(),
-                blob_ids: Default::default(),
             },
         };
         let rules = Arc::new(rules);
@@ -4917,7 +4903,7 @@ fn submodule_is_clean(
                 }),
                 _ => false,
             },
-            _ => blob_id_of(rules, base, root, &full, want.len())
+            _ => blob_id_of(base, &full, want.len())
                 .is_some_and(|(id, exec)| id == *want && exec == (mode == "100755")),
         };
         if !same {
@@ -4976,59 +4962,18 @@ fn submodule_base(
 
 /// The git blob id of the regular file `rel` (no link on the way) and whether it is
 /// executable; `None` when it is not a regular file or cannot be read.
-fn blob_id_of(
-    rules: &ProjectRules,
-    base: beneath::Base,
-    root: &Path,
-    rel: &str,
-    id_len: usize,
-) -> Option<(String, bool)> {
+fn blob_id_of(base: beneath::Base, rel: &str, id_len: usize) -> Option<(String, bool)> {
     let beneath::Opened::File(mut file, meta) = beneath::open(base, rel).ok()? else {
         return None;
     };
     let exec = is_exec(&meta);
-    let stamp = file_stamp(&meta);
-    let key = root.join(rel);
-    if let Some((seen, id)) = rules
-        .blob_ids
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&key)
-    {
-        if *seen == stamp && id.len() == id_len {
-            return Some((id.clone(), exec));
-        }
-    }
+    // Read and hashed on every view, never taken from a cache keyed on stat data: a
+    // write through a shared mapping to a page that is already dirty changes neither
+    // mtime nor ctime (#1016, as the live scan, `isolation.md`).
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).ok()?;
     let id = crate::git_base::object_id("blob", &bytes, id_len)?;
-    rules
-        .blob_ids
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(key, (stamp, id.clone()));
     Some((id, exec))
-}
-
-#[cfg(unix)]
-fn file_stamp(meta: &fs::Metadata) -> FileStamp {
-    use std::os::unix::fs::MetadataExt;
-    FileStamp {
-        len: meta.len(),
-        mtime_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
-        ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
-        ino: meta.ino(),
-    }
-}
-
-#[cfg(not(unix))]
-fn file_stamp(meta: &fs::Metadata) -> FileStamp {
-    FileStamp {
-        len: meta.len(),
-        mtime_ns: 0,
-        ctime_ns: 0,
-        ino: 0,
-    }
 }
 
 /// How `ls-files` lists a path.
@@ -11718,6 +11663,57 @@ mod tests {
             (why.as_str(), path),
             ("submodule_unreviewed", json!("vendor/lib"))
         );
+    }
+
+    /// #1016: a submodule file's blob id was cached by its size, times and inode. A
+    /// write through a shared mapping to a page that is already dirty sets no timestamp,
+    /// so the submodule stayed clean with the agent's bytes in it. Every view reads it.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_through_a_dirty_mapping_inside_a_submodule_is_flagged() {
+        use std::os::unix::io::AsRawFd;
+        let (env, mut store) = submodule_project("review-1016-mmap");
+        // The submodule's `lib.c`, grown to one page and committed there.
+        let sub = env.root.join("vendor/lib");
+        fs::write(sub.join("lib.c"), "A".repeat(4096)).unwrap();
+        git(&sub, None, &["commit", "-q", "-am", "page"]).unwrap();
+        let head = env.commit_all();
+        store
+            .register_session("p2", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(sub.join("lib.c"))
+            .unwrap();
+        // SAFETY: a shared mapping of this test's own 4096-byte file, unmapped below.
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(map, libc::MAP_FAILED);
+        let bytes = map.cast::<u8>();
+        // The first write faults the page dirty (timestamps set now), content unchanged.
+        // SAFETY: in bounds of the live mapping.
+        unsafe { bytes.write_volatile(b'A') };
+        std::thread::sleep(Duration::from_millis(2_600));
+        env.write("src/a.c", &c_source("<"));
+        let clean = live_view(&mut store);
+        // The page is still dirty: this write changes no timestamp.
+        // SAFETY: in bounds of the live mapping.
+        unsafe { bytes.add(10).write_volatile(b'E') };
+        let v = live_view(&mut store);
+        // SAFETY: unmaps the mapping made above; `bytes` is not used again.
+        unsafe { libc::munmap(map, 4096) };
+        assert!(!clean.skipped.unreviewed_changes, "{:?}", clean.skipped);
+        assert!(v.skipped.unreviewed_changes, "{:?}", v.skipped);
+        assert!(v.skipped.sample.contains(&"vendor/lib/".to_string()));
     }
 
     /// #1016 self-attack: what the submodule's own `.git` says cannot hide a change. A
