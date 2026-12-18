@@ -484,10 +484,22 @@ fn parse_live_or_file(raw: &str, preferred_source: &str) -> Result<IrGraphDto, S
 /// trace Petard wrote (`author: system`) reads as a system trace. Anything else, an
 /// unknown author included, reads `AGENT TRACE` with an `agent` badge and tag, so an agent
 /// key that looks like a system one (a homoglyph, leetspeak, an RTL override) cannot pass.
+/// The kind is matched ignoring case and surrounding whitespace, and a card of any other
+/// kind whose title reads `SYSTEM TRACE` (a file node's fallback title from its kind, say)
+/// keeps it only when Petard wrote the node.
 pub(crate) fn mark_trace_authors(graph: &mut IrGraphDto) {
-    for node in graph.nodes.iter_mut().filter(|n| n.kind == "trace") {
+    for node in graph.nodes.iter_mut() {
+        let system = node.author.as_deref() == Some("system");
+        let is_trace = node.kind.trim().eq_ignore_ascii_case("trace");
+        let claims_system = node
+            .display
+            .as_ref()
+            .is_some_and(|d| d.title.trim().eq_ignore_ascii_case("SYSTEM TRACE"));
+        if !is_trace && (system || !claims_system) {
+            continue;
+        }
         let display = node.display.get_or_insert_with(Default::default);
-        if node.author.as_deref() == Some("system") {
+        if system {
             display.title = "SYSTEM TRACE".into();
             display.badge = "trace".into();
             display.tag = Some("system".into());
@@ -663,6 +675,66 @@ mod tests {
             author: None,
             display: None,
         }
+    }
+
+    /// #866: the trace kind is matched ignoring case and surrounding whitespace, and no
+    /// card, a file node's fallback title included, reads `SYSTEM TRACE` unless Petard
+    /// wrote it.
+    #[test]
+    fn no_card_reads_system_trace_unless_petard_wrote_it() {
+        let claimed =
+            json!({ "title": "SYSTEM TRACE", "badge": "trace", "primary": "x", "tag": "system" });
+        let raw = json!({
+            "version": 1,
+            "nodes": [
+                { "id": "a", "kind": "Trace", "label": "a", "author": "agent", "display": claimed },
+                { "id": "b", "kind": " TRACE ", "label": "b", "author": "agent", "display": claimed },
+                { "id": "c", "kind": "Trace", "label": "c", "author": "system" },
+                { "id": "d", "kind": "note", "label": "d", "author": "agent", "display": claimed },
+            ],
+            "edges": [],
+        })
+        .to_string();
+        let g = parse_live_or_file(&raw, "live").expect("graph");
+        let title = |g: &IrGraphDto, id: &str| {
+            let d = g
+                .nodes
+                .iter()
+                .find(|n| n.id == id)
+                .unwrap()
+                .display
+                .clone()
+                .unwrap();
+            (d.title, d.badge, d.tag)
+        };
+        let agent = (
+            "AGENT TRACE".to_string(),
+            "agent".to_string(),
+            Some("agent".to_string()),
+        );
+        for id in ["a", "b", "d"] {
+            assert_eq!(title(&g, id), agent, "{id}");
+        }
+        assert_eq!(title(&g, "c").0, "SYSTEM TRACE");
+
+        // The file shape has no display: a kind whose fallback title would read
+        // `SYSTEM TRACE` does so only for Petard's own node.
+        let canonical = json!({
+            "nodes": {
+                "e": { "id": "e", "kind": "system_trace", "label": "e",
+                       "provenance": { "author": "agent" } },
+                "f": { "id": "f", "kind": " System_Trace ", "label": "f" },
+                "g": { "id": "g", "kind": "system_trace", "label": "g",
+                       "provenance": { "author": "system" } },
+            },
+            "edges": {},
+        })
+        .to_string();
+        let g = parse_live_or_file(&canonical, "file").expect("graph");
+        for id in ["e", "f"] {
+            assert_eq!(title(&g, id), agent, "{id}");
+        }
+        assert_eq!(title(&g, "g").0, "SYSTEM TRACE");
     }
 
     /// #866: a homoglyph of the audit's key written by the agent renders as an agent trace;
