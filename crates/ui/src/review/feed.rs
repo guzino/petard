@@ -1200,7 +1200,8 @@ pub fn post_repin_base_async(
                     let body = resp.into_json::<serde_json::Value>().unwrap_or_default();
                     let archived = body["repinned"]["archived_revisions"].as_u64().unwrap_or(0);
                     ReviewMutationOutcome::ToastOk(format!(
-                        "Base re-pinned to {short}; {archived} earlier revision(s) archived"
+                        "Review continues from the last reviewed content (HEAD {short} not \
+                         adopted); {archived} earlier revision(s) archived"
                     ))
                 }
                 Err(ureq::Error::Status(409, resp)) => conflict_outcome(

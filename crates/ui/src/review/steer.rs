@@ -617,9 +617,9 @@ fn draw_decision_cluster(
 pub const REPIN_LABEL: &str = "Re-pin base to HEAD";
 
 const REPIN_TIP: &str = "The base commit cannot be read and verified any more (removed, or \
-a tree git rejects), so nothing can be proposed or approved against it. Re-pinning starts a \
-new review at the project's current HEAD; this review's revisions are archived, not deleted, \
-and nothing is approved by it.";
+a tree git rejects), so nothing can be proposed or approved against it. Re-pinning continues \
+the review from the last reviewed content: every change since then, including commits, is \
+shown. This review's revisions are archived, not deleted, and nothing is approved by it.";
 
 /// The HEAD control offers for a re-pin: only while the base cannot be read and verified
 /// (#1015 round 7).
@@ -665,9 +665,11 @@ pub fn draw_repin_popup(
             egui::Label::new(
                 RichText::new(format!(
                     "The base commit of this review cannot be read and verified any more. \
-                     Start a new review at HEAD {short}? Every revision of this review, \
-                     approved ones included, is archived in the review store (kept, not \
-                     deleted). Nothing is approved, and the working tree is not changed."
+                     Review continues from the last reviewed content; every change since \
+                     then, including commits (HEAD is now {short}), will be shown. Every \
+                     revision of this review, approved ones included, is archived in the \
+                     review store (kept, not deleted). Nothing is approved, and the working \
+                     tree is not changed."
                 ))
                 .size(12.5)
                 .color(t.ink),

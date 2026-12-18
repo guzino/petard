@@ -33,7 +33,7 @@ Covered routes:
 |----------|--------|------|-----------------|
 | Surface `:7410` | POST | `/api/review/approve`, `/api/review/force-approve`, `/api/review/reject`, `/api/review/hunks/discard` | - |
 | Surface `:7410` | POST | `/api/review/revisions/last` (delete the newest revision) | - |
-| Surface `:7410` | POST | `/api/review/base/repin` (re-pin an unreadable base to HEAD, #1015) | - |
+| Surface `:7410` | POST | `/api/review/base/repin` (continue an unreadable base's review from the last reviewed content, #1015) | - |
 | Surface `:7410` | POST | `/api/constraints` (records a human-authored constraint) | - |
 | Surface `:7410` | DELETE | `/api/constraints/:id` | - |
 | Surface `:7410` | POST | `/api/snapshots/:id/restore` | - |
@@ -107,7 +107,7 @@ The desktop app and agents should prefer **surface** proxies (`/api/host/*`, `/a
 | POST | `/api/review/approve` | — | Human-only, signed: approve (`409 Conflict` if stale); forwards to host `/review/feedback` |
 | POST | `/api/review/reject` | — | Human-only, signed: reject with note (+ optional constraint); forwards to host `/review/feedback` |
 | POST | `/api/review/hunks/discard` | — | Human-only, signed: put selected hunks back to the base in the working tree and freeze the rest as the next revision (#986); forwards to host `/review/feedback` |
-| POST | `/api/review/base/repin` | — | Human-only, signed: while the pinned base commit cannot be read and verified, archive the review and start a new one at the project's current HEAD (#1015) |
+| POST | `/api/review/base/repin` | — | Human-only, signed: while the pinned base commit cannot be read and verified, archive the review and continue from the last reviewed content (the verified baseline copy), every change since shown; HEAD is not adopted (#1015) |
 | POST | `/api/review/session` | — | Host route (`PETARD_HOST_TOKEN`): register active project root & capture per-project baseline; registering again never moves the pinned base |
 | POST | `/api/review/touch` | — | Host-only: notify `workspace_write` for 400 ms debounced live diff |
 | GET/POST | `/api/constraints` | — | List active constraints (+ `hash`) / add human-authored `contract` or `intent` (POST is human-only, signed) |
@@ -652,12 +652,14 @@ Each id in `hunk_ids` must be a hunk of revision N: in its whole change set (cum
 
 ### `POST /api/review/base/repin` (surface only, human-only) (#1015)
 
-Body: `{ "project_id": "p1", "head": "<the project's HEAD sha>" }`, signed by the desktop app (Review's **Re-pin base to HEAD**, after a confirmation). The way out when the pinned base commit cannot be read and verified any more (the agent removed it with a reset and gc, or it is a tree `git fsck` rejects): every `project` then answers `409 base_commit_unavailable` (its `action` names this route), and registering the project again never re-pins.
+Body: `{ "project_id": "p1", "head": "<the project's HEAD sha>" }`, signed by the desktop app (Review's **Re-pin base to HEAD**, after a confirmation that says review continues from the last reviewed content and every change since, commits included, will be shown). The way out when the pinned base commit cannot be read and verified any more (the agent removed it with a reset and gc, or it is a tree `git fsck` rejects): every `project` then answers `409 base_commit_unavailable` (its `action` names this route), and registering the project again never re-pins.
 
-- **Only then.** Refused with `409 base_readable` while the pinned base reads and verifies (a readable base moves only to an approved tree), `409 wrong_project`, `409 no_base_commit`, `409 git_unavailable` (the `.git` is not the one recorded with the base), `409 head_moved` (HEAD is not the signed `head`: review again) and `409 head_tree_unreadable` (HEAD's tree cannot be read or verified either).
-- **What it does.** The project's directory in the review store, every revision and stored approval in it, is moved to `projects/.archived/<project>.<ms>` (kept, never deleted), and a new review session is registered at `head` with no revision: nothing is approved by it, and the working tree is not touched. The next `project` freezes revision 1 against the new base.
+- **Only then.** Refused with `409 base_readable` while the pinned base reads and verifies (a readable base moves only to an approved tree), `409 wrong_project`, `409 no_base_commit` (also once re-pinned: there is no base commit until one is pinned again), `409 git_unavailable` (the `.git` is not the one recorded with the base) and `409 head_moved` (HEAD is not the signed `head`: review again).
+- **HEAD is not adopted.** HEAD may hold the agent's unreviewed commits (it can delete the base object and wait for a restart). The review continues from the **last reviewed content**: the baseline copy in the review store, every file checked against its SHA-256 manifest entry. A missing or changed file refuses `409 baseline_unverified`, with nothing archived; there is no fallback to HEAD. That content becomes the new review's baseline, with no base commit (`base_commit` absent): everything that differs from it, the agent's commits included, is a change in revision 1 and in the change set Export carries. Untracked files are ignored by that content's own `.gitignore` files only.
+- **What else it does.** The project's directory in the review store, every revision and stored approval in it, is moved to `projects/.archived/<project>.<ms>` (kept, never deleted). The new review has no revision: nothing is approved by the re-pin, and the working tree is not touched.
+- **A base commit again.** Only the usual way: once HEAD's tree is exactly a revision the person approved (blob ids computed from the verified baseline copy plus the revision's frozen bytes), the base is pinned to HEAD.
 - **Offer.** While the base is `base_unverified`, the view's `base_commit.repin_head` is the project's current HEAD, which the app shows and signs.
-- **Reply.** The session reply plus `repinned: { from, to, archived, archived_revisions }`.
+- **Reply.** `{ ok, project_id, base_commit: null, repinned: { from, head, archived, archived_revisions, baseline_files } }`.
 
 ### `POST /api/review/hunks/discard` (surface only, human-only) (#986)
 

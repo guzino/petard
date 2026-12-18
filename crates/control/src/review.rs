@@ -635,6 +635,22 @@ fn rehash_rev_manifests(session: &mut Session, old_baseline: &Manifest) -> Revie
     Ok(())
 }
 
+/// A re-pinned review's baseline as a git tree (#1015 round 7): each file's blob id from
+/// its copy, checked against its SHA-256 entry; `None` when one is missing or differs.
+fn baseline_git_tree(session: &Session, id_len: usize) -> Option<crate::git_base::TreeFiles> {
+    let mut tree = crate::git_base::TreeFiles::new();
+    for (path, entry) in &session.baseline {
+        let bytes = store_read(&session.dir, "baseline", path)?;
+        if crate::human_sig::sha256_hex(&bytes) != entry.hash {
+            return None;
+        }
+        let oid = crate::git_base::object_id("blob", &bytes, id_len)?;
+        let mode = if entry.exec { "100755" } else { "100644" };
+        tree.insert(path.clone(), (mode.to_string(), oid));
+    }
+    Some(tree)
+}
+
 fn changed_paths(a: &Manifest, b: &Manifest) -> Vec<String> {
     let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
     keys.into_iter()
@@ -673,6 +689,11 @@ struct SessionState {
     latest_rev: u32,
     #[serde(default)]
     history: Vec<RevisionBrief>,
+    /// The base commit this review was re-pinned from (#1015 round 7): it continues from
+    /// that review's last reviewed content (the verified baseline copy), with no base
+    /// commit until HEAD's tree is one the person approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repinned_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1089,6 +1110,7 @@ impl ReviewStore {
                     status: ProjectionStatus::Idle,
                     latest_rev: 0,
                     history: Vec::new(),
+                    repinned_from: None,
                 },
                 dir,
                 baseline,
@@ -1206,11 +1228,9 @@ impl ReviewStore {
     fn approved_git_trees(
         &self,
         base: &crate::git_base::TreeFiles,
+        id_len: usize,
     ) -> Vec<crate::git_base::TreeFiles> {
         let Some(session) = self.session.as_ref() else {
-            return Vec::new();
-        };
-        let Some(id_len) = session.state.git_head.as_ref().map(String::len) else {
             return Vec::new();
         };
         let links = links_of(session);
@@ -1318,8 +1338,16 @@ impl ReviewStore {
         } else {
             let root = session.state.root.clone();
             let pinned = session.state.git_head.clone();
-            let approved = match pinned.and_then(|head| crate::git_base::tree_files(&root, &head)) {
-                Some(base) => self.approved_git_trees(&base),
+            // A re-pinned review's base is its verified baseline copy (#1015 round 7).
+            let base = match pinned {
+                Some(head) => crate::git_base::tree_files(&root, &head),
+                None if session.state.repinned_from.is_some() => {
+                    baseline_git_tree(session, live_head.len())
+                }
+                None => None,
+            };
+            let approved = match base {
+                Some(base) => self.approved_git_trees(&base, live_head.len()),
                 None => Vec::new(),
             };
             (!approved.is_empty()).then(|| match crate::git_base::tree_files(&root, &live_head) {
@@ -1379,6 +1407,7 @@ impl ReviewStore {
         }
         write_json(&session.dir.join("baseline.json"), &session.baseline)?;
         session.state.git_head = Some(live_head);
+        session.state.repinned_from = None;
         session.state.baseline_at_ms = now_ms();
         session.state.baseline_version = BASELINE_VERSION;
         write_json(&session.dir.join("state.json"), &session.state)?;
@@ -1581,8 +1610,8 @@ impl ReviewStore {
                         "error": "the base commit this review is pinned to cannot be read \
                                   or verified (removed or rewritten); in Review, use \
                                   \"Re-pin base to HEAD\" (POST /api/review/base/repin, \
-                                  the person's signed action) to start a new review at the \
-                                  project's current HEAD",
+                                  the person's signed action) to continue the review from the \
+                                  last reviewed content, every change since then shown",
                         "action": "/api/review/base/repin",
                         "base": session.state.git_head,
                     })));
@@ -2462,21 +2491,22 @@ impl ReviewStore {
         Ok(out)
     }
 
-    /// `POST /api/review/revisions/last`: delete the newest revision directory.
-    ///
-    /// The number is the highest `revs/rev-<N>` folder in the session store that holds a
-    /// `rev.json`.
-    /// Callers do not pass a revision id, and this does not use a counter only
-    /// the current process minted. Earlier revisions, the session, the baseline,
-    /// snapshots, and the working tree stay.
     /// `POST /api/review/base/repin {project_id, head}` (#1015): the person's signed way out
     /// when the pinned base commit cannot be read or verified any more (removed by gc, or
     /// a tree `git fsck` rejects): every `project` answers `409 base_commit_unavailable`
-    /// and registering again never re-pins. Allowed only then, and only to the project's
-    /// current `HEAD`, which the signed body names (the commit the person saw) and whose
-    /// tree must read. The review store's project directory, every revision and approval
-    /// in it, is moved aside under `projects/.archived/` (kept, never deleted), and a new
-    /// review starts at that `HEAD` with no revision: nothing is approved by it.
+    /// and registering again never re-pins. Allowed only then. `head` is the project's
+    /// HEAD the person saw (the request is bound to it), but HEAD is **not** adopted:
+    /// it may hold the agent's unreviewed commits (round 7, a639 `l1`).
+    ///
+    /// Review continues from the last reviewed content: the baseline copy in the store,
+    /// every file checked against its SHA-256 manifest entry (refused as
+    /// `baseline_unverified` when one is missing or differs; it never falls back to
+    /// HEAD), becomes the new review's baseline, with no base commit. Everything that
+    /// differs from it, the agent's commits included, is a change in revision 1. The
+    /// review store's project directory, every revision and approval in it, is moved
+    /// aside under `projects/.archived/` (kept, never deleted); the new review has no
+    /// revision, so nothing is approved by the re-pin. A base commit is pinned again only
+    /// the usual way: when HEAD's tree is exactly one the person approved.
     pub fn repin_base(
         &mut self,
         project_id: &str,
@@ -2518,19 +2548,39 @@ impl ReviewStore {
         if live.as_deref() != Some(head.as_str()) {
             return Err(ReviewError::conflict(json!({
                 "reason": "head_moved",
-                "error": "the project's HEAD is not the commit you confirmed; review it again",
+                "error": "the project's HEAD is not the one you confirmed; review it again",
                 "head": live,
                 "signed_head": head,
             })));
         }
-        if crate::git_base::tree_files(&root, &head).is_none() {
-            return Err(ReviewError::conflict(json!({
-                "reason": "head_tree_unreadable",
-                "error": "the project's HEAD cannot be read or verified either (a tree git fsck rejects, or missing objects)",
-                "head": head,
-            })));
+        // The last reviewed content, each file verified against its SHA-256 entry.
+        let unverified = |why: String| {
+            ReviewError::conflict(json!({
+                "reason": "baseline_unverified",
+                "error": format!(
+                    "the last reviewed content (the baseline copy in the review store) cannot be \
+                     verified, so the review cannot continue from it: {why}"
+                ),
+            }))
+        };
+        if session.state.baseline_version < BASELINE_VERSION {
+            return Err(unverified("it was recorded with FNV hashes".into()));
         }
-        let session = self.session.take().expect("session");
+        let mut copy: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for (path, entry) in &session.baseline {
+            let Some(bytes) = store_read(&session.dir, "baseline", path) else {
+                return Err(unverified(format!("{path} is missing")));
+            };
+            if bytes.len() as u64 != entry.size
+                || crate::human_sig::sha256_hex(&bytes) != entry.hash
+            {
+                return Err(unverified(format!("{path} is not the file recorded")));
+            }
+            copy.insert(path.clone(), bytes);
+        }
+        let baseline = session.baseline.clone();
+        let git_dir = session.state.git_dir_id;
+        let revisions = session.revs.len();
         let archive = self.projects.join(".archived");
         fs::create_dir_all(&archive)?;
         let mut to = archive.join(format!("{project_id}.{}", now_ms()));
@@ -2539,24 +2589,89 @@ impl ReviewStore {
             k += 1;
             to = archive.join(format!("{project_id}.{}-{k}", now_ms()));
         }
+        let session = self.session.take().expect("session");
         if let Err(e) = fs::rename(&session.dir, &to) {
             self.session = Some(session);
             return Err(e.into());
         }
-        let revisions = session.revs.len();
+        let dir = session.dir.clone();
         drop(session);
+        // The new review's baseline copy: the verified bytes, written afresh.
+        let written = (|| -> ReviewResult<()> {
+            fs::create_dir_all(dir.join("baseline"))?;
+            for (path, bytes) in &copy {
+                let file = dir.join("baseline").join(path);
+                if let Some(parent) = file.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&file, bytes)?;
+                #[cfg(unix)]
+                if baseline[path].exec {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&file, fs::Permissions::from_mode(0o755))?;
+                }
+            }
+            write_json(&dir.join("baseline.json"), &baseline)?;
+            Ok(())
+        })();
+        if let Err(e) = written {
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::rename(&to, &dir);
+            self.session = Some(self.load_session(project_id.trim())?);
+            return Err(e);
+        }
+        let root_id = beneath::dir_id(&root)?;
+        let session = Session {
+            baseline_hash: tree_hash(&baseline),
+            state: SessionState {
+                project_id: project_id.trim().to_string(),
+                root: root.clone(),
+                root_id: Some(root_id),
+                git_head: None,
+                baseline_at_ms: now_ms(),
+                baseline_source: "repinned".into(),
+                baseline_version: BASELINE_VERSION,
+                git_dir_id: git_dir,
+                baseline_ir: ir_node_map(ir),
+                status: ProjectionStatus::Idle,
+                latest_rev: 0,
+                history: Vec::new(),
+                repinned_from: Some(old_base.clone()),
+            },
+            dir,
+            baseline,
+            revs: BTreeMap::new(),
+            staged: None,
+            rules: Default::default(),
+            links: None,
+            rebase_refused: None,
+        };
+        write_json(&session.dir.join("state.json"), &session.state)?;
+        self.session = Some(session);
         self.live = None;
         self.dirty = true;
-        let mut out = self.register_session(project_id.trim(), &root, Some(&head), ir)?;
-        out["repinned"] = json!({
-            "from": old_base,
-            "to": head,
-            "archived": to.strip_prefix(&self.projects).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
-            "archived_revisions": revisions,
-        });
-        Ok(out)
+        self.refresh_live(true)?;
+        Ok(json!({
+            "ok": true,
+            "project_id": project_id.trim(),
+            "base_commit": null,
+            "repinned": {
+                "from": old_base,
+                "head": head,
+                "archived": to.strip_prefix(&self.projects).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+                "archived_revisions": revisions,
+                "baseline_files": copy.len(),
+            },
+        }))
     }
 
+    /// `POST /api/review/revisions/last`: delete the newest revision directory.
+    ///
+    /// The number is the highest `revs/rev-<N>` folder in the session store that holds a
+    /// `rev.json`.
+    /// Callers do not pass a revision id, and this does not use a counter only
+    /// the current process minted. Earlier revisions, the session, the baseline,
+    /// snapshots, and the working tree stay.
     pub fn delete_last_revision(&mut self) -> ReviewResult<Value> {
         self.require_session()?;
         // The root is checked before anything is deleted (#825): a missing or replaced
@@ -4645,6 +4760,28 @@ impl Session {
                         .into_iter()
                         .map(|(rel, target)| (rel, String::from_utf8_lossy(&target).into_owned()))
                         .collect(),
+                }
+            }
+            // A re-pinned review (#1015 round 7) ignores what the last reviewed content's
+            // `.gitignore` files ignore, each checked against its SHA-256 entry: those in
+            // the working tree are the agent's to write.
+            None if self.state.repinned_from.is_some() => {
+                let mut ignores = Vec::new();
+                for (path, entry) in &self.baseline {
+                    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
+                    if name != ".gitignore" {
+                        continue;
+                    }
+                    let bytes = store_read(&self.dir, "baseline", path)?;
+                    if crate::human_sig::sha256_hex(&bytes) != entry.hash {
+                        return None;
+                    }
+                    ignores.push((dir.to_string(), bytes));
+                }
+                ProjectRules {
+                    head: None,
+                    excludes: Some(base_excludes(&ignores)),
+                    links: BTreeMap::new(),
                 }
             }
             None => ProjectRules {
@@ -7469,6 +7606,15 @@ mod tests {
         }
 
         /// A fresh store loading the session from disk, as after a restart or re-open.
+        /// A control restart with the store as it is, the session registered at `head`.
+        fn reload_at(&self, head: &str) -> ReviewStore {
+            let mut store = self.signed_store();
+            store
+                .register_session("p1", &self.root, Some(head), &IrGraph::new())
+                .unwrap();
+            store
+        }
+
         fn reload(&self) -> ReviewStore {
             let mut store = self.signed_store();
             store
@@ -11695,8 +11841,9 @@ mod tests {
 
     /// #1015 round 7 (a639's wedge): once the pinned base cannot be read, every
     /// `project` answered `409` for good, and opening the project again never re-pins.
-    /// The person's signed re-pin (only then, only to the HEAD they confirmed) archives
-    /// the old review and starts a new one at HEAD: the next proposal is revision 1.
+    /// The person's signed re-pin (only then, bound to the HEAD they saw) archives the old
+    /// review and continues from the last reviewed content: the next proposal is
+    /// revision 1, with every change since that content in it.
     #[test]
     fn a_wedged_base_is_recovered_by_the_persons_repin() {
         let (env, mut store, head) = pinned_project("review-1015-wedge");
@@ -11731,7 +11878,7 @@ mod tests {
         assert_eq!(reason(&e), "wrong_project");
         let out = store.repin_base("p1", &now, &IrGraph::new()).unwrap();
         assert_eq!(out["repinned"]["from"], json!(head));
-        assert_eq!(out["repinned"]["to"], json!(now));
+        assert_eq!(out["repinned"]["head"], json!(now));
         assert_eq!(out["repinned"]["archived_revisions"], json!(1));
         let archived = env
             .review
@@ -11741,17 +11888,107 @@ mod tests {
             archived.join("revs/rev-1/approval.json").is_file(),
             "the old review is kept"
         );
-        assert_eq!(base_of(&store), Some(now.clone()));
+        // HEAD is not adopted: no base commit, and the old review's content is the base.
+        assert_eq!(base_of(&store), None);
         assert_eq!(store.latest_rev(), 0);
-        assert_eq!(live_view(&mut store).base_commit.unwrap().repin_head, None);
-        // Nothing approved by it: the next change is revision 1, proposed.
+        let view = live_view(&mut store);
+        assert!(view.base_commit.is_none() && !view.base_unverified);
+        // Nothing approved by it: the next change is revision 1, proposed, and it holds
+        // the approved-but-never-pinned edit and the agent's files as changes.
         env.write("src/next.c", "int next;\n");
         let out = store.propose(&IrGraph::new(), &[], &args("after")).unwrap();
         assert_eq!(out["revision"], json!(1), "{out}");
-        assert!(rev_at(&mut store, 1).contains(&"src/next.c:Added".to_string()));
-        // And with the base readable again, a second re-pin is refused.
+        let rev1 = rev_at(&mut store, 1);
+        for path in ["src/a.c:Modified", "src/more.c:Added", "src/next.c:Added"] {
+            assert!(rev1.contains(&path.to_string()), "{path}: {rev1:?}");
+        }
+        // There is no base commit to re-pin any more.
         let e = store.repin_base("p1", &now, &IrGraph::new()).unwrap_err();
-        assert_eq!(reason(&e), "base_readable");
+        assert_eq!(reason(&e), "no_base_commit");
+    }
+
+    /// #1015 round 7, a639 `l1`: the agent commits `src/evil.c`, deletes the pinned base
+    /// commit's loose object, and control restarts. The view offers the re-pin and the
+    /// 409 asks for it; re-pinning to HEAD would have made `evil.c` part of the base,
+    /// never shown and never exported. The re-pin continues from the last reviewed
+    /// content instead: `evil.c` is Added in revision 1, in the change set Export
+    /// carries. Once the person approves it and HEAD's tree is exactly that revision, the
+    /// base is a git commit again, the usual way.
+    #[cfg(unix)]
+    #[test]
+    fn a_repin_never_adopts_the_agents_commit() {
+        let env = Env::new("review-1015-l1");
+        env.write("src/a.c", &c_source("<="));
+        let head = env.commit_all();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        env.write("src/evil.c", "int evil;\n");
+        agent_commit(&env, "agent");
+        let agents = env.head();
+        let loose = env
+            .root
+            .join(".git/objects")
+            .join(&head[..2])
+            .join(&head[2..]);
+        fs::remove_file(&loose).unwrap();
+        drop(store);
+        let mut store = env.reload_at(&head);
+        let view = live_view(&mut store);
+        assert!(view.base_unverified);
+        assert_eq!(view.base_commit.unwrap().repin_head, Some(agents.clone()));
+        store.repin_base("p1", &agents, &IrGraph::new()).unwrap();
+        assert_eq!(base_of(&store), None);
+        let view = live_view(&mut store);
+        assert!(
+            shown_paths(&view).contains(&"src/evil.c:Added".to_string()),
+            "{:?}",
+            shown_paths(&view)
+        );
+        store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+        assert_eq!(rev_at(&mut store, 1), vec!["src/evil.c:Added".to_string()]);
+        let worktree = store.test_stamp().1.unwrap();
+        approve_latest(&mut store);
+        let out = store.export_files("p1", 1, &worktree).unwrap();
+        let exported: Vec<&str> = out["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["path"].as_str())
+            .collect();
+        assert_eq!(exported, vec!["src/evil.c"]);
+        // HEAD's tree is exactly the approved revision: the base is pinned to it again.
+        env.write("src/later.c", "int later;\n");
+        let _ = store.propose(&IrGraph::new(), &[], &args("r2"));
+        assert_eq!(base_of(&store), Some(agents));
+    }
+
+    /// #1015 round 7: the last reviewed content is used only if every file of it still
+    /// matches its SHA-256 entry. A changed or missing copy refuses `baseline_unverified`
+    /// (it never falls back to HEAD) and nothing is archived.
+    #[test]
+    fn a_repin_refuses_a_tampered_or_missing_baseline_copy() {
+        for missing in [false, true] {
+            let (env, store, head) = pinned_project(&format!("review-1015-repin-copy-{missing}"));
+            let mut store = wedge_by_gc(&env, store, &head);
+            let now = env.head();
+            let copy = env.review.join("projects/p1/baseline/src/gone.c");
+            if missing {
+                fs::remove_file(&copy).unwrap();
+            } else {
+                fs::write(&copy, "int planted;\n").unwrap();
+            }
+            let e = store.repin_base("p1", &now, &IrGraph::new()).unwrap_err();
+            assert_eq!(
+                (e.status, reason(&e)),
+                (409, "baseline_unverified"),
+                "{}",
+                e.body
+            );
+            assert_eq!(base_of(&store), Some(head));
+            assert!(!env.review.join("projects/.archived").exists());
+        }
     }
 
     /// #1015 round 7: the re-pin is refused while the pinned base reads (it never moves a
@@ -11780,13 +12017,9 @@ mod tests {
         env.write("src/b.c", "int b;\n");
         let e = store.propose(&IrGraph::new(), &[], &args("x")).unwrap_err();
         assert_eq!(reason(&e), "base_commit_unavailable");
-        // HEAD is still the malformed commit: re-pinning to it is refused too.
-        let e = store.repin_base("p1", &bad, &IrGraph::new()).unwrap_err();
-        assert_eq!(reason(&e), "head_tree_unreadable");
-        git(&env.root, None, &["add", "-A"]).unwrap();
-        git(&env.root, None, &["commit", "-q", "-m", "fixed"]).unwrap();
-        let fixed = env.head();
-        store.repin_base("p1", &fixed, &IrGraph::new()).unwrap();
+        // HEAD is still the malformed commit; it is not adopted, the review continues.
+        store.repin_base("p1", &bad, &IrGraph::new()).unwrap();
+        assert_eq!(base_of(&store), None);
         env.write("src/c.c", "int c;\n");
         let out = store.propose(&IrGraph::new(), &[], &args("y")).unwrap();
         assert_eq!(out["revision"], json!(1), "{out}");
