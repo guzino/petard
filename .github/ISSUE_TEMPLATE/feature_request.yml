@@ -45,4 +45,4 @@ body:
     id: gates
     attributes:
       label: Human gate and sandbox impact
-      description: Does this touch human-only actions (approve, reject, constraints, snapshot restore, Commit / Create PR) or the sandbox boundary? Those stay HTTP-only, signed human actions.
+      description: Does this touch human-only actions (approve, reject, constraints, snapshot restore, Export) or the sandbox boundary? Those stay HTTP-only, signed human actions.

@@ -514,7 +514,7 @@ fn not_plain(what: &str, e: &io::Error) -> FetchError {
 
 /// A project opened for a Fetch: its folder, held as a descriptor from the moment the
 /// route checked it, so a folder swapped for a link (or another repository) while the
-/// remote is fetched is never written (#1031 review). Every write of the Fetch goes
+/// remote is fetched is never written (#1031). Every write of the Fetch goes
 /// through it.
 pub struct ProjectRoot(Dir);
 
@@ -699,8 +699,6 @@ fn tail(stderr: &[u8], secret: Option<&str>) -> String {
     crate::mount::strip_secret(&lines[start..].join("; "), secret)
 }
 
-/// The fetch: `url` into a private mirror with `auth` (step 1), then the branches into the
-/// project's `refs/remotes/origin/*` with no git run in the project (step 2).
 /// [`fetch_project`] for a folder opened by path (the tests' projects).
 #[cfg(all(test, unix))]
 pub async fn fetch(
@@ -713,7 +711,9 @@ pub async fn fetch(
     fetch_project(url, auth, &ProjectRoot(root), limits).await
 }
 
-/// The fetch into the project folder `root` holds open: nothing reopens it by path.
+/// The fetch: `url` into a private mirror with `auth` (step 1), then the branches into the
+/// project's `refs/remotes/origin/*` with no git run in the project (step 2). It writes
+/// only through the project folder `root` holds open; nothing reopens it by path.
 pub async fn fetch_project(
     url: &str,
     auth: Option<&CloneAuth>,
@@ -2142,7 +2142,7 @@ mod fetch_tests {
         (f, branches)
     }
 
-    /// ab3d #1034 item 2: a branch named `HEAD/x` (under git's `origin/HEAD`) is refused,
+    /// A branch named `HEAD/x` (under git's `origin/HEAD`) is refused,
     /// by the fetch and by the ref writer, and `origin/*` is as it was.
     #[tokio::test]
     async fn a_head_branch_is_refused_and_origin_is_unchanged() {
@@ -2174,7 +2174,7 @@ mod fetch_tests {
         let _ = fs::remove_dir_all(&f.base);
     }
 
-    /// ab3d #1034 item 2: a held `.lock` (before the checks, or taken between the checks and
+    /// A held `.lock` (before the checks, or taken between the checks and
     /// the writes) fails the Fetch with `origin/*` as it was and the other locks released.
     #[tokio::test]
     async fn a_held_lock_leaves_origin_unchanged() {
@@ -2241,7 +2241,7 @@ mod fetch_tests {
         let _ = fs::remove_dir_all(&f.base);
     }
 
-    /// ab3d #1034 item 2: a directory swapped for a link between the checks and the writes
+    /// A directory swapped for a link between the checks and the writes
     /// is not written through; the locks already taken are released and `origin/*` (and
     /// the link's target) are as they were.
     #[tokio::test]
@@ -2345,7 +2345,7 @@ mod fetch_tests {
         let _ = fs::remove_dir_all(&f.base);
     }
 
-    /// #1034 item 4: a FIFO or link planted as `.git/config` or `.git/packed-refs` is
+    /// A FIFO or link planted as `.git/config` or `.git/packed-refs` is
     /// refused at once, never read through or waited on.
     #[tokio::test]
     async fn a_fifo_or_link_for_config_or_packed_refs_is_refused() {
@@ -2403,7 +2403,7 @@ mod fetch_tests {
         let _ = fs::remove_dir_all(&f.base);
     }
 
-    /// #1034 item 4: a remote with more branches than the cap is refused with nothing
+    /// A remote with more branches than the cap is refused with nothing
     /// written.
     #[tokio::test]
     async fn too_many_branches_are_refused() {
@@ -2426,7 +2426,7 @@ mod fetch_tests {
         let _ = fs::remove_dir_all(&f.base);
     }
 
-    /// ab3d #1034 round 3: 9,990 branches are written with the soft open-file limit at
+    /// 9,990 branches are written with the soft open-file limit at
     /// 1024 (one descriptor per directory, not per ref).
     #[tokio::test]
     async fn ten_thousand_branches_are_written_under_a_1024_file_limit() {
@@ -2489,7 +2489,7 @@ mod fetch_tests {
         let _ = fs::remove_dir_all(&f.base);
     }
 
-    /// ab3d #1034 round 3: the Fetch writes only into `workspace/projects/<id>`; a
+    /// The Fetch writes only into `workspace/projects/<id>`; a
     /// `meta.json` naming another project or a folder outside the workspace, or a
     /// project folder swapped for a link, is refused with nothing written.
     #[tokio::test]
@@ -2577,7 +2577,7 @@ mod fetch_tests {
         let _ = fs::remove_dir_all(&b.base);
     }
 
-    /// ab3d #1034 round 3 (tx7): the project folder swapped for a link to another
+    /// The project folder swapped for a link to another
     /// repository after git has started. The Fetch writes only through the folder it
     /// opened, so the real project is updated and the other repository is byte-identical.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2634,7 +2634,7 @@ mod fetch_tests {
         let _ = fs::remove_dir_all(&victim.base);
     }
 
-    /// ab3d #1034 round 3: with too few descriptors to spare for the directories the
+    /// With too few descriptors to spare for the directories the
     /// branches need, the write is refused before any lock, with nothing written.
     #[tokio::test]
     async fn too_many_ref_directories_for_the_file_limit_are_refused_cleanly() {
@@ -2701,7 +2701,7 @@ mod fetch_tests {
         found
     }
 
-    /// ab3d #1034 item 3: a remote that stalls is stopped at the time cap, with git's
+    /// A remote that stalls is stopped at the time cap, with git's
     /// remote helper, and the credential directory is gone when the Fetch answers.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stalled_remote_is_stopped_with_its_helper_and_credential() {
@@ -2945,7 +2945,7 @@ mod fetch_tests {
         let _ = fs::remove_dir_all(&f.base);
     }
 
-    /// Self-attack: a `.git/objects` (or `objects/pack`, `refs/remotes`) that is a link to
+    /// A `.git/objects` (or `objects/pack`, `refs/remotes`) that is a link to
     /// somewhere else is refused before anything is fetched or written.
     #[tokio::test]
     async fn a_symlinked_git_objects_is_refused() {
@@ -2980,7 +2980,7 @@ mod fetch_tests {
         }
     }
 
-    /// Self-attack: the agent plants links and configs where the next clean homes will be
+    /// The agent plants links and configs where the next clean homes will be
     /// made. Each is replaced by a fresh directory; the link targets stay untouched.
     #[tokio::test]
     async fn a_planted_mirror_path_is_not_used() {
@@ -3019,7 +3019,7 @@ mod fetch_tests {
         let _ = fs::remove_dir_all(&f.base);
     }
 
-    /// Self-attack: a remote that serves more than the cap is cut off, and the project
+    /// A remote that serves more than the cap is cut off, and the project
     /// gets no pack and no ref.
     #[tokio::test]
     async fn a_huge_pack_is_cut_off_with_nothing_written() {
@@ -3059,7 +3059,7 @@ mod fetch_tests {
         let _ = fs::remove_dir_all(&f.base);
     }
 
-    /// Self-attack: a remote that redirects elsewhere is not followed, so the token never
+    /// A remote that redirects elsewhere is not followed, so the token never
     /// reaches the other server, and nothing is written.
     #[tokio::test]
     async fn a_redirecting_remote_is_not_followed() {
@@ -3144,7 +3144,7 @@ mod fetch_tests {
         assert_eq!(code, 400, "{v}");
         let (code, v) = send(r#"{}"#).await;
         assert_eq!(code, 400, "{v}");
-        // ab3d #1034 item 1: no recorded origin (the meta's source is not one), so the
+        // No recorded origin (the meta's source is not one), so the
         // person must type and sign the URL (`record`).
         let (code, v) = send(body).await;
         assert_eq!(

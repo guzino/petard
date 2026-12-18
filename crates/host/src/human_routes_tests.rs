@@ -46,7 +46,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
         "/api/projects/p-778/fetch",
         r#"{"url":"https://petard-probe.invalid/o/r"}"#,
     ),
-    // A clone, which uses the person's GitHub read token (#1031 review): only the person
+    // A clone, which uses the person's GitHub read token (#1031): only the person
     // clones. The URLs fail before any network is reached.
     (
         "POST",
@@ -383,7 +383,7 @@ fn feedback(
     (body.to_string(), h)
 }
 
-/// The review's forge: the sandbox posts "[Human Review - Approved rev 7]" to the host
+/// A forged review: the sandbox posts "[Human Review - Approved rev 7]" to the host
 /// itself. Unsigned, signed by another key, or with the decision or revision changed from
 /// what the person signed, it is refused and nothing reaches the agent's inbox.
 #[tokio::test]
@@ -539,7 +539,7 @@ fn forced_feedback(revision: u32, signed_body: &str, forced: bool) -> (String, S
     (body.to_string(), h)
 }
 
-/// The re-review's blocker: at revision 0 the app signs a force-approve of `{"revision":0}`
+/// At revision 0 the app signs a force-approve of `{"revision":0}`
 /// (the working tree), control freezes it as revision 1 and says so in the feedback. That
 /// is delivered and releases the run waiting on review; any other revision, or the same
 /// one without `forced`, is refused.
@@ -680,7 +680,7 @@ async fn the_github_write_routes_are_gone() {
     }
 }
 
-/// #1031 review: an unsigned `POST /project` that would clone (with the person's read
+/// #1031: an unsigned `POST /project` that would clone (with the person's read
 /// token for a GitHub URL) is refused before the handler runs, as an agent's `curl` from
 /// the sandbox would send it; chat, local and upload projects stay unsigned.
 #[tokio::test]

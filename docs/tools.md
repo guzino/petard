@@ -1,12 +1,12 @@
-# MCP tool schemas (Phase 4)
+# MCP tool schemas
 
-Authoritative runtime schemas come from `tools/list` on the control process. This page mirrors them for humans.
+The authoritative schemas come from `tools/list` on the control process. This page describes them for people.
 
 Framing: newline-delimited JSON-RPC 2.0 over TCP `7400` (or `--transport stdio`). One request line may be at most 4 MiB (4194304 bytes, the line ending, `\n` or `\r\n`, excluded), the cap the HTTP surface puts on a body (#755): a longer line is read through and discarded without being held in memory, answered with a JSON-RPC error (`id: null`, code `-32600`, `data: {len, max_len}`), and the connection keeps serving the lines after it.
 
 ## launch / attach / stop / continue / step / detach / reset
 
-Same as prior phases. `launch` may keep prior targets (Phase 3). Soft-BP `continue` still steps past `int3` (write `0xCC` in prose) before re-arm.
+`launch` can keep the session's earlier targets. A `continue` from a software breakpoint steps past its `int3` (`0xCC`) before it re-arms it.
 
 While a `continue` runs, an MCP `tools/call` from another connection fails at once with `target_running`, `stop` included (#468). It no longer queues behind the `continue` until the target stops. The JSON-RPC error has code `-32001`, a message that starts with `target_running:`, and `data: { "error": "target_running", "pid", "running_ms" }`. A connection is served one request at a time, so a call sent after the `continue` on the same connection is not refused: it waits for the `continue`'s answer. Evidence and bookkeeping tools that never touch the target still queue and run once the `continue` returns: `record_test`, `record_trace`, `project`, `apply_constraint`, `list_memory_guards`, `snapshot_ir`, `snapshot_ir_delta`, `snapshot_sandbox` and `list_snapshots`. Every other tool, `list_targets` included, fails fast. Only a `continue` executing right now counts: after a `kind: "timeout"` stop with `stopped: false`, calls work, and the next `continue` or `stop` collects the stop. The agent cannot interrupt a running `continue`: `stop` only SIGSTOPs a target that is between tool calls. A human can pause it from the bottom bar (`POST /api/debug/interrupt`). Retry once the `continue` returns. `initialize`, `ping` and `tools/list` take no lock and answer as usual meanwhile, on a new connection too.
 

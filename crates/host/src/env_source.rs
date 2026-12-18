@@ -222,7 +222,7 @@ mod tests {
     }
 
     /// #772: a proxy URL with a password is sealed out of petard-host's environment, so
-    /// reqwest no longer finds it there; the client builder sets it from EnvSource, and the
+    /// reqwest does not find it there; the client builder sets it from EnvSource, and the
     /// request goes through the proxy with its credentials. A scheme-less ALL_PROXY works.
     #[tokio::test]
     async fn outbound_http_uses_the_sealed_proxy_and_its_credentials() {

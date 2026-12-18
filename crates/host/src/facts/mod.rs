@@ -769,7 +769,7 @@ fn active_root(st: &HostState, project_id: &str) -> Result<PathBuf, Reply> {
 }
 
 /// Load, edit and atomically save `.petard/facts.json` under the state lock (one writer at a
-/// time), then make sure `.petard/` stays out of `git status` (D3).
+/// time), then make sure `.petard/` stays out of `git status`.
 async fn write_overrides(
     state: &Arc<Mutex<HostState>>,
     project_id: &str,

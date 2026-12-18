@@ -1041,8 +1041,6 @@ mod tests {
         assert!(!ids.contains(&other), "each store numbers its own ids");
     }
 
-    /// Escaped JSON text with no secret in it comes back byte for byte, escapes included;
-    /// a token glued to an escape is redacted and the escapes around it are kept (#1032).
     /// #1032: release timings of [`scrub`] on 1 MiB adversarial shapes, next to the
     /// line-level `redact_text` alone (what `scrub` cost before the escape passes). Run
     /// with `cargo test --release -p petard-host --bin petard-host -- --ignored
@@ -1093,6 +1091,8 @@ mod tests {
         }
     }
 
+    /// Escaped JSON text with no secret in it comes back byte for byte, escapes included;
+    /// a token glued to an escape is redacted and the escapes around it are kept (#1032).
     #[test]
     fn escaped_text_keeps_its_escapes() {
         for plain in [
@@ -1299,10 +1299,10 @@ mod tests {
     }
 }
 
-/// #1032 (a4e7's round-4 re-test): the escape passes against a plain reference that
-/// checks every run between escapes and every span with an escape on its own, one
-/// `redact_text` call each. A prefilter that skips runs (round 4 leaked through one) or a
-/// batching of calls must give the same text on every line, or these fail.
+/// #1032: the escape passes against a plain reference that checks every run between
+/// escapes and every span with an escape on its own, one `redact_text` call each. A
+/// prefilter that skips runs or a batching of calls must give the same text on every
+/// line, or these fail.
 #[cfg(test)]
 mod escape_reference_tests {
     use super::*;
@@ -1428,7 +1428,7 @@ mod escape_reference_tests {
         assert!(!scrub_prefix(&long, 512).contains("omitted"));
     }
 
-    /// a4e7's 18 leaks of the round-4 prefilter, more of its probes, a weak key or an
+    /// The 18 leaks of an earlier prefilter, more probes, a weak key or an
     /// auth scheme left open before the next run, and one secret among 200 runs: each
     /// gives the reference's text.
     #[test]
@@ -1591,7 +1591,7 @@ mod escape_reference_tests {
         }
         cases.push(("batch_one_secret", one_secret, Some("hunter2")));
         cases.push(("batch_one_token", one_token, Some("Zq7Lm2Rx9T")));
-        // a4e7's last two: credentials in an escaped URL, a token cut twice by `\\u`.
+        // Credentials in an escaped URL, a token cut twice by `\\u`.
         cases.push((
             "url_creds_esc",
             "x \\\"https://bob:pw77@h.example/x\\\" y".into(),
@@ -1617,7 +1617,7 @@ mod escape_reference_tests {
         }
     }
 
-    /// a4e7's differential fuzz, seeded: 20k lines of secret words, values, tokens and
+    /// A seeded differential fuzz: 20k lines of secret words, values, tokens and
     /// every kind of escape, a tenth of them 60+ pieces long; the escape passes give the
     /// reference's text on every one.
     #[test]

@@ -1707,7 +1707,7 @@ mod tests {
         }
     }
 
-    /// #887 item 2: a host-local error is a fixed form of allowlisted parts (codes, a
+    /// #887: a host-local error is a fixed form of allowlisted parts (codes, a
     /// workspace-relative place, a short plain prefix), which control keeps as it is.
     #[test]
     fn host_local_errors_are_a_fixed_form() {
@@ -1747,8 +1747,8 @@ mod tests {
         assert!(out.len() < 80 && !out.contains(&s), "{out}");
     }
 
-    /// The tester's tables for host-local errors (#855 and #887 re-tests): the host's
-    /// form, then control's check, keeps no value.
+    /// Host-local error tables (#855, #887): neither the host's form nor control's check
+    /// keeps a value.
     #[test]
     fn host_local_errors_lose_common_secret_shapes() {
         let s = format!("hunter{}pw", 2);
@@ -2039,7 +2039,7 @@ mod tests {
         );
     }
 
-    /// #887 follow-up: credentials in quoted values with spaces, short flags run
+    /// #887: credentials in quoted values with spaces, short flags run
     /// together, after separators without spaces, behind wrappers and in `sh -c`, and
     /// of the programs added to the table; `perl -pe` keeps its flags.
     #[test]
@@ -2134,7 +2134,7 @@ mod tests {
         assert_eq!(redact_cli_credentials("htpasswd -c f u"), "htpasswd -c f u");
     }
 
-    /// #924 re-test: commands substituted inside double quotes, `bash -c --`, `eval`
+    /// #924: commands substituted inside double quotes, `bash -c --`, `eval`
     /// of unquoted words and `htpasswd`'s options that take a value; `vault` redacts
     /// only the token of `vault login`.
     #[test]
@@ -2186,7 +2186,7 @@ mod tests {
         }
     }
 
-    /// #887 follow-ups of #924: the remote command of `ssh`, the string of `env -S`, the
+    /// #887, #924: the remote command of `ssh`, the string of `env -S`, the
     /// command of `find -exec`; and `sh -c` nested past the reading limit is redacted
     /// whole instead of shown.
     #[test]
@@ -2246,7 +2246,7 @@ mod tests {
         }
     }
 
-    /// #887 follow-up, by seeded random shapes: a credential form of the table, its value
+    /// #887, by seeded random shapes: a credential form of the table, its value
     /// quoted one of four ways (spaces inside some), behind a random wrapper, after a
     /// random command and separator, maybe inside `sh -c`, `( )` or `$( )`: never shown.
     #[test]
@@ -2332,7 +2332,7 @@ mod tests {
         assert_eq!(tried, 4000);
     }
 
-    /// #887 re-test blocker: terminal summaries with a compound or upper-case weak key.
+    /// #887: terminal summaries with a compound or upper-case weak key.
     #[test]
     fn terminal_summaries_hide_weak_word_keys_values() {
         let s = format!("hunter{}pw", 2);

@@ -20,7 +20,6 @@ const MAX_REPEAT: u64 = 5;
 const MAX_VALUES_PER_PARAM: usize = 12;
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
 
-/// One parameter assignment, in parameter order.
 type Combo = Vec<(String, String)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

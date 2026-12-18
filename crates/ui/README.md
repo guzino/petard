@@ -1,40 +1,42 @@
-# petard-ui (R0)
+# petard-ui
 
-Native desktop shell for Petard (egui/eframe). Talks to existing loopback APIs:
+The Petard desktop app (egui and eframe), the only human UI. It is an HTTP and WebSocket client of the sandbox:
 
-- Surface `http://127.0.0.1:7410` (`/api/host/status`, `/api/project`, `/api/chat`, `/api/ir`; the human-only routes it calls, such as review decisions, run control and model settings, are signed with the app's key, see `src/human_key.rs`) and `ws://127.0.0.1:7410/ws` (Debugger Console log lines)
-- Host `http://127.0.0.1:7420` equivalents (fallback when surface is down)
-- Agents nav: host chat pane (messages + input) over those APIs
-- IR Graph nav: paints live `GET /api/ir` (falls back to `/review/ir.json` if the feed route is missing)
+- the surface API on `http://127.0.0.1:7410`: host status, projects, chat, the Semantic IR (`/api/ir`), review and the rest of [docs/host-surface-api.md](../../docs/host-surface-api.md);
+- the Debugger Console feed on `ws://127.0.0.1:7410/ws`.
 
-Control/host daemons serve the native surface directly. After pulling surface API changes, rebuild the surface container so the latest routes are present (`docker compose up --build`).
+The human-only routes it calls, such as review decisions, run control and model settings, are signed with the app's key (`src/human_key.rs`).
 
-## Toolchain (Windows)
+After you pull changes to the surface API, rebuild the sandbox so it serves the new routes: `docker compose up --build`.
 
-Use only signed/trusted installers so Smart App Control does not block UnknownApp:
-
-- [rustup](https://rust-lang.org/tools/install) from `https://static.rust-lang.org` (MSVC host: `x86_64-pc-windows-msvc`)
-- [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/downloads/) with the **Desktop development with C++** / VCTools workload (provides `link.exe` + Windows SDK)
-
-Do **not** use unsigned third-party linkers (random GitHub MinGW zips, scoop/choco mirrors).
-
-Smart App Control must be **Off** or **Evaluation** on the dogfood machine (MAS-1 confirmed Off). If you still see `os error 4551` blocking `build_script_build.exe`, check Windows Security. Fallback verify:
+## Build and run
 
 ```bash
-docker run --rm -v "%CD%:/src" -w /src rust:1.88-bookworm bash scripts/docker-build-ui.sh
-```
-
-## Run
-
-```bash
-# After vcvars64.bat (or from a VS Developer Prompt)
 cargo run -p petard-ui --release
 ```
 
-With daemons up (`docker compose up`), the top bar polls host status every 2s.
+On Windows, build from a Visual Studio Developer Prompt, or run `vcvars64.bat` first. The toolchain is described in [Windows toolchain](../../docs/quickstart.md#windows-toolchain). If Smart App Control blocks a build script, you can build the Linux binary in a container instead:
 
-## Layout (R0)
+```bash
+docker run --rm -v "$PWD:/src" -w /src rust:1.91.1-bookworm bash scripts/docker-build-ui.sh
+```
 
-Custom title bar (`decorations = false`): flame mark from `assets/petard-logo.svg` (vector, transparent, tight crop) as window icon + header logo, drag-to-move, min/max/close. Left nav (**IR Graph** = live semantic graph from `/api/ir`; Memory / Facts stubs; **Agents** = host chat; **Console** = Debugger Console timestamped log). Console is a nav page only (no permanent bottom console card); the WS bus keeps buffering while other pages are selected. Human-review stub (shows IR selection details) and footer transport strip stay global. Icons use `egui_material_icons` (plus drawn status dots) so mockup chrome never shows tofu. See Project store plan `docs/rust-ui-migration-plan.md` / `docs/console-nav-plan.md`.
+With the sandbox running, the app polls the host status every 2 s.
 
-Brand assets: `assets/petard-logo.svg` is the source for the titlebar mark, the runtime window icon, and the multi-size `assets/petard.ico` (16..256 px) that `build.rs` embeds in `petard-ui.exe`. After editing the SVG, regenerate the `.ico` with `cargo test -p petard-ui --release brand::tests::regenerate_ico_asset -- --ignored`; `bundled_ico_matches_logo_svg_render` fails if they drift. `assets/petard-icon.svg` is the same flame on a black square tile, for app-store style artwork.
+## Layout
+
+- A custom title bar (`with_decorations(false)`) with the flame mark, drag-to-move and the window buttons.
+- The left nav: **Agents**, **Memory**, **IR Graph**, **Facts** and **Console**. The Console's WebSocket feed keeps buffering while another page is shown.
+- The **Human Review** pane, docked beside every page.
+
+Follow [docs/design-guidelines.md](../../docs/design-guidelines.md) for every control, color and icon.
+
+## Brand assets
+
+`assets/petard-logo.svg` is the source for the title bar mark, the window icon and the multi-size `assets/petard.ico` (16 to 256 px) that `build.rs` embeds in `petard-ui.exe`. After you edit the SVG, regenerate the `.ico`:
+
+```bash
+cargo test -p petard-ui --release brand::tests::regenerate_ico_asset -- --ignored
+```
+
+`bundled_ico_matches_logo_svg_render` fails if the two drift apart. `assets/petard-icon.svg` is the same flame on a black square tile, for store artwork.

@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
-/// Tools the host runtime itself relies on (plan decision D7).
+/// Tools the host runtime itself relies on; they cannot be detached.
 pub const LOCKED: [&str; 8] = [
     "project",
     "workspace_list",
