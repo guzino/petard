@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Sticky Steer Bar (constraints chips, inline Reject / + Constraint / + Snapshot / Restore
-//! confirmation forms, Approve rev N with 409 stale banner, Approved -> Export menu) and
+//! confirmation forms, Approve rev N with 409 stale banner, Approved -> Export) and
 //! strictly scoped Review keyboard shortcuts (no single-key Approve shortcut).
 
-use crate::chat::palette::{paint_glyph_icon, GlyphIcon, CODE_TEXT};
+use crate::chat::palette::{paint_glyph_icon, GlyphIcon};
 use crate::icons;
 use crate::review::feed::{
     ConstraintAuthor, ConstraintKind, DiffScope, ProjectionStatus, ProjectionViewDto,
@@ -17,14 +17,13 @@ use crate::review::{
 };
 use crate::shell::{
     self, SegmentOption, TextInputOptions, CONTROL_BG, CONTROL_HEIGHT, CONTROL_RADIUS,
-    CONTROL_SELECTED_BG, INPUT_BG, ISLAND_RADIUS, SHELL_GUTTER_X,
+    CONTROL_SELECTED_BG, ISLAND_RADIUS, SHELL_GUTTER_X,
 };
 use crate::theme::Tokens;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Modal,
-    Modifiers, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, UiBuilder, Vec2,
+    self, Align, CornerRadius, Frame, Id, Key, Layout, Margin, Modal, Modifiers, RichText, Stroke,
+    Ui, Vec2,
 };
-use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 
 /// Scoped keyboard commands recognized ONLY when the Human Review pane is hovered/focused and
@@ -250,13 +249,16 @@ pub fn draw_steer_upper_chrome(
 ) {
     let active_constraints: Vec<_> = view.constraints.iter().filter(|c| c.active).collect();
     let has_inline_steer_form = state.pending_restore_snap.is_some()
+        || state.pending_retire.is_some()
         || state.reject_open
         || state.constraint_open
         || state.snapshot_open;
+    let approvable = approve_enabled(view, state) && signing_screen(view).is_none();
     let has_upper = !active_constraints.is_empty()
         || view.working_tree_dirty
         || state.stale_approve_error.is_some()
-        || has_inline_steer_form;
+        || has_inline_steer_form
+        || approvable;
 
     if !has_upper {
         return;
@@ -275,7 +277,7 @@ pub fn draw_steer_upper_chrome(
                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
                     ui.label(RichText::new("Constraints:").size(10.5).color(t.muted));
                     for c in active_constraints {
-                        draw_constraint_chip(ui, t, c, actions);
+                        draw_constraint_chip(ui, t, c, &mut state.pending_retire);
                     }
                 });
             });
@@ -292,6 +294,9 @@ pub fn draw_steer_upper_chrome(
     if let Some(snap_id) = state.pending_restore_snap.clone() {
         draw_restore_confirm_form(ui, t, &snap_id, state, actions);
         ui.add_space(4.0);
+    } else if let Some((id, text)) = state.pending_retire.clone() {
+        draw_retire_confirm_form(ui, t, &id, &text, state, actions);
+        ui.add_space(4.0);
     } else if state.reject_open {
         draw_reject_form(ui, t, view, state, actions);
         ui.add_space(4.0);
@@ -301,45 +306,135 @@ pub fn draw_steer_upper_chrome(
     } else if state.snapshot_open {
         draw_snapshot_form(ui, t, state, actions);
         ui.add_space(4.0);
+    } else if approvable {
+        draw_approve_options(ui, t, state);
+        ui.add_space(4.0);
     }
+}
+
+/// Approval note and "snapshot first" (#985 m9): both go with the signed approve request.
+/// Folded by default to one line, so the diff keeps its room.
+fn draw_approve_options(ui: &mut Ui, t: &Tokens, state: &mut ReviewViewState) {
+    let preview = if state.approve_note.trim().is_empty() && !state.approve_snapshot {
+        "Approval note and snapshot".to_string()
+    } else {
+        let mut bits = Vec::new();
+        if !state.approve_note.trim().is_empty() {
+            bits.push(format!(
+                "Note: {}",
+                short_text(state.approve_note.trim(), 40)
+            ));
+        }
+        if state.approve_snapshot {
+            bits.push("snapshot first".to_string());
+        }
+        bits.join(" · ")
+    };
+    if icons::disclosure_button(
+        ui,
+        state.approve_options_open,
+        RichText::new(preview).size(11.0).color(t.muted),
+        t.muted,
+        t.ink,
+    )
+    .clicked()
+    {
+        state.approve_options_open = !state.approve_options_open;
+    }
+    if !state.approve_options_open {
+        return;
+    }
+    ui.add_space(4.0);
+    let width = ui.available_width();
+    shell::themed_text_input(
+        ui,
+        t,
+        "review_approve_note",
+        &mut state.approve_note,
+        TextInputOptions::new("Note kept with the approval (optional)", width),
+    );
+    ui.add_space(4.0);
+    shell::themed_checkbox(
+        ui,
+        t,
+        &mut state.approve_snapshot,
+        "Snapshot the workspace when approving",
+    );
 }
 
 /// Island row gap. Same 6 pt as the silk gutter and the accountability strip.
 pub const STEER_ROW_GAP: f32 = 6.0;
 pub const STEER_BUTTON_H: f32 = CONTROL_HEIGHT;
-/// Widths that hold the full label.
-pub const STEER_REJECT_W: f32 = 84.0;
-pub const STEER_CONSTRAINT_W: f32 = 108.0;
-pub const STEER_FORCE_W: f32 = 128.0;
-pub const STEER_APPROVE_W: f32 = 156.0;
-pub const STEER_COMMIT_W: f32 = 84.0;
-pub const STEER_PR_W: f32 = 200.0;
-pub const STEER_EXPORT_W: f32 = 84.0;
-
-/// GitHub Commit and Commit and Create PR are drawn only while the host will accept them
-/// (an approved revision on a GitHub-backed project). Git actions are the only way an
-/// approved revision leaves the review store.
-pub fn offers_github_publish(github_backed: bool, status: ProjectionStatus) -> bool {
-    github_backed && status == ProjectionStatus::Approved
-}
 const STEER_ROW_TOP: f32 = 4.0;
 /// Gap between the action buttons of an inline Steer form.
 const FORM_BUTTON_GAP: f32 = 8.0;
+const CONSTRAINT_LABEL: &str = "Constraint";
+const EXPORT_LABEL: &str = "Export";
+/// Size of the `Base <sha>  subject` line above the buttons.
+const BASE_LINE_SIZE: f32 = 10.5;
 
-/// How many lines the action row needs so every label stays intact at `inner_w`.
-pub fn steer_action_row_count(inner_w: f32, approved: bool, show_github: bool) -> u32 {
-    let lead = [STEER_REJECT_W, STEER_CONSTRAINT_W];
-    // Export (#978) is offered for every signed approved revision, GitHub-backed or not.
-    let decision: &[f32] = if approved {
-        if show_github {
-            // Reading order: the Commit pair first, so a wrap never splits it.
-            &[STEER_COMMIT_W, STEER_PR_W, STEER_EXPORT_W]
-        } else {
-            &[STEER_EXPORT_W]
-        }
+/// The action row's buttons at the widths their labels need (measured with the kit's
+/// button metrics, never guessed), and the `Base` line above them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SteerRowWidths {
+    /// Reject, + Constraint.
+    pub lead: Vec<f32>,
+    /// Force approve and Approve; Export once approved (#978).
+    pub decision: Vec<f32>,
+    /// Height of the `Base <sha>` line plus its gap; 0 without a base commit (#782).
+    pub base_line_h: f32,
+}
+
+/// Measures the action row `view` would draw now.
+pub fn steer_row_widths(
+    ui: &Ui,
+    view: &ProjectionViewDto,
+    state: &ReviewViewState,
+) -> SteerRowWidths {
+    let w = |label: &str, icon: bool| shell::themed_button_width(ui, label, icon);
+    let lead = vec![w(&reject_label(), false), w(CONSTRAINT_LABEL, true)];
+    let decision = if shows_export(view) {
+        vec![w(EXPORT_LABEL, false)]
     } else {
-        &[STEER_FORCE_W, STEER_APPROVE_W]
+        vec![
+            w(&force_label(view, state), false),
+            w(&approve_label(view, state), false),
+        ]
     };
+    let base_line_h = if base_commit_line(view).is_some() {
+        ui.fonts(|f| f.row_height(&egui::FontId::monospace(BASE_LINE_SIZE))) + STEER_ROW_GAP
+    } else {
+        0.0
+    };
+    SteerRowWidths {
+        lead,
+        decision,
+        base_line_h,
+    }
+}
+
+/// Widths close to the kit's for the default labels, for tests that need no fonts.
+#[cfg(test)]
+pub fn sample_row_widths(approved: bool) -> SteerRowWidths {
+    SteerRowWidths {
+        lead: vec![84.0, 108.0],
+        decision: if approved {
+            vec![84.0]
+        } else {
+            vec![128.0, 156.0]
+        },
+        base_line_h: 0.0,
+    }
+}
+
+/// An approved revision with a valid signature offers Export instead of the approvals.
+fn shows_export(view: &ProjectionViewDto) -> bool {
+    view.status == ProjectionStatus::Approved && !approval_unsigned(view)
+}
+
+/// How many button lines the action row needs so every label stays whole at `inner_w`.
+pub fn steer_action_row_count(inner_w: f32, widths: &SteerRowWidths) -> u32 {
+    let (lead, decision) = (&widths.lead, &widths.decision);
     if inner_w <= 0.0 {
         return (lead.len() + decision.len()) as u32;
     }
@@ -348,9 +443,9 @@ pub fn steer_action_row_count(inner_w: f32, approved: bool, show_github: bool) -
     if one_line <= inner_w + 0.5 {
         return 1;
     }
-    // Wrapped: the edit actions and the decision cluster each start their own line, so a pair
-    // like Commit / Commit and Create PR never splits with one button left behind.
-    greedy_rows(&lead, inner_w) + greedy_rows(decision, inner_w)
+    // Wrapped: the edit actions and the decision cluster each start their own line, so
+    // Force approve / Approve never split with one button left behind.
+    greedy_rows(lead, inner_w) + greedy_rows(decision, inner_w)
 }
 
 fn greedy_rows(widths: &[f32], inner_w: f32) -> u32 {
@@ -367,19 +462,22 @@ fn greedy_rows(widths: &[f32], inner_w: f32) -> u32 {
     rows
 }
 
-/// One line stays 40 px, matching `pane::STEER_ACTION_ROW_HEIGHT`. A narrow pane grows by full
-/// button rows plus the 6 pt gap.
-pub fn steer_action_row_height(inner_w: f32, approved: bool, show_github: bool) -> f32 {
-    let rows = steer_action_row_count(inner_w, approved, show_github).max(1);
+/// One line of buttons stays 40 px, matching `pane::STEER_ACTION_ROW_HEIGHT`. A narrow pane
+/// grows by full button rows plus the 6 pt gap, and the `Base` line adds its own height
+/// (#985 M7: it used to be drawn inside the row without being budgeted).
+pub fn steer_action_row_height(inner_w: f32, widths: &SteerRowWidths) -> f32 {
+    let rows = steer_action_row_count(inner_w, widths).max(1);
     let content = STEER_ROW_TOP
+        + widths.base_line_h
         + STEER_BUTTON_H * rows as f32
         + STEER_ROW_GAP * rows.saturating_sub(1) as f32;
     content.max(40.0)
 }
 
 /// Renders the sticky bottom Steer action row (`Reject`, `+ Constraint`,
-/// `Force approve`, `Approve rev N`, or (once approved) `Commit` +
-/// `Commit and Create PR`). Labels stay whole. A narrow pane wraps onto another
+/// `Force approve`, `Approve rev N`; an approved revision offers Export, the only way out of
+/// the review store).
+/// Labels stay whole. A narrow pane wraps onto another
 /// line instead of overlapping.
 pub fn draw_steer_action_row(
     ui: &mut Ui,
@@ -388,22 +486,33 @@ pub fn draw_steer_action_row(
     state: &mut ReviewViewState,
     actions: &mut Vec<ReviewAction>,
 ) {
+    let widths = steer_row_widths(ui, view, state);
+    ui.spacing_mut().item_spacing.y = STEER_ROW_GAP;
     ui.add_space(STEER_ROW_TOP);
     if let Some(line) = base_commit_line(view) {
-        ui.label(RichText::new(line).monospace().size(10.5).color(t.muted))
-            .on_hover_text(BASE_COMMIT_TIP);
+        let width = ui.available_width();
+        ui.add_sized(
+            Vec2::new(width, widths.base_line_h - STEER_ROW_GAP),
+            egui::Label::new(
+                RichText::new(line)
+                    .monospace()
+                    .size(BASE_LINE_SIZE)
+                    .color(t.muted),
+            )
+            .truncate(),
+        )
+        .on_hover_text(BASE_COMMIT_TIP);
     }
 
     let busy = state.action_in_flight;
-    // An approval with no valid signature (#782) is not one Commit accepts: offer Approve
-    // (of the diff on screen) instead of the git actions.
-    let is_approved = view.status == ProjectionStatus::Approved && !approval_unsigned(view);
-    let show_github = is_approved && offers_github_publish(state.github_backed, view.status);
+    // An approval with no valid signature (#782) does not count: offer Approve (of the
+    // diff on screen) again.
+    let is_approved = shows_export(view);
     let width = ui.available_width();
-    if steer_action_row_count(width, is_approved, show_github) <= 1 {
+    if steer_action_row_count(width, &widths) <= 1 {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = STEER_ROW_GAP;
-            draw_reject_button(ui, t, view, state, busy, is_approved);
+            draw_reject_button(ui, t, view, state, busy);
             draw_constraint_button(ui, t, state, busy);
             let rest = ui.available_width().max(0.0);
             ui.allocate_ui_with_layout(
@@ -422,7 +531,7 @@ pub fn draw_steer_action_row(
             ui.spacing_mut().item_spacing.y = STEER_ROW_GAP;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(STEER_ROW_GAP, STEER_ROW_GAP);
-                draw_reject_button(ui, t, view, state, busy, is_approved);
+                draw_reject_button(ui, t, view, state, busy);
                 draw_constraint_button(ui, t, state, busy);
             });
             ui.horizontal_wrapped(|ui| {
@@ -433,19 +542,37 @@ pub fn draw_steer_action_row(
     }
 }
 
+fn reject_label() -> String {
+    format!("{}  Reject", icons::REJECT)
+}
+
+/// Only a proposed revision can be rejected: control answers `409 not_proposed` for any
+/// other status (#985 m2).
+pub fn reject_button_enabled(view: &ProjectionViewDto, busy: bool) -> bool {
+    !busy
+        && view.revision > 0
+        && view.status == ProjectionStatus::Proposed
+        && !approval_unsigned(view)
+}
+
 fn draw_reject_button(
     ui: &mut Ui,
     t: &Tokens,
     view: &ProjectionViewDto,
     state: &mut ReviewViewState,
     busy: bool,
-    is_approved: bool,
 ) {
-    let can_reject =
-        !busy && view.revision > 0 && !is_approved && view.status != ProjectionStatus::Approved;
-    let label = format!("{}  Reject", icons::REJECT);
-    if shell::themed_danger_button(ui, t, &label, can_reject).clicked() {
+    let can_reject = reject_button_enabled(view, busy);
+    let resp = shell::themed_danger_button(ui, t, &reject_label(), can_reject);
+    if resp.clicked() {
         state.open_reject_form();
+    }
+    if !can_reject {
+        resp.on_hover_text(if busy {
+            "Action in flight"
+        } else {
+            "Only a Proposed revision can be rejected"
+        });
     }
 }
 
@@ -454,7 +581,7 @@ fn draw_constraint_button(ui: &mut Ui, t: &Tokens, state: &mut ReviewViewState, 
         ui,
         t,
         Some(shell::KitIcon::Plus),
-        "Constraint",
+        CONSTRAINT_LABEL,
         shell::ButtonVariant::Secondary,
         !busy,
     )
@@ -464,7 +591,8 @@ fn draw_constraint_button(ui: &mut Ui, t: &Tokens, state: &mut ReviewViewState, 
     }
 }
 
-/// Right-to-left: Approve (or the git actions) is the rightmost control, Force approve sits on its left.
+/// Right-to-left: Approve (or, once approved, Export) is the rightmost control, Force approve
+/// sits on its left.
 fn draw_decision_cluster(
     ui: &mut Ui,
     t: &Tokens,
@@ -475,8 +603,6 @@ fn draw_decision_cluster(
     is_approved: bool,
 ) {
     if is_approved {
-        draw_pr_button(ui, t, view, state, busy);
-        draw_commit_button(ui, t, view, state, busy);
         draw_export_button(ui, t, view, state, actions, busy);
     } else {
         draw_approve_button(ui, t, view, state, actions, busy);
@@ -484,7 +610,7 @@ fn draw_decision_cluster(
     }
 }
 
-/// Reading order for a wrapped row: Force approve, then Approve; once approved, the git actions.
+/// Reading order for a wrapped row: Force approve, then Approve; once approved, Export.
 fn draw_decision_cluster_reading_order(
     ui: &mut Ui,
     t: &Tokens,
@@ -495,12 +621,38 @@ fn draw_decision_cluster_reading_order(
     is_approved: bool,
 ) {
     if is_approved {
-        draw_commit_button(ui, t, view, state, busy);
-        draw_pr_button(ui, t, view, state, busy);
         draw_export_button(ui, t, view, state, actions, busy);
     } else {
         draw_force_button(ui, t, view, state, actions, busy);
         draw_approve_button(ui, t, view, state, actions, busy);
+    }
+}
+
+fn force_enabled(view: &ProjectionViewDto, state: &ReviewViewState) -> bool {
+    force_approve_button_enabled(
+        view,
+        state.stale_approve_error.is_some(),
+        state.action_in_flight,
+    ) && !no_signing(view)
+}
+
+/// The Force approve label: it first shows the whole change set when the screen does not
+/// (#782), and names the files not shown in full.
+fn force_label(view: &ProjectionViewDto, state: &ReviewViewState) -> String {
+    if force_enabled(view, state) && signing_screen(view).is_some() {
+        return if view.frozen || view.revision == 0 {
+            "Show full change set to force approve".to_string()
+        } else {
+            format!("Show rev {} to force approve", view.revision)
+        };
+    }
+    match (
+        not_shown_in_full(view).len(),
+        partial_ack_pending(view, state),
+    ) {
+        (0, _) => "Force approve".to_string(),
+        (n, true) => format!("Force approve: {n} file(s) not shown in full"),
+        (n, false) => format!("I force approve {n} file(s) not shown in full"),
     }
 }
 
@@ -512,17 +664,12 @@ fn draw_force_button(
     actions: &mut Vec<ReviewAction>,
     busy: bool,
 ) {
-    let can_force = force_approve_button_enabled(view, state.stale_approve_error.is_some(), busy)
-        && !no_signing(view);
+    let can_force = force_enabled(view, state);
+    let label = force_label(view, state);
     // Only the whole change set to be signed may be on screen when it is signed (#782): a
     // stale revision N shows the live diff, and a delta hides part of it. The first click
     // shows it; only a click on that screen signs.
     if let Some(query) = can_force.then(|| signing_screen(view)).flatten() {
-        let label = if view.frozen || view.revision == 0 {
-            "Show full change set to force approve".to_string()
-        } else {
-            format!("Show rev {} to force approve", view.revision)
-        };
         let resp = shell::themed_secondary_button(ui, t, &label, true);
         if resp.clicked() {
             actions.push(ReviewAction::ShowFullChangeSet(query));
@@ -531,11 +678,6 @@ fn draw_force_button(
         return;
     }
     let partial = not_shown_in_full(view);
-    let label = match (partial.len(), partial_ack_pending(view, state)) {
-        (0, _) => "Force approve".to_string(),
-        (n, true) => format!("Force approve: {n} file(s) not shown in full"),
-        (n, false) => format!("I force approve {n} file(s) not shown in full"),
-    };
     let force_resp = shell::themed_secondary_button(ui, t, &label, can_force);
     if force_resp.clicked() {
         if partial_ack_pending(view, state) {
@@ -562,41 +704,32 @@ fn draw_force_button(
     }
 }
 
-fn draw_approve_button(
-    ui: &mut Ui,
-    t: &Tokens,
-    view: &ProjectionViewDto,
-    state: &mut ReviewViewState,
-    actions: &mut Vec<ReviewAction>,
-    busy: bool,
-) {
-    let unsigned = approval_unsigned(view);
-    // An approval with no valid signature is treated like a proposed revision (#782): the
-    // person reviews the diff on screen and approves it if they agree.
-    let gate_status = if unsigned {
+/// An approval with no valid signature is treated like a proposed revision (#782): the
+/// person reviews the diff on screen and approves it if they agree.
+fn approve_enabled(view: &ProjectionViewDto, state: &ReviewViewState) -> bool {
+    let gate_status = if approval_unsigned(view) {
         ProjectionStatus::Proposed
     } else {
         view.status
     };
-    let can_approve = approve_button_enabled(
+    approve_button_enabled(
         view.revision,
         gate_status,
         view.working_tree_dirty,
         state.stale_approve_error.is_some(),
-        busy,
-    ) && !no_signing(view);
-    if let Some(query) = can_approve.then(|| signing_screen(view)).flatten() {
-        let label = format!("{}  Show full change set to approve", icons::APPROVE);
-        let resp = shell::themed_primary_button(ui, t, &label, true);
-        if resp.clicked() {
-            actions.push(ReviewAction::ShowFullChangeSet(query));
-        }
-        resp.on_hover_text(SHOW_BEFORE_SIGNING_TIP);
-        return;
+        state.action_in_flight,
+    ) && !no_signing(view)
+}
+
+fn approve_label(view: &ProjectionViewDto, state: &ReviewViewState) -> String {
+    if approve_enabled(view, state) && signing_screen(view).is_some() {
+        return format!("{}  Show full change set to approve", icons::APPROVE);
     }
     // Files the screen does not show line by line need an explicit second click (#782).
-    let partial = not_shown_in_full(view);
-    let label = match (partial.len(), partial_ack_pending(view, state)) {
+    match (
+        not_shown_in_full(view).len(),
+        partial_ack_pending(view, state),
+    ) {
         (0, _) if view.revision > 0 => {
             format!("{}  Approve rev {}", icons::APPROVE, view.revision)
         }
@@ -606,15 +739,39 @@ fn draw_approve_button(
             "{}  I approve {n} file(s) not shown in full",
             icons::APPROVE
         ),
-    };
+    }
+}
+
+fn draw_approve_button(
+    ui: &mut Ui,
+    t: &Tokens,
+    view: &ProjectionViewDto,
+    state: &mut ReviewViewState,
+    actions: &mut Vec<ReviewAction>,
+    _busy: bool,
+) {
+    let unsigned = approval_unsigned(view);
+    let can_approve = approve_enabled(view, state);
+    let label = approve_label(view, state);
+    if let Some(query) = can_approve.then(|| signing_screen(view)).flatten() {
+        let resp = shell::themed_primary_button(ui, t, &label, true);
+        if resp.clicked() {
+            actions.push(ReviewAction::ShowFullChangeSet(query));
+        }
+        resp.on_hover_text(SHOW_BEFORE_SIGNING_TIP);
+        return;
+    }
+    let partial = not_shown_in_full(view);
     let resp = shell::themed_primary_button(ui, t, &label, can_approve);
     if resp.clicked() {
         if partial_ack_pending(view, state) {
             state.partial_ack = Some(view.tree_sha256.clone());
         } else {
+            let note = state.approve_note.trim();
             actions.push(ReviewAction::Approve {
                 revision: view.revision,
-                note: None,
+                note: (!note.is_empty()).then(|| note.to_string()),
+                snapshot: state.approve_snapshot,
                 shown: crate::review::feed::ShownTree::of(view),
             });
         }
@@ -641,7 +798,7 @@ pub const UNSIGNED_APPROVAL_TIP: &str =
     "This approval has no valid signature. Review the diff and approve if you agree.";
 
 /// The revision on screen is marked approved, but no approval signed by this app's key
-/// covers it (#782): Commit and Create PR refuse it until the person approves it.
+/// covers it (#782): it does not count until the person approves it.
 pub fn approval_unsigned(view: &ProjectionViewDto) -> bool {
     view.history.iter().any(|h| {
         h.rev == view.revision && h.status == ProjectionStatus::Approved && h.signed == Some(false)
@@ -667,10 +824,8 @@ pub const SHOW_BEFORE_SIGNING_TIP: &str = "An approval signs the whole change se
 screen shows part of it (a delta) or the working tree instead of the frozen revision, so the \
 whole change set is shown first: review it, then approve.";
 
-pub const BASE_COMMIT_TIP: &str = "Commit and Create PR put this change set onto this \
-commit; the diff above is this commit -> the change set. Petard's host refuses them unless \
-the commit is the target branch's head or an ancestor of it: a commit made in the project \
-that is not on the branch would carry changes this diff does not show.";
+pub const BASE_COMMIT_TIP: &str = "The change set was made on this commit; the diff above \
+is this commit -> the change set.";
 
 /// The base commit the change set is committed onto, shown next to the decision buttons
 /// (#782): `Base 1a2b3c4d5e6f  Fix the parser`.
@@ -690,7 +845,7 @@ or timed out), so the working tree was read whole, gitignored files included: it
 approved until git answers again.";
 
 pub const BASE_UNVERIFIED_TIP: &str = "The base commit's files could not be read from git \
-and verified, so this diff cannot be shown as the change Commit would make: it cannot be \
+and verified, so this diff cannot be shown as the change the revision makes: it cannot be \
 approved.";
 
 /// Nothing on this screen may be signed: its files or its base do not verify (#782).
@@ -795,7 +950,7 @@ fn draw_constraint_chip(
     ui: &mut Ui,
     t: &Tokens,
     c: &crate::review::feed::ConstraintItemDto,
-    actions: &mut Vec<ReviewAction>,
+    pending_retire: &mut Option<(String, String)>,
 ) {
     // The fill and the kind label tell Contract from Intent; islands carry no border.
     let (fill, kind_label) = match c.kind {
@@ -825,10 +980,10 @@ fn draw_constraint_chip(
                     ui.label(RichText::new("agent").monospace().size(9.5).color(t.muted))
                         .on_hover_text("Agent-authored constraint (via MCP apply_constraint)");
                 }
-                let retire =
-                    close_icon_button(ui, t, "Retire constraint (DELETE /api/constraints/:id)");
+                // Retiring asks first (#985 m9): the rule stops reaching the agent.
+                let retire = close_icon_button(ui, t, "Retire constraint");
                 if retire.clicked() {
-                    actions.push(ReviewAction::RetireConstraint(c.id.clone()));
+                    *pending_retire = Some((c.id.clone(), c.text.clone()));
                 }
             });
         });
@@ -936,6 +1091,18 @@ fn draw_reject_form(
 
             if state.reject_add_constraint {
                 ui.add_space(4.0);
+                // Contract or Intent, as in + Constraint (#985 m9: it was always Intent).
+                shell::themed_segmented_control(
+                    ui,
+                    t,
+                    "review_reject_constraint_kind",
+                    &mut state.reject_constraint_kind,
+                    &[
+                        SegmentOption::new(ConstraintKind::Contract, "Contract"),
+                        SegmentOption::new(ConstraintKind::Intent, "Intent"),
+                    ],
+                );
+                ui.add_space(4.0);
                 let width = ui.available_width();
                 shell::themed_text_input(
                     ui,
@@ -947,12 +1114,20 @@ fn draw_reject_form(
             }
 
             let trimmed = state.reject_note.trim().to_string();
-            let can_submit = !trimmed.is_empty();
+            // The draft stays until control takes the rejection (#985 m2): a refused or lost
+            // request leaves it here to send again.
+            let sending = state.reject_sending;
+            let can_submit = !trimmed.is_empty() && !sending;
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = FORM_BUTTON_GAP;
+                let submit_label = if sending {
+                    "Sending..."
+                } else {
+                    "Submit Reject"
+                };
                 let submit_clicked =
-                    shell::themed_danger_button(ui, t, "Submit Reject", can_submit).clicked();
+                    shell::themed_danger_button(ui, t, submit_label, can_submit).clicked();
                 if (submit_clicked || ctrl_enter) && can_submit {
                     let hunk_ids = if state.reject_attach_hunk {
                         state
@@ -967,7 +1142,7 @@ fn draw_reject_form(
                     let constraint = if state.reject_add_constraint {
                         let ctext = state.reject_constraint_text.trim().to_string();
                         (!ctext.is_empty()).then_some(NewConstraintRequest {
-                            kind: ConstraintKind::Intent,
+                            kind: state.reject_constraint_kind,
                             text: ctext,
                         })
                     } else {
@@ -979,7 +1154,7 @@ fn draw_reject_form(
                         hunk_ids,
                         constraint,
                     });
-                    state.close_inline_forms();
+                    state.reject_sending = true;
                 }
                 if shell::themed_secondary_button(ui, t, "Cancel", true).clicked() {
                     state.close_inline_forms();
@@ -1130,20 +1305,44 @@ fn draw_restore_confirm_form(
         });
 }
 
-fn draw_commit_button(
+/// Confirms retiring a constraint (#985 m9): it stops reaching the IR and the agent.
+fn draw_retire_confirm_form(
     ui: &mut Ui,
     t: &Tokens,
-    view: &ProjectionViewDto,
+    id: &str,
+    text: &str,
     state: &mut ReviewViewState,
-    busy: bool,
+    actions: &mut Vec<ReviewAction>,
 ) {
-    if !offers_github_publish(state.github_backed, view.status) {
-        return;
-    }
-    let enabled = !busy && view.revision > 0 && !view.working_tree_dirty;
-    if shell::themed_secondary_button(ui, t, "Commit", enabled).clicked() {
-        state.open_commit_form(view);
-    }
+    egui::Frame::NONE
+        .fill(t.danger.gamma_multiply(0.14))
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(ISLAND_RADIUS))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "Retire constraint \"{}\"? The agent and the IR stop seeing it.",
+                        short_text(text, 80)
+                    ))
+                    .size(11.5)
+                    .color(t.ink),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = FORM_BUTTON_GAP;
+                if shell::themed_danger_button(ui, t, "Retire", true).clicked() {
+                    actions.push(ReviewAction::RetireConstraint(id.to_string()));
+                    state.close_inline_forms();
+                }
+                if shell::themed_secondary_button(ui, t, "Cancel", true).clicked() {
+                    state.close_inline_forms();
+                }
+            });
+        });
 }
 
 /// Whether Export (#978) can run for `view`: an approved revision whose approval is
@@ -1199,295 +1398,17 @@ fn draw_export_button(
     });
 }
 
-fn draw_pr_button(
-    ui: &mut Ui,
-    t: &Tokens,
-    view: &ProjectionViewDto,
-    state: &mut ReviewViewState,
-    busy: bool,
-) {
-    if !offers_github_publish(state.github_backed, view.status) {
-        return;
-    }
-    let enabled = !busy && view.revision > 0 && !view.working_tree_dirty;
-    if shell::themed_primary_button(ui, t, "Commit and Create PR", enabled).clicked() {
-        state.open_pr_form(view);
-    }
-}
-
-const PUBLISH_MODAL_MAX_W: f32 = 560.0;
-const PUBLISH_MODAL_MIN_W: f32 = 360.0;
-const PUBLISH_BRANCH_COL_GAP: f32 = 12.0;
-const PUBLISH_TWO_COL_MIN_W: f32 = 380.0;
-const PUBLISH_COMMIT_MSG_H: f32 = 64.0;
-const PUBLISH_PR_BODY_H: f32 = 132.0;
-
-/// Renders the centered Obsidian-Silk Islands modal for `Commit` and `Commit and Create PR`.
-pub fn draw_publish_modal(
-    ctx: &egui::Context,
-    t: &Tokens,
-    view: &ProjectionViewDto,
-    state: &mut ReviewViewState,
-    actions: &mut Vec<ReviewAction>,
-) {
-    draw_export_result_modal(ctx, t, state);
-    if !state.commit_open && !state.pr_open {
-        return;
-    }
-    if !offers_github_publish(state.github_backed, view.status) {
-        state.commit_open = false;
-        state.pr_open = false;
-        return;
-    }
-
-    let is_pr = state.pr_open;
-    let heading = if is_pr {
-        "Commit and Create PR"
-    } else {
-        "Commit"
-    };
-    let screen = ctx.screen_rect();
-    let modal_w = (screen.width() - 48.0).clamp(PUBLISH_MODAL_MIN_W, PUBLISH_MODAL_MAX_W);
-    let island_outer_w = (modal_w - SHELL_GUTTER_X * 2.0).max(240.0);
-    let content_w = (island_outer_w - 32.0).max(200.0);
-    let max_body_h = (screen.height() - 196.0).max(160.0);
-
-    let modal_frame = crate::shell::modal_shell_frame();
-
-    let mut close_requested = false;
-    let mut submit_requested = false;
-
-    // No destination, no publish: the signed request must name the repository (#947).
-    let ready = !state.pr_repo.trim().is_empty()
-        && crate::review::pr::record_warning(&state.pr_repo, &state.record_repo).is_none()
-        && if is_pr {
-            !state.pr_base.trim().is_empty()
-                && !state.pr_head.trim().is_empty()
-                && !state.pr_message.trim().is_empty()
-                && !state.pr_title.trim().is_empty()
-        } else {
-            !state.pr_base.trim().is_empty()
-                && !state.pr_head.trim().is_empty()
-                && !state.pr_message.trim().is_empty()
-        };
-
-    let ctrl_enter = ready
-        && ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::Enter));
-
-    let modal_resp = Modal::new(Id::new("review_publish_modal"))
-        .area(crate::shell::movable_modal_area(
-            ctx,
-            Id::new("review_publish_modal"),
-        ))
-        .backdrop_color(crate::shell::MODAL_BACKDROP)
-        .frame(modal_frame)
-        .show(ctx, |ui| {
-            ui.set_width(modal_w);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::ZERO;
-                ui.set_width(modal_w);
-
-                // 1. The shared 44 pt dialog header, with the revision badge after the title.
-                let hdr = crate::shell::modal_header(
-                    ui,
-                    t,
-                    Id::new("review_publish_modal"),
-                    heading,
-                    modal_w,
-                    true,
-                    true,
-                );
-                if hdr.close_clicked {
-                    close_requested = true;
-                }
-                let cy = hdr.rect.center().y;
-                if view.revision > 0 {
-                    let rev_label = format!("rev {}", view.revision);
-                    let rev_font = FontId::monospace(11.0);
-                    let rev_text_w = ui.fonts(|f| {
-                        f.layout_no_wrap(rev_label.clone(), rev_font.clone(), t.muted)
-                            .size()
-                            .x
-                    });
-                    let badge_w = rev_text_w + 12.0;
-                    let badge_left = hdr.title_right + 10.0;
-                    if badge_left + badge_w + 42.0 < hdr.rect.right() {
-                        let badge_rect = Rect::from_min_size(
-                            Pos2::new(badge_left, cy - 10.0),
-                            Vec2::new(badge_w, 20.0),
-                        );
-                        ui.painter()
-                            .rect_filled(badge_rect, CornerRadius::same(5), CONTROL_BG);
-                        ui.painter().text(
-                            badge_rect.center(),
-                            Align2::CENTER_CENTER,
-                            rev_label,
-                            rev_font,
-                            t.muted,
-                        );
-                    }
-                }
-
-                // 2. Recessed `#09090C` matte content island inset by 8 pt bezel on left/right/bottom.
-                let bezel = SHELL_GUTTER_X as i8;
-                Frame::NONE
-                    .fill(Color32::TRANSPARENT)
-                    .inner_margin(Margin {
-                        left: bezel,
-                        right: bezel,
-                        top: 0,
-                        bottom: bezel,
-                    })
-                    .show(ui, |ui| {
-                        shell::island_frame(t, Margin::same(16)).show(ui, |ui| {
-                            ui.set_width(content_w);
-                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
-
-                            egui::ScrollArea::vertical()
-                                .id_salt("review_publish_modal_scroll")
-                                .max_height(max_body_h)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    ui.set_width(content_w);
-                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
-
-                                    if let Some(pin) =
-                                        draw_publish_destination(ui, t, state, is_pr, content_w)
-                                    {
-                                        actions.push(ReviewAction::PinRepo {
-                                            project_id: view.project_id.clone(),
-                                            repo: pin,
-                                            base_branch: state.pr_base.trim().to_string(),
-                                        });
-                                    }
-                                    ui.add_space(12.0);
-                                    draw_publish_branch_fields(ui, t, state, content_w);
-
-                                    ui.add_space(10.0);
-                                    let update_label = if is_pr {
-                                        "Update existing branch if already pushed"
-                                    } else {
-                                        "Update existing branch (commit to an open PR)"
-                                    };
-                                    shell::themed_toggle(
-                                        ui,
-                                        t,
-                                        "review_publish_update_existing",
-                                        &mut state.pr_update_existing,
-                                        update_label,
-                                    );
-
-                                    ui.add_space(12.0);
-                                    draw_field_label(ui, t, "Commit message");
-                                    ui.add_space(4.0);
-                                    draw_themed_multiline_input(
-                                        ui,
-                                        t,
-                                        "review_publish_commit_message",
-                                        &mut state.pr_message,
-                                        content_w,
-                                        PUBLISH_COMMIT_MSG_H,
-                                        "Commit message",
-                                    );
-
-                                    if is_pr {
-                                        ui.add_space(12.0);
-                                        draw_field_label(ui, t, "Pull request title");
-                                        ui.add_space(4.0);
-                                        shell::themed_text_input(
-                                            ui,
-                                            t,
-                                            "review_publish_pr_title",
-                                            &mut state.pr_title,
-                                            TextInputOptions::new(
-                                                "Summarize this change",
-                                                content_w,
-                                            ),
-                                        );
-
-                                        ui.add_space(12.0);
-                                        draw_field_label(ui, t, "Pull request body");
-                                        ui.add_space(4.0);
-                                        draw_themed_multiline_input(
-                                            ui,
-                                            t,
-                                            "review_publish_pr_body",
-                                            &mut state.pr_body,
-                                            content_w,
-                                            PUBLISH_PR_BODY_H,
-                                            "Describe your changes (Markdown supported)",
-                                        );
-
-                                        ui.add_space(10.0);
-                                        shell::themed_toggle(
-                                            ui,
-                                            t,
-                                            "review_publish_pr_draft",
-                                            &mut state.pr_draft,
-                                            "Draft pull request",
-                                        );
-                                    }
-                                });
-
-                            ui.add_space(14.0);
-                            draw_publish_footer(
-                                ui,
-                                t,
-                                content_w,
-                                heading,
-                                ready,
-                                &mut submit_requested,
-                                &mut close_requested,
-                            );
-                        });
-                    });
-            });
-        });
-
-    if submit_requested || ctrl_enter {
-        if is_pr {
-            actions.push(ReviewAction::CreatePr {
-                project_id: view.project_id.clone(),
-                revision: view.revision,
-                worktree_hash: view.tree_hash.clone(),
-                repo: state.pr_repo.trim().to_string(),
-                base_branch: state.pr_base.trim().to_string(),
-                head_branch: state.pr_head.trim().to_string(),
-                commit_message: state.pr_message.clone(),
-                title: state.pr_title.trim().to_string(),
-                body: state.pr_body.clone(),
-                draft: state.pr_draft,
-                update_existing: state.pr_update_existing,
-            });
-        } else {
-            actions.push(ReviewAction::Commit {
-                project_id: view.project_id.clone(),
-                revision: view.revision,
-                worktree_hash: view.tree_hash.clone(),
-                repo: state.pr_repo.trim().to_string(),
-                base_branch: state.pr_base.trim().to_string(),
-                head_branch: state.pr_head.trim().to_string(),
-                commit_message: state.pr_message.clone(),
-                update_existing: state.pr_update_existing,
-            });
-        }
-        state.close_inline_forms();
-        return;
-    }
-
-    if close_requested || modal_resp.should_close() {
-        state.close_inline_forms();
-    }
-}
+const MODAL_MAX_W: f32 = 560.0;
+const MODAL_MIN_W: f32 = 360.0;
 
 /// "Exported to …" (#978): where the export went, Open folder, and the commands that
-/// apply it. Built from the same modal kit as the publish sheet.
+/// apply it. Built from the shared modal kit.
 pub fn draw_export_result_modal(ctx: &egui::Context, t: &Tokens, state: &mut ReviewViewState) {
     let Some(result) = state.export_result.clone() else {
         return;
     };
     let screen = ctx.screen_rect();
-    let modal_w = (screen.width() - 48.0).clamp(PUBLISH_MODAL_MIN_W, PUBLISH_MODAL_MAX_W);
+    let modal_w = (screen.width() - 48.0).clamp(MODAL_MIN_W, MODAL_MAX_W);
     let content_w = ((modal_w - SHELL_GUTTER_X * 2.0).max(240.0) - 32.0).max(200.0);
     let id = Id::new("review_export_result_modal");
     let mut close = false;
@@ -1604,264 +1525,6 @@ fn draw_field_label(ui: &mut Ui, t: &Tokens, text: &str) {
     ui.label(RichText::new(text).size(11.5).color(t.muted));
 }
 
-/// The destination, read-only: the repository the person pinned for this project (#965),
-/// fixed when the sheet opened; the signed request names exactly it (#947). When the
-/// project record (agent-writable) names another repository, a danger line says so and the
-/// sheet cannot publish. With no pin, the person types the repository and pins it: the
-/// record is shown only for comparison, never prefilled. Returns the repository to pin when
-/// the person clicks Pin repository.
-fn draw_publish_destination(
-    ui: &mut Ui,
-    t: &Tokens,
-    state: &mut ReviewViewState,
-    is_pr: bool,
-    content_w: f32,
-) -> Option<String> {
-    use crate::review::pr;
-    draw_field_label(ui, t, "Repository");
-    ui.add_space(4.0);
-    let repo = state.pr_repo.trim().to_string();
-    if repo.is_empty() {
-        ui.label(
-            RichText::new("Not pinned")
-                .monospace()
-                .size(12.0)
-                .color(t.danger),
-        );
-        ui.add_space(4.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    "Petard publishes only to a repository you pin. Type this project's \
-                     repository to pin it.",
-                )
-                .size(11.5)
-                .color(t.muted),
-            )
-            .wrap(),
-        );
-        ui.add_space(8.0);
-        shell::themed_text_input(
-            ui,
-            t,
-            "review_publish_pin_repo",
-            &mut state.pin_repo_draft,
-            TextInputOptions::new("owner/repo", content_w).monospace(true),
-        );
-        ui.add_space(4.0);
-        let record = state.record_repo.trim();
-        let record_text = if record.is_empty() {
-            "The project record names no GitHub repository.".to_string()
-        } else {
-            format!("The project record names {record}. The agent can change it.")
-        };
-        ui.label(RichText::new(record_text).size(11.5).color(t.muted));
-        let typed = pr::parse_owner_repo(&state.pin_repo_draft);
-        if let Some(warning) = typed
-            .as_deref()
-            .and_then(|typed| pr::record_warning(typed, record))
-        {
-            ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(warning).size(11.5).color(t.danger)).wrap());
-        }
-        ui.add_space(8.0);
-        let clicked =
-            shell::themed_secondary_button(ui, t, "Pin repository", typed.is_some()).clicked();
-        return typed.filter(|_| clicked);
-    }
-    ui.label(
-        RichText::new(repo.as_str())
-            .monospace()
-            .size(12.0)
-            .color(CODE_TEXT),
-    );
-    ui.add_space(4.0);
-    ui.add(
-        egui::Label::new(
-            RichText::new(pr::destination_text(
-                &repo,
-                &state.pr_base,
-                &state.pr_head,
-                is_pr,
-            ))
-            .size(11.5)
-            .color(t.muted),
-        )
-        .wrap(),
-    );
-    if let Some(warning) = pr::record_warning(&repo, &state.record_repo) {
-        ui.add_space(4.0);
-        ui.add(egui::Label::new(RichText::new(warning).size(11.5).color(t.danger)).wrap());
-    }
-    None
-}
-
-fn draw_publish_branch_fields(
-    ui: &mut Ui,
-    t: &Tokens,
-    state: &mut ReviewViewState,
-    content_w: f32,
-) {
-    if content_w >= PUBLISH_TWO_COL_MIN_W {
-        let col_w = (content_w - PUBLISH_BRANCH_COL_GAP) * 0.5;
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(PUBLISH_BRANCH_COL_GAP, 0.0);
-            ui.allocate_ui_with_layout(Vec2::new(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                draw_field_label(ui, t, "Base branch");
-                ui.add_space(4.0);
-                shell::themed_text_input(
-                    ui,
-                    t,
-                    "review_publish_base_branch",
-                    &mut state.pr_base,
-                    TextInputOptions::new("main", col_w).monospace(true),
-                );
-            });
-            ui.allocate_ui_with_layout(Vec2::new(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                draw_field_label(ui, t, "Head branch");
-                ui.add_space(4.0);
-                shell::themed_text_input(
-                    ui,
-                    t,
-                    "review_publish_head_branch",
-                    &mut state.pr_head,
-                    TextInputOptions::new("petard/rev-1", col_w).monospace(true),
-                );
-            });
-        });
-    } else {
-        draw_field_label(ui, t, "Base branch");
-        ui.add_space(4.0);
-        shell::themed_text_input(
-            ui,
-            t,
-            "review_publish_base_branch",
-            &mut state.pr_base,
-            TextInputOptions::new("main", content_w).monospace(true),
-        );
-        ui.add_space(10.0);
-        draw_field_label(ui, t, "Head branch");
-        ui.add_space(4.0);
-        shell::themed_text_input(
-            ui,
-            t,
-            "review_publish_head_branch",
-            &mut state.pr_head,
-            TextInputOptions::new("petard/rev-1", content_w).monospace(true),
-        );
-    }
-}
-
-fn draw_themed_multiline_input(
-    ui: &mut Ui,
-    t: &Tokens,
-    id_salt: impl Hash,
-    value: &mut String,
-    width: f32,
-    height: f32,
-    placeholder: &str,
-) {
-    let w = width.max(120.0);
-    let h = height.max(44.0);
-    let (rect, outer_resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
-    let bg_idx = ui.painter().add(Shape::Noop);
-
-    let pad_x = 10.0;
-    let pad_y = 8.0;
-    let inner_rect = Rect::from_min_max(
-        Pos2::new(rect.left() + pad_x, rect.top() + pad_y),
-        Pos2::new(
-            (rect.right() - pad_x).max(rect.left() + pad_x + 16.0),
-            (rect.bottom() - pad_y).max(rect.top() + pad_y + 16.0),
-        ),
-    );
-    let edit_id = ui.make_persistent_id(id_salt);
-    let mut inner_ui = ui.new_child(
-        UiBuilder::new()
-            .max_rect(inner_rect)
-            .layout(Layout::top_down(Align::Min)),
-    );
-    inner_ui.set_clip_rect(inner_rect.intersect(ui.clip_rect()));
-
-    let inner_w = inner_rect.width();
-    let inner_h = inner_rect.height();
-    let edit_resp = egui::ScrollArea::vertical()
-        .id_salt(edit_id.with("scroll"))
-        .max_height(inner_h)
-        .min_scrolled_height(inner_h)
-        .auto_shrink([false, false])
-        .show(&mut inner_ui, |ui| {
-            ui.add(
-                egui::TextEdit::multiline(value)
-                    .id(edit_id)
-                    .frame(false)
-                    .font(FontId::proportional(12.5))
-                    .text_color(t.ink)
-                    .hint_text(
-                        RichText::new(placeholder)
-                            .size(12.5)
-                            .color(t.muted.gamma_multiply(0.85)),
-                    )
-                    .desired_width(f32::INFINITY)
-                    .min_size(Vec2::new(inner_w, inner_h)),
-            )
-        })
-        .inner;
-
-    if outer_resp.clicked() {
-        ui.memory_mut(|m| m.request_focus(edit_id));
-    }
-
-    let focused = edit_resp.has_focus();
-    let hovered = outer_resp.hovered() || edit_resp.hovered() || ui.rect_contains_pointer(rect);
-    ui.painter().set(
-        bg_idx,
-        Shape::rect_filled(rect, CornerRadius::same(CONTROL_RADIUS), INPUT_BG),
-    );
-    shell::paint_control_border(ui, rect, hovered, focused);
-}
-
-fn draw_publish_footer(
-    ui: &mut Ui,
-    t: &Tokens,
-    content_w: f32,
-    primary_label: &str,
-    ready: bool,
-    submit_requested: &mut bool,
-    close_requested: &mut bool,
-) {
-    ui.allocate_ui_with_layout(
-        Vec2::new(content_w, CONTROL_HEIGHT),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.set_min_height(CONTROL_HEIGHT);
-            if !ready {
-                ui.label(
-                    RichText::new("Fill in required fields")
-                        .size(11.5)
-                        .color(t.muted),
-                );
-            }
-            let rest = ui.available_width().max(0.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(rest, CONTROL_HEIGHT),
-                Layout::right_to_left(Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if shell::themed_primary_button(ui, t, primary_label, ready).clicked() {
-                        *submit_requested = true;
-                    }
-                    if shell::themed_secondary_button(ui, t, "Cancel", true).clicked() {
-                        *close_requested = true;
-                    }
-                },
-            );
-        },
-    );
-}
-
 /// Low-emphasis close / dismiss icon action (chat ghost icon button with the chat close glyph).
 fn close_icon_button(ui: &mut Ui, t: &Tokens, tooltip: &str) -> egui::Response {
     shell::themed_icon_button(ui, t, tooltip, true, |p, c, ink| {
@@ -1882,9 +1545,8 @@ fn short_text(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::{
-        ACCENT, ACCENT_FOCUS, CONTROL_BORDER, CONTROL_BORDER_HOVER, MODAL_HEADER_H, SHELL_BG,
-    };
+    use crate::shell::{ACCENT, CONTROL_BORDER, INPUT_BG};
+    use eframe::egui::{Color32, Pos2, Rect};
 
     #[test]
     fn x_toggles_reviewed_on_the_active_hunk_only() {
@@ -2219,6 +1881,80 @@ mod tests {
         );
     }
 
+    /// #979: Export is the only way an approved revision leaves the review store. The action
+    /// row of an approved, signed revision offers Export and nothing that writes to a VCS; a
+    /// proposed revision offers neither. Checked on one line and wrapped.
+    #[test]
+    fn approved_row_offers_export_and_nothing_that_writes_to_vcs() {
+        fn texts(shapes: &[egui::epaint::Shape], out: &mut Vec<String>) {
+            for shape in shapes {
+                match shape {
+                    egui::epaint::Shape::Text(ts) => out.push(ts.galley.text().to_string()),
+                    egui::epaint::Shape::Vec(v) => texts(v, out),
+                    _ => {}
+                }
+            }
+        }
+        fn row_texts(view: &ProjectionViewDto, width: f32) -> Vec<String> {
+            let t = Tokens::default();
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx, &t);
+            let mut state = ReviewViewState::default();
+            let mut actions = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 600.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        draw_steer_action_row(ui, &t, view, &mut state, &mut actions);
+                    });
+                },
+            );
+            assert!(actions.is_empty(), "nothing is posted without a click");
+            let shapes: Vec<_> = out.shapes.into_iter().map(|c| c.shape).collect();
+            let mut drawn = Vec::new();
+            texts(&shapes, &mut drawn);
+            drawn
+        }
+        const VCS_WRITE: &[&str] = &["Commit", "Create PR", "Push", "Publish", "Pin"];
+
+        let mut approved = signable_view();
+        approved.status = ProjectionStatus::Approved;
+        approved.history = vec![crate::review::feed::RevisionBriefDto {
+            signed: Some(true),
+            ..brief(2, ProjectionStatus::Approved)
+        }];
+        let parsed: ProjectionViewDto = serde_json::from_value(serde_json::json!({
+            "project_id": "p1",
+            "base_commit": { "sha": "1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d", "subject": "s" },
+        }))
+        .unwrap();
+        approved.base_commit = parsed.base_commit;
+        assert!(export_enabled(&approved, false));
+        let proposed = signable_view();
+
+        for width in [900.0, 300.0] {
+            let drawn = row_texts(&approved, width);
+            assert!(drawn.iter().any(|s| s == "Export"), "{width}: {drawn:?}");
+            let drawn_proposed = row_texts(&proposed, width);
+            assert!(
+                !drawn_proposed.iter().any(|s| s == "Export"),
+                "{width}: {drawn_proposed:?}"
+            );
+            for row in [&drawn, &drawn_proposed] {
+                for label in VCS_WRITE {
+                    assert!(
+                        !row.iter().any(|s| s.contains(label)),
+                        "{width}: {label} offered: {row:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(steer_action_row_count(2000.0, &sample_row_widths(true)), 1);
+    }
+
     /// #782: a change set with files not shown line by line (binary, over the budget) is
     /// signed only after an explicit acknowledgement naming them; a view whose base does
     /// not verify signs nothing.
@@ -2288,6 +2024,7 @@ mod tests {
         let [ReviewAction::Approve {
             revision: 2,
             note: None,
+            snapshot: false,
             shown,
         }] = actions.as_slice()
         else {
@@ -2348,308 +2085,201 @@ mod tests {
         assert!(!force_approve_button_enabled(&stale, false, true));
     }
 
+    /// The row widths `view` would draw, measured with the app's fonts.
+    fn measured_widths(view: &ProjectionViewDto, state: &ReviewViewState) -> SteerRowWidths {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, &Tokens::default());
+        let mut widths = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                widths = Some(steer_row_widths(ui, view, state));
+            });
+        });
+        widths.expect("measured")
+    }
+
     #[test]
     fn steer_row_wraps_on_a_narrow_pane_and_keeps_full_labels() {
-        let wide = steer_action_row_count(900.0, false, false);
+        let view = signable_view();
+        let state = ReviewViewState::default();
+        let widths = measured_widths(&view, &state);
+        let wide = steer_action_row_count(900.0, &widths);
         assert_eq!(wide, 1);
-        assert_eq!(steer_action_row_height(900.0, false, false), 40.0);
+        assert_eq!(steer_action_row_height(900.0, &widths), 40.0);
+        assert_eq!(steer_action_row_count(2000.0, &sample_row_widths(true)), 1);
 
         let docked = 300.0;
-        let rows = steer_action_row_count(docked, false, false);
+        let rows = steer_action_row_count(docked, &widths);
         assert!(rows >= 2, "narrow pane should wrap, got {rows} rows");
-        assert!(steer_action_row_height(docked, false, false) > 40.0);
+        assert!(steer_action_row_height(docked, &widths) > 40.0);
 
-        let widths = [
-            STEER_REJECT_W,
-            STEER_CONSTRAINT_W,
-            STEER_FORCE_W,
-            STEER_APPROVE_W,
-        ];
-        for w in widths {
+        let all: Vec<f32> = widths
+            .lead
+            .iter()
+            .chain(&widths.decision)
+            .copied()
+            .collect();
+        for w in &all {
             assert!(
-                w <= docked,
+                *w <= docked,
                 "a single label must fit the narrow pane: {w} > {docked}"
             );
         }
-        let mut used = 0.0f32;
-        let mut line = 1u32;
-        for w in widths {
-            let gap = if used == 0.0 { 0.0 } else { STEER_ROW_GAP };
-            if used > 0.0 && used + gap + w > docked + 0.5 {
-                line += 1;
-                used = w;
-            } else {
-                used += gap + w;
-            }
-            assert!(used <= docked + 0.5, "line {line} overflowed: {used}");
-        }
-        assert_eq!(line, rows);
+        let lines = greedy_rows(&widths.lead, docked) + greedy_rows(&widths.decision, docked);
+        assert_eq!(lines, rows);
         assert!((STEER_ROW_GAP - 6.0).abs() < f32::EPSILON);
     }
 
+    /// #985 m1 / M7: the row is sized from the labels it draws, not fixed guesses, so a long
+    /// label ("I force approve 3 file(s) not shown in full") wraps instead of being cut, and
+    /// the Base line is budgeted, so the buttons stay inside the row.
     #[test]
-    fn git_actions_are_offered_only_for_an_approved_github_revision() {
-        assert!(offers_github_publish(true, ProjectionStatus::Approved));
-        assert!(!offers_github_publish(true, ProjectionStatus::Proposed));
-        assert!(!offers_github_publish(
-            true,
-            ProjectionStatus::NeedsRevision
-        ));
-        assert!(!offers_github_publish(false, ProjectionStatus::Approved));
-        let with_git = steer_action_row_count(2000.0, true, true);
-        let without_git = steer_action_row_count(2000.0, true, false);
-        assert_eq!(with_git, 1);
-        assert_eq!(without_git, 1);
-        assert!(
-            steer_action_row_height(360.0, true, true)
-                >= steer_action_row_height(360.0, true, false)
-        );
-    }
-
-    #[test]
-    fn publish_modal_renders_aligned_obsidian_silk_shell_and_closes_on_escape() {
-        fn collect_rects<'a>(
-            shapes: &'a [egui::epaint::Shape],
-            out: &mut Vec<&'a egui::epaint::RectShape>,
-        ) {
+    fn long_labels_and_the_base_line_stay_whole_inside_the_row() {
+        fn texts(shapes: &[egui::epaint::Shape], out: &mut Vec<(String, Rect)>) {
             for shape in shapes {
                 match shape {
-                    egui::epaint::Shape::Rect(rs) => out.push(rs),
-                    egui::epaint::Shape::Vec(v) => collect_rects(v, out),
+                    egui::epaint::Shape::Text(ts) => out.push((
+                        ts.galley.text().to_string(),
+                        ts.galley.rect.translate(ts.pos.to_vec2()),
+                    )),
+                    egui::epaint::Shape::Vec(v) => texts(v, out),
                     _ => {}
                 }
             }
         }
-
-        let ctx = egui::Context::default();
-        let t = Tokens::default();
-        crate::theme::apply(&ctx, &t);
-        ctx.style_mut(|s| s.animation_time = 0.0);
-
-        let mut view = view_at(4, ProjectionStatus::Approved);
-        view.project_id = "p-test".into();
-        view.tree_hash = "abc123".into();
-        view.provenance.summary = "Align PR modal layout".into();
-
-        let mut state = ReviewViewState {
-            github_backed: true,
-            github_repo: "guzino/petard".into(),
-            record_repo: "guzino/petard".into(),
-            default_base_branch: "main".into(),
+        let mut view = signable_view();
+        view.working_tree_dirty = true;
+        view.status = ProjectionStatus::Evolving;
+        view.files = (0..3)
+            .map(|i| crate::review::feed::DiffFileDto {
+                path: format!("blob{i}.bin"),
+                is_binary: true,
+                size: Some(3),
+                sha256: Some("d".repeat(64)),
+                ..Default::default()
+            })
+            .collect();
+        let parsed: ProjectionViewDto = serde_json::from_value(serde_json::json!({
+            "project_id": "p1",
+            "base_commit": { "sha": "1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d", "subject": "Tidy the loop bound" },
+        }))
+        .unwrap();
+        view.base_commit = parsed.base_commit;
+        // Acknowledged once: the longest label, the one that signs.
+        let state = ReviewViewState {
+            partial_ack: Some(view.tree_sha256.clone()),
             ..Default::default()
         };
-        state.open_pr_form(&view);
-        assert!(state.pr_open);
+        let force = force_label(&view, &state);
+        assert_eq!(force, "I force approve 3 file(s) not shown in full");
+        let widths = measured_widths(&view, &state);
+        assert!(widths.base_line_h > 10.0, "{widths:?}");
+        assert!(widths.decision[0] > 200.0, "{widths:?}");
 
-        let wide_screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0));
-        let mut actions = Vec::new();
-        let mut out = None;
-        for frame in 0..3 {
-            out = Some(ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(wide_screen),
-                    time: Some(frame as f64),
-                    ..Default::default()
-                },
-                |ctx| {
-                    draw_publish_modal(ctx, &t, &view, &mut state, &mut actions);
-                },
-            ));
-        }
-
-        let top_shapes: Vec<_> = out.unwrap().shapes.into_iter().map(|c| c.shape).collect();
-        let mut rects = Vec::new();
-        collect_rects(&top_shapes, &mut rects);
-
-        let expected_radius = CornerRadius::same(ISLAND_RADIUS);
-        let shell_rect = rects
-            .iter()
-            .find(|rs| {
-                rs.fill == SHELL_BG
-                    && rs.stroke == Stroke::NONE
-                    && rs.corner_radius == expected_radius
-                    && rs.rect.width() > 300.0
-            })
-            .map(|rs| rs.rect)
-            .expect("PR modal should paint borderless SHELL_BG outer frame");
-        let island_rect = rects
-            .iter()
-            .find(|rs| {
-                rs.fill == t.bg_island
-                    && rs.stroke == Stroke::NONE
-                    && rs.corner_radius == expected_radius
-                    && rs.rect.width() > 300.0
-            })
-            .map(|rs| rs.rect)
-            .expect("PR modal should paint borderless bg_island inner content pane");
-
-        assert!(
-            (shell_rect.width() - PUBLISH_MODAL_MAX_W).abs() <= 1.0,
-            "wide PR modal should clamp to {PUBLISH_MODAL_MAX_W}, got {}",
-            shell_rect.width()
-        );
-        assert!(
-            (island_rect.left() - shell_rect.left() - SHELL_GUTTER_X).abs() <= 1.0
-                && (shell_rect.right() - island_rect.right() - SHELL_GUTTER_X).abs() <= 1.0
-                && (shell_rect.bottom() - island_rect.bottom() - SHELL_GUTTER_X).abs() <= 1.0,
-            "inner island should sit inside exact {SHELL_GUTTER_X}pt bezels (shell={shell_rect:?}, island={island_rect:?})"
-        );
-        assert!(
-            (island_rect.top() - shell_rect.top() - MODAL_HEADER_H).abs() <= 1.0,
-            "inner island should begin directly below the {MODAL_HEADER_H}pt header"
-        );
-
-        // Verify all form input boxes share exact left/right alignment inside the island.
-        let expected_content_w = PUBLISH_MODAL_MAX_W - SHELL_GUTTER_X * 2.0 - 32.0;
-        let expected_col_w = (expected_content_w - PUBLISH_BRANCH_COL_GAP) * 0.5;
-        let expected_left = island_rect.left() + 16.0;
-        let expected_right = island_rect.right() - 16.0;
-
-        // Inputs use the chat control language: `INPUT_BG` body at `CONTROL_RADIUS`, plus a
-        // separate 1 pt control border painted over the same rect.
-        let control_radius = CornerRadius::same(CONTROL_RADIUS);
-        let has_control_border = |r: Rect| {
-            rects.iter().any(|rs| {
-                rs.rect == r
-                    && rs.fill == Color32::TRANSPARENT
-                    && rs.corner_radius == control_radius
-                    && (rs.stroke.width - 1.0).abs() < f32::EPSILON
-                    && [CONTROL_BORDER, CONTROL_BORDER_HOVER, ACCENT_FOCUS]
-                        .contains(&rs.stroke.color)
-            })
-        };
-        assert!(
-            !rects.iter().any(|rs| rs.fill == CONTROL_BG
-                && rs.stroke == Stroke::NONE
-                && rs.corner_radius == expected_radius),
-            "publish modal inputs must not use the old borderless CONTROL_BG pill"
-        );
-
-        let full_width_inputs: Vec<Rect> = rects
-            .iter()
-            .filter(|rs| {
-                rs.fill == INPUT_BG
-                    && rs.stroke == Stroke::NONE
-                    && rs.corner_radius == control_radius
-                    && (rs.rect.width() - expected_content_w).abs() <= 1.0
-            })
-            .map(|rs| rs.rect)
-            .collect();
-        assert_eq!(
-            full_width_inputs.len(),
-            3,
-            "expected Commit message, PR title, and PR body to share exact full content width ({expected_content_w}), got {full_width_inputs:?}"
-        );
-        for r in &full_width_inputs {
-            assert!(
-                (r.left() - expected_left).abs() <= 1.0 && (r.right() - expected_right).abs() <= 1.0,
-                "full-width input misaligned with island padding: {r:?} vs [{expected_left}, {expected_right}]"
-            );
-            assert!(
-                has_control_border(*r),
-                "full-width input {r:?} must carry the shared 1 pt control border"
-            );
-        }
-        let single_line: Vec<&Rect> = full_width_inputs
-            .iter()
-            .filter(|r| (r.height() - CONTROL_HEIGHT).abs() <= 0.5)
-            .collect();
-        assert_eq!(
-            single_line.len(),
-            1,
-            "PR title should be the one single-line input at CONTROL_HEIGHT, got {full_width_inputs:?}"
-        );
-
-        let branch_inputs: Vec<Rect> = rects
-            .iter()
-            .filter(|rs| {
-                rs.fill == INPUT_BG
-                    && rs.stroke == Stroke::NONE
-                    && rs.corner_radius == control_radius
-                    && (rs.rect.width() - expected_col_w).abs() <= 1.0
-                    && (rs.rect.height() - CONTROL_HEIGHT).abs() <= 1.0
-            })
-            .map(|rs| rs.rect)
-            .collect();
-        assert_eq!(
-            branch_inputs.len(),
-            2,
-            "expected Base branch and Head branch side-by-side at equal width ({expected_col_w}), got {branch_inputs:?}"
-        );
-        for r in &branch_inputs {
-            assert!(
-                has_control_border(*r),
-                "branch input {r:?} must carry the shared 1 pt control border"
-            );
-        }
-        assert!(
-            (branch_inputs[0].top() - branch_inputs[1].top()).abs() <= 0.5,
-            "Base and Head branch inputs must share the same vertical top"
-        );
-        assert!(
-            (branch_inputs[0].left() - expected_left).abs() <= 1.0
-                && (branch_inputs[1].right() - expected_right).abs() <= 1.0,
-            "Base/Head branch row must align flush with left/right edges"
-        );
-
-        // Narrow screen clamps cleanly without overflowing viewport.
-        let narrow_screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 680.0));
-        let mut narrow_out = None;
-        for frame in 3..5 {
-            narrow_out = Some(ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(narrow_screen),
-                    time: Some(frame as f64),
-                    ..Default::default()
-                },
-                |ctx| {
-                    draw_publish_modal(ctx, &t, &view, &mut state, &mut actions);
-                },
-            ));
-        }
-        let narrow_top: Vec<_> = narrow_out
-            .unwrap()
-            .shapes
-            .into_iter()
-            .map(|c| c.shape)
-            .collect();
-        let mut narrow_rects = Vec::new();
-        collect_rects(&narrow_top, &mut narrow_rects);
-        let narrow_shell = narrow_rects
-            .iter()
-            .find(|rs| {
-                rs.fill == SHELL_BG
-                    && rs.stroke == Stroke::NONE
-                    && rs.corner_radius == expected_radius
-                    && rs.rect.width() > 300.0
-            })
-            .map(|rs| rs.rect)
-            .expect("narrow PR modal should paint shell");
-        assert!(
-            narrow_shell.width() <= narrow_screen.width() - 40.0,
-            "narrow modal must stay within screen margins, got {}",
-            narrow_shell.width()
-        );
-
-        // Escape dismisses the modal cleanly.
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(wide_screen),
-                events: vec![egui::Event::Key {
-                    key: Key::Escape,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: Modifiers::NONE,
-                }],
+        for width in [520.0_f32, 560.0, 600.0, 620.0] {
+            let t = Tokens::default();
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx, &t);
+            let row_h = steer_action_row_height(width, &widths);
+            let mut state = ReviewViewState {
+                partial_ack: Some(view.tree_sha256.clone()),
                 ..Default::default()
-            },
-            |ctx| {
-                draw_publish_modal(ctx, &t, &view, &mut state, &mut actions);
-            },
+            };
+            let mut actions = Vec::new();
+            let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, row_h));
+            // A new area is laid out unseen on its first frame: draw the second.
+            let mut out = None;
+            for _ in 0..2 {
+                out = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 600.0))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::Area::new(Id::new("row"))
+                            .fixed_pos(Pos2::ZERO)
+                            .show(ctx, |ui| {
+                                ui.set_width(width);
+                                ui.set_max_width(width);
+                                ui.allocate_ui_with_layout(
+                                    area.size(),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        draw_steer_action_row(
+                                            ui,
+                                            &t,
+                                            &view,
+                                            &mut state,
+                                            &mut actions,
+                                        )
+                                    },
+                                );
+                            });
+                    },
+                ));
+            }
+            let shapes: Vec<_> = out
+                .expect("ran")
+                .shapes
+                .into_iter()
+                .map(|c| c.shape)
+                .collect();
+            let mut drawn = Vec::new();
+            texts(&shapes, &mut drawn);
+            for label in [force.as_str(), "Base 1a2b3c4d5e6f  Tidy the loop bound"] {
+                let (_, rect) = drawn
+                    .iter()
+                    .find(|(s, _)| s == label)
+                    .unwrap_or_else(|| panic!("{width}: {label:?} not drawn whole: {drawn:?}"));
+                assert!(
+                    area.expand(0.5).contains_rect(*rect),
+                    "{width}: {label:?} at {rect:?} outside the row {area:?}"
+                );
+            }
+        }
+    }
+
+    /// #985 m2: Reject only for a proposed revision (control refuses the rest with 409), and a
+    /// sent rejection keeps its draft until control takes it.
+    #[test]
+    fn reject_is_offered_for_proposed_revisions_and_keeps_its_draft_until_taken() {
+        let proposed = signable_view();
+        assert!(reject_button_enabled(&proposed, false));
+        assert!(!reject_button_enabled(&proposed, true));
+        for status in [
+            ProjectionStatus::Evolving,
+            ProjectionStatus::NeedsRevision,
+            ProjectionStatus::Approved,
+            ProjectionStatus::Idle,
+        ] {
+            let mut v = signable_view();
+            v.status = status;
+            assert!(!reject_button_enabled(&v, false), "{status:?}");
+        }
+
+        let mut state = ReviewViewState::default();
+        state.open_reject_form();
+        state.reject_note = "add a guard".into();
+        state.reject_sending = true;
+        // Refused: the draft stays to send again.
+        let _ = state.apply_mutation_outcome(
+            crate::review::feed::ReviewMutationOutcome::ToastErr(
+                "Reject refused (not_proposed): revision 2 is not proposed".into(),
+            ),
+            None,
         );
-        assert!(!state.pr_open, "Escape should close the PR modal");
-        assert!(!state.commit_open);
+        assert!(state.reject_open && !state.reject_sending);
+        assert_eq!(state.reject_note, "add a guard");
+        // Taken: the form closes.
+        state.reject_sending = true;
+        let entry = state.apply_mutation_outcome(
+            crate::review::feed::ReviewMutationOutcome::Rejected(Box::new(
+                crate::review::feed::ReviewMutationOutcome::ToastOk("Rejected rev 2".into()),
+            )),
+            None,
+        );
+        assert!(!state.reject_open && state.reject_note.is_empty());
+        assert_eq!(entry.text, "Rejected rev 2");
     }
 
     #[test]
@@ -2734,258 +2364,5 @@ mod tests {
             !rects.iter().any(|rs| rs.fill == t.purple_deep),
             "no Steer control should keep the old purple_deep fill"
         );
-    }
-
-    /// #947 / #965: the sheet shows the pinned repository read-only, in the shared
-    /// typography (muted field label, monospace `CODE_TEXT` value), says in words where the
-    /// click publishes, and the action carries the pin shown when the sheet opened. A project
-    /// record that names another repository (a near miss included) shows a danger line and
-    /// blocks the publish; a case variant does not. With no pin the sheet offers a pin
-    /// form (kit text input and secondary button) and cannot publish.
-    #[test]
-    fn publish_modal_shows_the_pin_warns_on_the_record_and_pins() {
-        fn texts(shapes: &[egui::epaint::Shape], out: &mut Vec<(String, Color32, Rect)>) {
-            for shape in shapes {
-                match shape {
-                    egui::epaint::Shape::Text(ts) => {
-                        let color = ts
-                            .galley
-                            .job
-                            .sections
-                            .first()
-                            .map(|s| s.format.color)
-                            .unwrap_or(Color32::TRANSPARENT);
-                        let rect = ts.galley.rect.translate(ts.pos.to_vec2());
-                        out.push((ts.galley.text().replace('\n', " "), color, rect));
-                    }
-                    egui::epaint::Shape::Vec(v) => texts(v, out),
-                    _ => {}
-                }
-            }
-        }
-        fn frame(
-            ctx: &egui::Context,
-            t: &Tokens,
-            view: &ProjectionViewDto,
-            state: &mut ReviewViewState,
-            actions: &mut Vec<ReviewAction>,
-            events: Vec<egui::Event>,
-            modifiers: Modifiers,
-        ) -> Vec<(String, Color32, Rect)> {
-            let out = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))),
-                    modifiers,
-                    events,
-                    ..Default::default()
-                },
-                |ctx| draw_publish_modal(ctx, t, view, state, actions),
-            );
-            let shapes: Vec<_> = out.shapes.into_iter().map(|c| c.shape).collect();
-            let mut found = Vec::new();
-            texts(&shapes, &mut found);
-            found
-        }
-        fn settle(
-            ctx: &egui::Context,
-            t: &Tokens,
-            view: &ProjectionViewDto,
-            state: &mut ReviewViewState,
-            actions: &mut Vec<ReviewAction>,
-        ) -> Vec<(String, Color32, Rect)> {
-            let mut shown = Vec::new();
-            for _ in 0..3 {
-                shown = frame(ctx, t, view, state, actions, Vec::new(), Modifiers::NONE);
-            }
-            shown
-        }
-        fn submit(
-            ctx: &egui::Context,
-            t: &Tokens,
-            view: &ProjectionViewDto,
-            state: &mut ReviewViewState,
-            actions: &mut Vec<ReviewAction>,
-        ) {
-            let enter = egui::Event::Key {
-                key: Key::Enter,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: Modifiers::CTRL,
-            };
-            let _ = frame(ctx, t, view, state, actions, vec![enter], Modifiers::CTRL);
-        }
-        fn click(
-            ctx: &egui::Context,
-            t: &Tokens,
-            view: &ProjectionViewDto,
-            state: &mut ReviewViewState,
-            actions: &mut Vec<ReviewAction>,
-            at: Pos2,
-        ) {
-            let button = |pressed| egui::Event::PointerButton {
-                pos: at,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: Modifiers::NONE,
-            };
-            let events = vec![egui::Event::PointerMoved(at), button(true), button(false)];
-            let _ = frame(ctx, t, view, state, actions, events, Modifiers::NONE);
-        }
-        let has = |shown: &[(String, Color32, Rect)], text: &str, color: Color32| {
-            shown.iter().any(|(s, c, _)| s == text && *c == color)
-        };
-
-        let ctx = egui::Context::default();
-        let t = Tokens::default();
-        crate::theme::apply(&ctx, &t);
-        ctx.style_mut(|s| s.animation_time = 0.0);
-        let mut view = view_at(4, ProjectionStatus::Approved);
-        view.project_id = "p-965".into();
-        view.tree_hash = "abc123".into();
-        view.provenance.summary = "Bind the destination".into();
-
-        for is_pr in [true, false] {
-            let mut state = ReviewViewState {
-                github_backed: true,
-                github_repo: "guzino/petard".into(),
-                record_repo: "guzino/petard".into(),
-                default_base_branch: "main".into(),
-                ..Default::default()
-            };
-            if is_pr {
-                state.open_pr_form(&view);
-            } else {
-                state.open_commit_form(&view);
-            }
-            assert_eq!(state.pr_repo, "guzino/petard");
-            let mut actions = Vec::new();
-            let shown = settle(&ctx, &t, &view, &mut state, &mut actions);
-            assert!(has(&shown, "Repository", t.muted), "{shown:?}");
-            assert!(has(&shown, "guzino/petard", CODE_TEXT), "{shown:?}");
-            let sentence = crate::review::pr::destination_text(
-                "guzino/petard",
-                "main",
-                "petard/rev-4-bind-the-destination",
-                is_pr,
-            );
-            assert!(shown.iter().any(|(s, _, _)| *s == sentence), "{sentence:?}");
-            assert!(!shown.iter().any(|(_, c, _)| *c == t.danger), "{shown:?}");
-
-            // The agent rewrites the record to a near miss while the sheet is open: a
-            // danger line names both, and nothing can be published.
-            state.record_repo = "guzlno/petard".into();
-            let shown = settle(&ctx, &t, &view, &mut state, &mut actions);
-            let warning = crate::review::pr::record_warning("guzino/petard", "guzlno/petard")
-                .expect("a near miss warns");
-            assert!(has(&shown, &warning, t.danger), "{warning:?} in {shown:?}");
-            submit(&ctx, &t, &view, &mut state, &mut actions);
-            assert!(actions.is_empty(), "a mismatched record blocks the publish");
-
-            // A record naming no GitHub repository (local, uploaded or deleted) does not
-            // warn: the pin decides.
-            state.record_repo = String::new();
-            let shown = settle(&ctx, &t, &view, &mut state, &mut actions);
-            assert!(!shown.iter().any(|(_, c, _)| *c == t.danger), "{shown:?}");
-
-            // A case variant of the pin is the same repository: no warning, and the
-            // action carries the pin as shown.
-            state.record_repo = "Guzino/Petard".into();
-            state.github_repo = "evil/other".into();
-            let shown = settle(&ctx, &t, &view, &mut state, &mut actions);
-            assert!(!shown.iter().any(|(_, c, _)| *c == t.danger), "{shown:?}");
-            submit(&ctx, &t, &view, &mut state, &mut actions);
-            let repo = match actions.as_slice() {
-                [ReviewAction::CreatePr { repo, .. }] if is_pr => repo.clone(),
-                [ReviewAction::Commit { repo, .. }] if !is_pr => repo.clone(),
-                other => panic!("one publish action expected, got {} actions", other.len()),
-            };
-            assert_eq!(repo, "guzino/petard");
-        }
-
-        // No pin: the sheet says so, shows the record only for comparison (never
-        // prefilled), and offers the pin form; nothing can be published.
-        let mut state = ReviewViewState {
-            github_backed: true,
-            record_repo: "guzlno/petard".into(),
-            default_base_branch: "main".into(),
-            ..Default::default()
-        };
-        state.open_pr_form(&view);
-        assert_eq!(state.pin_repo_draft, "", "the record is never prefilled");
-        let mut actions = Vec::new();
-        let shown = settle(&ctx, &t, &view, &mut state, &mut actions);
-        assert!(has(&shown, "Not pinned", t.danger), "{shown:?}");
-        assert!(
-            has(
-                &shown,
-                "The project record names guzlno/petard. The agent can change it.",
-                t.muted
-            ),
-            "{shown:?}"
-        );
-        submit(&ctx, &t, &view, &mut state, &mut actions);
-        assert!(actions.is_empty(), "no pin, no publish");
-        assert!(state.pr_open);
-
-        // The person types the real repository: the record's near miss is called out, and
-        // Pin repository pins what they typed.
-        state.pin_repo_draft = "guzino/petard".into();
-        let shown = settle(&ctx, &t, &view, &mut state, &mut actions);
-        let warning = crate::review::pr::record_warning("guzino/petard", "guzlno/petard").unwrap();
-        assert!(has(&shown, &warning, t.danger), "{shown:?}");
-        let button = shown
-            .iter()
-            .find(|(s, _, _)| s == "Pin repository")
-            .map(|(_, _, r)| r.center())
-            .expect("a Pin repository button");
-        click(&ctx, &t, &view, &mut state, &mut actions, button);
-        match actions.as_slice() {
-            [ReviewAction::PinRepo {
-                project_id,
-                repo,
-                base_branch,
-            }] => {
-                assert_eq!(project_id, "p-965");
-                assert_eq!(repo, "guzino/petard");
-                assert_eq!(base_branch, "main");
-            }
-            other => panic!("one pin action expected, got {} actions", other.len()),
-        }
-        assert_eq!(
-            crate::review::pr::pin_request("guzino/petard", "main"),
-            serde_json::json!({ "repo": "guzino/petard", "base_branch": "main" })
-        );
-
-        // A draft that is not exactly owner/repo cannot be pinned.
-        actions.clear();
-        state.pin_repo_draft = "https://github.com/guzino/petard".into();
-        let shown = settle(&ctx, &t, &view, &mut state, &mut actions);
-        let button = shown
-            .iter()
-            .find(|(s, _, _)| s == "Pin repository")
-            .map(|(_, _, r)| r.center())
-            .unwrap();
-        click(&ctx, &t, &view, &mut state, &mut actions, button);
-        assert!(actions.is_empty());
-    }
-
-    #[test]
-    fn publish_modal_auto_closes_when_revision_is_no_longer_approved() {
-        let ctx = egui::Context::default();
-        let t = Tokens::default();
-        let mut view = view_at(2, ProjectionStatus::NeedsRevision);
-        view.project_id = "p-test".into();
-        let mut state = ReviewViewState {
-            github_backed: true,
-            pr_open: true,
-            ..Default::default()
-        };
-        let mut actions = Vec::new();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            draw_publish_modal(ctx, &t, &view, &mut state, &mut actions);
-        });
-        assert!(!state.pr_open);
-        assert!(actions.is_empty());
     }
 }

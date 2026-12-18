@@ -8,7 +8,7 @@ use super::{status_line, FlowAction, FlowEnv, TOOLCHAINS};
 use crate::app_state::ProjectSpec;
 use crate::entry::recents::strip_userinfo;
 use crate::entry::sheet::{self, Job, JobEvent, JobPhase};
-use crate::github::{GithubRepo, TransientToken};
+use crate::github::TransientToken;
 use crate::shell::{self, TextInputOptions};
 use crate::theme::Tokens;
 use eframe::egui::{self, RichText, Ui};
@@ -20,7 +20,8 @@ const BRANCH_MAX: usize = 255;
 const AUTO: &str = "auto";
 
 /// Credentials pasted into a clone URL. Sent once as the request's `auth` field, never stored
-/// or shown.
+/// or shown. For github.com only a fine-grained read token is taken (#979); a GitHub clone
+/// without one uses the GitHub read token petard-host holds.
 pub struct CloneAuth {
     pub username: String,
     pub token: TransientToken,
@@ -29,26 +30,6 @@ pub struct CloneAuth {
 impl std::fmt::Debug for CloneAuth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("CloneAuth([REDACTED])")
-    }
-}
-
-/// Where the one clone request gets its credentials from.
-pub enum AuthSource {
-    /// Pasted into the URL (`https://user:token@host/...`).
-    Inline(CloneAuth),
-    /// Masked one-shot personal access token from Connect GitHub.
-    Pat(TransientToken),
-    /// `gh auth token`, read right before the request (private repositories only).
-    Gh(GithubRepo),
-}
-
-impl std::fmt::Debug for AuthSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Inline(_) => f.write_str("AuthSource::Inline([REDACTED])"),
-            Self::Pat(_) => f.write_str("AuthSource::Pat([REDACTED])"),
-            Self::Gh(r) => write!(f, "AuthSource::Gh({})", r.name_with_owner),
-        }
     }
 }
 
@@ -104,16 +85,32 @@ fn split_url(raw: &str) -> Result<(&str, &str, &str), String> {
     Ok((userinfo, host, path))
 }
 
+/// Whether `host` is GitHub's git host (`github.com` or `www.github.com`) in any spelling
+/// git still reaches it by: any case, a trailing dot, a port. Matches petard-host's rule,
+/// so the read-token check covers every spelling (#1000 review).
+pub fn is_github_host(host: &str) -> bool {
+    let mut h = host.trim().to_ascii_lowercase();
+    if h.starts_with('[') {
+        return false;
+    }
+    if let Some((name, port)) = h.rsplit_once(':') {
+        if port.chars().all(|c| c.is_ascii_digit()) {
+            h = name.to_string();
+        }
+    }
+    let h = h.trim_end_matches('.');
+    h == "github.com" || h == "www.github.com"
+}
+
 /// Checks a clone URL the way the sandbox does, so most mistakes show before the request.
 pub fn parse_clone_url(raw: &str) -> Result<CloneUrl, String> {
     let (userinfo, host, path) = split_url(raw)?;
-    let host_name = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
     let last = path.rsplit('/').next().unwrap_or(path);
     let derived: String = last.trim_end_matches(".git").chars().take(64).collect();
     Ok(CloneUrl {
         clean: format!("https://{host}/{path}"),
         has_credentials: !userinfo.is_empty(),
-        github: host_name == "github.com" || host_name == "www.github.com",
+        github: is_github_host(host),
         derived_name: if derived.is_empty() {
             "repo".into()
         } else {
@@ -282,7 +279,7 @@ pub struct CloneFlow {
     pub job: Job,
     started: Option<Instant>,
     focus_url: bool,
-    auth: Option<AuthSource>,
+    auth: Option<CloneAuth>,
 }
 
 impl Default for CloneFlow {
@@ -325,7 +322,7 @@ impl CloneFlow {
     pub fn set_url(&mut self, raw: &str) {
         self.url = raw.to_string();
         if let Some(auth) = credentials_in_url(raw) {
-            self.auth = Some(AuthSource::Inline(auth));
+            self.auth = Some(auth);
             self.url = strip_userinfo(raw.trim());
         }
         if !self.name_touched {
@@ -336,16 +333,12 @@ impl CloneFlow {
     }
 
     pub fn has_inline_credentials(&self) -> bool {
-        matches!(self.auth, Some(AuthSource::Inline(_)))
+        self.auth.is_some()
     }
 
     /// Credentials for the one request; `main.rs` moves them into the create worker.
-    pub fn take_auth(&mut self) -> Option<AuthSource> {
+    pub fn take_auth(&mut self) -> Option<CloneAuth> {
         self.auth.take()
-    }
-
-    pub fn set_auth(&mut self, auth: Option<AuthSource>) {
-        self.auth = auth;
     }
 
     pub fn forget_credentials(&mut self) {
@@ -358,6 +351,35 @@ impl CloneFlow {
             return None;
         }
         let checked = parse_clone_url(&self.url).and_then(|url| {
+            // A token that can write is refused whatever the host (#1000 review): a
+            // percent-encoded or raw-IP spelling can still reach GitHub.
+            if self
+                .auth
+                .as_ref()
+                .is_some_and(|a| crate::github_session::is_write_capable_token(a.token.as_str()))
+            {
+                self.auth = None;
+                return Err(format!(
+                    "The token in the URL was removed: it is a classic, OAuth or app GitHub \
+                     token, which can write. Petard takes only a fine-grained read token ({}...). {}",
+                    crate::github_session::READ_TOKEN_PREFIX,
+                    crate::github_session::HOW_TO_CREATE
+                ));
+            }
+            if url.github {
+                if let Some(auth) = &self.auth {
+                    if !crate::github_session::is_read_token(auth.token.as_str()) {
+                        self.auth = None;
+                        return Err(format!(
+                            "The token in the URL was removed: GitHub clones take only a \
+                             fine-grained read token ({}...). Leave it out to use the GitHub \
+                             read token in Settings. {}",
+                            crate::github_session::READ_TOKEN_PREFIX,
+                            crate::github_session::HOW_TO_CREATE
+                        ));
+                    }
+                }
+            }
             let name = super::new_project::validate_name(&self.name)?;
             let branch = validate_branch(&self.branch)?;
             Ok((url, name, branch))
@@ -577,21 +599,19 @@ mod tests {
 
     #[test]
     fn f02_pasted_credentials_are_split_off_and_never_kept_in_the_form() {
+        let secret = format!("glpat-{}", "Secret123");
         let mut f = CloneFlow::new();
-        f.set_url("https://alice:ghp_Secret123@github.com/guzino/petard.git");
-        assert_eq!(f.url, "https://github.com/guzino/petard.git");
-        assert!(!f.url.contains("ghp_Secret123"));
+        f.set_url(&format!(
+            "https://alice:{secret}@gitlab.com/guzino/petard.git"
+        ));
+        assert_eq!(f.url, "https://gitlab.com/guzino/petard.git");
+        assert!(!f.url.contains(&secret));
         assert!(f.has_inline_credentials());
         assert_eq!(f.name, "petard");
         let auth = f.take_auth().unwrap();
         assert!(!format!("{auth:?}").contains("Secret"));
-        match auth {
-            AuthSource::Inline(a) => {
-                assert_eq!(a.username, "alice");
-                assert_eq!(a.token.as_str(), "ghp_Secret123");
-            }
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(auth.username, "alice");
+        assert_eq!(auth.token.as_str(), secret);
         let bare = credentials_in_url("https://tok@host.io/o/r").unwrap();
         assert_eq!(bare.username, "x-access-token");
         assert!(credentials_in_url("https://user:@host.io/o/r").is_none());
@@ -625,6 +645,85 @@ mod tests {
             g.submit(),
             Some(ProjectSpec::Clone { kind, name, branch: None, .. }) if kind == "clone" && name == "mine"
         ));
+    }
+
+    /// #979: a github.com URL carries only a fine-grained read token; any other token in
+    /// it is dropped and the clone refused, so it never reaches petard-host.
+    /// #1000 review: every spelling of github.com is a GitHub clone here too.
+    #[test]
+    fn every_github_host_spelling_takes_the_read_token_rule() {
+        for raw in [
+            "https://github.com/o/r",
+            "https://GitHub.com/o/r",
+            "https://GITHUB.COM/o/r",
+            "https://www.github.com/o/r",
+            "https://github.com:443/o/r",
+            "https://github.com./o/r",
+            "https://www.GitHub.com.:443/o/r",
+        ] {
+            assert!(parse_clone_url(raw).unwrap().github, "{raw}");
+            let token = format!("ghp_{}", "x".repeat(20));
+            let mut f = CloneFlow::new();
+            f.set_url(&raw.replacen("://", &format!("://{token}@"), 1));
+            assert!(f.submit().is_none(), "{raw}: a classic token was taken");
+        }
+        for raw in [
+            "https://gitlab.com/o/r",
+            "https://github.com.evil.example/o/r",
+        ] {
+            assert!(!parse_clone_url(raw).unwrap().github, "{raw}");
+        }
+    }
+
+    /// #1000 review: a token that can write is refused whatever the host, since a
+    /// raw-IP or other spelling can still reach GitHub; `*.github.com` other than `www`
+    /// is not GitHub's git host, so the stored read token is not its rule.
+    #[test]
+    fn a_token_that_can_write_is_refused_for_every_host() {
+        for host in [
+            "gitlab.com",
+            "140.82.112.3",
+            "gist.github.com",
+            "codeberg.org",
+        ] {
+            for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+                let token = format!("{prefix}{}", "x".repeat(20));
+                let mut f = CloneFlow::new();
+                f.set_url(&format!("https://{token}@{host}/o/r"));
+                assert!(f.submit().is_none(), "{host} {prefix}");
+                assert!(f.take_auth().is_none(), "{host} {prefix}: token kept");
+            }
+        }
+        for host in ["gist.github.com", "api.github.com", "codeload.github.com"] {
+            assert!(!is_github_host(host), "{host}");
+        }
+        let theirs = format!("glpat-{}", "x".repeat(20));
+        let mut f = CloneFlow::new();
+        f.set_url(&format!("https://{theirs}@gitlab.com/o/r"));
+        assert!(f.submit().is_some());
+    }
+
+    #[test]
+    fn github_urls_take_only_a_fine_grained_token() {
+        for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "plain"] {
+            let token = format!("{prefix}{}", "x".repeat(20));
+            let mut f = CloneFlow::new();
+            f.set_url(&format!("https://{token}@github.com/o/r"));
+            assert!(f.has_inline_credentials());
+            assert!(f.submit().is_none(), "{prefix}");
+            assert!(f.job.error().unwrap().contains("fine-grained"));
+            assert!(!f.has_inline_credentials(), "{prefix}: token dropped");
+            assert!(f.take_auth().is_none());
+        }
+        let fine = format!(
+            "{}{}",
+            crate::github_session::READ_TOKEN_PREFIX,
+            "x".repeat(20)
+        );
+        let mut f = CloneFlow::new();
+        f.set_url(&format!("https://{fine}@github.com/o/r"));
+        assert!(f.submit().is_some());
+        assert_eq!(f.take_auth().unwrap().token.as_str(), fine);
     }
 
     #[test]

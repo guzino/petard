@@ -38,7 +38,7 @@ async fn log_and_conditional_breakpoints_count_hits_without_stopping() {
         .expect("bump site");
     assert_eq!(at_bump["hits"], 2);
     assert_eq!(at_bump["by_tid"].as_array().unwrap().len(), 2, "{summary}");
-    // The watch site is the writing line (`shared += id;`), not the line after it.
+    // The watch site is the writing line (the atomic add), not the line after it.
     let writer = sites
         .iter()
         .find(|s| s["breakpoint_id"] != bp["id"])

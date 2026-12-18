@@ -109,7 +109,7 @@ All controls follow the same states (`shell::paint_control_border` draws the bor
 ### 4.1 Emphasis
 
 - **Primary** (`themed_primary_button`): solid `ACCENT`, soft violet border. **At most one per
-  form, dialog step, or action group** (Approve, Commit and Create PR, Create, Clone, Save, Go).
+  form, dialog step, or action group** (Approve, Export, Create, Clone, Save, Go).
 - **Secondary** (`themed_secondary_button`): everything else that is a real action.
 - **Danger** (`themed_danger_button`): destructive or irreversible (Reject, Delete, Kill target,
   Overwrite on disk, Exit anyway). Confirmation dialogs pair one danger with a secondary Cancel.
@@ -335,8 +335,8 @@ text), the `…` glyph is allowed instead. Copy is plain English: "Opened ir.rs:
   a raw transport error or a strip above the page. A turn the host ended with an error is
   posted once the same way.
 - Post only what the user cannot already see: copies, attachments, opened files, queued
-  messages, rebuilds, run notices, pauses, warnings, review and git results (approved, rejected,
-  committed, pull request opened, revision deleted, constraints, snapshots, a new revision
+  messages, rebuilds, run notices, pauses, warnings, review and export results (approved, rejected,
+  exported, revision deleted, constraints, snapshots, a new revision
   proposed for review) and Facts results. Do not post visible navigation
   (opening Settings, switching tabs, starting a new chat).
 - Kinds: `Done` (green check), `File` (teal page), `Warn` (yellow `!` ring: needs attention,

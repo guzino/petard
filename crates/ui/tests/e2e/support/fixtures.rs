@@ -9,6 +9,26 @@ use serde_json::{json, Value};
 pub const PROJECT_ID: &str = "proj-e2e";
 pub const PROJECT_NAME: &str = "e2e-scheduler";
 
+/// `GET /api/chat`: an empty thread in the open project, as the host reports it alongside
+/// [`host_status`]. A real host always answers the chat poll, and the app reports a refused
+/// poll (#982), so every scenario routes it.
+pub fn empty_chat() -> Value {
+    json!({
+        "ok": true,
+        "chat": [],
+        "rev": 1,
+        "provider": "scripted",
+        "provider_ready": true,
+        "project": {
+            "id": PROJECT_ID,
+            "name": PROJECT_NAME,
+            "kind": "local",
+            "toolchain": "c",
+            "mount_status": "mounted",
+        },
+    })
+}
+
 /// `GET /api/host/status` with an open project, idle, and `agents` spawned agents in the run.
 pub fn host_status(agents: usize) -> Value {
     let agents: Vec<Value> = (1..=agents)
@@ -227,4 +247,32 @@ pub fn empty_facts() -> Value {
         "trusted": true,
         "items": [], "detected": [], "tools": [],
     })
+}
+
+/// #985: revision 4 of [`long_review`] (`lines` lines) with a report far taller than any
+/// window (a long rationale, every resolution section full), on a git-backed project (a Base
+/// commit line in the action row), after revision 3 was sent back for changes.
+pub fn long_report_review(lines: usize) -> Value {
+    let para = "The scheduler kept the caller's chunk size across the retry, so every refill \
+        after the first read past the slot table; measured with a watchpoint on slots[n] and \
+        confirmed against the golden run. ";
+    let mut v = long_review(lines);
+    let prov = &mut v["provenance"];
+    prov["rationale"] = json!(para.repeat(8));
+    prov["resolution"] = json!({
+        "cause": para.repeat(3),
+        "ground_truth": para.repeat(2),
+        "before_after": (1..=4).map(|i| format!("{i}: {para}")).collect::<Vec<_>>(),
+        "ruled_out": (1..=4).map(|i| format!("{i}: {para}")).collect::<Vec<_>>(),
+        "notes": para.repeat(4),
+    });
+    v["base_commit"] = json!({
+        "sha": "1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d",
+        "subject": "Tidy the slot loop bound before the scheduler rework lands",
+    });
+    v["history"] = json!([
+        { "rev": 3, "status": "needs_revision", "summary": "First slot fix", "additions": 4, "deletions": 2 },
+        { "rev": 4, "status": "proposed", "summary": "Rebalance scheduler slots", "additions": 30, "deletions": 20 },
+    ]);
+    v
 }

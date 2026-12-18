@@ -27,7 +27,7 @@ Any finding fails the job. Findings are printed with `--redact`, so the log show
 The rules are gitleaks' defaults plus the allowances in [.gitleaks.toml](../.gitleaks.toml). There are two, from the history scan in #787:
 
 - the public sample HS256 JWT in `crates/host/src/facts/tests.rs`, which is test input for the MCP-arg redaction tests;
-- the Rust code in `crates/host/src/github_auth.rs` that writes a `BEGIN PRIVATE KEY` header around a key the test generates at runtime.
+- the Rust code in `crates/host/src/github_auth.rs` that wrote a `BEGIN PRIVATE KEY` header around a key the test generated at runtime. #979 removed it with the GitHub App code; the allowance stays because the history scan still reads the old commits.
 
 Each allowance needs the rule, the file path and the exact matched text, anchored at both ends, so the same text in another file, or another secret in these files, is still reported. Content-scoped allowances are used instead of `.gitleaksignore` fingerprints because a fingerprint names a single commit: a PR that moves these lines would be flagged again, and its fingerprint would not match the squash commit on `main`.
 

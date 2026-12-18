@@ -34,7 +34,9 @@ pub struct FakeHost {
 }
 
 impl FakeHost {
-    /// Starts serving `/health`; add the rest with [`FakeHost::route`].
+    /// Starts serving `/health` and an empty chat in the e2e project (`/api/chat`, which
+    /// a real host always answers; the app reports a refused chat poll); add the rest with
+    /// [`FakeHost::route`], which also replaces these.
     pub fn start() -> Self {
         let socket = reserve_port();
         socket.listen(128).expect("listen fake host");
@@ -76,6 +78,7 @@ impl FakeHost {
             "/health",
             serde_json::json!({ "status": "ok", "version": "e2e", "sandbox_backend": "fake" }),
         );
+        host.route("/api/chat", crate::support::fixtures::empty_chat());
         host
     }
 
@@ -85,6 +88,11 @@ impl FakeHost {
 
     pub fn route(&self, path: &str, body: Value) {
         self.routes.lock().unwrap().insert(path.to_string(), body);
+    }
+
+    /// Drops the route for `path`: requests for it get 404 again.
+    pub fn unroute(&self, path: &str) {
+        self.routes.lock().unwrap().remove(path);
     }
 
     /// `METHOD /path?query` of every request so far.

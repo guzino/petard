@@ -110,11 +110,15 @@ __attribute__((noinline)) void skewed(void) {
 int main(void) { skewed(); return (int)(wide() & 1); }
 "#;
 
+/// Two workers each add their id to `shared` once; `main` joins them and prints
+/// `shared=3`. The add is atomic (#997): a plain `shared += id` is a load, an add and a
+/// store, and two workers released by the same `continue` ran it at once and lost one
+/// (`shared=2`). Keep it on line 5 (`types.rs` reads the watch site there).
 pub(super) const THREADS_FIXTURE: &str = r#"#include <pthread.h>
 #include <stdio.h>
 int shared;
 __attribute__((noinline)) void bump(int id) {
-    shared += id;
+    __atomic_add_fetch(&shared, id, __ATOMIC_SEQ_CST);
 }
 void *worker(void *arg) {
     bump((int)(long)arg);

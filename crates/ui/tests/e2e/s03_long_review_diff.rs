@@ -6,6 +6,9 @@
 //! to the side-by-side view (`U`) it scrolls sideways until the scroll stops; and no labelled
 //! text in the dock overlaps other text. Snapshots: the top of the diff, then the bottom
 //! scrolled right.
+//!
+//! #985: switching to side by side keeps the lines in view (no jump to the top), and fully
+//! scrolled right the long lines end just inside the code column (no column of overshoot).
 
 use crate::support::{self, fake_host::FakeHost, fixtures, WindowSize};
 use egui_kittest::kittest::Queryable;
@@ -97,6 +100,11 @@ fn scrolls_both_ways(size: WindowSize) {
         h.state().review_split(),
         "`U` reaches the side-by-side diff"
     );
+    let (top, bottom) = h.state().review_viewport();
+    assert!(
+        top > 0.5,
+        "side by side keeps the end of the diff in view, not its top; viewport {top}..{bottom}"
+    );
     let at = diff_point(&h);
     let mut last = -1.0;
     for _ in 0..200 {
@@ -111,6 +119,17 @@ fn scrolls_both_ways(size: WindowSize) {
         last > 100.0,
         "Shift+wheel scrolls the code sideways, got {last}"
     );
+    // Fully right: every long line in view ends inside its column, within the end pad.
+    let ends = support::painted(&h, &"x".repeat(10));
+    assert!(!ends.is_empty(), "no long line in view");
+    for (_, text, clip) in &ends {
+        assert!(
+            text.right() <= clip.right() + 0.5 && text.right() >= clip.right() - 10.0,
+            "a long line ends at {} in a column ending at {}",
+            text.right(),
+            clip.right()
+        );
+    }
     let overlaps = support::overlaps(&h, dock_area(&h, size));
     assert!(
         overlaps.is_empty(),
