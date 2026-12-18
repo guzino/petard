@@ -12,3 +12,4 @@ mod s02_thirty_tabs;
 mod s03_long_review_diff;
 mod s04_ir_initial_view;
 mod s05_facts_controls;
+mod s06_review_long_report;

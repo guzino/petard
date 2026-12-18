@@ -2234,14 +2234,88 @@ pub fn constraint_change_nudge(
     Some(s)
 }
 
+/// Most hunks listed, and most changed lines in all, in one review message (#986).
+const FEEDBACK_HUNKS: usize = 20;
+const FEEDBACK_LINES: usize = 60;
+
+/// The hunks of a review decision as the agent reads them (#986): `path:start-end` with
+/// the enclosing symbol, then its first changed lines; a whole file says so.
+fn hunk_lines(hunks: &[Value]) -> String {
+    let mut s = String::new();
+    let mut lines_left = FEEDBACK_LINES;
+    for h in hunks.iter().take(FEEDBACK_HUNKS) {
+        let path = h["path"].as_str().unwrap_or("?");
+        if h["whole_file"].as_bool() == Some(true) {
+            s.push_str(&format!("- {path}: the whole file\n"));
+            continue;
+        }
+        let (start, end) = (
+            h["start"].as_u64().unwrap_or(0),
+            h["end"].as_u64().unwrap_or(0),
+        );
+        let range = if end > start {
+            format!("{start}-{end}")
+        } else {
+            start.to_string()
+        };
+        match h["symbol"].as_str().filter(|s| !s.is_empty()) {
+            Some(sym) => s.push_str(&format!("- {path}:{range} (in {sym})\n")),
+            None => s.push_str(&format!("- {path}:{range}\n")),
+        }
+        let lines: Vec<&str> = h["lines"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let shown = lines.len().min(lines_left);
+        for l in &lines[..shown] {
+            s.push_str(&format!("    {l}\n"));
+        }
+        lines_left -= shown;
+        let more = lines.len() - shown + h["more_lines"].as_u64().unwrap_or(0) as usize;
+        if more > 0 {
+            s.push_str(&format!("    ({more} more changed lines)\n"));
+        }
+    }
+    if hunks.len() > FEEDBACK_HUNKS {
+        s.push_str(&format!("- and {} more\n", hunks.len() - FEEDBACK_HUNKS));
+    }
+    s
+}
+
 /// Agent-facing text for a human review decision forwarded by control.
 pub fn review_feedback_message(fb: &ReviewFeedback, decision: Decision) -> String {
     let rev = fb.revision;
     match decision {
+        Decision::Discard => {
+            let n = fb.hunks.len().max(fb.hunk_ids.len());
+            let from = fb.from_rev.unwrap_or(rev.saturating_sub(1));
+            let what = if n == 1 { "change" } else { "changes" };
+            let mut s = format!(
+                "[Human Review - Discarded {n} {what} of rev {from}; rev {rev} is now proposed]\n"
+            );
+            if let Some(note) = fb.note() {
+                s.push_str(&format!("Note: {note}\n"));
+            }
+            s.push_str(
+                "The person put these back to the base version in the working tree; the rest \
+                 of your change is kept:\n",
+            );
+            s.push_str(&hunk_lines(&fb.hunks));
+            s.push_str(
+                "Do not reintroduce these changes unless the person asks. Rev {rev} waits for \
+                 their review; do not edit while it does."
+                    .replace("{rev}", &rev.to_string())
+                    .as_str(),
+            );
+            s
+        }
         Decision::Reject => {
             let mut s = format!("[Human Review - Rejected rev {rev}]\n");
             s.push_str(&format!("Reason: {}\n", fb.note().unwrap_or("(no note)")));
-            if !fb.hunk_ids.is_empty() {
+            if !fb.hunks.is_empty() {
+                s.push_str("Hunks flagged:\n");
+                s.push_str(&hunk_lines(&fb.hunks));
+            } else if !fb.hunk_ids.is_empty() {
                 s.push_str(&format!("Hunks flagged: {}\n", fb.hunk_ids.join(", ")));
             }
             if let Some(id) = fb.constraint_id.as_deref().filter(|s| !s.is_empty()) {
@@ -4488,6 +4562,56 @@ mod tests {
             review_feedback_message(&fb, d),
             "[Human Review - Approved rev 4] approved rev 4; stop editing. Note: ship it"
         );
+    }
+
+    /// #986: the agent reads flagged and discarded hunks as `path:range (in symbol)` with
+    /// their first changed lines, never as bare ids, and a discard tells it not to put
+    /// them back.
+    #[test]
+    fn review_feedback_names_hunks_by_path_and_lines() {
+        let hunk = serde_json::json!({
+            "id": "a1b2c3d4e5f6", "path": "src/sched.c", "start": 120, "end": 134,
+            "symbol": "int pick_slot(int n)",
+            "lines": ["-        if (busy) retry();", "+        if (busy) { backoff(); retry(); }"],
+            "more_lines": 3,
+        });
+        let file = serde_json::json!({ "id": "f-0123456789ab", "path": "docs/notes.bin", "whole_file": true });
+        let (fb, d) = ReviewFeedback::parse(&serde_json::json!({
+            "decision": "discard", "revision": 5, "from_rev": 4, "note": "keep the old retry loop",
+            "hunk_ids": ["a1b2c3d4e5f6", "f-0123456789ab"], "hunks": [hunk, file],
+        }))
+        .unwrap();
+        assert_eq!(d, crate::review_client::Decision::Discard);
+        let s = review_feedback_message(&fb, d);
+        assert!(
+            s.starts_with("[Human Review - Discarded 2 changes of rev 4; rev 5 is now proposed]\n"),
+            "{s}"
+        );
+        for want in [
+            "Note: keep the old retry loop\n",
+            "- src/sched.c:120-134 (in int pick_slot(int n))\n",
+            "    -        if (busy) retry();\n",
+            "    +        if (busy) { backoff(); retry(); }\n",
+            "    (3 more changed lines)\n",
+            "- docs/notes.bin: the whole file\n",
+            "Do not reintroduce these changes",
+            "Rev 5 waits for their review",
+        ] {
+            assert!(s.contains(want), "{want:?} in {s}");
+        }
+        assert!(!s.contains("a1b2c3d4e5f6"), "no bare ids: {s}");
+
+        let (fb, d) = ReviewFeedback::parse(&serde_json::json!({
+            "decision": "reject", "revision": 3, "note": "Add NULL guard",
+            "hunk_ids": ["a1b2c3d4e5f6"], "hunks": [hunk],
+        }))
+        .unwrap();
+        let s = review_feedback_message(&fb, d);
+        assert!(
+            s.contains("Hunks flagged:\n- src/sched.c:120-134 (in int pick_slot(int n))\n"),
+            "{s}"
+        );
+        assert!(!s.contains("a1b2c3d4e5f6"), "{s}");
     }
 
     #[test]

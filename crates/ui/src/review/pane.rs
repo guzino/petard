@@ -20,7 +20,7 @@ use crate::review::layout::{
 use crate::review::navigator::draw_change_story;
 use crate::review::steer::{
     draw_steer_action_row, draw_steer_upper_chrome, handle_review_shortcuts,
-    steer_action_row_height,
+    steer_action_row_height, steer_row_widths,
 };
 use crate::review::{DiffLayoutPref, ReviewAction, ReviewMode, ReviewTab, ReviewViewState};
 use crate::shell::{
@@ -41,6 +41,23 @@ const FOOTER_HEIGHT: f32 = 56.0;
 pub const STEER_ACTION_ROW_HEIGHT: f32 = 40.0;
 /// Minimum diff viewport height preserved whenever the panel has room above the sticky action row.
 pub const MIN_DIFF_BODY_HEIGHT: f32 = 96.0;
+/// The report (summary, resolution, rationale) never takes more than this share of the pane;
+/// longer reports scroll inside it (#985 B1: a long report pushed the diff and Approve off
+/// screen).
+pub const REPORT_MAX_FRAC: f32 = 0.30;
+/// The docked Change Story above the diff (its header and one row) when the report's cap
+/// leaves the diff its minimum.
+const DOCKED_STORY_RESERVE: f32 = 60.0;
+/// Room the report keeps even on a short pane: its summary line and a little more.
+const REPORT_MIN_H: f32 = 40.0;
+
+/// Height the report may take: at most [`REPORT_MAX_FRAC`] of `pane_h`, and never so much
+/// that the header, the minimum diff and the action row (`reserved`) stop fitting.
+pub fn report_height_cap(pane_h: f32, reserved: f32) -> f32 {
+    (pane_h * REPORT_MAX_FRAC)
+        .min(pane_h - reserved)
+        .max(REPORT_MIN_H)
+}
 
 /// Partitions `avail_h` (vertical space below the Review header + provenance block) into:
 /// `(body_h, upper_bottom_cap_h, action_row_h)` with the strict invariant:
@@ -256,6 +273,12 @@ fn draw_drawer_overlay(
                     let inner_h = (body_h - 12.0).max(120.0);
                     ui.set_min_size(Vec2::new(inner_w, inner_h));
                     ui.set_max_width(inner_w);
+                    // Never below the body: the footer stays visible (#985 m7).
+                    ui.set_max_height(inner_h);
+                    ui.set_clip_rect(Rect::from_min_size(
+                        ui.cursor().min,
+                        Vec2::new(inner_w, inner_h),
+                    ));
                     ui.spacing_mut().item_spacing.y = 0.0;
                     draw_open_review_body(
                         ui,
@@ -527,30 +550,52 @@ fn draw_open_review_body(
     actions: &mut Vec<ReviewAction>,
 ) {
     let body_w = ui.available_width().max(160.0);
+    let pane_h = ui.available_height();
     let island_margin = egui::Margin::symmetric(10, 8);
     let bottom_margin = egui::Margin::symmetric(10, 6);
     let gutter_y = crate::shell::SHELL_GUTTER_Y;
     let gutter_x = crate::shell::SHELL_GUTTER_X;
 
+    let active_view = projection.filter(|p| shows_stored_revision_diff(p));
+    if let Some(view) = active_view {
+        state.sync_expanded_gaps(view);
+    }
+
+    // Expanded Source shows the Change Story beside the diff: Auto picks Split from the diff
+    // column's own width, not the whole pane's (#985 M3).
+    let story_outer_w = CHANGE_STORY_EXPANDED_WIDTH.min((body_w * 0.34).max(160.0));
+    let diff_outer_w = (body_w - story_outer_w - gutter_x).max(180.0);
+    let expanded_source = state.dock.mode == ReviewMode::Expanded && state.tab == ReviewTab::Source;
+    let layout_w = if expanded_source {
+        diff_outer_w
+    } else {
+        body_w
+    };
     state.resolved_split = resolve_diff_layout(
         state.layout_pref,
-        (body_w - island_margin.sum().x).max(120.0),
+        (layout_w - island_margin.sum().x).max(120.0),
         state.resolved_split,
     );
 
-    let active_view = projection.filter(|p| shows_stored_revision_diff(p));
+    // The action row is reserved before anything above it is laid out (#985 B1).
+    let bottom_inner_w = (body_w - bottom_margin.sum().x).max(1.0);
+    let action_need = active_view
+        .map(|v| steer_action_row_height(bottom_inner_w, &steer_row_widths(ui, v, state)))
+        .unwrap_or(0.0);
 
     // Zero vertical item spacing on the outer transparent column so every gap between borderless
     // islands is an exact `SHELL_GUTTER_Y` (6 pt) silk gutter.
     ui.spacing_mut().item_spacing.y = 0.0;
 
-    // Island 1: the dock header row, then the Review header + controls (+ provenance header
-    // when a projection is active).
+    // Island 1: the dock header row, then the Review header + controls (+ the report when a
+    // projection is active, in a scroll capped at `REPORT_MAX_FRAC` of the pane).
     let header_inner_w = (body_w - island_margin.sum().x).max(1.0);
+    let mut header_h = 0.0_f32;
     crate::shell::island_frame(t, egui::Margin::ZERO).show(ui, |ui| {
         ui.set_min_width(body_w);
         ui.set_max_width(body_w);
         ui.spacing_mut().item_spacing.y = 0.0;
+        let island_top = ui.cursor().top();
         draw_dock_tab_strip(ui, t, state, projection);
         let below_header = egui::Margin {
             top: 4,
@@ -561,12 +606,41 @@ fn draw_open_review_body(
             ui.set_max_width(header_inner_w);
             ui.spacing_mut().item_spacing.y = 4.0;
             draw_header(ui, t, state, feed_slot, projection, actions);
+            draw_feed_error_banner(ui, t, feed_slot, projection.is_some());
+            header_h = ui.cursor().top() - island_top + below_header.bottom as f32;
             if let Some(view) = active_view {
                 ui.add_space(4.0);
-                draw_provenance_header(ui, t, view, state);
+                let story_reserve =
+                    if state.dock.mode == ReviewMode::Expanded || state.tab == ReviewTab::Ir {
+                        0.0
+                    } else {
+                        DOCKED_STORY_RESERVE
+                    };
+                let reserved = state.measured_header_h
+                    + 4.0
+                    + gutter_y * 2.0
+                    + island_margin.sum().y
+                    + MIN_DIFF_BODY_HEIGHT
+                    + story_reserve
+                    + bottom_margin.sum().y
+                    + action_need;
+                let cap = report_height_cap(pane_h, reserved);
+                egui::ScrollArea::vertical()
+                    .id_salt("review_report_scroll")
+                    .max_height(cap)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        draw_provenance_header(ui, t, view, state);
+                    });
             }
         });
     });
+    if (header_h - state.measured_header_h).abs() > 0.5 {
+        state.measured_header_h = header_h;
+        ui.ctx().request_repaint();
+    }
 
     ui.add_space(gutter_y);
 
@@ -579,7 +653,7 @@ fn draw_open_review_body(
             ui.set_min_size(Vec2::new(empty_inner_w, empty_inner_h));
             ui.set_max_width(empty_inner_w);
             ui.spacing_mut().item_spacing.y = 6.0;
-            draw_empty_state(ui, t);
+            draw_empty_state(ui, t, projection.is_some());
         });
         return;
     };
@@ -591,180 +665,196 @@ fn draw_open_review_body(
     //   3) Bottom accountability + Steer island (`bottom_margin.sum().y + upper_cap_h + action_h`)
     let avail_h = ui.available_height();
     let usable_h = (avail_h - gutter_y - bottom_margin.sum().y).max(0.0);
-    let bottom_inner_w = (body_w - bottom_margin.sum().x).max(1.0);
-    let approved = matches!(view.status, ProjectionStatus::Approved)
-        && !crate::review::steer::approval_unsigned(view);
-    let action_need = steer_action_row_height(bottom_inner_w, approved);
     let (body_outer_h, upper_cap_h, action_h) =
         split_review_vertical_budget(usable_h, state.measured_upper_bottom_h, action_need);
 
     let mut fold_req: Option<FoldExpandRequest> = None;
     let mut measured_upper_h = 0.0_f32;
 
-    // Island 2 (or 2a + 2b in Expanded Source mode): Main diff / projection body.
-    if state.tab == ReviewTab::Ir {
-        let ir_inner_w = (body_w - island_margin.sum().x).max(1.0);
-        let ir_inner_h = (body_outer_h - island_margin.sum().y).max(1.0);
-        crate::shell::island_frame(t, island_margin).show(ui, |ui| {
-            ui.set_min_size(Vec2::new(ir_inner_w, ir_inner_h));
-            ui.set_max_width(ir_inner_w);
-            ui.set_max_height(ir_inner_h);
-            ui.set_clip_rect(ui.max_rect());
-            ui.spacing_mut().item_spacing.y = 6.0;
-            draw_ir_diff_tab(ui, t, view, feed_slot, &mut state.ir_raw_open);
-        });
-    } else {
-        let units = build_change_units(&view.files);
-        let history: Vec<u32> = view.history.iter().map(|h| h.rev).collect();
-        state.apply_diff_focus(view.revision, &history, &units);
-        if state.active_unit_id.is_none() {
-            state.active_unit_id = units.first().map(|u| u.id.clone());
-        }
-
-        if state.dock.mode == ReviewMode::Expanded {
-            let story_outer_w = CHANGE_STORY_EXPANDED_WIDTH.min((body_w * 0.34).max(160.0));
-            let diff_outer_w = (body_w - story_outer_w - gutter_x).max(180.0);
-            let inner_h = (body_outer_h - island_margin.sum().y).max(1.0);
-
-            ui.allocate_ui_with_layout(
-                Vec2::new(body_w, body_outer_h),
-                Layout::left_to_right(Align::Min),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.set_min_height(body_outer_h);
-                    ui.set_max_height(body_outer_h);
-
-                    // Island 2a: Change Story navigator.
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(story_outer_w, body_outer_h),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_min_size(Vec2::new(story_outer_w, body_outer_h));
-                            ui.set_max_size(Vec2::new(story_outer_w, body_outer_h));
-                            let story_inner_w = (story_outer_w - island_margin.sum().x).max(1.0);
-                            crate::shell::island_frame(t, island_margin).show(ui, |ui| {
-                                let (rect, _) = ui.allocate_exact_size(
-                                    Vec2::new(story_inner_w, inner_h),
-                                    Sense::hover(),
-                                );
-                                let mut inner = ui.new_child(
-                                    egui::UiBuilder::new()
-                                        .max_rect(rect)
-                                        .layout(Layout::top_down(Align::Min)),
-                                );
-                                inner.set_clip_rect(rect);
-                                inner.spacing_mut().item_spacing.y = 6.0;
-                                let nav = draw_change_story(
-                                    &mut inner,
-                                    t,
-                                    &units,
-                                    state.active_unit_id.as_deref(),
-                                    &state.reviewed_hunks,
-                                    false,
-                                    &mut state.docked_story_open,
-                                );
-                                apply_nav_response(state, nav.jump_to_unit, nav.toggle_reviewed);
-                                actions.extend(nav.actions);
-                            });
-                        },
-                    );
-
-                    // Transparent horizontal silk gutter (8 pt) between Change Story and Diff islands.
-                    ui.add_space(gutter_x);
-
-                    // Island 2b: Source Diff explorer.
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(diff_outer_w, body_outer_h),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_min_size(Vec2::new(diff_outer_w, body_outer_h));
-                            ui.set_max_size(Vec2::new(diff_outer_w, body_outer_h));
-                            let diff_inner_w = (diff_outer_w - island_margin.sum().x).max(1.0);
-                            crate::shell::island_frame(t, island_margin).show(ui, |ui| {
-                                let (rect, _) = ui.allocate_exact_size(
-                                    Vec2::new(diff_inner_w, inner_h),
-                                    Sense::hover(),
-                                );
-                                let mut inner = ui.new_child(
-                                    egui::UiBuilder::new()
-                                        .max_rect(rect)
-                                        .layout(Layout::top_down(Align::Min)),
-                                );
-                                inner.set_clip_rect(rect);
-                                inner.spacing_mut().item_spacing.y = 6.0;
-                                let diff_out = draw_source_diff(
-                                    &mut inner,
-                                    t,
-                                    view,
-                                    &units,
-                                    state.resolved_split,
-                                    state.active_unit_id.as_deref(),
-                                    &state.reviewed_hunks,
-                                    &state.expanded_gaps,
-                                    state.expanded_rev,
-                                    &mut state.pending_scroll_to_unit,
-                                    &mut state.cache,
-                                );
-                                apply_nav_response(
-                                    state,
-                                    diff_out.jump_to_unit,
-                                    diff_out.toggle_reviewed,
-                                );
-                                activate_unit(state, diff_out.activate_unit);
-                                open_constraint_for(state, diff_out.constraint_for);
-                                fold_req = diff_out.expand_fold;
-                                actions.extend(diff_out.actions);
-                            });
-                        },
-                    );
-                },
-            );
-        } else {
-            // Docked mode: compact collapsible Change Story above the diff viewport inside one
-            // recessed matte island separated by breathing space (no 1 px divider line).
-            let inner_w = (body_w - island_margin.sum().x).max(1.0);
-            let inner_h = (body_outer_h - island_margin.sum().y).max(1.0);
+    // Island 2 (or 2a + 2b in Expanded Source mode): Main diff / projection body, held to
+    // exactly `body_outer_h`: content that cannot fit is clipped, never pushing the action
+    // row below the window (#985 B1).
+    let body_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(body_w, body_outer_h));
+    {
+        let mut body_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(body_rect)
+                .layout(*ui.layout()),
+        );
+        body_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
+        body_ui.spacing_mut().item_spacing.y = 0.0;
+        let ui = &mut body_ui;
+        // Island 2 (or 2a + 2b in Expanded Source mode): Main diff / projection body.
+        if state.tab == ReviewTab::Ir {
+            let ir_inner_w = (body_w - island_margin.sum().x).max(1.0);
+            let ir_inner_h = (body_outer_h - island_margin.sum().y).max(1.0);
             crate::shell::island_frame(t, island_margin).show(ui, |ui| {
-                ui.set_min_size(Vec2::new(inner_w, inner_h));
-                ui.set_max_width(inner_w);
-                ui.set_max_height(inner_h);
+                ui.set_min_size(Vec2::new(ir_inner_w, ir_inner_h));
+                ui.set_max_width(ir_inner_w);
+                ui.set_max_height(ir_inner_h);
                 ui.set_clip_rect(ui.max_rect());
                 ui.spacing_mut().item_spacing.y = 6.0;
-
-                let nav = draw_change_story(
-                    ui,
-                    t,
-                    &units,
-                    state.active_unit_id.as_deref(),
-                    &state.reviewed_hunks,
-                    true,
-                    &mut state.docked_story_open,
-                );
-                apply_nav_response(state, nav.jump_to_unit, nav.toggle_reviewed);
-                actions.extend(nav.actions);
-                ui.add_space(4.0);
-
-                let diff_out = draw_source_diff(
-                    ui,
-                    t,
-                    view,
-                    &units,
-                    state.resolved_split,
-                    state.active_unit_id.as_deref(),
-                    &state.reviewed_hunks,
-                    &state.expanded_gaps,
-                    state.expanded_rev,
-                    &mut state.pending_scroll_to_unit,
-                    &mut state.cache,
-                );
-                apply_nav_response(state, diff_out.jump_to_unit, diff_out.toggle_reviewed);
-                activate_unit(state, diff_out.activate_unit);
-                open_constraint_for(state, diff_out.constraint_for);
-                fold_req = diff_out.expand_fold;
-                actions.extend(diff_out.actions);
+                draw_ir_diff_tab(ui, t, view, feed_slot, &mut state.ir_raw_open);
             });
+        } else {
+            let units = build_change_units(&view.files);
+            let history: Vec<u32> = view.history.iter().map(|h| h.rev).collect();
+            state.apply_diff_focus(view.revision, &history, &units);
+            if state.active_unit_id.is_none() {
+                state.active_unit_id = units.first().map(|u| u.id.clone());
+            }
+
+            if state.dock.mode == ReviewMode::Expanded {
+                let inner_h = (body_outer_h - island_margin.sum().y).max(1.0);
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(body_w, body_outer_h),
+                    Layout::left_to_right(Align::Min),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.set_min_height(body_outer_h);
+                        ui.set_max_height(body_outer_h);
+
+                        // Island 2a: Change Story navigator.
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(story_outer_w, body_outer_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_min_size(Vec2::new(story_outer_w, body_outer_h));
+                                ui.set_max_size(Vec2::new(story_outer_w, body_outer_h));
+                                let story_inner_w =
+                                    (story_outer_w - island_margin.sum().x).max(1.0);
+                                crate::shell::island_frame(t, island_margin).show(ui, |ui| {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(story_inner_w, inner_h),
+                                        Sense::hover(),
+                                    );
+                                    let mut inner = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .max_rect(rect)
+                                            .layout(Layout::top_down(Align::Min)),
+                                    );
+                                    inner.set_clip_rect(rect);
+                                    inner.spacing_mut().item_spacing.y = 6.0;
+                                    let nav = draw_change_story(
+                                        &mut inner,
+                                        t,
+                                        &units,
+                                        state.active_unit_id.as_deref(),
+                                        &state.reviewed_hunks,
+                                        false,
+                                        &mut state.docked_story_open,
+                                    );
+                                    apply_nav_response(
+                                        state,
+                                        nav.jump_to_unit,
+                                        nav.toggle_reviewed,
+                                    );
+                                    actions.extend(nav.actions);
+                                });
+                            },
+                        );
+
+                        // Transparent horizontal silk gutter (8 pt) between Change Story and Diff islands.
+                        ui.add_space(gutter_x);
+
+                        // Island 2b: Source Diff explorer.
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(diff_outer_w, body_outer_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_min_size(Vec2::new(diff_outer_w, body_outer_h));
+                                ui.set_max_size(Vec2::new(diff_outer_w, body_outer_h));
+                                let diff_inner_w = (diff_outer_w - island_margin.sum().x).max(1.0);
+                                crate::shell::island_frame(t, island_margin).show(ui, |ui| {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(diff_inner_w, inner_h),
+                                        Sense::hover(),
+                                    );
+                                    let mut inner = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .max_rect(rect)
+                                            .layout(Layout::top_down(Align::Min)),
+                                    );
+                                    inner.set_clip_rect(rect);
+                                    inner.spacing_mut().item_spacing.y = 6.0;
+                                    let diff_out = draw_source_diff(
+                                        &mut inner,
+                                        t,
+                                        view,
+                                        &units,
+                                        state.resolved_split,
+                                        state.active_unit_id.as_deref(),
+                                        &state.reviewed_hunks,
+                                        &state.expanded_gaps,
+                                        state.expanded_rev,
+                                        &mut state.pending_scroll_to_unit,
+                                        &mut state.cache,
+                                        state.wrap_lines,
+                                    );
+                                    apply_nav_response(
+                                        state,
+                                        diff_out.jump_to_unit,
+                                        diff_out.toggle_reviewed,
+                                    );
+                                    activate_unit(state, diff_out.activate_unit);
+                                    open_constraint_for(state, diff_out.constraint_for);
+                                    fold_req = diff_out.expand_fold;
+                                    actions.extend(diff_out.actions);
+                                });
+                            },
+                        );
+                    },
+                );
+            } else {
+                // Docked mode: compact collapsible Change Story above the diff viewport inside one
+                // recessed matte island separated by breathing space (no 1 px divider line).
+                let inner_w = (body_w - island_margin.sum().x).max(1.0);
+                let inner_h = (body_outer_h - island_margin.sum().y).max(1.0);
+                crate::shell::island_frame(t, island_margin).show(ui, |ui| {
+                    ui.set_min_size(Vec2::new(inner_w, inner_h));
+                    ui.set_max_width(inner_w);
+                    ui.set_max_height(inner_h);
+                    ui.set_clip_rect(ui.max_rect());
+                    ui.spacing_mut().item_spacing.y = 6.0;
+
+                    let nav = draw_change_story(
+                        ui,
+                        t,
+                        &units,
+                        state.active_unit_id.as_deref(),
+                        &state.reviewed_hunks,
+                        true,
+                        &mut state.docked_story_open,
+                    );
+                    apply_nav_response(state, nav.jump_to_unit, nav.toggle_reviewed);
+                    actions.extend(nav.actions);
+                    ui.add_space(4.0);
+
+                    let diff_out = draw_source_diff(
+                        ui,
+                        t,
+                        view,
+                        &units,
+                        state.resolved_split,
+                        state.active_unit_id.as_deref(),
+                        &state.reviewed_hunks,
+                        &state.expanded_gaps,
+                        state.expanded_rev,
+                        &mut state.pending_scroll_to_unit,
+                        &mut state.cache,
+                        state.wrap_lines,
+                    );
+                    apply_nav_response(state, diff_out.jump_to_unit, diff_out.toggle_reviewed);
+                    activate_unit(state, diff_out.activate_unit);
+                    open_constraint_for(state, diff_out.constraint_for);
+                    fold_req = diff_out.expand_fold;
+                    actions.extend(diff_out.actions);
+                });
+            }
         }
     }
+    ui.advance_cursor_after_rect(body_rect);
 
     // Transparent vertical silk gutter (6 pt) above the bottom Accountability + Steer island.
     ui.add_space(gutter_y);
@@ -871,10 +961,11 @@ fn trigger_context_expand(state: &mut ReviewViewState, rev: u32, req: FoldExpand
     entry.error = None;
     let key = req.gap.key.clone();
     let path = req.gap.key.path.clone();
+    let generation = state.gap_generation;
     let inbox = Arc::clone(&state.pending_gap_results);
     fetch_context_lines_async(path, start, end, rev, move |res| {
         if let Ok(mut q) = inbox.lock() {
-            q.push((key, res));
+            q.push((generation, key, res));
         }
     });
 }
@@ -919,7 +1010,8 @@ fn draw_header(
             } else {
                 icons::status_dot(ui, badge_color);
             }
-            let entries = revision_selector_entries(view, &badge_text);
+            let pinned = feed_slot.lock().ok().and_then(|g| g.query.rev);
+            let entries = revision_selector_entries(view, &badge_text, pinned);
             let options: Vec<DropdownOption<'_>> = entries
                 .iter()
                 .map(|(value, label)| DropdownOption::new(value, label))
@@ -937,12 +1029,22 @@ fn draw_header(
             };
             let rev_w = (avail - delete_w - HEADER_GAP).clamp(REV_SELECTOR_MIN_W, REV_SELECTOR_W);
             compact_delete_out = compact_delete;
-            let mut selected = view.revision.to_string();
+            let mut selected = match pinned {
+                Some(rev) => rev.to_string(),
+                None => LATEST.to_string(),
+            };
             let picked =
                 themed_dropdown(ui, t, "review_rev_selector", &mut selected, &options, rev_w);
             if picked.changed {
-                if let (Ok(rev), Ok(mut g)) = (selected.parse::<u32>(), feed_slot.lock()) {
-                    g.query.rev = Some(rev);
+                if let Ok(mut g) = feed_slot.lock() {
+                    // "Latest" follows new revisions; a number pins that one (#985 M5).
+                    g.query.rev = selected.parse::<u32>().ok();
+                    if g.query.scope == DiffScope::SinceRev
+                        && g.query.base.zip(g.query.rev).is_some_and(|(b, r)| b >= r)
+                    {
+                        g.query.base = None;
+                        g.query.scope = DiffScope::Cumulative;
+                    }
                     g.query_dirty = true;
                 }
             }
@@ -987,27 +1089,49 @@ fn draw_header(
         );
 
         ui.add_space(4.0);
-        let mut scope = feed_slot
+        let (mut scope, query_base) = feed_slot
             .lock()
-            .map(|g| g.query.scope)
-            .unwrap_or(view.scope);
-        let scope_pick = themed_segmented_control(
-            ui,
-            t,
-            "review_diff_scope",
-            &mut scope,
-            &[
-                SegmentOption::new(DiffScope::Cumulative, "Cumul"),
-                SegmentOption::new(DiffScope::Delta, "Delta"),
-            ],
-        );
+            .map(|g| (g.query.scope, g.query.base))
+            .unwrap_or((view.scope, None));
+        let bases = since_bases(view);
+        let mut scope_options = vec![
+            SegmentOption::new(DiffScope::Cumulative, "Cumul"),
+            SegmentOption::new(DiffScope::Delta, "Delta"),
+        ];
+        // Since rev K (#985 m9): what changed after an earlier revision.
+        if !bases.is_empty() {
+            scope_options.push(
+                SegmentOption::new(DiffScope::SinceRev, "Since")
+                    .tooltip("Changes since an earlier revision"),
+            );
+        }
+        let scope_pick =
+            themed_segmented_control(ui, t, "review_diff_scope", &mut scope, &scope_options);
         if scope_pick.changed {
             if let Ok(mut g) = feed_slot.lock() {
                 g.query.scope = scope;
-                if scope == DiffScope::Cumulative {
-                    g.query.base = None;
-                }
+                g.query.base = match scope {
+                    DiffScope::SinceRev => bases.first().copied(),
+                    _ => None,
+                };
                 g.query_dirty = true;
+            }
+        }
+        if scope == DiffScope::SinceRev && !bases.is_empty() {
+            let values: Vec<(String, String)> = bases
+                .iter()
+                .map(|b| (b.to_string(), format!("since rev {b}")))
+                .collect();
+            let options: Vec<DropdownOption<'_>> = values
+                .iter()
+                .map(|(v, l)| DropdownOption::new(v, l))
+                .collect();
+            let mut selected = query_base.or(view.base_rev).unwrap_or(bases[0]).to_string();
+            if themed_dropdown(ui, t, "review_since_base", &mut selected, &options, 110.0).changed {
+                if let (Ok(base), Ok(mut g)) = (selected.parse::<u32>(), feed_slot.lock()) {
+                    g.query.base = Some(base);
+                    g.query_dirty = true;
+                }
             }
         }
 
@@ -1022,6 +1146,13 @@ fn draw_header(
                 SegmentOption::new(ReviewTab::Ir, "IR"),
             ],
         );
+
+        // Wrap long lines, or scroll them sideways (the default, #985 M2). Split always scrolls.
+        if state.tab == ReviewTab::Source && !state.resolved_split {
+            ui.add_space(4.0);
+            crate::shell::themed_toggle(ui, t, "review_wrap_lines", &mut state.wrap_lines, "Wrap")
+                .on_hover_text("Wrap long lines instead of scrolling them sideways");
+        }
 
         if let Some((additions, deletions)) = open_header_totals(view) {
             // Right-aligned in what is left of the row; when that is narrower than the totals
@@ -1181,15 +1312,41 @@ Frozen for review; ready for Export."
 }
 
 /// Width of the header revision selector.
-const REV_SELECTOR_W: f32 = 126.0;
+const REV_SELECTOR_W: f32 = 200.0;
+/// The selector's value for "follow the latest revision" (`rev` not pinned, #985 M5).
+const LATEST: &str = "latest";
 
-/// `(value, label)` rows for the header revision selector, newest first. When the shown
-/// revision is not in history (live diff), it is listed first under its status badge so the
-/// trigger still names what is on screen.
+/// Earlier revisions the diff can be shown since (`scope=since_rev&base=K`), newest first:
+/// every stored revision before the one on screen.
+fn since_bases(view: &ProjectionViewDto) -> Vec<u32> {
+    let mut bases: Vec<u32> = view
+        .history
+        .iter()
+        .map(|h| h.rev)
+        .filter(|r| *r > 0 && *r < view.revision)
+        .collect();
+    bases.sort_unstable_by(|a, b| b.cmp(a));
+    bases.dedup();
+    bases
+}
+
+/// `(value, label)` rows for the header revision selector: "Latest" first (follows new
+/// revisions; #985 M5: picking a revision used to pin the view for good), then each stored
+/// revision newest first. A newer proposal than the pinned one is called out on "Latest".
 fn revision_selector_entries(
     view: &ProjectionViewDto,
     current_badge: &str,
+    pinned: Option<u32>,
 ) -> Vec<(String, String)> {
+    let newest = view.history.iter().max_by_key(|h| h.rev);
+    let latest_label = match (pinned, newest) {
+        (None, _) => format!("Latest: {current_badge}"),
+        (Some(p), Some(h)) if h.rev > p && h.status == ProjectionStatus::Proposed => {
+            format!("Latest: rev {} proposed (new)", h.rev)
+        }
+        (Some(_), Some(h)) => format!("Latest: {} · rev {}", status_label(h.status), h.rev),
+        (Some(_), None) => "Latest".to_string(),
+    };
     let mut entries: Vec<(String, String)> = view
         .history
         .iter()
@@ -1212,28 +1369,70 @@ fn revision_selector_entries(
             )
         })
         .collect();
-    if !view.history.iter().any(|h| h.rev == view.revision) {
-        entries.insert(0, (view.revision.to_string(), current_badge.to_string()));
-    }
+    entries.insert(0, (LATEST.to_string(), latest_label));
     entries
 }
 
-fn draw_empty_state(ui: &mut Ui, t: &Tokens) {
+/// The body with no diff: nothing heard from the review yet, or a review with no change
+/// (the live diff shows here as soon as the working tree differs, #985 m5).
+fn draw_empty_state(ui: &mut Ui, t: &Tokens, has_projection: bool) {
+    let (title, body) = if has_projection {
+        (
+            "No changes yet",
+            "The working tree matches the review baseline. The agent's edits show here as a live diff, then as revisions it proposes.",
+        )
+    } else {
+        (
+            "No projection yet",
+            "Agent edits and proposed revisions will appear here.",
+        )
+    };
     ui.add_space(36.0);
     ui.vertical_centered(|ui| {
-        ui.label(
-            RichText::new("No projection yet")
-                .strong()
-                .size(13.0)
-                .color(t.ink),
-        );
+        ui.label(RichText::new(title).strong().size(13.0).color(t.ink));
         ui.add_space(6.0);
-        ui.label(
-            RichText::new("Agent edits and proposed revisions will appear here.")
-                .size(11.5)
-                .color(t.muted),
-        );
+        ui.add(egui::Label::new(RichText::new(body).size(11.5).color(t.muted)).wrap());
     });
+}
+
+/// Amber banner when the review feed's last poll failed (#985 M6): what failed, and Retry.
+/// The pane keeps the last review it received, and says so.
+fn draw_feed_error_banner(
+    ui: &mut Ui,
+    t: &Tokens,
+    feed_slot: &Arc<Mutex<ReviewFeedState>>,
+    has_projection: bool,
+) {
+    let Some(err) = feed_slot
+        .lock()
+        .ok()
+        .and_then(|g| g.error_to_show().map(str::to_string))
+    else {
+        return;
+    };
+    let text = if has_projection {
+        format!("Review feed unavailable ({err}). Showing the last review received.")
+    } else {
+        format!("Review feed unavailable ({err}).")
+    };
+    ui.add_space(2.0);
+    Frame::NONE
+        .fill(t.amber.gamma_multiply(0.14))
+        .corner_radius(CornerRadius::same(crate::shell::ISLAND_RADIUS))
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                ui.add(egui::Label::new(RichText::new(text).size(11.0).color(t.amber)).wrap());
+                if themed_secondary_button(ui, t, "Retry", true).clicked() {
+                    if let Ok(mut g) = feed_slot.lock() {
+                        g.etag_seen.clear();
+                        g.query_dirty = true;
+                    }
+                }
+            });
+        });
 }
 
 fn status_label(status: ProjectionStatus) -> &'static str {
@@ -1243,6 +1442,7 @@ fn status_label(status: ProjectionStatus) -> &'static str {
         ProjectionStatus::Proposed => "PROPOSED",
         ProjectionStatus::Approved => "APPROVED",
         ProjectionStatus::NeedsRevision => "NEEDS REV",
+        ProjectionStatus::Superseded => "SUPERSEDED",
     }
 }
 
@@ -1253,6 +1453,7 @@ fn status_color(t: &Tokens, status: ProjectionStatus) -> Color32 {
         ProjectionStatus::Proposed => t.purple,
         ProjectionStatus::Approved => t.ok,
         ProjectionStatus::NeedsRevision => t.danger,
+        ProjectionStatus::Superseded => t.muted,
     }
 }
 
@@ -1300,7 +1501,10 @@ mod tests {
         assert_eq!(upper, 0.0);
         assert_eq!(body, 80.0);
 
-        let tall = crate::review::steer::steer_action_row_height(300.0, false);
+        let tall = crate::review::steer::steer_action_row_height(
+            300.0,
+            &crate::review::steer::sample_row_widths(false),
+        );
         assert!(tall > STEER_ACTION_ROW_HEIGHT);
         let (body, upper, action) = split_review_vertical_budget(560.0, 96.0, tall);
         assert!((body + upper + action - 560.0).abs() < 1e-4);
@@ -1463,6 +1667,200 @@ mod tests {
             approve.bottom() <= 900.0,
             "Approve pushed off screen: {approve:?}"
         );
+    }
+
+    /// #985 B1 / M7: a long report (cause, ground truth, every evidence list open, notes,
+    /// rationale) on a git-backed project, docked at 390 pt in windows 700-900 tall: the
+    /// report scrolls inside its cap, and Approve and a code line stay on screen.
+    #[test]
+    fn a_long_report_never_pushes_the_diff_or_approve_off_screen() {
+        use crate::review::feed::ResolutionDto;
+        let para = "The scheduler kept the caller's chunk size across the retry, so every \
+            refill after the first read past the slot table; measured with the watchpoint on \
+            slots[n] and confirmed by the golden run. ";
+        let mut view = sample_active_projection();
+        view.provenance.rationale = para.repeat(6);
+        view.provenance.resolution = Some(ResolutionDto {
+            cause: para.repeat(3),
+            ground_truth: para.repeat(2),
+            before_after: (1..=4).map(|i| format!("{i}: {para}")).collect(),
+            ruled_out: (1..=4).map(|i| format!("{i}: {para}")).collect(),
+            notes: para.repeat(4),
+        });
+        let parsed: ProjectionViewDto = serde_json::from_value(serde_json::json!({
+            "project_id": "p1",
+            "base_commit": { "sha": "1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d", "subject": "Tidy the loop bound" },
+        }))
+        .unwrap();
+        view.base_commit = parsed.base_commit;
+        for h in [700.0_f32, 800.0, 900.0] {
+            let (_, shapes) = render_review_shapes_at(1400.0, h, 390.0, view.clone(), |s| {
+                s.resolution_open = true;
+                s.rationale_open = true;
+            });
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, h));
+            let visible = |want: &str| {
+                shapes.iter().any(|(r, clip, text)| {
+                    text.contains(want)
+                        && screen.contains_rect(*r)
+                        && clip.intersects(*r)
+                        && clip.intersect(*r).height() >= r.height() - 1.0
+                })
+            };
+            assert!(visible("Approve rev 3"), "{h}: Approve is off screen");
+            assert!(
+                visible("Base 1a2b3c4d5e6f"),
+                "{h}: the Base line is clipped"
+            );
+            assert!(visible("if ptr.is_null()"), "{h}: no code line on screen");
+        }
+        assert!((report_height_cap(700.0, 200.0) - 210.0).abs() < 0.01);
+        assert!((report_height_cap(700.0, 600.0) - 100.0).abs() < 0.01);
+        assert!((report_height_cap(300.0, 400.0) - REPORT_MIN_H).abs() < 0.01);
+    }
+
+    /// #985 M3: Expanded with the Change Story beside the diff, Auto picks the layout from
+    /// the diff column's width: at a 1200 pt window that column is too narrow for Split.
+    #[test]
+    fn expanded_auto_layout_follows_the_diff_column_width() {
+        for (window_w, want_split) in [(1200.0_f32, false), (2400.0, true)] {
+            let ctx = egui::Context::default();
+            let t = Tokens::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(window_w, 900.0));
+            let mut state = ReviewViewState {
+                dock: crate::dock::DockLayout {
+                    mode: ReviewMode::Expanded,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let feed_slot = Arc::new(Mutex::new(ReviewFeedState {
+                projection: Some(sample_active_projection()),
+                ..Default::default()
+            }));
+            for _ in 0..3 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let _ = show_review_panel(ctx, &t, 60.0, false, &mut state, &feed_slot);
+                        egui::CentralPanel::default()
+                            .frame(Frame::NONE.fill(Color32::TRANSPARENT))
+                            .show(ctx, |_| {});
+                    },
+                );
+            }
+            assert_eq!(state.resolved_split, want_split, "window {window_w}");
+        }
+    }
+
+    /// #985 M5: the selector starts with "Latest", which follows new revisions; a pinned
+    /// revision shows a newer proposal on it.
+    #[test]
+    fn the_revision_selector_offers_latest_and_names_a_newer_proposal() {
+        use crate::review::feed::RevisionBriefDto;
+        let mut view = sample_active_projection();
+        view.revision = 1;
+        view.history = vec![
+            RevisionBriefDto {
+                rev: 1,
+                status: ProjectionStatus::NeedsRevision,
+                ..Default::default()
+            },
+            RevisionBriefDto {
+                rev: 2,
+                status: ProjectionStatus::Proposed,
+                ..Default::default()
+            },
+        ];
+        let entries = revision_selector_entries(&view, "NEEDS REV · rev 1", Some(1));
+        assert_eq!(entries[0].0, LATEST);
+        assert_eq!(entries[0].1, "Latest: rev 2 proposed (new)");
+        assert_eq!(entries[1].0, "2");
+        let following = revision_selector_entries(&view, "PROPOSED · rev 2", None);
+        assert_eq!(following[0].1, "Latest: PROPOSED · rev 2");
+        assert_eq!(
+            since_bases(&ProjectionViewDto {
+                revision: 2,
+                ..view
+            }),
+            vec![1]
+        );
+    }
+
+    /// #985 self-attack: very long and non-ASCII paths, a 10k-line hunk, 60 files, CRLF
+    /// and tab text, binary files and an empty report, in a narrow dock and a short window:
+    /// the decision and a code line stay painted on screen.
+    #[test]
+    fn hostile_reviews_keep_the_decision_and_code_on_screen() {
+        use crate::review::feed::{DiffFileDto, DiffHunkDto, DiffLineDto, DiffLineKind};
+        let line = |n: u32, text: String| DiffLineDto {
+            kind: if n.is_multiple_of(2) {
+                DiffLineKind::Add
+            } else {
+                DiffLineKind::Ctx
+            },
+            old_line: (!n.is_multiple_of(2)).then_some(n),
+            new_line: Some(n),
+            text,
+            spans: vec![],
+        };
+        let deep = format!(
+            "src/{}/файл_ünïcode_文件.c",
+            "very_long_directory_name/".repeat(20)
+        );
+        let mut view = sample_active_projection();
+        view.provenance.summary = String::new();
+        view.provenance.rationale = String::new();
+        view.files = (0..60)
+            .map(|i| DiffFileDto {
+                path: if i == 0 {
+                    deep.clone()
+                } else {
+                    format!("src/m{i}/ß{i}.c")
+                },
+                is_binary: i % 7 == 3,
+                hunks: if i % 7 == 3 {
+                    vec![]
+                } else {
+                    vec![DiffHunkDto {
+                        id: format!("{i:012x}"),
+                        header: "@@".into(),
+                        new_start: 1,
+                        lines: (1..=if i == 0 { 10_000 } else { 3 })
+                            .map(|n| line(n, format!("\tcall(ctx, {n});\r")))
+                            .collect(),
+                        ..Default::default()
+                    }]
+                },
+                ..Default::default()
+            })
+            .collect();
+        for (w, h, dock) in [(1400.0_f32, 520.0_f32, 320.0_f32), (1400.0, 900.0, 390.0)] {
+            let (_, shapes) = render_review_shapes_at(w, h, dock, view.clone(), |_| {});
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+            let on_screen = |want: &str| {
+                shapes.iter().any(|(r, clip, text)| {
+                    text.contains(want) && screen.contains_rect(*r) && clip.intersects(*r)
+                })
+            };
+            assert!(on_screen("Reject"), "{w}x{h}: no Reject");
+            assert!(
+                on_screen("approve") || on_screen("Approve"),
+                "{w}x{h}: no Approve"
+            );
+            assert!(
+                on_screen("call(ctx, 1);"),
+                "{w}x{h}: no code line: {:?}",
+                shapes
+                    .iter()
+                    .filter(|(r, _, _)| screen.contains_rect(*r))
+                    .map(|(r, c, t)| format!("{t:.30} {r:?} {c:?}"))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     fn collect_review_islands_and_lines(
@@ -1710,9 +2108,19 @@ mod tests {
         projection: ProjectionViewDto,
         tweak: impl FnOnce(&mut ReviewViewState),
     ) -> (Vec<Rect>, Vec<(Rect, Rect, String)>) {
+        render_review_shapes_at(screen_w, 900.0, docked_w, projection, tweak)
+    }
+
+    fn render_review_shapes_at(
+        screen_w: f32,
+        screen_h: f32,
+        docked_w: f32,
+        projection: ProjectionViewDto,
+        tweak: impl FnOnce(&mut ReviewViewState),
+    ) -> (Vec<Rect>, Vec<(Rect, Rect, String)>) {
         let ctx = egui::Context::default();
         let t = Tokens::default();
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(screen_w, 900.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(screen_w, screen_h));
         let mut state = ReviewViewState {
             dock: crate::dock::DockLayout {
                 mode: ReviewMode::Docked,
@@ -1880,7 +2288,7 @@ mod tests {
             }));
             crate::widgets::overlay_test::pick_last_dropdown_option(
                 screen,
-                "rev 40",
+                "Latest",
                 "rev 1 ",
                 |events| {
                     ctx.run(

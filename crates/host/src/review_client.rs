@@ -94,6 +94,8 @@ impl ConstraintSet {
 pub enum Decision {
     Approve,
     Reject,
+    /// The person discarded some hunks, which froze the next revision (#986).
+    Discard,
 }
 
 impl Decision {
@@ -101,6 +103,7 @@ impl Decision {
         match self {
             Decision::Approve => "approve",
             Decision::Reject => "reject",
+            Decision::Discard => "discard",
         }
     }
 }
@@ -116,6 +119,14 @@ pub struct ReviewFeedback {
     pub note: Option<String>,
     #[serde(default)]
     pub hunk_ids: Vec<String>,
+    /// The flagged or discarded hunks as the agent reads them (#986): `path`, `start`,
+    /// `end`, `symbol` and the first changed `lines`, or `whole_file`. Absent from an
+    /// older control, which sends bare ids.
+    #[serde(default)]
+    pub hunks: Vec<Value>,
+    /// The revision a discard was made from.
+    #[serde(default)]
+    pub from_rev: Option<u32>,
     #[serde(default)]
     pub constraint_id: Option<String>,
 }
@@ -127,7 +138,8 @@ impl ReviewFeedback {
         let decision = match fb.decision.trim().to_ascii_lowercase().as_str() {
             "approve" | "approved" => Decision::Approve,
             "reject" | "rejected" | "needs_revision" => Decision::Reject,
-            other => bail!("decision must be approve or reject, got {other:?}"),
+            "discard" => Decision::Discard,
+            other => bail!("decision must be approve, reject or discard, got {other:?}"),
         };
         Ok((fb, decision))
     }

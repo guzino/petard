@@ -942,6 +942,21 @@ pub fn paint_kit_icon(p: &egui::Painter, c: Pos2, icon: KitIcon, color: Color32)
     }
 }
 
+/// Width a kit button takes to show `label` whole (with a leading icon when `icon`), before
+/// the row's available width caps it. Lets a row decide to wrap before a label is cut.
+pub fn themed_button_width(ui: &Ui, label: &str, icon: bool) -> f32 {
+    let text_w = ui.fonts(|f| {
+        f.layout_no_wrap(
+            label.to_string(),
+            FontId::proportional(12.5),
+            Color32::WHITE,
+        )
+        .size()
+        .x
+    });
+    (text_w + 24.0 + if icon { 16.0 } else { 0.0 }).max(40.0)
+}
+
 /// Kit button with an optional leading vector icon (e.g. `KitIcon::Plus` + "New").
 pub fn themed_button_with_icon(
     ui: &mut Ui,

@@ -517,6 +517,37 @@ impl GitBase {
         Some(())
     }
 
+    fn collect_entries(
+        &mut self,
+        oid: &str,
+        dir: &str,
+        depth: usize,
+        out: &mut TreeFiles,
+    ) -> Option<()> {
+        if depth > 256 {
+            return None;
+        }
+        for entry in self.tree(oid)? {
+            let name = String::from_utf8(entry.name.clone()).ok()?;
+            if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+                return None;
+            }
+            let path = if dir.is_empty() {
+                name
+            } else {
+                format!("{dir}/{name}")
+            };
+            match entry.mode.as_str() {
+                "40000" => self.collect_entries(&entry.oid, &path, depth + 1, out)?,
+                "100644" | "100755" | "120000" | "160000" => {
+                    out.insert(path, (entry.mode.clone(), entry.oid.clone()));
+                }
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
     fn tree(&mut self, oid: &str) -> Option<Vec<TreeEntry>> {
         if let Some(entries) = self.trees.get(oid) {
             return Some(entries.clone());
@@ -648,6 +679,24 @@ pub fn base_rules(root: &Path, commit: &str) -> Option<BaseRules> {
     });
     extend_budget(started.elapsed());
     rules
+}
+
+/// Every entry of a commit's tree that is not a directory: path to (git mode, object id).
+pub type TreeFiles = std::collections::BTreeMap<String, (String, String)>;
+
+/// [`TreeFiles`] of commit `commit`, every tree object on the way verified (#1011: the
+/// base moves only to a commit whose tree is, object id for object id, a tree the person
+/// approved). No blob is read. `None` when an object cannot be read or verified. Like
+/// [`base_rules`] it has no overall limit and does not count against the view's budget.
+pub fn tree_files(root: &Path, commit: &str) -> Option<TreeFiles> {
+    let started = Instant::now();
+    let files = GitBase::open_with(root, commit, None).and_then(|mut base| {
+        let mut out = TreeFiles::new();
+        let tree = base.root_tree.clone();
+        base.collect_entries(&tree, "", 0, &mut out).map(|()| out)
+    });
+    extend_budget(started.elapsed());
+    files
 }
 
 /// The first line of a commit object's message.
