@@ -53,6 +53,8 @@ const IGNORED_EXTS: [&str; 6] = ["o", "so", "a", "obj", "pyc", "d"];
 const MAX_EXPORT_FILES: usize = 200;
 /// See `SessionState::baseline_version`.
 const BASELINE_VERSION: u32 = 2;
+/// See `SessionState::link_digest_version`.
+const LINK_DIGEST_VERSION: u32 = 1;
 /// At most this many skipped paths are named in a view (#987).
 const SKIPPED_SAMPLE: usize = 20;
 const MAX_EXPORT_BYTES: u64 = 25 * 1024 * 1024;
@@ -639,20 +641,47 @@ fn rehash_rev_manifests(session: &mut Session, old_baseline: &Manifest) -> Revie
             }
         }
         if changed {
-            rec.tree_hash = tree_hash(&rec.manifest);
+            rec.tree_hash = rev_tree_hash(rec);
             write_json(&rev_dir(&dir, *n).join("rev.json"), &*rec)?;
         }
     }
     Ok(())
 }
 
+/// The paths where the working tree (`live`, with its live link changes) differs from
+/// revision `n`: files, and links added, removed or retargeted since it was frozen
+/// (#1035), in order.
+fn rev_changed_paths(session: &Session, n: u32, live: &Manifest) -> Vec<String> {
+    let Some(rec) = session.revs.get(&n) else {
+        return Vec::new();
+    };
+    let mut out: BTreeSet<String> = changed_paths(&rec.manifest, live).into_iter().collect();
+    let frozen: BTreeMap<String, Option<String>> = link_changes(session, TreeRef::Rev(n))
+        .into_iter()
+        .map(|l| (l.rel, l.target))
+        .collect();
+    let now: BTreeMap<String, Option<String>> = live_link_changes(session)
+        .into_iter()
+        .map(|l| (l.rel, l.target))
+        .collect();
+    for rel in frozen.keys().chain(now.keys()) {
+        if frozen.get(rel) != now.get(rel) {
+            out.insert(rel.clone());
+        }
+    }
+    out.into_iter().collect()
+}
+
 /// A re-pinned review's baseline as a git tree (#1015 round 7): each file's blob id from
 /// its copy, checked against its SHA-256 entry; `None` when one is missing or differs.
+/// Its links are the baseline's (#1035), mode `120000` with the exact target as the
+/// blob; `None` when they were not recorded, so no tree without its links matches.
 fn baseline_git_tree(session: &Session, id_len: usize) -> Option<crate::git_base::TreeFiles> {
-    if !baseline_links_recorded(session) {
-        return None;
-    }
     let mut tree = crate::git_base::TreeFiles::new();
+    for (rel, target) in session.state.baseline_links.as_ref()? {
+        let oid = crate::git_base::object_id("blob", target.as_bytes(), id_len)?;
+        tree.insert(rel.clone(), ("120000".to_string(), oid));
+    }
     for (path, entry) in &session.baseline {
         let bytes = store_read(&session.dir, "baseline", path)?;
         if crate::human_sig::sha256_hex(&bytes) != entry.hash {
@@ -710,8 +739,10 @@ fn baseline_copy_refused(path: &str) -> ReviewError {
 }
 
 /// A re-pinned review's old side (#1015 round 9), as `read_base_files` gives a base
-/// commit's: each path's mode and bytes from the baseline copy, verified, or `None` where
-/// the baseline has no file. `Err` names the first copy that does not verify.
+/// commit's: each path's mode and bytes from the baseline copy, verified; a link of the
+/// last reviewed content as mode `120000` with its exact target (`baseline_links`,
+/// #1035); `None` where the baseline has neither. `Err` names the first copy that does
+/// not verify.
 fn repinned_base_files<'a>(
     session: &Session,
     paths: impl IntoIterator<Item = &'a String>,
@@ -723,7 +754,12 @@ fn repinned_base_files<'a>(
                 let bytes = baseline_read(session, path).ok_or_else(|| path.clone())?;
                 Some((git_mode(entry).to_string(), bytes))
             }
-            None => None,
+            None => session
+                .state
+                .baseline_links
+                .as_ref()
+                .and_then(|links| links.get(path))
+                .map(|target| ("120000".to_string(), target.as_bytes().to_vec())),
         };
         out.insert(path.clone(), file);
     }
@@ -740,13 +776,6 @@ fn fingerprint_base(session: &Session) -> &str {
         .as_deref()
         .or(session.state.repinned_from.as_deref())
         .unwrap_or("")
-}
-
-/// Whether the baseline records its base's links. It does not (#1039 records them): a
-/// re-pinned review's baseline has no links, so a tree is never matched against it, or
-/// a link the agent deleted would move the base unseen (#1015 round 9).
-fn baseline_links_recorded(_session: &Session) -> bool {
-    false
 }
 
 fn changed_paths(a: &Manifest, b: &Manifest) -> Vec<String> {
@@ -781,6 +810,16 @@ struct SessionState {
     /// cannot list.
     #[serde(default)]
     git_dir_id: Option<beneath::DirId>,
+    /// The project's links when the baseline was captured, by path, with their targets
+    /// (#1035): the old side of a link without a base commit. `None` in a state written
+    /// before they were recorded, where every link shows as a change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    baseline_links: Option<BTreeMap<String, String>>,
+    /// How the link changes are digested into tree hashes: 0 as `rel\0target` lines, which
+    /// a line break in a path or target made ambiguous; [`LINK_DIGEST_VERSION`] (1) as
+    /// JSON (#1035). An older state's revisions are upgraded when it is loaded.
+    #[serde(default)]
+    link_digest_version: u32,
     #[serde(default)]
     baseline_ir: BTreeMap<String, u64>,
     status: ProjectionStatus,
@@ -821,6 +860,12 @@ struct RevisionRecord {
     /// See `RevisionBrief::tree_sha256`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tree_sha256: Option<String>,
+    /// The links this revision changes from the base, frozen with its files (#1035):
+    /// a retarget or an added link with its target, a removed one with none. Its view,
+    /// fingerprint and Export read these. `None` in a record written before they were
+    /// frozen, where the live links are read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    links: Option<Vec<ExportLink>>,
     ir_version: u32,
     #[serde(default)]
     ir_nodes: BTreeMap<String, u64>,
@@ -943,6 +988,9 @@ struct LiveTree {
     /// read the whole tree, gitignored files included, so nothing is offered for signing
     /// and nothing can be proposed from it.
     git_unavailable: bool,
+    /// The SHA-256 digest of the links that differ from the base, as `tree_hash`
+    /// folds it in (#1035); `None` when no link does.
+    link_digest: Option<String>,
     /// What the scan left out under build-output names (#987).
     skipped: SkippedPaths,
     /// Untracked links the review does not show (#1011): ones that leave the project or
@@ -1192,6 +1240,7 @@ impl ReviewStore {
                     s.baseline = baseline;
                     s.state.baseline_at_ms = now_ms();
                     s.state.baseline_source = source;
+                    s.state.baseline_links = Some(baseline_link_map(&root, Some(&head)));
                     s.state.baseline_version = BASELINE_VERSION;
                 }
             }
@@ -1199,6 +1248,9 @@ impl ReviewStore {
             if let Some(old) = fnv_baseline.filter(|_| s.state.baseline_version == BASELINE_VERSION)
             {
                 rehash_rev_manifests(&mut s, &old)?;
+            }
+            if s.state.link_digest_version < LINK_DIGEST_VERSION {
+                upgrade_rev_link_digests(&mut s)?;
             }
             s
         } else {
@@ -1219,6 +1271,8 @@ impl ReviewStore {
                     baseline_source: source,
                     baseline_version: BASELINE_VERSION,
                     git_dir_id: git_dir_id(&root),
+                    baseline_links: Some(baseline_link_map(&root, git_head)),
+                    link_digest_version: LINK_DIGEST_VERSION,
                     baseline_ir: ir_node_map(ir),
                     status: ProjectionStatus::Idle,
                     latest_rev: 0,
@@ -1348,7 +1402,6 @@ impl ReviewStore {
         let Some(session) = self.session.as_ref() else {
             return Vec::new();
         };
-        let links = links_of(session);
         let mut out = Vec::new();
         for h in &session.state.history {
             if h.status != ProjectionStatus::Approved {
@@ -1357,7 +1410,13 @@ impl ReviewStore {
             let Some(rec) = session.revs.get(&h.rev) else {
                 continue;
             };
-            let paths = changed_paths(&session.baseline, &rec.manifest);
+            // The revision's frozen link changes, which its signature covers (#1035).
+            let links = link_changes(session, TreeRef::Rev(h.rev));
+            let held = link_paths(session, &rec.manifest, &links);
+            let paths: Vec<String> = changed_paths(&session.baseline, &rec.manifest)
+                .into_iter()
+                .filter(|p| !held.contains(p))
+                .collect();
             let bytes = read_tree_bytes(session, TreeRef::Rev(h.rev), &rec.manifest, &paths);
             let Some(fingerprint) = fingerprint_of(session, &rec.manifest, &bytes, &links) else {
                 continue;
@@ -1373,9 +1432,6 @@ impl ReviewStore {
             {
                 continue;
             }
-            // TODO(#1039): the revision's links (mode 120000) are not put in: they are
-            // not in its manifest. An approved revision that adds or changes a link
-            // never matches, so the base does not move (fails closed).
             let mut tree = base.clone();
             let mut whole = true;
             for path in &paths {
@@ -1394,6 +1450,26 @@ impl ReviewStore {
                     (Some(_), None) => {
                         whole = false;
                         break;
+                    }
+                }
+            }
+            // A changed link is a mode-120000 entry whose blob is its exact target; a
+            // removed one leaves the tree (#1035).
+            for link in exported_links(session, &rec.manifest, &links) {
+                if !whole {
+                    break;
+                }
+                match &link.target {
+                    Some(target) => {
+                        match crate::git_base::object_id("blob", target.as_bytes(), id_len) {
+                            Some(oid) => {
+                                tree.insert(link.rel.clone(), ("120000".to_string(), oid));
+                            }
+                            None => whole = false,
+                        }
+                    }
+                    None => {
+                        tree.remove(&link.rel);
                     }
                 }
             }
@@ -1521,6 +1597,8 @@ impl ReviewStore {
             }
         }
         write_json(&session.dir.join("baseline.json"), &session.baseline)?;
+        session.state.baseline_links =
+            Some(baseline_link_map(&session.state.root, Some(&live_head)));
         session.state.git_head = Some(live_head);
         session.state.repinned_from = None;
         session.state.baseline_at_ms = now_ms();
@@ -1604,17 +1682,11 @@ impl ReviewStore {
         check_root(session.root_base())?;
         drop(held);
         let scan_cost = started.elapsed();
-        // A link that differs from the base commit's is a change like a file's (#1011).
-        let hash = match scan.as_ref().and_then(|s| s.link_digest.as_deref()) {
-            Some(digest) => {
-                sha256_hex(format!("{}\0links\0{digest}", tree_hash(&manifest)).as_bytes())
-            }
-            None => tree_hash(&manifest),
-        };
         let unreviewed_links = scan
             .as_ref()
             .map(|s| s.unreviewed_links.clone())
             .unwrap_or_default();
+        let git_digest = scan.as_ref().and_then(|s| s.link_digest.clone());
         let unreviewed_submodules = scan
             .as_ref()
             .map(|s| s.unreviewed_submodules.clone())
@@ -1628,6 +1700,14 @@ impl ReviewStore {
             .map(|s| std::mem::take(&mut s.index_files))
             .unwrap_or_default();
         session.links = scan.map(|s| s.links);
+        // A link that differs from the base commit's is a change like a file's (#1011),
+        // and from the baseline's without a base commit (#1035).
+        let link_digest = if session.links.is_some() {
+            git_digest
+        } else {
+            walked_link_digest(session)
+        };
+        let hash = live_tree_hash(&manifest, link_digest.as_deref());
         let changed_at_ms = match &self.live {
             Some(prev) if prev.tree_hash == hash => prev.changed_at_ms,
             _ => now_ms(),
@@ -1655,6 +1735,7 @@ impl ReviewStore {
             scan_cost,
             changed_at_ms,
             git_unavailable,
+            link_digest,
             skipped,
             unreviewed_links,
             unreviewed_submodules,
@@ -1897,6 +1978,7 @@ impl ReviewStore {
             resolution: None,
             binaries: Vec::new(),
             tree_sha256: None,
+            links: Some(live_link_changes(session)),
             ir_version: ir.version,
             ir_nodes: ir_node_map(ir),
             stats: DiffStats::default(),
@@ -2042,7 +2124,7 @@ impl ReviewStore {
             .collect();
         shown_paths.extend(changed_paths(base_manifest, target_manifest));
         let target_bytes = read_tree_bytes(session, target, target_manifest, &shown_paths);
-        let links = links_of(session);
+        let links = link_changes(session, target);
         let computed = fingerprint_of(session, target_manifest, &target_bytes, &links);
         let tree_tampered = record
             .and_then(|r| r.tree_sha256.as_ref())
@@ -2104,6 +2186,21 @@ impl ReviewStore {
                 )
                 .ok_or(())
             }
+            // A continued review's old side is the verified baseline copy and its links,
+            // as Discard and Export read it (#1035 round 10: a type change got other ids
+            // here than in Discard).
+            (TreeRef::Baseline, None) if session.state.repinned_from.is_some() => {
+                let link_paths: Vec<String> = exported_links(session, target_manifest, &links)
+                    .map(|l| l.rel.clone())
+                    .collect();
+                let paths: Vec<String> = shown_paths.iter().chain(&link_paths).cloned().collect();
+                repinned_base_files(session, &paths)
+                    .map(|files| crate::git_base::BaseRead {
+                        subject: String::new(),
+                        files,
+                    })
+                    .map_err(|_| ())
+            }
             _ => Err(()),
         };
         // Without a base commit the old side is the baseline copy in the review store; if
@@ -2163,7 +2260,7 @@ impl ReviewStore {
         } else {
             tree_sha256
         };
-        let mut files = diff_trees(
+        let files = change_files(
             session,
             Some(&live.manifest),
             base,
@@ -2171,18 +2268,13 @@ impl ReviewStore {
             target_manifest,
             Some(&target_bytes),
             git_old.as_ref(),
-        );
-        files.extend(symlink_files(
-            session,
-            target_manifest,
             &links,
-            git_old.as_ref(),
-        ));
+        );
         let stats = DiffStats::of(&files);
         let latest_rec = session.revs.get(&latest);
         let working_tree_dirty = latest_rec.is_some_and(|r| r.tree_hash != live.tree_hash);
         let changed_since_proposed = latest_rec
-            .map(|r| changed_paths(&r.manifest, &live.manifest))
+            .map(|_| rev_changed_paths(session, latest, &live.manifest))
             .unwrap_or_default();
 
         let project_id = session.state.project_id.as_str();
@@ -2276,7 +2368,7 @@ impl ReviewStore {
             return Err(stale(Vec::new()));
         };
         if revision != latest {
-            return Err(stale(changed_paths(&rec.manifest, &live.manifest)));
+            return Err(stale(rev_changed_paths(session, latest, &live.manifest)));
         }
         let current = history_status(&session.state.history, latest);
         if current != ProjectionStatus::Proposed
@@ -2285,7 +2377,7 @@ impl ReviewStore {
             return Err(not_proposed(latest, current));
         }
         if rec.tree_hash != live.tree_hash {
-            return Err(stale(changed_paths(&rec.manifest, &live.manifest)));
+            return Err(stale(rev_changed_paths(session, latest, &live.manifest)));
         }
         if let Some(approval) = approval {
             check_signed_tree(session, approval, TreeRef::Rev(latest), &live.manifest)?;
@@ -2353,18 +2445,12 @@ impl ReviewStore {
             return Err(not_proposed(latest, current));
         }
         if revision.is_some_and(|asked| asked != latest) {
-            let rec = self
-                .session
-                .as_ref()
-                .expect("session")
-                .revs
-                .get(&latest)
-                .expect("latest rev");
+            let session = self.session.as_ref().expect("session");
             let live = self.live.as_ref().expect("refreshed");
             return Err(ReviewError::conflict(json!({
                 "reason": "stale",
                 "current_rev": latest,
-                "changed_files": changed_paths(&rec.manifest, &live.manifest),
+                "changed_files": rev_changed_paths(session, latest, &live.manifest),
             })));
         }
         let frozen = self
@@ -2385,7 +2471,9 @@ impl ReviewStore {
         // bytes, as `approve` decides it (#1015 round 7): `rev.json` (its manifest, its
         // `tree_hash`, its `tree_sha256`) is a file the agent can write, so a forged
         // revision whose recorded hash matches the live tree records no override.
-        let (frozen_sha, live_sha, stored_sha, manifest_hash) = {
+        // The revision's tree hash is recomputed from what it froze, its link changes
+        // included (#1035): a revision that changes a link is not `stale` for that alone.
+        let (frozen_sha, live_sha, stored_sha, manifest_hash, links_match) = {
             let live = self.live.as_ref().expect("refreshed");
             let session = self.session.as_ref().expect("session");
             let rec = session.revs.get(&latest).expect("latest rev");
@@ -2393,7 +2481,9 @@ impl ReviewStore {
                 change_set_hash(session, TreeRef::Rev(latest), &live.manifest),
                 change_set_hash(session, TreeRef::Live, &live.manifest),
                 rec.tree_sha256.clone(),
-                tree_hash(&rec.manifest),
+                rev_tree_hash(rec),
+                link_set_digest(&link_changes(session, TreeRef::Rev(latest)))
+                    == link_set_digest(&live_link_changes(session)),
             )
         };
         // The frozen bytes are not the fingerprint recorded when it was proposed.
@@ -2403,6 +2493,16 @@ impl ReviewStore {
                 "error": "the revision's frozen files are not the ones recorded when it was proposed; review it again",
                 "tree_sha256": frozen_sha,
                 "frozen_tree_sha256": stored_sha,
+            })));
+        }
+        // Link changes are not overridden (#1035): frozen ones that are not the working
+        // tree's are a revision no live tree ever had (a link forged into `rev.json`), or
+        // a link moved since; Export would refuse it (`link_mismatch`) either way.
+        if !links_match {
+            return Err(ReviewError::conflict(json!({
+                "reason": "link_mismatch",
+                "error": "the revision's link changes are not the working tree's; propose again",
+                "current_rev": latest,
             })));
         }
         let moved = frozen != live_hash
@@ -2571,6 +2671,27 @@ impl ReviewStore {
         }
         let root = session.state.root.clone();
         let links = links_of(session);
+        // A link that reaches git's own data: `.git`, a path inside it, or a directory
+        // holding one (the project root, an ancestor, a nested repository), changed or
+        // not, tracked or not, at the end of a chain of links too (#1035). Applied in a
+        // checkout, a write through it edits `.git/config` (`core.hooksPath`) or a hook.
+        let changes = link_changes(session, TreeRef::Rev(revision));
+        let reaching_git = links
+            .iter()
+            .chain(changes.iter())
+            .chain(safe_symlinks(&root).iter())
+            .find_map(|l| {
+                let target = l.target.as_deref()?;
+                link_reaches_git(&root, &l.rel, target).then(|| l.rel.clone())
+            });
+        if let Some(path) = reaching_git {
+            return Err(ReviewError::conflict(json!({
+                "reason": "symlink_git",
+                "error": "a link that reaches .git (or a directory holding it, such as the \
+                          project root) is not exported",
+                "path": path,
+            })));
+        }
         // A link git lists or the base commit has leaves the project, under any name,
         // or an untracked link the review does not show is there (#1011).
         let escaping = links
@@ -2602,6 +2723,93 @@ impl ReviewStore {
                 "error": "an untracked link that leaves the project or has a build-output \
                           name is not in the review; remove it, or add it to git",
                 "path": path,
+            })));
+        }
+        // What the revision changes in links, frozen with it (#1035); unchanged links are
+        // not carried. An absolute target is refused there too.
+        if let Some(path) = changes
+            .iter()
+            .find(|l| l.target.as_deref().is_some_and(|t| t.starts_with('/')))
+            .map(|l| l.rel.clone())
+        {
+            return Err(ReviewError::conflict(json!({
+                "reason": "symlink_absolute",
+                "error": "a link with an absolute target is not exported; make it relative",
+                "path": path,
+            })));
+        }
+        // A target that is not UTF-8 is not exported: its bytes would not survive as text.
+        if let Some(path) = links
+            .iter()
+            .chain(changes.iter())
+            .find(|l| {
+                l.target
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with(NON_UTF8_TARGET))
+            })
+            .map(|l| l.rel.clone())
+        {
+            return Err(ReviewError::conflict(json!({
+                "reason": "symlink_not_utf8",
+                "error": "a link whose target is not UTF-8 is not exported",
+                "path": path,
+            })));
+        }
+        // No target has a NUL or a line break in it (the non-UTF-8 form, which starts with
+        // a NUL, is refused above), and no path is changed twice (#1035).
+        if let Some(path) = links
+            .iter()
+            .chain(changes.iter())
+            .find(|l| {
+                l.target
+                    .as_deref()
+                    .is_some_and(|t| t.contains(['\0', '\n', '\r']))
+            })
+            .map(|l| l.rel.clone())
+        {
+            return Err(ReviewError::conflict(json!({
+                "reason": "symlink_bad_target",
+                "error": "a link whose target has a NUL or a line break is not exported",
+                "path": path,
+            })));
+        }
+        let mut seen = BTreeSet::new();
+        if let Some(path) = changes
+            .iter()
+            .find(|l| !seen.insert(&l.rel))
+            .map(|l| l.rel.clone())
+        {
+            return Err(ReviewError::conflict(json!({
+                "reason": "link_mismatch",
+                "error": "the revision changes this link twice; nothing is exported",
+                "path": path,
+            })));
+        }
+        // The frozen changes are `rev.json`'s, which the agent can write: each passes the
+        // live links' policy, read from its text, and the set must be exactly the live
+        // tree's link changes, by SHA-256 (#1035). A link forged into `rev.json` (with its
+        // fingerprint recomputed) is in no live tree, so it is refused here whatever
+        // approved it.
+        if let Some(path) = changes
+            .iter()
+            .find(|l| {
+                l.target
+                    .as_deref()
+                    .is_some_and(|t| target_leaves(&l.rel, t))
+            })
+            .map(|l| l.rel.clone())
+        {
+            return Err(ReviewError::conflict(json!({
+                "reason": "symlink_escape",
+                "path": path,
+            })));
+        }
+        if link_set_digest(&changes) != link_set_digest(&live_link_changes(session)) {
+            return Err(ReviewError::conflict(json!({
+                "reason": "link_mismatch",
+                "error": "the revision's link changes are not the working tree's; nothing is \
+                          exported",
+                "revision": revision,
             })));
         }
         if let Some(large) = self
@@ -2652,7 +2860,12 @@ impl ReviewStore {
         let mut files = Vec::new();
         let mut deleted = Vec::new();
         let mut total: u64 = 0;
+        let held = link_paths(session, &manifest, &changes);
         for path in changed_paths(&baseline, &manifest) {
+            if held.contains(&path) {
+                // A link replaced this base file: it is carried with the links (#1035).
+                continue;
+            }
             if !export_path_ok(&path) {
                 return Err(ReviewError::bad_request(format!("rejected path {path}")));
             }
@@ -2684,10 +2897,7 @@ impl ReviewStore {
                 deleted.push(path);
             }
         }
-        for link in links {
-            if baseline.contains_key(&link.rel) || manifest.contains_key(&link.rel) {
-                continue;
-            }
+        for link in exported_links(session, &manifest, &changes).cloned() {
             if files.len() + deleted.len() >= MAX_EXPORT_FILES {
                 return Err(export_too_large(files.len() + deleted.len(), total));
             }
@@ -2824,6 +3034,7 @@ impl ReviewStore {
             copy.insert(path.clone(), bytes);
         }
         let baseline = session.baseline.clone();
+        let base_links_for_repin = session.state.baseline_links.clone();
         let git_dir = session.state.git_dir_id;
         let revisions = session.revs.len();
         let archive = self.projects.join(".archived");
@@ -2877,6 +3088,9 @@ impl ReviewStore {
                 baseline_source: "repinned".into(),
                 baseline_version: BASELINE_VERSION,
                 git_dir_id: git_dir,
+                // The last reviewed content's links, as its files are its copy (#1035).
+                baseline_links: base_links_for_repin,
+                link_digest_version: LINK_DIGEST_VERSION,
                 baseline_ir: ir_node_map(ir),
                 status: ProjectionStatus::Idle,
                 latest_rev: 0,
@@ -2990,6 +3204,9 @@ impl ReviewStore {
     ///   an agent write meanwhile is `409 drifted`, every file is put back and no revision
     ///   is made.
     /// - Only a verified base commit is restored: without one, `409 base_unverified`.
+    /// - A link change is one change (#1035): any of its ids puts the base's link (or
+    ///   file, or nothing) back, through [`beneath::swap`]; N+1 keeps the link changes
+    ///   left, and `empty_diff` counts them.
     #[allow(clippy::too_many_arguments)]
     pub fn discard_hunks(
         &mut self,
@@ -3028,14 +3245,14 @@ impl ReviewStore {
             return Err(stale(Vec::new()));
         };
         if revision != latest {
-            return Err(stale(changed_paths(&rec.manifest, &live.manifest)));
+            return Err(stale(rev_changed_paths(session, latest, &live.manifest)));
         }
         let current = history_status(&session.state.history, latest);
         if current != ProjectionStatus::Proposed {
             return Err(not_proposed(latest, current));
         }
         if rec.tree_hash != live.tree_hash {
-            return Err(stale(changed_paths(&rec.manifest, &live.manifest)));
+            return Err(stale(rev_changed_paths(session, latest, &live.manifest)));
         }
         let rec = rec.clone();
         let root = session.root_base();
@@ -3060,7 +3277,10 @@ impl ReviewStore {
         }
         // The bytes just read are the revision the person signed, by SHA-256: the FNV
         // manifest alone can be matched by a twin.
-        let links = safe_symlinks(&session.state.root);
+        // The links as they are now, against the base (#1035): the discard leaves them,
+        // and links that moved since the revision was frozen make the tree stale.
+        let links = live_link_changes(session);
+        let link_digest = live.link_digest.clone();
         let frozen =
             frozen_fingerprint(session, latest).filter(|f| Some(f) == rec.tree_sha256.as_ref());
         let Some(frozen) = frozen else {
@@ -3082,7 +3302,23 @@ impl ReviewStore {
         {
             return Err(stale(Vec::new()));
         }
-        let Some(git_old) = verified_base(session, &paths)? else {
+        // The link changes the revision shows (#1035), each with its exact target now.
+        let link_rels: BTreeMap<String, Option<String>> =
+            exported_links(session, &rec.manifest, &links)
+                .map(|l| (l.rel.clone(), l.target.clone()))
+                .collect();
+        let mut live_links: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for (rel, target) in &link_rels {
+            let Some(target) = target else { continue };
+            match beneath::read_link(root, rel) {
+                Some(raw) if link_target_text(&raw) == *target => {
+                    live_links.insert(rel.clone(), raw);
+                }
+                _ => return Err(stale(vec![rel.clone()])),
+            }
+        }
+        let Some(git_old) = verified_base(session, &change_paths(session, &rec.manifest, &links))?
+        else {
             // The baseline copy in the review store has only an FNV hash to check it by.
             return Err(ReviewError::conflict(json!({
                 "reason": "base_unverified",
@@ -3090,7 +3326,8 @@ impl ReviewStore {
             })));
         };
         let git_old = Some(git_old);
-        let files = diff_trees(
+        // The change set exactly as the view built it, ids and all (#1035 round 10).
+        let files = change_files(
             session,
             None,
             TreeRef::Baseline,
@@ -3098,6 +3335,7 @@ impl ReviewStore {
             &rec.manifest,
             Some(&live_bytes),
             git_old.as_ref(),
+            &links,
         );
         let wanted: BTreeSet<String> = ids.iter().cloned().collect();
         // An id is 48 bits: two files can be made to share one. A named id that more than
@@ -3128,29 +3366,98 @@ impl ReviewStore {
         let mut found = BTreeSet::new();
         let mut ambiguous = Vec::new();
         let mut restored_whole = 0usize;
-        let mut not_discardable = Vec::new();
+        let mut not_discardable: Vec<(String, &str)> = Vec::new();
+        const SUBMODULE: &str = "the base has a submodule here";
+        const LINK_TARGET: &str = "the base link's target is not written back: it leaves the \
+                                   project, reaches git's data, or is not UTF-8";
+        const DIR_LINK: &str = "a directory and a link swap places here";
+        // A directory where a link was, or a link where a directory was (#1035 round 10):
+        // neither is one write, so it is refused up front, not found drifted halfway.
+        let base_link_paths: BTreeSet<String> = base_links(session)
+            .map(|b| b.into_keys().collect())
+            .unwrap_or_default();
+        let swaps_with_dir = |path: &str| {
+            let under = format!("{path}/");
+            let link_here = link_rels.contains_key(path) || base_link_paths.contains(path);
+            let dir_here = session.baseline.keys().any(|k| k.starts_with(&under))
+                || rec.manifest.keys().any(|k| k.starts_with(&under));
+            let link_above = path.match_indices('/').any(|(i, _)| {
+                let above = &path[..i];
+                base_link_paths.contains(above) || link_rels.get(above).is_some_and(|t| t.is_some())
+            });
+            (link_here && dir_here) || link_above
+        };
+        let root_path = session.state.root.clone();
         for f in &files {
             let names_file = wanted.contains(&f.file_id);
             let names_hunk = f.hunks.iter().any(|h| wanted.contains(&h.id));
             if !names_file && !names_hunk {
                 continue;
             }
+            if swaps_with_dir(&f.path) {
+                not_discardable.push((f.path.clone(), DIR_LINK));
+                continue;
+            }
             // The old side is the base commit's verified bytes, never the baseline copy.
             let git = git_old.as_ref().expect("a verified base");
+            let new_exec = rec.manifest.get(&f.path).is_some_and(|e| e.exec);
+            let before = match (link_rels.get(&f.path), live_bytes.get(&f.path)) {
+                (Some(_), _) => live_links
+                    .get(&f.path)
+                    .map_or(Node::Absent, |raw| Node::Link(raw.clone())),
+                (None, Some(bytes)) => Node::File(bytes.clone(), new_exec),
+                (None, None) => Node::Absent,
+            };
+            let base_link = match git.get(&f.path).cloned().flatten() {
+                Some((mode, bytes)) if mode == "120000" => match link_target_raw(&bytes) {
+                    Some(raw) if !restored_link_refused(&root_path, &f.path, &raw) => Some(raw),
+                    _ => {
+                        not_discardable.push((f.path.clone(), LINK_TARGET));
+                        continue;
+                    }
+                },
+                _ => None,
+            };
+            // A link change, or a file where the base has a link, is one change (#1035):
+            // any id of it takes the path back to the base whole.
+            if link_rels.contains_key(&f.path) || base_link.is_some() {
+                let put = match (base_link, git.get(&f.path).cloned().flatten()) {
+                    (Some(raw), _) => Node::Link(raw),
+                    (None, Some((mode, bytes))) if mode == "100644" || mode == "100755" => {
+                        Node::File(bytes, mode == "100755")
+                    }
+                    (None, Some(_)) => {
+                        not_discardable.push((f.path.clone(), SUBMODULE));
+                        continue;
+                    }
+                    (None, None) => Node::Absent,
+                };
+                found.insert(f.file_id.clone());
+                f.hunks.iter().for_each(|h| {
+                    if wanted.contains(&h.id) {
+                        found.insert(h.id.clone());
+                    }
+                });
+                refs.push(file_ref(f));
+                restored_whole += 1;
+                plan.push((f.path.clone(), before, put));
+                continue;
+            }
             let (old, base_exec) = match git.get(&f.path).cloned().flatten() {
                 Some((mode, bytes)) if mode == "100644" || mode == "100755" => {
                     (Some(bytes), mode == "100755")
                 }
-                // A symlink or submodule in the base is not restored by writing a file.
+                // A submodule in the base is not restored by writing a file.
                 Some(_) => {
-                    not_discardable.push(f.path.clone());
+                    not_discardable.push((f.path.clone(), SUBMODULE));
                     continue;
                 }
                 None => (None, false),
             };
             let new = live_bytes.get(&f.path).cloned();
-            let new_exec = rec.manifest.get(&f.path).is_some_and(|e| e.exec);
-            let restore_base = old.clone().map(|b| (b, base_exec));
+            let restore_base = old
+                .clone()
+                .map_or(Node::Absent, |b| Node::File(b, base_exec));
             let put = if names_file {
                 found.insert(f.file_id.clone());
                 f.hunks.iter().for_each(|h| {
@@ -3182,20 +3489,21 @@ impl ReviewStore {
                     restored_whole += 1;
                     restore_base
                 } else {
-                    Some((d.bytes, new_exec))
+                    Node::File(d.bytes, new_exec)
                 }
             };
-            plan.push((f.path.clone(), new, put));
+            plan.push((f.path.clone(), before, put));
         }
         if !not_discardable.is_empty() {
-            return Err(ReviewError {
-                status: 400,
-                body: json!({
-                    "reason": "not_discardable",
-                    "error": "the base has a symlink or submodule here; restore it by hand",
-                    "paths": not_discardable,
-                }),
-            });
+            let why: BTreeSet<&str> = not_discardable.iter().map(|(_, why)| *why).collect();
+            return Err(ReviewError::conflict(json!({
+                "reason": "not_discardable",
+                "error": format!(
+                    "{}; nothing was discarded. Uncheck it and restore it by hand",
+                    why.into_iter().collect::<Vec<_>>().join("; ")
+                ),
+                "paths": not_discardable.iter().map(|(p, _)| p).collect::<Vec<_>>(),
+            })));
         }
         if !ambiguous.is_empty() {
             return Err(ReviewError {
@@ -3230,7 +3538,7 @@ impl ReviewStore {
         let mut expected_bytes = live_bytes.clone();
         for (path, _, put) in &plan {
             match put {
-                Some((bytes, exec)) => {
+                Node::File(bytes, exec) => {
                     expected_bytes.insert(path.clone(), bytes.clone());
                     expected.insert(
                         path.clone(),
@@ -3241,15 +3549,28 @@ impl ReviewStore {
                         },
                     );
                 }
-                None => {
+                Node::Absent | Node::Link(_) => {
                     expected.remove(path);
                     expected_bytes.remove(path);
                 }
             }
         }
+        // The link changes left (#1035): every path discarded is the base's again.
+        let restored: BTreeSet<&String> = plan.iter().map(|(path, _, _)| path).collect();
+        let expected_links: Vec<ExportLink> = links
+            .iter()
+            .filter(|l| !restored.contains(&l.rel))
+            .cloned()
+            .collect();
+        // The digest the scan gives the links left; checked on the tree as it is first,
+        // so a scan that digests otherwise refuses rather than drifts.
+        if expected_link_digest(session, &rec.manifest, &links) != link_digest {
+            return Err(stale(Vec::new()));
+        }
+        let expected_digest = expected_link_digest(session, &expected, &expected_links);
         // The fingerprint revision N+1 must have when frozen.
-        let expect_sha =
-            fingerprint_of(session, &expected, &expected_bytes, &links).ok_or_else(|| {
+        let expect_sha = fingerprint_of(session, &expected, &expected_bytes, &expected_links)
+            .ok_or_else(|| {
                 ReviewError::conflict(json!({
                     "reason": "drifted",
                     "error": "the discarded tree could not be fingerprinted; nothing was discarded",
@@ -3257,35 +3578,31 @@ impl ReviewStore {
             })?;
         let held = beneath::hold(root)?;
         let base = root.through(&held);
-        fn put_of(p: &Option<(Vec<u8>, bool)>) -> beneath::Put<'_> {
-            match p {
-                Some((bytes, exec)) => beneath::Put::File { bytes, exec: *exec },
-                None => beneath::Put::Absent,
-            }
-        }
         let mut written: Vec<usize> = Vec::new();
         let undo = |written: &[usize]| {
             for &i in written.iter().rev() {
                 let (path, before, put) = &plan[i];
-                let exec = rec.manifest.get(path).is_some_and(|e| e.exec);
-                let back = before.as_ref().map(|b| (b.clone(), exec));
-                let now = put.as_ref().map(|(b, _)| b.as_slice());
-                if let Err(e) = beneath::replace(base, path, now, put_of(&back)) {
+                if let Err(e) = beneath::swap(base, path, put.is(), before.put()) {
                     tracing::warn!(%path, "discard: could not put the file back: {e:#}");
                 }
             }
         };
         for (i, (path, before, put)) in plan.iter().enumerate() {
-            match beneath::replace(base, path, before.as_deref(), put_of(put)) {
+            match beneath::swap(base, path, before.is(), put.put()) {
                 Ok(beneath::Swap::Done) => written.push(i),
                 Ok(swap) => {
                     undo(&written);
                     return Err(ReviewError::conflict(json!({
                         "reason": "drifted",
-                        "error": if swap == beneath::Swap::NotAFile {
-                            "a symlink or directory is in the way; nothing was discarded"
-                        } else {
-                            "the file changed while discarding; nothing was discarded"
+                        "error": match swap {
+                            beneath::Swap::NotAFile => {
+                                "a symlink or directory is in the way; nothing was discarded"
+                            }
+                            beneath::Swap::NameTaken => {
+                                "every temporary name next to the file was taken; nothing \
+                                 was discarded"
+                            }
+                            _ => "the file changed while discarding; nothing was discarded",
                         },
                         "path": path,
                     })));
@@ -3298,16 +3615,20 @@ impl ReviewStore {
         }
         drop(held);
         self.refresh_live(true)?;
-        let live_hash = self.live.as_ref().map(|l| l.tree_hash.clone());
-        if live_hash.as_deref() != Some(tree_hash(&expected).as_str()) {
+        // The whole tree must be what was planned: the files as written and the link
+        // changes as they were, both by SHA-256 as the freeze takes them (#1035). A
+        // revision that changes a link keeps that change in N+1.
+        let live = self.live.as_ref().expect("refreshed");
+        let session = self.session.as_ref().expect("session");
+        let still = live.link_digest == expected_digest
+            && live.tree_hash == live_tree_hash(&expected, expected_digest.as_deref())
+            && live_link_changes(session) == expected_links;
+        if !still {
             let session = self.session.as_ref().expect("session");
             let held = beneath::hold(session.root_base())?;
             let base = session.root_base().through(&held);
             for (path, before, put) in plan.iter().rev() {
-                let exec = rec.manifest.get(path).is_some_and(|e| e.exec);
-                let back = before.as_ref().map(|b| (b.clone(), exec));
-                let now = put.as_ref().map(|(b, _)| b.as_slice());
-                let _ = beneath::replace(base, path, now, put_of(&back));
+                let _ = beneath::swap(base, path, put.is(), before.put());
             }
             drop(held);
             self.refresh_live(true)?;
@@ -3338,10 +3659,7 @@ impl ReviewStore {
                 let held = beneath::hold(session.root_base())?;
                 let base = session.root_base().through(&held);
                 for (path, before, put) in plan.iter().rev() {
-                    let exec = rec.manifest.get(path).is_some_and(|e| e.exec);
-                    let back = before.as_ref().map(|b| (b.clone(), exec));
-                    let now = put.as_ref().map(|(b, _)| b.as_slice());
-                    if let Err(err) = beneath::replace(base, path, now, put_of(&back)) {
+                    if let Err(err) = beneath::swap(base, path, put.is(), before.put()) {
                         tracing::warn!(%path, "discard: could not put the file back: {err:#}");
                     }
                 }
@@ -3774,7 +4092,7 @@ fn change_set_hash(session: &Session, t: TreeRef, live: &Manifest) -> Option<Str
     let manifest = manifest_of(session, t, live);
     let paths = changed_paths(&session.baseline, manifest);
     let bytes = read_tree_bytes(session, t, manifest, &paths);
-    fingerprint_of(session, manifest, &bytes, &links_of(session))
+    fingerprint_of(session, manifest, &bytes, &link_changes(session, t))
 }
 
 /// The bytes of tree `t` at `paths`, each read once: the single copy a view both diffs
@@ -3801,7 +4119,8 @@ fn git_mode(entry: &FileEntry) -> &'static str {
 }
 
 /// `human_sig::approval_tree_hash` of tree `manifest` from bytes already read and the
-/// safe symlinks export adds. `None` when a changed file's bytes are missing.
+/// link changes export adds (`links`, from [`link_changes`]). `None` when a changed
+/// file's bytes are missing.
 fn fingerprint_of(
     session: &Session,
     manifest: &Manifest,
@@ -3810,7 +4129,11 @@ fn fingerprint_of(
 ) -> Option<String> {
     use crate::human_sig::ChangeEntry;
     let mut entries = Vec::new();
+    let held = link_paths(session, manifest, links);
     for path in changed_paths(&session.baseline, manifest) {
+        if held.contains(&path) {
+            continue;
+        }
         let file = match manifest.get(&path) {
             Some(entry) => Some((git_mode(entry).to_string(), sha256_hex(bytes.get(&path)?))),
             None => None,
@@ -3838,15 +4161,166 @@ fn links_of(session: &Session) -> Vec<ExportLink> {
         .unwrap_or_else(|| safe_symlinks(&session.state.root))
 }
 
-/// The symlinks export adds to tree `manifest`'s change set.
+/// The base's links, by path, with their targets (#1035): the base commit's, read from
+/// git, in a git project; the baseline scan's otherwise, or when the base commit's cannot
+/// be read. `None` for a state recorded before the baseline's links were.
+fn base_links(session: &Session) -> Option<BTreeMap<String, String>> {
+    if session.state.git_head.is_some() {
+        if let Some(rules) = session.rules() {
+            return Some(rules.links.clone());
+        }
+    }
+    session.state.baseline_links.clone()
+}
+
+/// The links a baseline records (#1035), by path, with their exact targets: the base
+/// commit's mode-120000 entries when there is one (the working tree may already hold the
+/// agent's changes), else the safe links in the tree.
+fn baseline_link_map(root: &Path, head: Option<&str>) -> BTreeMap<String, String> {
+    if let Some(head) = head {
+        if let Some(rules) = crate::git_base::base_rules(root, head) {
+            return rules
+                .links
+                .into_iter()
+                .map(|(rel, target)| (rel, link_target_text(&target)))
+                .collect();
+        }
+    }
+    link_map(root)
+}
+
+/// The safe links in the tree below `root`, by path, with their targets.
+fn link_map(root: &Path) -> BTreeMap<String, String> {
+    safe_symlinks(root)
+        .into_iter()
+        .filter_map(|l| l.target.map(|t| (l.rel, t)))
+        .collect()
+}
+
+/// The links the live tree changes from the base (#1035): one whose target differs, one
+/// added (with its target) and one removed (with none). An unchanged link is none of
+/// them. Without a record of the base's links, every link, as before.
+fn live_link_changes(session: &Session) -> Vec<ExportLink> {
+    let now = links_of(session);
+    let Some(base) = base_links(session) else {
+        return now;
+    };
+    let mut out: Vec<ExportLink> = now
+        .iter()
+        .filter(|l| base.get(&l.rel) != l.target.as_ref())
+        .cloned()
+        .collect();
+    if session.links.is_none() {
+        // The walk lists the links there now: a base link it does not find is gone.
+        let listed: BTreeSet<&String> = now.iter().map(|l| &l.rel).collect();
+        out.extend(
+            base.keys()
+                .filter(|rel| !listed.contains(rel))
+                .map(|rel| ExportLink {
+                    rel: rel.clone(),
+                    target: None,
+                }),
+        );
+        out.sort_by(|a, b| a.rel.cmp(&b.rel));
+    }
+    out
+}
+
+/// The link changes of tree `t` (#1035): a revision's frozen ones, the live tree's, and
+/// none for the baseline.
+fn link_changes(session: &Session, t: TreeRef) -> Vec<ExportLink> {
+    match t {
+        TreeRef::Baseline => Vec::new(),
+        TreeRef::Rev(n) => session
+            .revs
+            .get(&n)
+            .and_then(|r| r.links.clone())
+            .unwrap_or_else(|| live_link_changes(session)),
+        TreeRef::Live => live_link_changes(session),
+    }
+}
+
+/// The live tree's hash: the files' [`tree_hash`], with the digest of the link changes
+/// folded in when there are any (#1035).
+fn live_tree_hash(manifest: &Manifest, link_digest: Option<&str>) -> String {
+    match link_digest {
+        Some(digest) => sha256_hex(format!("{}\0links\0{digest}", tree_hash(manifest)).as_bytes()),
+        None => tree_hash(manifest),
+    }
+}
+
+/// A revision's tree hash from what it froze: its manifest, and the digest of its link
+/// changes when it has any, as [`live_tree_hash`] took it from the live tree (#1035).
+fn rev_tree_hash(rec: &RevisionRecord) -> String {
+    let digest = rec
+        .links
+        .as_deref()
+        .filter(|l| !l.is_empty())
+        .map(link_set_digest);
+    live_tree_hash(&rec.manifest, digest.as_deref())
+}
+
+/// [`rev_tree_hash`] as it was before [`LINK_DIGEST_VERSION`] 1, when the link changes
+/// were digested as `rel\0target` lines, which a path or target with a line break in it
+/// made ambiguous. Only to recognize a stored hash for its upgrade.
+fn rev_tree_hash_v0(rec: &RevisionRecord) -> Option<String> {
+    let links = rec.links.as_deref().filter(|l| !l.is_empty())?;
+    let mut sorted: Vec<&ExportLink> = links.iter().collect();
+    sorted.sort_by(|a, b| a.rel.cmp(&b.rel));
+    let lines: Vec<String> = sorted
+        .iter()
+        .map(|l| format!("{}\0{}", l.rel, l.target.as_deref().unwrap_or("\0deleted")))
+        .collect();
+    let digest = sha256_hex(lines.join("\n").as_bytes());
+    Some(live_tree_hash(&rec.manifest, Some(&digest)))
+}
+
+/// Revisions frozen before [`LINK_DIGEST_VERSION`] 1 get their tree hash with the
+/// unambiguous link digest, each only when its stored hash is exactly the old one of
+/// what it froze (#1035). One that is not stays as it is: it no longer matches the live
+/// tree, so it is stale, never approved or exported on a guess.
+fn upgrade_rev_link_digests(session: &mut Session) -> ReviewResult<()> {
+    let dir = session.dir.clone();
+    for (n, rec) in session.revs.iter_mut() {
+        if rev_tree_hash_v0(rec).as_deref() == Some(rec.tree_hash.as_str()) {
+            rec.tree_hash = rev_tree_hash(rec);
+            write_json(&rev_dir(&dir, *n).join("rev.json"), &*rec)?;
+        }
+    }
+    session.state.link_digest_version = LINK_DIGEST_VERSION;
+    Ok(())
+}
+
+/// Without a git scan (no base commit), the digest of the links that differ from the
+/// baseline's, as [`link_scan`] makes it; `None` when none does or the baseline's links
+/// were not recorded.
+fn walked_link_digest(session: &Session) -> Option<String> {
+    session.state.baseline_links.as_ref()?;
+    let changed = live_link_changes(session);
+    (!changed.is_empty()).then(|| link_set_digest(&changed))
+}
+
+/// The links of `links` (a tree's link changes) export adds to tree `manifest`'s change
+/// set: none where a file is. A link in the place of a base file is one (#1035): it
+/// stands for that path's change, not the file's deletion ([`link_paths`]).
 fn exported_links<'a>(
     session: &'a Session,
     manifest: &'a Manifest,
     links: &'a [ExportLink],
 ) -> impl Iterator<Item = &'a ExportLink> {
-    links
-        .iter()
-        .filter(|l| !session.baseline.contains_key(&l.rel) && !manifest.contains_key(&l.rel))
+    links.iter().filter(|l| {
+        !manifest.contains_key(&l.rel)
+            && (l.target.is_some() || !session.baseline.contains_key(&l.rel))
+    })
+}
+
+/// The paths a link now holds in tree `manifest`'s change set (#1035): a base file
+/// replaced by a link is that link's change, never a deletion beside it.
+fn link_paths(session: &Session, manifest: &Manifest, links: &[ExportLink]) -> BTreeSet<String> {
+    exported_links(session, manifest, links)
+        .filter(|l| l.target.is_some())
+        .map(|l| l.rel.clone())
+        .collect()
 }
 
 /// The symlinks the fingerprint and export carry, shown as files whose content is the
@@ -3857,15 +4331,39 @@ fn symlink_files(
     links: &[ExportLink],
     git_old: Option<&HashMap<String, BaseFile>>,
 ) -> Vec<DiffFile> {
+    let base = git_old.is_none().then(|| base_links(session)).flatten();
     exported_links(session, manifest, links)
         .map(|link| {
-            let old = git_old.and_then(|g| g.get(&link.rel).cloned().flatten());
+            // The old side: the base commit's link read from git, or the baseline's.
+            let old = match git_old {
+                Some(g) => g.get(&link.rel).cloned().flatten(),
+                None => base
+                    .as_ref()
+                    .and_then(|b| b.get(&link.rel))
+                    .map(|t| ("120000".to_string(), t.clone().into_bytes())),
+            };
+            // Its file id (#1035), so the person can select it whole like any file: from
+            // each side's mode and bytes, so a link and a file with the same bytes differ.
+            let side = |mode: &str, bytes: &[u8]| {
+                let mut buf = mode.as_bytes().to_vec();
+                buf.push(0);
+                buf.extend_from_slice(bytes);
+                sha256_hex(&buf)
+            };
+            let old_side = old.as_ref().map(|(mode, bytes)| side(mode, bytes));
+            let new_side = link.target.as_ref().map(|t| side("120000", t.as_bytes()));
+            let id = diff_engine::file_id(
+                &link.rel,
+                old_side.as_deref().map(|h| (h, false)),
+                new_side.as_deref().map(|h| (h, false)),
+            );
             let Some(new) = link.target.as_ref().map(String::as_bytes) else {
                 // The base commit's link is gone (#1011).
                 let old = old.map(|(_, bytes)| bytes).unwrap_or_default();
                 let mut f = diff_engine::diff_file(&link.rel, Some(&old), None)
                     .unwrap_or_else(|| diff_engine::mode_change(&link.rel, "120000"));
                 f.mode = Some("120000".to_string());
+                f.file_id = id;
                 return f;
             };
             let mut f = match &old {
@@ -3878,6 +4376,11 @@ fn symlink_files(
                     .unwrap_or_else(|| diff_engine::mode_change(&link.rel, "120000")),
             };
             f.mode = Some("120000".to_string());
+            let same =
+                matches!(&old, Some((mode, bytes)) if mode == "120000" && bytes.as_slice() == new);
+            if !same {
+                f.file_id = id;
+            }
             f
         })
         .collect()
@@ -4421,6 +4924,48 @@ fn diff_trees(
     files
 }
 
+/// Tree `target`'s change set against `base` as the view shows it, with its hunk and
+/// file ids: its files ([`diff_trees`]) and its link changes `links` ([`symlink_files`]),
+/// a base file a link replaced being that link's change (#1035). The view, Discard and
+/// Reject all build it here, from the same old side, so an id the person picks is one
+/// the others find.
+#[allow(clippy::too_many_arguments)]
+fn change_files(
+    session: &Session,
+    live: Option<&Manifest>,
+    base: TreeRef,
+    target: TreeRef,
+    target_manifest: &Manifest,
+    target_bytes: Option<&BTreeMap<String, Vec<u8>>>,
+    git_old: Option<&HashMap<String, BaseFile>>,
+    links: &[ExportLink],
+) -> Vec<DiffFile> {
+    let mut files = diff_trees(
+        session,
+        live,
+        base,
+        target,
+        target_manifest,
+        target_bytes,
+        git_old,
+    );
+    let held = link_paths(session, target_manifest, links);
+    files.retain(|f| !held.contains(&f.path));
+    files.extend(symlink_files(session, target_manifest, links, git_old));
+    files
+}
+
+/// The paths whose old side [`change_files`] reads for tree `manifest` with link changes
+/// `links`: the changed files and the links.
+fn change_paths(session: &Session, manifest: &Manifest, links: &[ExportLink]) -> Vec<String> {
+    changed_paths(&session.baseline, manifest)
+        .into_iter()
+        .chain(exported_links(session, manifest, links).map(|l| l.rel.clone()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 /// [`DiffFile::file_id`] of a path from its old bytes (and exec bit) and its new manifest
 /// entry's hash (and exec bit).
 fn change_file_id(path: &str, old: Option<(&[u8], bool)>, new: Option<(&str, bool)>) -> String {
@@ -4520,7 +5065,76 @@ fn clean_hunk_ids(ids: &[String], required: bool) -> ReviewResult<Vec<String>> {
 /// (#782); `None` without a base commit (the baseline copy is the old side then).
 /// One file a discard changes: its path, its bytes now (`None`: absent), and what goes
 /// there (`None`: nothing; else the bytes and whether it is executable).
-type DiscardStep = (String, Option<Vec<u8>>, Option<(Vec<u8>, bool)>);
+type DiscardStep = (String, Node, Node);
+
+/// What a discard finds or puts at a path (#986, #1035): nothing, a regular file (bytes,
+/// executable), or a symlink with its exact target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Node {
+    Absent,
+    File(Vec<u8>, bool),
+    Link(Vec<u8>),
+}
+
+impl Node {
+    fn is(&self) -> beneath::Is<'_> {
+        match self {
+            Node::Absent => beneath::Is::Absent,
+            Node::File(bytes, _) => beneath::Is::File(bytes),
+            Node::Link(target) => beneath::Is::Link(target),
+        }
+    }
+
+    fn put(&self) -> beneath::Put<'_> {
+        match self {
+            Node::Absent => beneath::Put::Absent,
+            Node::File(bytes, exec) => beneath::Put::File { bytes, exec: *exec },
+            Node::Link(target) => beneath::Put::Link { target },
+        }
+    }
+}
+
+/// A base link's target as written to the file system: the bytes git stores, or the
+/// text [`link_target_text`] made of them (a baseline link's). `None` for one no link
+/// can have.
+fn link_target_raw(bytes: &[u8]) -> Option<Vec<u8>> {
+    if let Some(hex) = bytes.strip_prefix(NON_UTF8_TARGET.as_bytes()) {
+        if hex.len() % 2 != 0 {
+            return None;
+        }
+        return hex
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+            .collect();
+    }
+    (!bytes.is_empty() && !bytes.contains(&0)).then(|| bytes.to_vec())
+}
+
+/// The link digest the live scan gives a tree whose files are `manifest` and whose link
+/// changes are `links` (#1035): the git scan also digests a base link a file is now in
+/// the place of, which it does not list; the walk lists it as gone.
+fn expected_link_digest(
+    session: &Session,
+    manifest: &Manifest,
+    links: &[ExportLink],
+) -> Option<String> {
+    if session.links.is_none() {
+        session.state.baseline_links.as_ref()?;
+        return (!links.is_empty()).then(|| link_set_digest(links));
+    }
+    let mut changed = links.to_vec();
+    if let Some(base) = base_links(session) {
+        for rel in base.keys() {
+            if manifest.contains_key(rel) && !changed.iter().any(|l| l.rel == *rel) {
+                changed.push(ExportLink {
+                    rel: rel.clone(),
+                    target: None,
+                });
+            }
+        }
+    }
+    (!changed.is_empty()).then(|| link_set_digest(&changed))
+}
 
 /// The ids of `wanted` that more than one change has: two hunks (of one file or of two),
 /// or a hunk and a file. Each with the paths holding it, in id order. `changes` is each
@@ -4638,9 +5252,9 @@ fn flagged_hunks(session: &Session, n: u32, ids: &[String]) -> ReviewResult<Vec<
 /// file ids.
 fn rev_change_files(session: &Session, n: u32) -> ReviewResult<Vec<DiffFile>> {
     let manifest = &session.revs[&n].manifest;
-    let paths = changed_paths(&session.baseline, manifest);
-    let git_old = verified_base(session, &paths)?;
-    Ok(diff_trees(
+    let links = link_changes(session, TreeRef::Rev(n));
+    let git_old = verified_base(session, &change_paths(session, manifest, &links))?;
+    Ok(change_files(
         session,
         None,
         TreeRef::Baseline,
@@ -4648,6 +5262,7 @@ fn rev_change_files(session: &Session, n: u32) -> ReviewResult<Vec<DiffFile>> {
         manifest,
         None,
         git_old.as_ref(),
+        &links,
     ))
 }
 
@@ -5147,7 +5762,7 @@ impl Session {
                     links: read
                         .links
                         .into_iter()
-                        .map(|(rel, target)| (rel, String::from_utf8_lossy(&target).into_owned()))
+                        .map(|(rel, target)| (rel, link_target_text(&target)))
                         .collect(),
                     gitlinks: read.gitlinks.into_iter().collect(),
                     submodule_bases: Default::default(),
@@ -5170,10 +5785,12 @@ impl Session {
                     }
                     ignores.push((dir.to_string(), bytes));
                 }
+                // Its links are the ones recorded with the last reviewed content (#1035):
+                // the old base's, read from git when it still could be.
                 ProjectRules {
                     head: None,
                     excludes: Some(base_excludes(&ignores)),
-                    links: BTreeMap::new(),
+                    links: self.state.baseline_links.clone().unwrap_or_default(),
                     // No recorded commit for any submodule: each checked-out one is
                     // unreviewed until a base commit is pinned again (fails closed).
                     gitlinks: BTreeMap::new(),
@@ -5340,7 +5957,10 @@ fn link_scan(
                 scan.unreviewed_links.push(rel.clone());
                 continue;
             }
-            changed.push(format!("{rel}\0{}", now.as_deref().unwrap_or("\0deleted")));
+            changed.push(ExportLink {
+                rel: rel.clone(),
+                target: now.clone(),
+            });
         }
         if now.is_none() && present {
             continue;
@@ -5351,7 +5971,7 @@ fn link_scan(
         });
     }
     if !changed.is_empty() {
-        scan.link_digest = Some(sha256_hex(changed.join("\n").as_bytes()));
+        scan.link_digest = Some(link_set_digest(&changed));
     }
     scan
 }
@@ -5385,7 +6005,7 @@ fn path_kind(root: &Path, rel: &str) -> PathKind {
             }
         } else if meta.file_type().is_symlink() {
             return match fs::read_link(&path) {
-                Ok(target) => PathKind::Link(target.to_string_lossy().replace('\\', "/")),
+                Ok(target) => PathKind::Link(os_link_target(&target)),
                 Err(_) => PathKind::Other,
             };
         } else if meta.is_dir() {
@@ -5900,7 +6520,7 @@ fn export_path_ok(rel: &str) -> bool {
     parts.all(|part| !part.is_empty() && part != "." && part != ".." && part != ".git")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ExportLink {
     rel: String,
     /// `None`: the base commit's link at `rel` is gone (#1011).
@@ -5972,7 +6592,7 @@ fn safe_symlinks(root: &Path) -> Vec<ExportLink> {
                     if !link_escapes(root, &entry.path()) {
                         out.push(ExportLink {
                             rel,
-                            target: Some(target.to_string_lossy().replace('\\', "/")),
+                            target: Some(os_link_target(&target)),
                         });
                     }
                 }
@@ -5986,6 +6606,248 @@ fn safe_symlinks(root: &Path) -> Vec<ExportLink> {
     let mut out = Vec::new();
     walk(root, root, "", &mut out);
     out
+}
+
+/// Whether `name` is git's directory name as some checkout would read it (#1035): `.git`
+/// in any case; with the code points HFS+ ignores (`.g\u{200c}it`), other invisible
+/// ones, spaces or combining marks anywhere in it, or in full-width form (`．ｇｉｔ`); on
+/// NTFS with the trailing dots or spaces Windows drops, an alternate stream
+/// (`.git::$INDEX_ALLOCATION`), or an 8.3 short name (`GIT~1`..`GIT~9`, `GI7EBA~1`).
+/// git's own `is_ntfs_dotgit`/`is_hfs_dotgit` (`git_base`, #1015) are applied first;
+/// this folds more than any one file system does, failing closed.
+fn names_git_dir(name: &str) -> bool {
+    // git's own checks (fsck's `hasDotgit`, as `git_base`'s tree parser applies them)
+    // first; the folding below is wider, and either one is enough.
+    if crate::git_base::is_ntfs_dotgit(name) || crate::git_base::is_hfs_dotgit(name) {
+        return true;
+    }
+    let folded: String = name
+        .chars()
+        .filter_map(|c| {
+            let u = c as u32;
+            // Full-width ASCII (NFKC folds it) and the ideographic space.
+            let c = match u {
+                0xff01..=0xff5e => char::from_u32(u - 0xfee0)?,
+                0x3000 => ' ',
+                _ => c,
+            };
+            let invisible = c.is_whitespace()
+                || c.is_control()
+                || matches!(
+                    c as u32,
+                    0x00ad
+                        | 0x034f
+                        | 0x061c
+                        | 0x115f..=0x1160
+                        | 0x17b4..=0x17b5
+                        | 0x180b..=0x180f
+                        | 0x200b..=0x200f
+                        | 0x202a..=0x202e
+                        | 0x2060..=0x206f
+                        | 0x3164
+                        | 0xfe00..=0xfe0f
+                        | 0xfeff
+                        | 0xffa0
+                        | 0xfff0..=0xfff8
+                        | 0x1d173..=0x1d17a
+                        | 0xe0000..=0xe0fff
+                );
+            // Combining marks: a letter with one is read as the letter by some.
+            let combining = matches!(
+                c as u32,
+                0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe20..=0xfe2f
+            );
+            (!invisible && !combining).then_some(c)
+        })
+        .collect();
+    // NTFS: a stream (`:...`) names the file before it; trailing dots go (spaces are
+    // already gone).
+    let n = folded
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if n == ".git" {
+        return true;
+    }
+    // An 8.3 short name of `.git`: `git~N`, or the hashed form, `gi` and four hex
+    // digits, then `~N`.
+    match n.split_once('~') {
+        Some((stem, num)) => {
+            let hashed = stem.len() == 6
+                && stem.starts_with("gi")
+                && stem[2..].bytes().all(|b| b.is_ascii_hexdigit());
+            (stem == "git" || hashed) && !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+/// Whether directory `dir` holds a git directory under any name [`names_git_dir`] reads as
+/// one (a nested repository's `.GIT` on a case-insensitive checkout too) (#1035).
+fn holds_git_dir(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| names_git_dir(&e.file_name().to_string_lossy()))
+    })
+}
+
+/// Whether the link at `rel` with `target` reaches git's own data (#1035): `.git`, a
+/// path inside it, or a directory holding one (the project root or an ancestor of it,
+/// a nested repository). Read from the target's text, then from where the link (and any
+/// chain it starts) resolves now.
+fn link_reaches_git(root: &Path, rel: &str, target: &str) -> bool {
+    target_text_reaches_git(rel, target) || resolves_to_git(root, &root.join(rel))
+}
+
+/// [`link_reaches_git`] read from the target's text alone.
+fn target_text_reaches_git(rel: &str, target: &str) -> bool {
+    if !target.starts_with('/') {
+        let mut parts: Vec<&str> = rel.split('/').collect();
+        parts.pop();
+        let mut above = false;
+        // A backslash separates on a Windows checkout of the export.
+        for part in target.split(['/', '\\']) {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    if parts.pop().is_none() {
+                        above = true;
+                    }
+                }
+                name => {
+                    if above {
+                        // Back down from above the root: where it lands is read below.
+                        break;
+                    }
+                    parts.push(name);
+                }
+            }
+        }
+        // Above the root, the text says nothing about this project: where it lands is
+        // read below, and a link that leaves the project is `symlink_escape`'s.
+        if !above && (parts.is_empty() || parts.iter().any(|p| names_git_dir(p))) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `path`, resolved through every link on it, is or holds git's own data, or is
+/// the project root or above it ([`link_reaches_git`]).
+fn resolves_to_git(root: &Path, path: &Path) -> bool {
+    let (Ok(resolved), Ok(root)) = (path.canonicalize(), root.canonicalize()) else {
+        return false;
+    };
+    if root.starts_with(&resolved) {
+        return true;
+    }
+    if resolved.strip_prefix(&root).is_ok_and(|rest| {
+        rest.components()
+            .any(|c| names_git_dir(&c.as_os_str().to_string_lossy()))
+    }) {
+        return true;
+    }
+    resolved.is_dir() && holds_git_dir(&resolved)
+}
+
+/// The text a link target is compared, fingerprinted and exported as (#1035): its exact
+/// bytes when they are UTF-8, never normalized (a `\\` stays one). Otherwise a form no real
+/// target has, [`NON_UTF8_TARGET`] then the bytes in hex, so a retarget between two
+/// non-UTF-8 targets is still a change, and Export refuses it (`symlink_not_utf8`).
+fn link_target_text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => {
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            format!("{NON_UTF8_TARGET}{hex}")
+        }
+    }
+}
+
+/// A link target read from the file system, as [`link_target_text`].
+fn os_link_target(target: &Path) -> String {
+    link_target_text(target.as_os_str().as_encoded_bytes())
+}
+
+/// What [`link_target_text`] starts a non-UTF-8 target with: a NUL, which no link target
+/// has.
+const NON_UTF8_TARGET: &str = "\0non-utf8:";
+
+/// Whether a link a discard would put back at `rel` with `target` is refused (#1035
+/// round 10, defence in depth): the base's own link, but written only if it stays in
+/// the project and reaches none of git's data, by its text ([`target_leaves`],
+/// [`link_reaches_git`]'s reading) and by where it would resolve now. A target that is
+/// not UTF-8 is refused too: it is never exported either.
+fn restored_link_refused(root: &Path, rel: &str, target: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(target) else {
+        return true;
+    };
+    if text.contains(['\0', '\n', '\r']) || target_leaves(rel, text) {
+        return true;
+    }
+    // The link at `rel` is not this one yet: the target is resolved from its directory.
+    let parent = match rel.rsplit_once('/') {
+        Some((dir, _)) => root.join(dir),
+        None => root.to_path_buf(),
+    };
+    let lands = parent.join(text);
+    if target_text_reaches_git(rel, text) || resolves_to_git(root, &lands) {
+        return true;
+    }
+    match (lands.canonicalize(), root.canonicalize()) {
+        (Ok(resolved), Ok(root)) => !resolved.starts_with(root),
+        // A dangling target reads nothing, as for a live link.
+        (Err(_), _) => false,
+        (Ok(_), Err(_)) => true,
+    }
+}
+
+/// Whether a link at `rel` with relative `target` leaves the project, read from the text
+/// alone (#1035): a frozen link change in `rev.json` has no link on disk to resolve. A
+/// `..` above the root leaves, as does an empty target, a Windows drive or root, and a
+/// backslash counts as a separator.
+fn target_leaves(rel: &str, target: &str) -> bool {
+    if target.is_empty() || target.starts_with(['/', '\\']) {
+        return true;
+    }
+    if target
+        .split(['/', '\\'])
+        .next()
+        .is_some_and(|c| c.contains(':'))
+    {
+        return true;
+    }
+    let mut depth = rel.split('/').count().saturating_sub(1);
+    for part in target.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            _ => depth += 1,
+        }
+    }
+    false
+}
+
+/// The SHA-256 of a set of link changes, in path order, as the live tree's are compared
+/// with a revision's frozen ones (#1035).
+fn link_set_digest(links: &[ExportLink]) -> String {
+    // As JSON, which no path or target can be confused across: each entry is one array
+    // element and every string is quoted and escaped.
+    let mut sorted: Vec<&ExportLink> = links.iter().collect();
+    sorted.sort_by(|a, b| (&a.rel, &a.target).cmp(&(&b.rel, &b.target)));
+    sha256_hex(
+        serde_json::to_string(&sorted)
+            .unwrap_or_default()
+            .as_bytes(),
+    )
 }
 
 fn link_escapes(root: &Path, link: &Path) -> bool {
@@ -11185,6 +12047,565 @@ mod tests {
         assert_eq!(store.approve(2, None, None).unwrap()["decision"], "approve");
     }
 
+    /// #1035: a discard on a revision that also retargets a link is checked against the
+    /// whole planned tree, files and link changes, so it succeeds and N+1 keeps the link
+    /// change; before, the files-only check called it drifted and rolled it back.
+    #[cfg(unix)]
+    #[test]
+    fn a_discard_keeps_the_revisions_link_change() {
+        let env = Env::new("review-1035-discard-link");
+        env.write("src/a.c", &three_hunk_text(false));
+        env.write("src/other.c", "int other;\n");
+        std::os::unix::fs::symlink("a.c", env.root.join("src/t.h")).unwrap();
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &ir)
+            .unwrap();
+        env.write("src/a.c", &three_hunk_text(true));
+        retarget(&env, "src/t.h", "other.c");
+        store.propose(&ir, &[], &args("hunks and a link")).unwrap();
+        let link = |store: &ReviewStore, rev: u32| {
+            store
+                .session
+                .as_ref()
+                .and_then(|s| s.revs.get(&rev))
+                .and_then(|r| r.links.clone())
+        };
+        let retargeted = Some(vec![ExportLink {
+            rel: "src/t.h".into(),
+            target: Some("other.c".into()),
+        }]);
+        assert_eq!(link(&store, 1), retargeted);
+        let ids = rev_ids(&mut store, &ir);
+        let middle = ids["src/a.c"].1[1].clone();
+        let fb = store
+            .discard_hunks(&ir, "p1", 1, &frozen_sha(&store, 1), &[middle], None, None)
+            .unwrap_or_else(|e| panic!("{}", e.body));
+        assert_eq!(fb["revision"].as_u64(), Some(2));
+        let mut want: Vec<String> = three_hunk_text(true).lines().map(String::from).collect();
+        want[29] = "line 30".into();
+        assert_eq!(
+            fs::read_to_string(env.root.join("src/a.c")).unwrap(),
+            want.join("\n") + "\n"
+        );
+        assert_eq!(
+            fs::read_link(env.root.join("src/t.h")).unwrap(),
+            Path::new("other.c")
+        );
+        assert_eq!(link(&store, 2), retargeted, "N+1 keeps the link change");
+        let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        assert_eq!(
+            (view.revision, view.status),
+            (2, ProjectionStatus::Proposed)
+        );
+        assert_eq!(
+            fb["tree_sha256"].as_str(),
+            Some(frozen_sha(&store, 2).as_str())
+        );
+    }
+
+    /// The link changes of revision `rev` as frozen, none for none.
+    fn rev_links(store: &ReviewStore, rev: u32) -> Vec<ExportLink> {
+        store
+            .session
+            .as_ref()
+            .and_then(|s| s.revs.get(&rev))
+            .and_then(|r| r.links.clone())
+            .unwrap_or_default()
+    }
+
+    /// aebb (#1035 round 10): a link change's hunk or file id was `400 unknown_hunk`, so
+    /// Discard selected with a link selected failed, and Accept selected with a link left
+    /// unselected too. Each kind of link change (retarget, add, delete), alone and with a
+    /// file hunk, goes back to the base commit's link in the working tree, N+1 freezes
+    /// what is left, and it approves.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_change_is_discarded_back_to_the_base() {
+        use std::os::unix::fs::symlink;
+        for kind in ["retarget", "add", "delete"] {
+            for with_file in [false, true] {
+                let case = format!("{kind} with_file={with_file}");
+                let env = Env::new("review-1035-discard-link-kinds");
+                env.write("src/a.c", &three_hunk_text(false));
+                env.write("src/other.c", "int other;\n");
+                if kind != "add" {
+                    symlink("a.c", env.root.join("src/t.h")).unwrap();
+                }
+                let ir = IrGraph::new();
+                let mut store = env.store();
+                store
+                    .register_session("p1", &env.root, Some(&env.commit_all()), &ir)
+                    .unwrap();
+                env.write("src/a.c", &three_hunk_text(true));
+                match kind {
+                    "retarget" => retarget(&env, "src/t.h", "other.c"),
+                    "add" => symlink("other.c", env.root.join("src/t.h")).unwrap(),
+                    _ => fs::remove_file(env.root.join("src/t.h")).unwrap(),
+                }
+                store.propose(&ir, &[], &args("a link and hunks")).unwrap();
+                assert_eq!(rev_links(&store, 1).len(), 1, "{case}");
+                let ids = rev_ids(&mut store, &ir);
+                let (link_file, link_hunks) = ids
+                    .get("src/t.h")
+                    .cloned()
+                    .unwrap_or_else(|| panic!("{case}: no link change shown: {ids:?}"));
+                // The link by a hunk id alone (as the person selects it), by its file id
+                // beside a file hunk.
+                let named = if with_file {
+                    vec![link_file, ids["src/a.c"].1[1].clone()]
+                } else {
+                    vec![link_hunks[0].clone()]
+                };
+                let fb = store
+                    .discard_hunks(&ir, "p1", 1, &frozen_sha(&store, 1), &named, None, None)
+                    .unwrap_or_else(|e| panic!("{case}: {}", e.body));
+                assert_eq!(fb["revision"].as_u64(), Some(2), "{case}");
+                let link = env.root.join("src/t.h");
+                match kind {
+                    "add" => assert!(link.symlink_metadata().is_err(), "{case}: still there"),
+                    _ => assert_eq!(fs::read_link(&link).unwrap(), Path::new("a.c"), "{case}"),
+                }
+                assert_eq!(rev_links(&store, 2), Vec::new(), "{case}: N+1 has no link");
+                let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+                assert_eq!(shown_paths(&view), vec!["src/a.c:Modified"], "{case}");
+                assert_eq!(
+                    (view.revision, view.status),
+                    (2, ProjectionStatus::Proposed),
+                    "{case}"
+                );
+                let mut want: Vec<String> =
+                    three_hunk_text(true).lines().map(String::from).collect();
+                if with_file {
+                    want[29] = "line 30".into();
+                }
+                assert_eq!(
+                    fs::read_to_string(env.root.join("src/a.c")).unwrap(),
+                    want.join("\n") + "\n",
+                    "{case}"
+                );
+                assert_eq!(
+                    fb["tree_sha256"].as_str(),
+                    Some(frozen_sha(&store, 2).as_str()),
+                    "{case}"
+                );
+                // Accept selected: N+1 is the person's to approve.
+                assert_eq!(
+                    store.approve(2, None, None).unwrap()["decision"],
+                    "approve",
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// aebb (#1035 round 10): `empty_diff` counted files only, so discarding every file
+    /// hunk of a revision that also changes links was refused. N+1 is the links alone;
+    /// discarding the links too is still `409 empty_diff`, and leaves the tree alone.
+    #[cfg(unix)]
+    #[test]
+    fn discarding_every_file_hunk_leaves_the_link_changes() {
+        use std::os::unix::fs::symlink;
+        let env = Env::new("review-1035-discard-files-keep-links");
+        env.write("src/a.c", &three_hunk_text(false));
+        env.write("src/other.c", "int other;\n");
+        symlink("a.c", env.root.join("src/t.h")).unwrap();
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &ir)
+            .unwrap();
+        env.write("src/a.c", &three_hunk_text(true));
+        retarget(&env, "src/t.h", "other.c");
+        symlink("a.c", env.root.join("src/n.h")).unwrap();
+        store.propose(&ir, &[], &args("hunks and links")).unwrap();
+        let ids = rev_ids(&mut store, &ir);
+        let everything: Vec<String> = ids.values().map(|(file, _)| file.clone()).collect();
+        assert_eq!(everything.len(), 3, "{ids:?}");
+        let refused = store
+            .discard_hunks(
+                &ir,
+                "p1",
+                1,
+                &frozen_sha(&store, 1),
+                &everything,
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!((refused.status, reason(&refused)), (409, "empty_diff"));
+        assert_eq!(
+            fs::read_link(env.root.join("src/t.h")).unwrap(),
+            Path::new("other.c")
+        );
+        let file_hunks = ids["src/a.c"].1.clone();
+        let fb = store
+            .discard_hunks(
+                &ir,
+                "p1",
+                1,
+                &frozen_sha(&store, 1),
+                &file_hunks,
+                None,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{}", e.body));
+        assert_eq!(fb["revision"].as_u64(), Some(2));
+        assert_eq!(
+            fs::read_to_string(env.root.join("src/a.c")).unwrap(),
+            three_hunk_text(false)
+        );
+        let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        assert_eq!(
+            shown_paths(&view),
+            vec!["src/n.h:Added", "src/t.h:Modified"],
+            "N+1 is the link changes alone"
+        );
+        assert_eq!(rev_links(&store, 2), rev_links(&store, 1));
+        assert_eq!(
+            fb["tree_sha256"].as_str(),
+            Some(frozen_sha(&store, 2).as_str())
+        );
+        assert_eq!(store.approve(2, None, None).unwrap()["decision"], "approve");
+    }
+
+    /// #1035 round 10 self-attack: an agent that retargets the link while the discard
+    /// writes is caught by the link's exact target: `409 drifted`, the file already
+    /// written is put back, the agent's link is left as it made it, and no revision is
+    /// frozen.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_retargeted_during_its_discard_is_drifted() {
+        use std::os::unix::fs::symlink;
+        let env = Env::new("review-1035-discard-link-race");
+        env.write("src/a.c", &three_hunk_text(false));
+        env.write("src/other.c", "int other;\n");
+        symlink("a.c", env.root.join("src/t.h")).unwrap();
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &ir)
+            .unwrap();
+        env.write("src/a.c", &three_hunk_text(true));
+        retarget(&env, "src/t.h", "other.c");
+        store.propose(&ir, &[], &args("a link and hunks")).unwrap();
+        let ids = rev_ids(&mut store, &ir);
+        let named = vec![ids["src/a.c"].1[1].clone(), ids["src/t.h"].0.clone()];
+        let root = env.root.clone();
+        let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+        let hook_fired = fired.clone();
+        crate::beneath::TEST_BEFORE_OPEN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |rel: &str| {
+                // Once the file is written: the scans before the writes open it too.
+                let written =
+                    fs::read_to_string(root.join("src/a.c")).ok() != Some(three_hunk_text(true));
+                if rel == "src/t.h" && written && !hook_fired.get() {
+                    hook_fired.set(true);
+                    fs::remove_file(root.join("src/t.h")).unwrap();
+                    symlink("evil.c", root.join("src/t.h")).unwrap();
+                }
+            }));
+        });
+        let e = store
+            .discard_hunks(&ir, "p1", 1, &frozen_sha(&store, 1), &named, None, None)
+            .unwrap_err();
+        crate::beneath::TEST_BEFORE_OPEN.with(|h| *h.borrow_mut() = None);
+        assert!(fired.get(), "the retarget ran");
+        assert_eq!((e.status, reason(&e)), (409, "drifted"), "{}", e.body);
+        assert_eq!(
+            fs::read_to_string(env.root.join("src/a.c")).unwrap(),
+            three_hunk_text(true),
+            "the file written is put back"
+        );
+        assert_eq!(
+            fs::read_link(env.root.join("src/t.h")).unwrap(),
+            Path::new("evil.c")
+        );
+        assert_eq!(store.latest_rev(), 1);
+    }
+
+    /// aebb (#1035 round 10) in a continued review: the base link's old side is the
+    /// verified baseline's (`repinned_base_files`), and a discarded retarget puts it back.
+    #[cfg(unix)]
+    #[test]
+    fn a_continued_review_discards_a_link_back_to_the_baseline() {
+        use std::os::unix::fs::symlink;
+        let env = Env::new("review-1035-repin-discard-link");
+        env.write("src/a.c", &three_hunk_text(false));
+        env.write("src/other.c", "int other;\n");
+        symlink("a.c", env.root.join("src/t.h")).unwrap();
+        let head = env.commit_all();
+        let ir = IrGraph::new();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&head), &ir)
+            .unwrap();
+        env.write("src/b.c", "int b;\n");
+        agent_commit(&env, "agent");
+        let agents = env.head();
+        fs::remove_file(
+            env.root
+                .join(".git/objects")
+                .join(&head[..2])
+                .join(&head[2..]),
+        )
+        .unwrap();
+        drop(store);
+        let mut store = env.reload_at(&head);
+        store.repin_base("p1", &agents, &ir).unwrap();
+        retarget(&env, "src/t.h", "other.c");
+        env.write("src/a.c", &three_hunk_text(true));
+        store.propose(&ir, &[], &args("continued")).unwrap();
+        let ids = rev_ids(&mut store, &ir);
+        let link = ids["src/t.h"].1[0].clone();
+        let fb = store
+            .discard_hunks(&ir, "p1", 1, &frozen_sha(&store, 1), &[link], None, None)
+            .unwrap_or_else(|e| panic!("{}", e.body));
+        assert_eq!(fb["revision"].as_u64(), Some(2));
+        assert_eq!(
+            fs::read_link(env.root.join("src/t.h")).unwrap(),
+            Path::new("a.c")
+        );
+        let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        assert_eq!(
+            shown_paths(&view),
+            vec!["src/a.c:Modified", "src/b.c:Added"]
+        );
+        assert_eq!(rev_links(&store, 2), Vec::new());
+    }
+
+    /// aebb (#1035 round 11): in a continued review a type change, a file where the base
+    /// had a link (`src/b.c`) or a link where it had a file (`src/e.h`), got other ids in
+    /// Discard than in the view, so naming it was `400 unknown_hunk`. Both build their
+    /// change set in one function now: each is discarded by its file id and by its hunk
+    /// id, and Accept selected leaving it unchecked approves N+1 with the other.
+    #[cfg(unix)]
+    #[test]
+    fn a_continued_review_discards_type_changes_by_any_id() {
+        use std::os::unix::fs::symlink;
+        for path in ["src/b.c", "src/e.h"] {
+            for by_file in [true, false] {
+                let case = format!("{path} by_file={by_file}");
+                let env = Env::new("review-1035-repin-type-change");
+                env.write("src/a.c", &three_hunk_text(false));
+                env.write("src/e.h", "int e;\n");
+                symlink("a.c", env.root.join("src/b.c")).unwrap();
+                let head = env.commit_all();
+                let ir = IrGraph::new();
+                let mut store = env.signed_store();
+                store
+                    .register_session("p1", &env.root, Some(&head), &ir)
+                    .unwrap();
+                env.write("src/x.c", "int x;\n");
+                agent_commit(&env, "agent");
+                let agents = env.head();
+                fs::remove_file(
+                    env.root
+                        .join(".git/objects")
+                        .join(&head[..2])
+                        .join(&head[2..]),
+                )
+                .unwrap();
+                drop(store);
+                let mut store = env.reload_at(&head);
+                store.repin_base("p1", &agents, &ir).unwrap();
+                fs::remove_file(env.root.join("src/b.c")).unwrap();
+                env.write("src/b.c", "int b;\n");
+                fs::remove_file(env.root.join("src/e.h")).unwrap();
+                symlink("a.c", env.root.join("src/e.h")).unwrap();
+                store.propose(&ir, &[], &args("type changes")).unwrap();
+                let ids = rev_ids(&mut store, &ir);
+                let (file, hunks) = ids
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_else(|| panic!("{case}: not shown: {ids:?}"));
+                let named = if by_file {
+                    vec![file]
+                } else {
+                    vec![hunks
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| panic!("{case}: no hunk"))]
+                };
+                let fb = store
+                    .discard_hunks(&ir, "p1", 1, &frozen_sha(&store, 1), &named, None, None)
+                    .unwrap_or_else(|e| panic!("{case}: {}", e.body));
+                assert_eq!(fb["revision"].as_u64(), Some(2), "{case}");
+                let (kept, kept_kind) = if path == "src/b.c" {
+                    assert_eq!(
+                        fs::read_link(env.root.join("src/b.c")).unwrap(),
+                        Path::new("a.c"),
+                        "{case}"
+                    );
+                    ("src/e.h", "Modified")
+                } else {
+                    let meta = env.root.join("src/e.h").symlink_metadata().unwrap();
+                    assert!(meta.is_file(), "{case}");
+                    assert_eq!(
+                        fs::read_to_string(env.root.join("src/e.h")).unwrap(),
+                        "int e;\n"
+                    );
+                    ("src/b.c", "Modified")
+                };
+                let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+                // Files first, then link changes, as the view lists them.
+                let mut shown_now = shown_paths(&view);
+                shown_now.sort();
+                assert_eq!(
+                    shown_now,
+                    vec![format!("{kept}:{kept_kind}"), "src/x.c:Added".to_string()],
+                    "{case}"
+                );
+                // Accept selected, `path` left unchecked: N+1 is approved.
+                let tree = shown(&mut store, 2);
+                store
+                    .approve(2, None, Some(&approval_of("p1", 2, &tree)))
+                    .unwrap_or_else(|e| panic!("{case}: {}", e.body));
+            }
+        }
+    }
+
+    /// aebb (#1035 round 11): a link replaced by a directory, or a directory by a link,
+    /// is not one write: discarding either side was `409 drifted` though nothing moved.
+    /// It is `409 not_discardable`, saying so, and the tree is left alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_and_a_link_swapping_places_is_not_discardable() {
+        use std::os::unix::fs::symlink;
+        for link_to_dir in [true, false] {
+            let env = Env::new("review-1035-discard-dir-link");
+            env.write("src/a.c", "int a;\n");
+            if link_to_dir {
+                symlink("a.c", env.root.join("src/t")).unwrap();
+            } else {
+                env.write("src/t/y.c", "int y;\n");
+            }
+            let ir = IrGraph::new();
+            let mut store = env.store();
+            store
+                .register_session("p1", &env.root, Some(&env.commit_all()), &ir)
+                .unwrap();
+            if link_to_dir {
+                fs::remove_file(env.root.join("src/t")).unwrap();
+                env.write("src/t/y.c", "int y;\n");
+            } else {
+                fs::remove_dir_all(env.root.join("src/t")).unwrap();
+                symlink("a.c", env.root.join("src/t")).unwrap();
+            }
+            store.propose(&ir, &[], &args("swap")).unwrap();
+            let ids = rev_ids(&mut store, &ir);
+            for path in ["src/t", "src/t/y.c"] {
+                let case = format!("link_to_dir={link_to_dir} {path}");
+                let (file, _) = ids
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_else(|| panic!("{case}: not shown: {ids:?}"));
+                let e = store
+                    .discard_hunks(&ir, "p1", 1, &frozen_sha(&store, 1), &[file], None, None)
+                    .unwrap_err();
+                assert_eq!((e.status, reason(&e)), (409, "not_discardable"), "{case}");
+                assert!(
+                    e.body["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("a directory and a link swap places"),
+                    "{case}: {}",
+                    e.body
+                );
+                assert_eq!(e.body["paths"], json!([path]), "{case}");
+            }
+            let t = env.root.join("src/t").symlink_metadata().unwrap();
+            assert_eq!(t.is_dir(), link_to_dir, "the tree is left alone");
+            assert_eq!(store.latest_rev(), 1);
+        }
+    }
+
+    /// aebb (#1035 round 11, defence in depth): a base link a discard would put back is
+    /// written only if it stays in the project and reaches none of git's data, read from
+    /// its text and from where it would resolve: else `409 not_discardable`.
+    #[cfg(unix)]
+    #[test]
+    fn a_discard_never_writes_back_a_link_that_escapes() {
+        use std::os::unix::fs::symlink;
+        for target in ["../../outside.c", "../.git/config", "..", "../.git"] {
+            let env = Env::new("review-1035-discard-escape");
+            env.write("src/a.c", "int a;\n");
+            symlink(target, env.root.join("src/t.h")).unwrap();
+            let ir = IrGraph::new();
+            let mut store = env.store();
+            store
+                .register_session("p1", &env.root, Some(&env.commit_all()), &ir)
+                .unwrap();
+            retarget(&env, "src/t.h", "a.c");
+            env.write("src/a.c", "int a2;\n");
+            store.propose(&ir, &[], &args("retarget")).unwrap();
+            let ids = rev_ids(&mut store, &ir);
+            let file = ids["src/t.h"].0.clone();
+            let e = store
+                .discard_hunks(&ir, "p1", 1, &frozen_sha(&store, 1), &[file], None, None)
+                .unwrap_err();
+            assert_eq!((e.status, reason(&e)), (409, "not_discardable"), "{target}");
+            assert_eq!(
+                fs::read_link(env.root.join("src/t.h")).unwrap(),
+                Path::new("a.c"),
+                "{target}"
+            );
+        }
+    }
+
+    /// aebb (#1035 round 11): a temporary name already taken next to the path was a
+    /// `500`. `beneath::swap` takes a fresh random name each try; only when every one is
+    /// taken does it give up (`NameTaken`, a 409 in Discard), writing nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_taken_temporary_name_is_retried_then_refused() {
+        use crate::beneath::{swap, Base, Is, Put, Swap, TEST_TEMP_NAMES};
+        let env = Env::new("review-1035-temp-taken");
+        env.write("src/f.c", "one\n");
+        env.write("src/.planted", "planted\n");
+        let base = Base::plain(&env.root);
+        let file = Put::File {
+            bytes: b"two\n",
+            exec: false,
+        };
+        let link = Put::Link { target: b"f.c" };
+        // Every try finds its name taken: nothing is written.
+        for put in [file, link] {
+            TEST_TEMP_NAMES.with(|t| *t.borrow_mut() = vec![".planted".to_string(); 64]);
+            let out = swap(base, "src/f.c", Is::File(b"one\n"), put).unwrap();
+            TEST_TEMP_NAMES.with(|t| t.borrow_mut().clear());
+            assert_eq!(out, Swap::NameTaken);
+            assert_eq!(
+                fs::read_to_string(env.root.join("src/f.c")).unwrap(),
+                "one\n"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(env.root.join("src/.planted")).unwrap(),
+            "planted\n"
+        );
+        // The first name taken, the next (random) one free: written.
+        TEST_TEMP_NAMES.with(|t| *t.borrow_mut() = vec![".planted".to_string()]);
+        let out = swap(base, "src/f.c", Is::File(b"one\n"), file).unwrap();
+        assert_eq!(out, Swap::Done);
+        TEST_TEMP_NAMES.with(|t| *t.borrow_mut() = vec![".planted".to_string()]);
+        let out = swap(base, "src/g.h", Is::Absent, link).unwrap();
+        assert_eq!(out, Swap::Done);
+        assert_eq!(
+            fs::read_to_string(env.root.join("src/f.c")).unwrap(),
+            "two\n"
+        );
+        assert_eq!(
+            fs::read_link(env.root.join("src/g.h")).unwrap(),
+            Path::new("f.c")
+        );
+        assert_eq!(
+            fs::read_to_string(env.root.join("src/.planted")).unwrap(),
+            "planted\n"
+        );
+    }
+
     /// #986: what a discard refuses, and that a refused discard leaves the tree alone.
     #[test]
     fn discard_refuses_unknown_stale_and_everything() {
@@ -11736,6 +13157,691 @@ mod tests {
         (env, store)
     }
 
+    /// A project with a file the links point at and links `tools/run`, `tools/keep`
+    /// and `tools/gone`: in git (`git: true`, committed) or not.
+    #[cfg(unix)]
+    fn tool_links(name: &str, git: bool) -> (Env, ReviewStore) {
+        use std::os::unix::fs::symlink;
+        let env = Env::new(name);
+        env.write("src/a.c", &c_source("<="));
+        env.write("tools/probe", "#!/bin/sh\n");
+        env.write("tools/other", "#!/bin/sh\nexit 1\n");
+        for rel in ["tools/run", "tools/keep", "tools/gone"] {
+            symlink("probe", env.root.join(rel)).unwrap();
+        }
+        let mut store = env.signed_store();
+        let head = git.then(|| env.commit_all());
+        store
+            .register_session("p1", &env.root, head.as_deref(), &IrGraph::new())
+            .unwrap();
+        (env, store)
+    }
+
+    fn link_hunks(view: &ProjectionView, rel: &str) -> String {
+        let f = view
+            .files
+            .iter()
+            .find(|f| f.path == rel)
+            .unwrap_or_else(|| panic!("{rel} not shown: {:?}", shown_paths(view)));
+        assert_eq!(f.mode.as_deref(), Some("120000"), "{rel}");
+        serde_json::to_string(&f.hunks).unwrap()
+    }
+
+    /// #1035: an unchanged link is no change. It is not listed, not fingerprinted and
+    /// not exported, in a git project or not.
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_link_shows_no_change_and_is_not_exported() {
+        for git in [true, false] {
+            let (env, mut store) = tool_links("review-1035-unchanged", git);
+            assert_eq!(
+                live_view(&mut store).status,
+                ProjectionStatus::Idle,
+                "git {git}"
+            );
+            env.write("src/a.c", &c_source("<"));
+            let view = live_view(&mut store);
+            assert_eq!(
+                shown_paths(&view),
+                vec!["src/a.c:Modified".to_string()],
+                "git {git}"
+            );
+            if !git {
+                continue;
+            }
+            store.propose(&IrGraph::new(), &[], &args("bound")).unwrap();
+            let tree = approve_latest(&mut store);
+            let export = commit_check(&mut store, 1).unwrap();
+            let paths: Vec<&str> = export["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|f| f["path"].as_str())
+                .collect();
+            assert_eq!(paths, vec!["src/a.c"], "{export}");
+            assert_eq!(export["deleted"], json!([]));
+            assert_eq!(human_sig::export_tree_hash(&export).unwrap(), tree);
+        }
+    }
+
+    /// #1035: a link retargeted with no other change can be proposed, and shows as its
+    /// own change with the old and the new target.
+    #[cfg(unix)]
+    #[test]
+    fn a_retarget_alone_can_be_proposed_and_shows_the_old_and_new_target() {
+        for git in [true, false] {
+            let (env, mut store) = tool_links("review-1035-retarget", git);
+            retarget(&env, "tools/run", "other");
+            let view = live_view(&mut store);
+            assert_eq!(
+                shown_paths(&view),
+                vec!["tools/run:Modified".to_string()],
+                "git {git}"
+            );
+            let hunks = link_hunks(&view, "tools/run");
+            assert!(
+                hunks.contains("probe") && hunks.contains("other"),
+                "{hunks}"
+            );
+            assert_eq!(view.status, ProjectionStatus::Evolving, "git {git}");
+            store
+                .propose(&IrGraph::new(), &[], &args("retarget"))
+                .unwrap();
+            // The frozen revision shows the same, whatever the link is now.
+            retarget(&env, "tools/run", "probe");
+            store.mark_dirty();
+            let q = ViewQuery {
+                rev: Some(1),
+                ..ViewQuery::default()
+            };
+            let frozen = store.view(&IrGraph::new(), Vec::new(), q).unwrap();
+            let hunks = link_hunks(&frozen, "tools/run");
+            assert!(hunks.contains("other"), "git {git}: {hunks}");
+        }
+    }
+
+    /// #1035: Export carries the links the revision changes (a retarget, an added link,
+    /// a removed one) and no other, and the approval signature covers them.
+    #[cfg(unix)]
+    #[test]
+    fn export_carries_only_the_changed_links() {
+        let (env, mut store) = tool_links("review-1035-export", true);
+        retarget(&env, "tools/run", "other");
+        std::os::unix::fs::symlink("other", env.root.join("tools/new")).unwrap();
+        fs::remove_file(env.root.join("tools/gone")).unwrap();
+        let view = live_view(&mut store);
+        assert_eq!(
+            shown_paths(&view),
+            vec![
+                "tools/gone:Deleted".to_string(),
+                "tools/new:Added".to_string(),
+                "tools/run:Modified".to_string(),
+            ]
+        );
+        store.propose(&IrGraph::new(), &[], &args("links")).unwrap();
+        let tree = approve_latest(&mut store);
+        let export = commit_check(&mut store, 1).unwrap();
+        let mut files: Vec<(String, String, String)> = export["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f["path"].as_str().unwrap().to_string(),
+                    f["mode"].as_str().unwrap().to_string(),
+                    f["content_base64"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        files.sort();
+        let link = |p: &str| (p.to_string(), "120000".to_string(), base64_encode(b"other"));
+        assert_eq!(
+            files,
+            vec![link("tools/new"), link("tools/run")],
+            "{export}"
+        );
+        assert_eq!(export["deleted"], json!(["tools/gone"]));
+        assert_eq!(human_sig::export_tree_hash(&export).unwrap(), tree);
+    }
+
+    /// #1035 self-attack: a tracked file replaced by a link showed only as a deletion,
+    /// and Export deleted the file without carrying the link. The link is that path's
+    /// change now: shown with the file as its old side, signed and exported as mode
+    /// `120000`, with no deletion beside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_replaced_by_a_link_is_that_links_change() {
+        let (env, mut store) = tool_links("review-1035-file-to-link", true);
+        fs::remove_file(env.root.join("tools/other")).unwrap();
+        std::os::unix::fs::symlink("probe", env.root.join("tools/other")).unwrap();
+        let view = live_view(&mut store);
+        assert_eq!(shown_paths(&view), vec!["tools/other:Modified".to_string()]);
+        let hunks = link_hunks(&view, "tools/other");
+        assert!(
+            hunks.contains("exit 1") && hunks.contains("probe"),
+            "{hunks}"
+        );
+        store.propose(&IrGraph::new(), &[], &args("swap")).unwrap();
+        let tree = approve_latest(&mut store);
+        let export = commit_check(&mut store, 1).unwrap();
+        assert_eq!(export["deleted"], json!([]), "{export}");
+        let files = export["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "{export}");
+        assert_eq!(files[0]["path"], "tools/other");
+        assert_eq!(files[0]["mode"], "120000");
+        assert_eq!(files[0]["content_base64"], base64_encode(b"probe"));
+        assert_eq!(human_sig::export_tree_hash(&export).unwrap(), tree);
+    }
+
+    /// Writes `links` into revision `rev`'s `rev.json` and makes its recorded fingerprint
+    /// (`rev.json` and `state.json`) the one those links give, as an agent shell can (#1035).
+    fn forge_rev_links(env: &Env, rev: u32, links: Value) -> String {
+        let path = env.rev_file(rev, "rev.json");
+        let mut rec: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        rec["links"] = links;
+        rec["tree_sha256"] = Value::Null;
+        fs::write(&path, rec.to_string()).unwrap();
+        let store = env.reload();
+        let forged = frozen_fingerprint(store.session.as_ref().unwrap(), rev).unwrap();
+        rec["tree_sha256"] = json!(forged);
+        fs::write(&path, rec.to_string()).unwrap();
+        let state = env.review.join("projects/p1/state.json");
+        let mut st: Value = serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
+        for h in st["history"].as_array_mut().unwrap() {
+            if h["rev"] == rev {
+                h["tree_sha256"] = json!(forged);
+            }
+        }
+        fs::write(&state, st.to_string()).unwrap();
+        forged
+    }
+
+    /// #1015 round 7 with #1035: force-approve decides `stale` from the revision's tree
+    /// hash recomputed with its link changes, so a revision that changes a link and still
+    /// is the working tree records no override.
+    #[cfg(unix)]
+    #[test]
+    fn force_approving_a_current_link_change_records_no_override() {
+        let (env, mut store) = tool_links("review-1035-force-link", true);
+        retarget(&env, "tools/run", "other");
+        store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+        let tree = shown(&mut store, 1);
+        let force = signed(&test_keys::human(), FORCE_APPROVE_TARGET, "p1", 1, &tree);
+        let out = store
+            .force_approve(&IrGraph::new(), Some(1), None, Some(&force))
+            .unwrap();
+        assert_eq!(out["overrides"], json!([]), "{out}");
+        assert!(commit_check(&mut store, 1).is_ok());
+    }
+
+    /// aebb's blocker (#1035): a link forged into `rev.json` before approval, with the
+    /// fingerprint recomputed, is shown, but force-approve refuses it (`link_mismatch`), and
+    /// so does Export had it been approved: an escaping target by its text, and any link
+    /// that is not the working tree's.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_forged_into_rev_json_is_never_exported() {
+        for (rel, target, refused) in [
+            ("tools/evil", "../../../../../etc/cron.d", "symlink_escape"),
+            ("tools/evil", "..\\..\\..\\etc\\cron.d", "symlink_escape"),
+            ("tools/ok", "probe", "link_mismatch"),
+        ] {
+            let (env, mut store) = tool_links("review-1035-forged-link", true);
+            env.write("src/a.c", &c_source("<"));
+            store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+            drop(store);
+            let forged = forge_rev_links(&env, 1, json!([{ "rel": rel, "target": target }]));
+            let mut store = env.reload();
+            let view = store
+                .view(
+                    &IrGraph::new(),
+                    Vec::new(),
+                    ViewQuery {
+                        rev: Some(1),
+                        ..ViewQuery::default()
+                    },
+                )
+                .unwrap();
+            assert!(
+                shown_paths(&view).contains(&format!("{rel}:Added")),
+                "{:?}",
+                shown_paths(&view)
+            );
+            // Refused at force-approve: the frozen link changes are not the live tree's.
+            let force = signed(&test_keys::human(), FORCE_APPROVE_TARGET, "p1", 1, &forged);
+            let err = store
+                .force_approve(&IrGraph::new(), Some(1), None, Some(&force))
+                .unwrap_err();
+            assert_eq!(reason(&err), "link_mismatch", "{rel}: {}", err.body);
+            // And at Export, had it been approved (`state.json` is agent-writable too).
+            drop(store);
+            env.forge_approved(1);
+            let mut store = env.reload();
+            let worktree = store.test_stamp().1.unwrap();
+            let err = store.export_files("p1", 1, &worktree).unwrap_err();
+            assert_eq!(reason(&err), refused, "{rel} -> {target}: {}", err.body);
+        }
+    }
+
+    /// aebb (#1035): link targets are compared as their exact bytes. A retarget between
+    /// two non-UTF-8 targets, or from `/` to `\` separators, is a change the review shows;
+    /// a non-UTF-8 target is never exported.
+    #[cfg(unix)]
+    #[test]
+    fn link_targets_are_compared_byte_for_byte() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        let env = Env::new("review-1035-target-bytes");
+        env.write("src/a.c", &c_source("<="));
+        env.write("lib/x.h", "int x;\n");
+        symlink(OsStr::from_bytes(b"p\xffx"), env.root.join("src/w")).unwrap();
+        symlink("../lib/x.h", env.root.join("src/b.h")).unwrap();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &IrGraph::new())
+            .unwrap();
+        assert!(shown_paths(&live_view(&mut store)).is_empty());
+        retarget(&env, "src/b.h", "..\\lib\\x.h");
+        assert_eq!(
+            shown_paths(&live_view(&mut store)),
+            vec!["src/b.h:Modified"],
+            "a backslash retarget is a change"
+        );
+        retarget(&env, "src/b.h", "../lib/x.h");
+        fs::remove_file(env.root.join("src/w")).unwrap();
+        symlink(OsStr::from_bytes(b"p\xfex"), env.root.join("src/w")).unwrap();
+        assert_eq!(
+            shown_paths(&live_view(&mut store)),
+            vec!["src/w:Modified"],
+            "a non-UTF-8 retarget is a change"
+        );
+        store
+            .propose(&IrGraph::new(), &[], &args("retarget"))
+            .unwrap();
+        approve_latest(&mut store);
+        let worktree = store.test_stamp().1.unwrap();
+        let err = store.export_files("p1", 1, &worktree).unwrap_err();
+        assert_eq!(reason(&err), "symlink_not_utf8", "{}", err.body);
+        assert_eq!(err.body["path"], "src/w");
+    }
+
+    /// aebb (#1035): names a checkout reads as `.git` that the text check missed. A
+    /// nested repository whose git directory is `.GIT`, an HFS+ ignorable code point in
+    /// `.git`, and an NTFS stream of `.git`.
+    #[cfg(unix)]
+    #[test]
+    fn more_names_that_reach_git_are_never_exported() {
+        use std::os::unix::fs::symlink;
+        for (rel, target, nested) in [
+            ("tools/n", "../sub", true),
+            ("tools/h", "../.g\u{200c}it/config", false),
+            ("tools/s", "../.git::$INDEX_ALLOCATION/config", false),
+            ("tools/d", "..\\.git\\config", false),
+        ] {
+            let (env, mut store) = tool_links("review-1035-git-names", true);
+            if nested {
+                fs::create_dir_all(env.root.join("sub/.GIT")).unwrap();
+                env.write("sub/x.c", "int x;\n");
+            }
+            symlink(target, env.root.join(rel)).unwrap();
+            store.propose(&IrGraph::new(), &[], &args(rel)).unwrap();
+            approve_latest(&mut store);
+            let worktree = store.test_stamp().1.unwrap();
+            let err = store.export_files("p1", 1, &worktree).unwrap_err();
+            assert_eq!(
+                reason(&err),
+                "symlink_git",
+                "{rel} -> {target}: {}",
+                err.body
+            );
+            assert_eq!(err.body["path"], rel);
+        }
+    }
+
+    fn link(rel: &str, target: Option<&str>) -> ExportLink {
+        ExportLink {
+            rel: rel.into(),
+            target: target.map(String::from),
+        }
+    }
+
+    /// aebb round 2 (#1035): the set of link changes is compared by an encoding no path or
+    /// target can be confused across. Each forged frozen set beside the live set it was
+    /// built to collide with.
+    #[test]
+    fn the_link_set_digest_has_no_collisions() {
+        let cases = [
+            // aebb's forgery: one entry standing for an add and a delete.
+            (
+                vec![link("tools/a", Some("other\ntools/gone\0\0deleted"))],
+                vec![link("tools/a", Some("other")), link("tools/gone", None)],
+            ),
+            // Two adds as one.
+            (
+                vec![link("a", Some("x\nb\0y"))],
+                vec![link("a", Some("x")), link("b", Some("y"))],
+            ),
+            // A delete hidden in a path.
+            (
+                vec![link("a\0\0deleted\nb", Some("y"))],
+                vec![link("a", None), link("b", Some("y"))],
+            ),
+            // A delete standing for a target.
+            (vec![link("a", Some("\0deleted"))], vec![link("a", None)]),
+            // The same path twice.
+            (
+                vec![link("a", Some("x")), link("a", Some("x"))],
+                vec![link("a", Some("x"))],
+            ),
+        ];
+        for (forged, live) in cases {
+            assert_ne!(
+                link_set_digest(&forged),
+                link_set_digest(&live),
+                "{forged:?} vs {live:?}"
+            );
+        }
+        // The order the entries come in does not matter.
+        assert_eq!(
+            link_set_digest(&[link("b", Some("y")), link("a", None)]),
+            link_set_digest(&[link("a", None), link("b", Some("y"))])
+        );
+    }
+
+    /// aebb round 2 (#1035): the forged frozen entry `tools/a -> "other\ntools/gone\0\0deleted"`
+    /// for a live add and delete, force-approved, is not exported; nor is a frozen set that
+    /// changes one path twice.
+    #[cfg(unix)]
+    #[test]
+    fn a_frozen_link_set_forged_to_collide_is_never_exported() {
+        use std::os::unix::fs::symlink;
+        for forged in [
+            json!([{ "rel": "tools/a", "target": "other\ntools/gone\u{0}\u{0}deleted" }]),
+            json!([
+                { "rel": "tools/a", "target": "other" },
+                { "rel": "tools/a", "target": "other" },
+                { "rel": "tools/gone", "target": null }
+            ]),
+        ] {
+            let (env, mut store) = tool_links("review-1035-link-collision", true);
+            symlink("other", env.root.join("tools/a")).unwrap();
+            fs::remove_file(env.root.join("tools/gone")).unwrap();
+            store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+            drop(store);
+            // A path changed twice has no fingerprint at all (`approval_tree_hash` refuses
+            // a repeated path), so nothing can sign it.
+            let path = env.rev_file(1, "rev.json");
+            let mut rec: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            rec["links"] = forged.clone();
+            rec["tree_sha256"] = Value::Null;
+            fs::write(&path, rec.to_string()).unwrap();
+            if frozen_fingerprint(env.reload().session.as_ref().unwrap(), 1).is_none() {
+                continue;
+            }
+            let tree = forge_rev_links(&env, 1, forged.clone());
+            let mut store = env.reload();
+            let force = signed(&test_keys::human(), FORCE_APPROVE_TARGET, "p1", 1, &tree);
+            let err = store
+                .force_approve(&IrGraph::new(), Some(1), None, Some(&force))
+                .unwrap_err();
+            assert_eq!(reason(&err), "link_mismatch", "{forged}: {}", err.body);
+            drop(store);
+            env.forge_approved(1);
+            let mut store = env.reload();
+            let worktree = store.test_stamp().1.unwrap();
+            let err = store.export_files("p1", 1, &worktree).unwrap_err();
+            assert!(
+                ["symlink_bad_target", "link_mismatch"].contains(&reason(&err)),
+                "{forged}: {}",
+                err.body
+            );
+        }
+    }
+
+    /// aebb round 2 (#1035): more names a checkout reads as `.git`: other 8.3 short names,
+    /// invisible and space code points, combining marks and full-width forms.
+    #[cfg(unix)]
+    #[test]
+    fn folded_names_that_reach_git_are_never_exported() {
+        use std::os::unix::fs::symlink;
+        for target in [
+            "../GIT~2/config",
+            "../git~9/hooks",
+            "../GI7EBA~1/config",
+            "../.g\u{200b}it/config",
+            "../.g\u{00a0}it/config",
+            "../.gi\u{0301}t/config",
+            "../\u{ff0e}\u{ff47}\u{ff49}\u{ff54}/config",
+            "../.G\u{feff}IT/config",
+        ] {
+            let (env, mut store) = tool_links("review-1035-git-folded", true);
+            symlink(target, env.root.join("tools/f")).unwrap();
+            store.propose(&IrGraph::new(), &[], &args("f")).unwrap();
+            approve_latest(&mut store);
+            let worktree = store.test_stamp().1.unwrap();
+            let err = store.export_files("p1", 1, &worktree).unwrap_err();
+            assert_eq!(reason(&err), "symlink_git", "{target:?}: {}", err.body);
+        }
+        // Ordinary names are not git's.
+        for name in ["git", "gitignore", ".github", "digit~", "src", ".gitkeep"] {
+            assert!(!names_git_dir(name), "{name}");
+        }
+    }
+
+    /// aebb round 3 (#1035): the 8.3 rule reads only `.git`'s short names, `GIT~N` and
+    /// the hashed `GI` + four hex digits + `~N`.
+    #[test]
+    fn only_git_s_own_short_names_are_git() {
+        for name in ["GIT~1", "git~2", "GIT~10", "GI7EBA~1", "gi0f3c~9"] {
+            assert!(names_git_dir(name), "{name}");
+        }
+        for name in [
+            "giant~1", "gizmo~2", "GI~1", "gift~3", "gitlab~1", "GI7EBZ~1", "git~",
+        ] {
+            assert!(!names_git_dir(name), "{name}");
+        }
+    }
+
+    /// aebb round 3 (#1035): two live link states whose old `rel\0target` line digests
+    /// were equal, a line break in a target in one and in a path in the other. State B
+    /// retargets, deletes and adds a link against state A; the working tree's hash moves.
+    #[cfg(unix)]
+    #[test]
+    fn the_live_link_digest_tells_apart_line_breaks_in_paths_and_targets() {
+        use std::os::unix::fs::symlink;
+        let (env, mut store) = tool_links("review-1035-live-digest", false);
+        retarget(&env, "tools/run", "o\ntools/s");
+        symlink("y", env.root.join("tools/t")).unwrap();
+        store.mark_dirty();
+        let a = store.test_stamp().1.unwrap();
+        retarget(&env, "tools/run", "o");
+        fs::remove_file(env.root.join("tools/t")).unwrap();
+        fs::create_dir_all(env.root.join("tools/s\ntools")).unwrap();
+        symlink("y", env.root.join("tools/s\ntools/t")).unwrap();
+        store.mark_dirty();
+        let b = store.test_stamp().1.unwrap();
+        assert_ne!(a, b, "state B is not state A");
+    }
+
+    /// #1035 follow-up: a link moved since the revision was frozen is named in the view's
+    /// `changed_since_proposed` and in `stale`'s `changed_files`, as a file is. aebb's
+    /// A/B pair: B retargets `tools/run`, removes `tools/t` and adds `tools/s\ntools/t`.
+    #[cfg(unix)]
+    #[test]
+    fn moved_links_are_named_as_changed_since_proposed() {
+        use std::os::unix::fs::symlink;
+        let (env, mut store) = tool_links("review-1035-moved-links", false);
+        retarget(&env, "tools/run", "o\ntools/s");
+        symlink("y", env.root.join("tools/t")).unwrap();
+        store
+            .propose(&IrGraph::new(), &[], &args("state A"))
+            .unwrap();
+        retarget(&env, "tools/run", "o");
+        fs::remove_file(env.root.join("tools/t")).unwrap();
+        fs::create_dir_all(env.root.join("tools/s\ntools")).unwrap();
+        symlink("y", env.root.join("tools/s\ntools/t")).unwrap();
+        let want = vec![
+            "tools/run".to_string(),
+            "tools/s\ntools/t".to_string(),
+            "tools/t".to_string(),
+        ];
+        let view = live_view(&mut store);
+        assert!(view.working_tree_dirty);
+        assert_eq!(view.changed_since_proposed, want);
+        let err = store.approve(1, None, None).unwrap_err();
+        assert_eq!(reason(&err), "stale", "{}", err.body);
+        assert_eq!(err.body["changed_files"], json!(want));
+    }
+
+    /// A fresh store loading a project without a base commit from disk.
+    fn reload_unpinned(env: &Env) -> ReviewStore {
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+        store
+    }
+
+    /// aebb round 3 (#1035): a revision frozen with the old link digest gets the new one
+    /// when the store is loaded, only where its stored hash is exactly the old one of
+    /// what it froze, so it stays the live tree's and can be approved.
+    #[cfg(unix)]
+    #[test]
+    fn a_revision_hashed_with_the_old_link_digest_is_upgraded_in_place() {
+        let (env, mut store) = tool_links("review-1035-digest-upgrade", false);
+        retarget(&env, "tools/run", "other");
+        store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+        let rec = store.session.as_ref().unwrap().revs[&1].clone();
+        assert_eq!(rec.tree_hash, rev_tree_hash(&rec));
+        let old = rev_tree_hash_v0(&rec).unwrap();
+        assert_ne!(old, rec.tree_hash);
+        drop(store);
+        edit_json(&env.rev_file(1, "rev.json"), |r| {
+            r["tree_hash"] = json!(old)
+        });
+        edit_json(&env.review.join("projects/p1/state.json"), |st| {
+            st.as_object_mut().unwrap().remove("link_digest_version");
+        });
+        let mut store = reload_unpinned(&env);
+        let session = store.session.as_ref().unwrap();
+        assert_eq!(session.state.link_digest_version, LINK_DIGEST_VERSION);
+        assert_eq!(session.revs[&1].tree_hash, rec.tree_hash);
+        approve_latest(&mut store);
+        // A stored hash that is not the old one of what was frozen is left: stale.
+        let (env, mut store) = tool_links("review-1035-digest-upgrade-2", false);
+        retarget(&env, "tools/run", "other");
+        store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+        drop(store);
+        edit_json(&env.rev_file(1, "rev.json"), |r| {
+            r["tree_hash"] = json!("0123")
+        });
+        edit_json(&env.review.join("projects/p1/state.json"), |st| {
+            st.as_object_mut().unwrap().remove("link_digest_version");
+        });
+        let store = reload_unpinned(&env);
+        assert_eq!(store.session.as_ref().unwrap().revs[&1].tree_hash, "0123");
+    }
+
+    /// #1035 follow-up: a link that reaches `.git`, or a directory holding it, is never
+    /// exported, added or unchanged, alone or at the end of a chain: written through in
+    /// a checkout, it edits `.git/config` or a hook. A normal link is still exported.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_reaches_git_is_never_exported() {
+        use std::os::unix::fs::symlink;
+        let cases = [
+            ("tools/cfg", "../.git/config"),
+            ("tools/up", ".."),
+            ("x", "."),
+            ("y", ".git"),
+            ("z", "./"),
+            ("tools/hooks", "../.GIT/hooks"),
+        ];
+        for (rel, target) in cases {
+            let (env, mut store) = tool_links("review-1035-git-link", true);
+            symlink(target, env.root.join(rel)).unwrap();
+            store.propose(&IrGraph::new(), &[], &args(rel)).unwrap();
+            approve_latest(&mut store);
+            let worktree = store.test_stamp().1.unwrap();
+            let err = store.export_files("p1", 1, &worktree).unwrap_err();
+            assert_eq!(
+                reason(&err),
+                "symlink_git",
+                "{rel} -> {target}: {}",
+                err.body
+            );
+            assert_eq!(err.body["path"], rel);
+        }
+        // A chain whose first hop looks harmless.
+        let (env, mut store) = tool_links("review-1035-git-chain", true);
+        symlink("hop", env.root.join("tools/a")).unwrap();
+        symlink("../.git", env.root.join("tools/hop")).unwrap();
+        store.propose(&IrGraph::new(), &[], &args("chain")).unwrap();
+        approve_latest(&mut store);
+        let worktree = store.test_stamp().1.unwrap();
+        let err = store.export_files("p1", 1, &worktree).unwrap_err();
+        assert_eq!(reason(&err), "symlink_git", "{}", err.body);
+        // Unchanged: a tracked link to the root in the base commit stops Export too.
+        let env = Env::new("review-1035-git-base");
+        env.write("src/a.c", &c_source("<="));
+        symlink("..", env.root.join("src/top")).unwrap();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", &c_source("<"));
+        assert_eq!(
+            shown_paths(&live_view(&mut store)),
+            vec!["src/a.c:Modified"]
+        );
+        store.propose(&IrGraph::new(), &[], &args("bound")).unwrap();
+        approve_latest(&mut store);
+        let worktree = store.test_stamp().1.unwrap();
+        let err = store.export_files("p1", 1, &worktree).unwrap_err();
+        assert_eq!(reason(&err), "symlink_git", "{}", err.body);
+        assert_eq!(err.body["path"], "src/top");
+        // A normal link is fine.
+        let (env, mut store) = tool_links("review-1035-git-ok", true);
+        symlink("../src/a.c", env.root.join("tools/src.c")).unwrap();
+        store.propose(&IrGraph::new(), &[], &args("ok")).unwrap();
+        approve_latest(&mut store);
+        assert!(commit_check(&mut store, 1).is_ok());
+    }
+
+    /// #1035: the fingerprint the person signs covers the link targets. A revision's
+    /// frozen target edited in the agent-writable `rev.json` after approval no longer
+    /// matches the signature, so Export refuses it.
+    #[cfg(unix)]
+    #[test]
+    fn the_signed_fingerprint_covers_the_link_targets() {
+        let (env, mut store) = tool_links("review-1035-fingerprint", true);
+        retarget(&env, "tools/run", "other");
+        store
+            .propose(&IrGraph::new(), &[], &args("retarget"))
+            .unwrap();
+        let tree = approve_latest(&mut store);
+        // Another target gives another fingerprint.
+        let (env2, mut store2) = tool_links("review-1035-fingerprint-2", true);
+        retarget(&env2, "tools/run", "probe2");
+        store2
+            .propose(&IrGraph::new(), &[], &args("retarget"))
+            .unwrap();
+        assert_ne!(shown(&mut store2, 1), tree);
+        // The frozen target is rewritten after approval.
+        let path = env.rev_file(1, "rev.json");
+        let raw = fs::read_to_string(&path).unwrap();
+        let forged = raw.replace("\"other\"", "\"evil\"");
+        assert_ne!(forged, raw, "the revision records the link's target: {raw}");
+        fs::write(&path, forged).unwrap();
+        let mut store = env.reload();
+        // Control refuses it before petard-host's signature check would: the frozen link
+        // changes are not the working tree's (#1035).
+        let worktree = store.test_stamp().1.unwrap();
+        let err = store.export_files("p1", 1, &worktree).unwrap_err();
+        assert_eq!(reason(&err), "link_mismatch", "{}", err.body);
+    }
+
     fn retarget(env: &Env, rel: &str, target: &str) {
         fs::remove_file(env.root.join(rel)).unwrap();
         #[cfg(unix)]
@@ -12217,12 +14323,50 @@ mod tests {
                 },
             )
             .unwrap();
-        // The unchanged link `src/t.h` is listed, as every link is (#1011).
-        let paths: Vec<String> = shown_paths(&v2)
-            .into_iter()
-            .filter(|p| p != "src/t.h:Modified")
-            .collect();
-        assert_eq!(paths, vec!["src/next.c:Added"]);
+        // The unchanged link `src/t.h` is not listed (#1035).
+        assert_eq!(shown_paths(&v2), vec!["src/next.c:Added"]);
+    }
+
+    /// #1035 on #1011: the person's commit of an approved link retarget moves the base:
+    /// the approved tree has the link as a mode-120000 entry whose blob is its target. A
+    /// commit with another target is not that tree, and the base stays.
+    #[cfg(unix)]
+    #[test]
+    fn the_persons_commit_of_an_approved_link_change_moves_the_base() {
+        for exact in [true, false] {
+            let (env, mut store, head) = pinned_project("review-1035-link-commit");
+            retarget(&env, "src/t.h", "gone.c");
+            std::os::unix::fs::symlink("a.c", env.root.join("src/new.h")).unwrap();
+            store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+            approve_latest(&mut store);
+            if !exact {
+                retarget(&env, "src/t.h", "a.c");
+            }
+            agent_commit(&env, "the approved revision");
+            let committed = env.head();
+            env.write("src/next.c", "int next;\n");
+            store.propose(&IrGraph::new(), &[], &args("r2")).unwrap();
+            if exact {
+                assert_eq!(base_of(&store), Some(committed), "the base moves");
+                let v2 = store
+                    .view(
+                        &IrGraph::new(),
+                        Vec::new(),
+                        ViewQuery {
+                            rev: Some(2),
+                            ..ViewQuery::default()
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(shown_paths(&v2), vec!["src/next.c:Added"]);
+            } else {
+                assert_eq!(
+                    base_of(&store),
+                    Some(head),
+                    "another target is not the approved tree"
+                );
+            }
+        }
     }
 
     /// Tester probe p03 (#1011): `.git` replaced by a `gitdir:` file pointing at a
@@ -13173,9 +15317,9 @@ mod tests {
     /// 409 asks for it; re-pinning to HEAD would have made `evil.c` part of the base,
     /// never shown and never exported. The re-pin continues from the last reviewed
     /// content instead: `evil.c` is Added in revision 1, in the change set Export
-    /// carries, exported as a patch onto the base it continued from. The base's links are
-    /// not recorded (#1039), so it is not pinned to a git commit again (round 9): a link
-    /// the agent deleted would move it unseen.
+    /// carries, exported as a patch onto the base it continued from. With the base's links
+    /// recorded (#1039), HEAD's tree, links and all, pins a base commit again once it is
+    /// exactly the approved revision.
     #[cfg(unix)]
     #[test]
     fn a_repin_never_adopts_the_agents_commit() {
@@ -13227,11 +15371,11 @@ mod tests {
             json!([{ "path": "src/evil.c", "absent": true }])
         );
         host().verify_export(&out, "p1", 1).unwrap();
-        // HEAD's tree is exactly the approved revision, but without the base's links
-        // recorded no tree is matched against it: the base stays unpinned.
+        // HEAD's tree is exactly the approved revision, links included (the base's are
+        // recorded with the baseline, #1039): the base is pinned to it again.
         env.write("src/later.c", "int later;\n");
         let _ = store.propose(&IrGraph::new(), &[], &args("r2"));
-        assert_eq!(base_of(&store), None);
+        assert_eq!(base_of(&store), Some(agents));
     }
 
     /// #1015 round 9 (a639 `p2_copy_only_after_repin`): after a re-pin, with no restart,
@@ -13358,6 +15502,212 @@ mod tests {
                 "{flag}"
             );
         }
+    }
+
+    /// #1035 with #1015 round 8: after a re-pin the base is the last reviewed content,
+    /// links included. The agent retargets a link, adds one and commits, then the base
+    /// object goes: the re-pinned review shows exactly those two link changes (the
+    /// unchanged link is not one), and once the person approves them, HEAD's tree, links
+    /// and all, pins the base again.
+    #[cfg(unix)]
+    #[test]
+    fn a_repinned_review_keeps_the_last_reviewed_links() {
+        use std::os::unix::fs::symlink;
+        let env = Env::new("review-1035-repin-links");
+        env.write("src/a.c", &c_source("<="));
+        symlink("a.c", env.root.join("src/t.h")).unwrap();
+        symlink("a.c", env.root.join("src/u.h")).unwrap();
+        let head = env.commit_all();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        retarget(&env, "src/t.h", "gone.c");
+        symlink("a.c", env.root.join("src/n.h")).unwrap();
+        agent_commit(&env, "agent");
+        let agents = env.head();
+        fs::remove_file(
+            env.root
+                .join(".git/objects")
+                .join(&head[..2])
+                .join(&head[2..]),
+        )
+        .unwrap();
+        drop(store);
+        let mut store = env.reload_at(&head);
+        store.repin_base("p1", &agents, &IrGraph::new()).unwrap();
+        assert_eq!(
+            shown_paths(&live_view(&mut store)),
+            vec!["src/n.h:Added", "src/t.h:Modified"]
+        );
+        store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+        approve_latest(&mut store);
+        assert!(commit_check(&mut store, 1).is_ok());
+        env.write("src/later.c", "int later;\n");
+        let _ = store.propose(&IrGraph::new(), &[], &args("r2"));
+        assert_eq!(base_of(&store), Some(agents), "HEAD is the approved tree");
+    }
+
+    /// #1035 with #1015 round 9 (a7295f): Export of a re-pinned review carries the old
+    /// side of each link from the last reviewed content. A link retargeted before the
+    /// re-pin and one retargeted after it: mode `120000` with the old target, and the
+    /// new target on the new side; an added link has no old side.
+    #[cfg(unix)]
+    #[test]
+    fn a_repinned_export_carries_the_old_side_of_links() {
+        use std::os::unix::fs::symlink;
+        let env = Env::new("review-1035-repin-export");
+        env.write("src/a.c", &c_source("<="));
+        env.write("src/b.c", "int b;\n");
+        symlink("a.c", env.root.join("src/t.h")).unwrap();
+        symlink("a.c", env.root.join("src/u.h")).unwrap();
+        let head = env.commit_all();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        retarget(&env, "src/t.h", "gone.c");
+        agent_commit(&env, "agent");
+        let agents = env.head();
+        fs::remove_file(
+            env.root
+                .join(".git/objects")
+                .join(&head[..2])
+                .join(&head[2..]),
+        )
+        .unwrap();
+        drop(store);
+        let mut store = env.reload_at(&head);
+        store.repin_base("p1", &agents, &IrGraph::new()).unwrap();
+        retarget(&env, "src/u.h", "b.c");
+        symlink("b.c", env.root.join("src/n.h")).unwrap();
+        store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+        approve_latest(&mut store);
+        let worktree = store.test_stamp().1.unwrap();
+        let out = store
+            .export_files_with_base("p1", 1, &worktree)
+            .unwrap_or_else(|e| panic!("{}", e.body));
+        let side = |key: &str, path: &str| -> Value {
+            out[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["path"] == path)
+                .cloned()
+                .unwrap_or_else(|| panic!("{key} has no {path}: {out}"))
+        };
+        for (path, old, new) in [
+            ("src/t.h", Some("a.c"), "gone.c"),
+            ("src/u.h", Some("a.c"), "b.c"),
+            ("src/n.h", None, "b.c"),
+        ] {
+            let now = side("files", path);
+            assert_eq!(now["mode"], "120000", "{path}");
+            assert_eq!(
+                now["content_base64"],
+                base64_encode(new.as_bytes()),
+                "{path}"
+            );
+            let was = side("base_files", path);
+            match old {
+                Some(old) => {
+                    assert_eq!(was["mode"], "120000", "{path}: {was}");
+                    assert_eq!(
+                        was["content_base64"],
+                        base64_encode(old.as_bytes()),
+                        "{path}"
+                    );
+                }
+                None => assert_eq!(was["absent"], true, "{path}: {was}"),
+            }
+        }
+        assert_eq!(out["base_sha"], json!(head));
+    }
+
+    /// a639 (#1035 with #1015): in a continued review a link the base already had and
+    /// nobody changed was exported as Added, so `git am` onto the continued-from commit
+    /// failed ("already exists in index"). It is no change now: Export does not carry it,
+    /// every old side it does carry is the continued-from commit's, and applying the
+    /// export there gives exactly its change set.
+    #[cfg(unix)]
+    #[test]
+    fn a_continued_export_applies_onto_the_commit_it_continued_from() {
+        use std::os::unix::fs::symlink;
+        let env = Env::new("review-1035-repin-am");
+        env.write("src/a.c", &c_source("<="));
+        symlink("a.c", env.root.join("src/t.h")).unwrap();
+        let head = env.commit_all();
+        // Where the person applies the export: a clone that still has the base commit.
+        let clone = env.workspace.join("clone");
+        git(
+            &env.workspace,
+            None,
+            &[
+                "clone",
+                "-q",
+                "--no-local",
+                env.root.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        env.write("src/b.c", "int b;\n");
+        agent_commit(&env, "agent");
+        let agents = env.head();
+        fs::remove_file(
+            env.root
+                .join(".git/objects")
+                .join(&head[..2])
+                .join(&head[2..]),
+        )
+        .unwrap();
+        drop(store);
+        let mut store = env.reload_at(&head);
+        store.repin_base("p1", &agents, &IrGraph::new()).unwrap();
+        assert_eq!(shown_paths(&live_view(&mut store)), vec!["src/b.c:Added"]);
+        store.propose(&IrGraph::new(), &[], &args("r1")).unwrap();
+        approve_latest(&mut store);
+        let worktree = store.test_stamp().1.unwrap();
+        let out = store.export_files_with_base("p1", 1, &worktree).unwrap();
+        assert_eq!(out["base_sha"], json!(head));
+        let paths = snapshot_paths(&out);
+        assert_eq!(paths, vec!["src/b.c".to_string()], "{out}");
+        // Every old side is the continued-from commit's, as `git am` checks it.
+        for base in out["base_files"].as_array().unwrap() {
+            let path = base["path"].as_str().unwrap();
+            let spec = format!("{head}:{path}");
+            let there = git(&clone, None, &["cat-file", "-e", &spec]).is_ok();
+            if base["absent"] == true {
+                assert!(!there, "{path} is in the base, not absent");
+            } else {
+                let listed = git(&clone, None, &["ls-tree", &head, "--", path]).unwrap();
+                assert!(
+                    listed.starts_with(base["mode"].as_str().unwrap()),
+                    "{listed}"
+                );
+            }
+        }
+        // Applied onto that commit, the export's files are its whole change.
+        git(&clone, None, &["checkout", "-q", "--detach", &head]).unwrap();
+        for f in out["files"].as_array().unwrap() {
+            let full = clone.join(f["path"].as_str().unwrap());
+            let bytes =
+                human_sig::decode_base64_canonical(f["content_base64"].as_str().unwrap()).unwrap();
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            if f["mode"] == "120000" {
+                symlink(std::str::from_utf8(&bytes).unwrap(), &full).unwrap();
+            } else {
+                fs::write(&full, &bytes).unwrap();
+            }
+        }
+        git(&clone, None, &["add", "-A"]).unwrap();
+        let changed = git(&clone, None, &["diff", "--cached", "--name-status", &head]).unwrap();
+        assert_eq!(changed.trim(), "A\tsrc/b.c");
+        assert!(host().verify_export(&out, "p1", 1).is_ok());
     }
 
     /// #1015 round 8 (a639): the view offered the re-pin when only the base commit object

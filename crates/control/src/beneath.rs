@@ -416,6 +416,19 @@ pub enum Put<'a> {
     File { bytes: &'a [u8], exec: bool },
     /// Nothing: the file is removed.
     Absent,
+    /// A symlink to `target` (#1035: a discarded link change puts the base's link back).
+    Link { target: &'a [u8] },
+}
+
+/// What [`swap`] expects at a path before it changes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Is<'a> {
+    /// Nothing.
+    Absent,
+    /// A regular file with these bytes.
+    File(&'a [u8]),
+    /// A symlink with this exact target.
+    Link(&'a [u8]),
 }
 
 /// What [`replace`] did.
@@ -426,6 +439,59 @@ pub enum Swap {
     Changed,
     /// A symlink, directory or special file is on the path; nothing was written.
     NotAFile,
+    /// Every fresh temporary name tried next to the path was taken (#1035 round 10);
+    /// nothing was written.
+    NameTaken,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The temporary names [`swap`] takes next, last first, before random ones: tests
+    /// plant files under them (#1035 round 10).
+    pub static TEST_TEMP_NAMES: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// How many fresh temporary names [`swap`] tries before it gives up ([`Swap::NameTaken`]).
+const TEMP_TRIES: usize = 8;
+
+/// A temporary name next to the path being written: the process id and a random part,
+/// fresh on each call, so one planted name never blocks the write.
+fn temp_name(kind: &str) -> String {
+    #[cfg(test)]
+    if let Some(name) = TEST_TEMP_NAMES.with(|t| t.borrow_mut().pop()) {
+        return name;
+    }
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut h = RandomState::new().build_hasher();
+    h.write_u64(SEQ.fetch_add(1, Ordering::Relaxed));
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default(),
+    );
+    format!(
+        ".petard-discard-{kind}{}-{:016x}",
+        std::process::id(),
+        h.finish()
+    )
+}
+
+/// Runs `make` with fresh temporary names until one is free: `Ok(false)` when every
+/// try found its name taken.
+fn with_temp_name(kind: &str, mut make: impl FnMut(&str) -> io::Result<()>) -> io::Result<bool> {
+    for _ in 0..TEMP_TRIES {
+        match make(&temp_name(kind)) {
+            Ok(()) => return Ok(true),
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
 }
 
 /// Puts `put` at `rel` under `base` if the path holds `expect` now (`None`: nothing is
@@ -439,7 +505,16 @@ pub enum Swap {
 /// `O_CREAT | O_EXCL | O_NOFOLLOW`, synced, then renamed over the name, so a reader
 /// sees the old or the new bytes, never a mix; a removal is an `unlinkat`. The mode is
 /// the replaced file's with its execute bits set to `exec` (`0644`/`0755` for a new one).
+#[cfg(test)]
 pub fn replace(base: Base, rel: &str, expect: Option<&[u8]>, put: Put) -> io::Result<Swap> {
+    swap(base, rel, expect.map_or(Is::Absent, Is::File), put)
+}
+
+/// [`replace`] for a path that may hold a symlink (#1035): `expect` says what must be
+/// there now, a file's bytes or a link's exact target, and [`Put::Link`] puts a link.
+/// A link met where `expect` names none is [`Swap::NotAFile`], as for [`replace`]; a
+/// link is made under a new sibling name and renamed over the path.
+pub fn swap(base: Base, rel: &str, expect: Is, put: Put) -> io::Result<Swap> {
     let parts: Vec<&str> = rel.split('/').collect();
     if parts
         .iter()
@@ -457,14 +532,16 @@ pub fn replace(base: Base, rel: &str, expect: Option<&[u8]>, put: Put) -> io::Re
             Ok(fd) => fd,
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) => match put {
                 Put::Absent => {
-                    return Ok(if expect.is_none() {
+                    return Ok(if expect == Is::Absent {
                         Swap::Done
                     } else {
                         Swap::Changed
                     })
                 }
-                Put::File { .. } if expect.is_some() => return Ok(Swap::Changed),
-                Put::File { .. } => {
+                Put::File { .. } | Put::Link { .. } if expect != Is::Absent => {
+                    return Ok(Swap::Changed)
+                }
+                Put::File { .. } | Put::Link { .. } => {
                     mkdir_at(&dir, comp.as_bytes())?;
                     match openat(Some(&dir), comp.as_bytes(), flags) {
                         Ok(fd) => fd,
@@ -483,18 +560,32 @@ pub fn replace(base: Base, rel: &str, expect: Option<&[u8]>, put: Put) -> io::Re
         Opened::File(mut file, meta) => {
             let mut bytes = Vec::with_capacity(meta.len() as usize);
             file.read_to_end(&mut bytes)?;
-            (Some(bytes), Some(meta.mode() & 0o7777))
+            (Some(Now::File(bytes)), Some(meta.mode() & 0o7777))
         }
         Opened::Missing => (None, None),
-        Opened::Other => return Ok(Swap::NotAFile),
+        Opened::Other => match read_link_at(&dir, name.as_bytes())? {
+            Some(target) if matches!(expect, Is::Link(_)) => (Some(Now::Link(target)), None),
+            _ => return Ok(Swap::NotAFile),
+        },
     };
-    if current.as_deref() != expect {
+    let holds = match (&current, expect) {
+        (None, Is::Absent) => true,
+        (Some(Now::File(now)), Is::File(want)) => now.as_slice() == want,
+        (Some(Now::Link(now)), Is::Link(want)) => now.as_slice() == want,
+        _ => false,
+    };
+    if !holds {
         return Ok(Swap::Changed);
     }
     match put {
         Put::Absent => {
             if current.is_some() {
                 unlink_at(&dir, name.as_bytes())?;
+            }
+        }
+        Put::Link { target } => {
+            if !link_then_rename(&dir, name.as_bytes(), target)? {
+                return Ok(Swap::NameTaken);
             }
         }
         Put::File { bytes, exec } => {
@@ -504,10 +595,104 @@ pub fn replace(base: Base, rel: &str, expect: Option<&[u8]>, put: Put) -> io::Re
                 (None, true) => 0o755,
                 (None, false) => 0o644,
             };
-            write_then_rename(&dir, name.as_bytes(), bytes, mode)?;
+            if !write_then_rename(&dir, name.as_bytes(), bytes, mode)? {
+                return Ok(Swap::NameTaken);
+            }
         }
     }
     Ok(Swap::Done)
+}
+
+/// What [`swap`] found at the path.
+enum Now {
+    File(Vec<u8>),
+    Link(Vec<u8>),
+}
+
+/// The exact target of the symlink `name` in `dir`; `None` when it is not a symlink or
+/// is gone.
+fn read_link_at(dir: &OwnedFd, name: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    let name = cstr(name)?;
+    let mut buf = vec![0u8; 4096];
+    loop {
+        // SAFETY: `name` is NUL-terminated, `buf` is writable for its length, `dir` is
+        // open.
+        let n = unsafe {
+            libc::readlinkat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            return match e.raw_os_error() {
+                Some(libc::EINVAL) | Some(libc::ENOENT) | Some(libc::ENOTDIR) => Ok(None),
+                _ => Err(e),
+            };
+        }
+        let n = n as usize;
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(Some(buf));
+        }
+        // The target may have been cut: read again with room for more.
+        buf.resize(buf.len() * 2, 0);
+    }
+}
+
+/// The exact target of the symlink at `rel` under `base`, no link followed on the way;
+/// `None` when there is none, or the base was replaced or is missing.
+pub fn read_link(base: Base, rel: &str) -> Option<Vec<u8>> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains('\0'))
+    {
+        return None;
+    }
+    let (name, dirs) = parts.split_last()?;
+    let mut dir = open_dir(&base).ok()?;
+    for comp in dirs {
+        dir = openat(
+            Some(&dir),
+            comp.as_bytes(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )
+        .ok()?;
+    }
+    read_link_at(&dir, name.as_bytes()).ok().flatten()
+}
+
+/// Makes a symlink to `target` under a new sibling name of `name` in `dir` and renames
+/// it over `name`; `false` when every fresh sibling name was taken.
+fn link_then_rename(dir: &OwnedFd, name: &[u8], target: &[u8]) -> io::Result<bool> {
+    let target_c = cstr(target)?;
+    let name_c = cstr(name)?;
+    with_temp_name("link-", |tmp| {
+        let tmp_c = cstr(tmp.as_bytes())?;
+        // SAFETY: both strings are NUL-terminated and outlive the call; `dir` is open.
+        if unsafe { libc::symlinkat(target_c.as_ptr(), dir.as_raw_fd(), tmp_c.as_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both names are NUL-terminated and outlive the call; `dir` is open.
+        let rc = unsafe {
+            libc::renameat(
+                dir.as_raw_fd(),
+                tmp_c.as_ptr(),
+                dir.as_raw_fd(),
+                name_c.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            let e = io::Error::last_os_error();
+            let _ = unlink_at(dir, tmp.as_bytes());
+            // Not the temporary name's EEXIST: renameat's is a failure of its own.
+            return Err(io::Error::new(e.kind(), format!("rename: {e}")));
+        }
+        Ok(())
+    })
 }
 
 fn cstr(name: &[u8]) -> io::Result<CString> {
@@ -536,58 +721,57 @@ fn unlink_at(dir: &OwnedFd, name: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Writes `bytes` to a new sibling of `name` in `dir` and renames it over `name`.
-fn write_then_rename(dir: &OwnedFd, name: &[u8], bytes: &[u8], mode: u32) -> io::Result<()> {
+/// Writes `bytes` to a new sibling of `name` in `dir` and renames it over `name`;
+/// `false` when every fresh sibling name was taken.
+fn write_then_rename(dir: &OwnedFd, name: &[u8], bytes: &[u8], mode: u32) -> io::Result<bool> {
     use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let tmp = format!(
-        ".petard-discard-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-    let tmp_c = cstr(tmp.as_bytes())?;
-    // SAFETY: `tmp_c` is NUL-terminated and outlives the call; `dir` is open.
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            tmp_c.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            mode as libc::c_uint,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `fd` was just returned by openat and is owned by nobody else.
-    let mut file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-    let written = (|| {
-        file.write_all(bytes)?;
-        // The umask may have narrowed the mode given to openat.
-        // SAFETY: `file` is an open descriptor.
-        if unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        file.sync_all()?;
-        let name_c = cstr(name)?;
-        // SAFETY: both names are NUL-terminated and outlive the call; `dir` is open.
-        let rc = unsafe {
-            libc::renameat(
+    let name_c = cstr(name)?;
+    with_temp_name("", |tmp| {
+        let tmp_c = cstr(tmp.as_bytes())?;
+        // SAFETY: `tmp_c` is NUL-terminated and outlives the call; `dir` is open.
+        let fd = unsafe {
+            libc::openat(
                 dir.as_raw_fd(),
                 tmp_c.as_ptr(),
-                dir.as_raw_fd(),
-                name_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                mode as libc::c_uint,
             )
         };
-        if rc != 0 {
+        if fd < 0 {
+            // EEXIST here is the temporary name taken: the next try takes another.
             return Err(io::Error::last_os_error());
         }
-        Ok(())
-    })();
-    if written.is_err() {
-        let _ = unlink_at(dir, tmp.as_bytes());
-    }
-    written
+        // SAFETY: `fd` was just returned by openat and is owned by nobody else.
+        let mut file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        let written = (|| {
+            file.write_all(bytes)?;
+            // The umask may have narrowed the mode given to openat.
+            // SAFETY: `file` is an open descriptor.
+            if unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            file.sync_all()?;
+            // SAFETY: both names are NUL-terminated and outlive the call; `dir` is open.
+            let rc = unsafe {
+                libc::renameat(
+                    dir.as_raw_fd(),
+                    tmp_c.as_ptr(),
+                    dir.as_raw_fd(),
+                    name_c.as_ptr(),
+                )
+            };
+            if rc != 0 {
+                let e = io::Error::last_os_error();
+                // Not the temporary name's EEXIST: renameat's is a failure of its own.
+                return Err(io::Error::new(e.kind(), format!("rename: {e}")));
+            }
+            Ok(())
+        })();
+        if written.is_err() {
+            let _ = unlink_at(dir, tmp.as_bytes());
+        }
+        written
+    })
 }
 
 /// The entries of the directory open at `dir`: name and `lstat` file type.
