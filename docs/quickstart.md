@@ -178,7 +178,7 @@ The app opens on the project picker. Its status line at the bottom shows the app
    - Open **Settings > Connection > Human signing key** and copy the `PETARD_HUMAN_PUBKEY=...` line into `.env`.
    - Restart the stack with `docker compose up -d`.
    - Human-only actions (approve, reject, restore, export, model settings) are refused until the stack trusts this key. See [isolation.md](isolation.md#human-only-routes-are-signed-by-the-desktop-app-778).
-2. **Add a model.** Add a model key under **Settings > Run** (see [Real model provider](../README.md#real-model-provider)). Without one, the offline `stub` model runs a fixed scripted turn, which shows the flow but fixes nothing. In v0.1.0, on a new project that turn ends with `Turn failed: MCP error: ... "reason":"empty_diff"`, because its scripted `project` call has no change to propose. The ops before it still reach the Console and IR Graph.
+2. **Add a model.** Add a model key under **Settings > Run** (see [Real model provider](configuration.md#real-model-provider)). Without one, the offline `stub` model runs a fixed scripted turn, which shows the flow but fixes nothing. In v0.1.0, on a new project that turn ends with `Turn failed: MCP error: ... "reason":"empty_diff"`, because its scripted `project` call has no change to propose. The ops before it still reach the Console and IR Graph.
 3. **Create a project and debug.**
    - Click **New Project**, pick a toolchain (**C (GNU)** for the sample), then **Create**. The app opens **Agents** with the project's target attached.
    - Ask the agent to debug the sample with a known bug, `targets/bugsum/bugsum.c`. It is also at `/opt/petard/bugsum.c` in the sandbox, and has an off-by-one in its loop.
