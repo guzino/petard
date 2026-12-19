@@ -23,7 +23,20 @@ Add this to Cursor's `mcpServers`, with `<path-to-petard>` replaced by your chec
 }
 ```
 
-For the raw debugger tools, add the control bridge as a second server: `examples/mcp_stdio_bridge.py`, which connects to `:7400` ([README](../README.md#drive-petard-from-cursor-optional)). For projects and chat, use the petard-host tools.
+For projects and chat, use the petard-host tools. For the raw debugger, IR and `project` tools, add the control bridge as a second server. It connects to `:7400`:
+
+```json
+{
+  "mcpServers": {
+    "petard": {
+      "command": "python",
+      "args": ["/path/to/petard/examples/mcp_stdio_bridge.py", "--host", "127.0.0.1", "--port", "7400"]
+    }
+  }
+}
+```
+
+Every `tools/call` hits the same control process the app watches, so ops show up in the Console and IR Graph. `python examples/agent_loop.py` is a scripted demo client.
 
 ## Tools
 

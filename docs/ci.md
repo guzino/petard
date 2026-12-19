@@ -45,6 +45,26 @@ The ptrace tests (the debugger, memory reads and writes, hardware breakpoints) r
 
 The sandbox image has no GUI libraries, so the ui job runs on the runner itself, with the X11, Wayland and xkbcommon development packages eframe needs. The runner has no GPU, so each snapshot step prints `[e2e] SNAPSHOT SKIPPED` and the rest of the scenario runs. The snapshots are checked on Windows by desktop.yml (see [UI scenarios (e2e)](#ui-scenarios-e2e)).
 
+## Smoke scripts
+
+With `docker compose up` running:
+
+```bash
+python examples/smoke_review_fixes.py
+python examples/smoke_phase1_ir.py
+python examples/smoke_phase2_human.py
+python examples/smoke_live_surface.py
+python examples/smoke_l1_surface.py
+python examples/smoke_l3_surface.py
+python examples/smoke_host_shell.py
+python examples/smoke_i1_project.py
+python examples/smoke_i2_mount.py
+python examples/smoke_h2_provider.py
+python examples/smoke_petard_mcp_drive.py
+python examples/smoke_workspace_fs.py
+python examples/smoke_toolchain_c.py
+```
+
 ## Secret scan (gitleaks)
 
 The `gitleaks` job runs in parallel with the other jobs. It downloads the official [gitleaks](https://github.com/gitleaks/gitleaks) release binary for linux_x64, pinned by version (`GITLEAKS_VERSION`), and checks it against the sha256 from the release's checksums file (`GITLEAKS_SHA256`). If the checksum does not match, the job stops before running anything. It does not use `gitleaks-action`, which has its own non-OSI licence and wants a token.

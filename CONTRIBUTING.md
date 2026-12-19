@@ -1,6 +1,6 @@
 # Contributing
 
-[README.md](README.md) describes Petard's architecture and how to run it.
+[docs/architecture.md](docs/architecture.md) describes how Petard is built, and [docs/quickstart.md](docs/quickstart.md) how to run it.
 
 Everyone taking part follows the [Code of Conduct](CODE_OF_CONDUCT.md). Report a security vulnerability privately as described in [SECURITY.md](SECURITY.md), never in a public issue or pull request.
 
